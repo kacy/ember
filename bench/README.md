@@ -2,9 +2,168 @@
 
 performance benchmarks for ember comparing against Redis and Dragonfly.
 
-## results summary
+## latest full-suite results (local)
 
-tested on GCP c2-standard-8 (8 vCPU Intel Xeon @ 3.10GHz), Ubuntu 22.04.
+tested on AMD Ryzen 9 9950X (16 cores / 32 threads, Linux 7.3), built with `cargo build --release -p ember-server --features jemalloc,vector,grpc,protobuf,encryption` and `ember-cli` (December 2026).
+
+### criterion micro-benchmarks (before vs. after cleanup)
+
+measured with `cargo bench -p ember-protocol` and `cargo bench -p emberkv-core` (`--baseline before`).
+
+| benchmark | before | after | change |
+|-----------|-------:|------:|-------:|
+| `resp3_parse/ping` | 30.71 ns | 30.72 ns | -0.2% |
+| `resp3_parse/get` | 49.93 ns | 49.81 ns | -0.2% |
+| `resp3_parse/set_64B` | 69.61 ns | **68.58 ns** | **-1.6%** |
+| `resp3_parse/set_1KB` | 72.33 ns | 72.65 ns | +0.5% |
+| `parse_request/ping` | — | 32.22 ns | new |
+| `parse_request/get` | — | 48.12 ns | new |
+| `parse_request/set_64B` | — | 65.51 ns | new |
+| `parse_request/set_1KB` | — | 68.82 ns | new |
+| `resp3_serialize/simple_ok` | 2.66 ns | 2.65 ns | -0.4% |
+| `resp3_serialize/bulk_64B` | 10.75 ns | **8.25 ns** | **-23.3%** |
+| `resp3_serialize/bulk_1KB` | 16.48 ns | **12.31 ns** | **-25.3%** |
+| `command_from_frame/get` | 39.47 ns | **34.27 ns** | **-13.4%** |
+| `command_from_frame/set_64B` | 63.45 ns | **48.40 ns** | **-23.7%** |
+| `keyspace_get/64B` | 13.36 ns | **12.17 ns** | **-8.9%** |
+| `keyspace_get/16384B` | 13.35 ns | **12.19 ns** | **-8.7%** |
+| `keyspace_set_overwrite/64B` | 60.23 ns | **20.35 ns** | **-66.2%** |
+| `keyspace_set_overwrite/16384B` | 60.77 ns | **20.43 ns** | **-66.4%** |
+| `keyspace_set_with_expiry/64B_with_ttl` | 94.13 ns | **55.17 ns** | **-41.3%** |
+| `keyspace_mixed_50_50` | 55.97 ns | **39.78 ns** | **-28.9%** |
+| `memory_entry_size/64B_string` | 904 ps | 910 ps | +1.0% |
+| `engine/route_get` | 2.99 µs | 2.77 µs | -3.0% |
+| `engine/route_set_64B` | 3.11 µs | **2.83 µs** | **-7.6%** |
+
+### throughput & pipeline scaling (`ember-cli benchmark`, 500k req, 50 clients)
+
+| test | ops/sec | p50 | p99 | p99.9 |
+|------|--------:|----:|----:|------:|
+| SET (3B, P=16) | 4,870,172 | 7µs | 33µs | 46µs |
+| GET (3B, P=16) | 5,149,417 | 6µs | 28µs | 56µs |
+| SET (64B, P=16) | 4,589,654 | 7µs | 28µs | 37µs |
+| GET (64B, P=16) | 5,223,164 | 6µs | 26µs | 39µs |
+| SET (1KB, P=16) | 3,365,910 | 11µs | 34µs | 59µs |
+| GET (1KB, P=16) | 4,314,117 | 8µs | 37µs | 62µs |
+| SET (64B, P=1) | 917,937 | 50µs | 116µs | 180µs |
+| GET (64B, P=1) | 901,658 | 50µs | 122µs | 475µs |
+
+pipeline sweep (64B values, 500k req, 50 clients):
+
+| pipeline depth | SET (ops/sec) | GET (ops/sec) | SET p99 | GET p99 |
+|----------------|--------------:|--------------:|--------:|--------:|
+| P=1 | 906,405 | 920,272 | 120µs | 112µs |
+| P=4 | 2,539,553 | 2,605,429 | 40µs | 43µs |
+| P=16 | 4,529,434 | 4,944,567 | 34µs | 38µs |
+| P=64 | **6,016,999** | **5,939,896** | 36µs | 34µs |
+| P=256 | 1,885,141 | 2,271,375 | 47µs | 44µs |
+
+### data type throughput & transactions (`ember-cli benchmark`, 64B, 50 clients)
+
+each data-type workload uses its own key prefix (`key:`, `list:`, `set:`, `zset:`, `hash:`).
+
+| command | P=1 (200k req) | P=1 p99 | P=16 (500k req) | P=16 p99 |
+|---------|---------------:|--------:|----------------:|---------:|
+| SET | 913,038 | 113µs | 4,727,832 | 28µs |
+| GET | 924,900 | 113µs | 4,906,902 | 32µs |
+| LPUSH | 918,446 | 114µs | 4,903,571 | 37µs |
+| SADD | 912,324 | 119µs | 4,520,460 | 22µs |
+| ZADD | 854,714 | 131µs | 4,367,061 | 22µs |
+| HSET | 904,934 | 116µs | 4,773,622 | 36µs |
+| HGET | 910,264 | 116µs | 4,511,376 | 25µs |
+| MULTI/SET/EXEC | 882,741 | 117µs | — | — |
+
+bare `SET` vs `MULTI/SET/EXEC` (200k req, P=1): 903,540 vs 882,741 rps (~2.3% overhead when pipelining `MULTI`+`SET`+`EXEC` in one round-trip).
+
+### persistence & encryption at rest (`ember-cli benchmark`, 200k req, 50 clients, 64B)
+
+AOF with `appendfsync everysec`, plaintext vs AES-256-GCM in-place encryption:
+
+| mode | SET P=16 | GET P=16 | SET P=1 | GET P=1 |
+|------|---------:|---------:|--------:|--------:|
+| no persistence | 4,410,492 | 4,958,750 | 919,625 | 932,236 |
+| plaintext AOF (`everysec`) | 4,814,023 | 4,969,834 | 928,853 | 932,949 |
+| encrypted AOF (AES-256-GCM) | 4,377,576 | 4,958,760 | 902,087 | 909,369 |
+
+encrypted AOF overhead is ~9% vs plaintext AOF at P=16 (~3% at P=1), with 0% impact on GET.
+
+### memory usage, stress & eviction (local)
+
+memory per item (1M strings of 64B, 100k 5-field hashes, 100k sorted-set members, 100k 128-dim vectors):
+
+| data type | ember |
+|-----------|------:|
+| string (64B, 14B key) | 198 B/key |
+| hash (5 fields) | 235 B/key |
+| sorted set | 115 B/member |
+| vector (128-dim, cosine, M=16) | 853 B/vector |
+
+large values (P=16, 50 clients) and eviction/connection stress:
+
+| test | SET (ops/sec) | GET (ops/sec) |
+|------|--------------:|--------------:|
+| 64B (P=16) | 4,546,290 | 5,147,491 |
+| 256B (P=16) | 4,723,758 | 4,470,724 |
+| 1KB (P=16) | 3,043,479 | 4,311,196 |
+| 4KB (P=16) | 1,310,432 | 2,594,215 |
+| 16KB (P=16) | 389,894 | 832,094 |
+| 64KB (P=16) | 81,260 | 98,815 |
+| 32MB `allkeys-lru` eviction (256B, P=16) | 4,648,718 | 4,878,873 |
+| 32MB `allkeys-lru` eviction (256B, P=1) | 873,573 | — |
+| 100 / 500 / 1,000 clients SET (64B, P=16) | 4.00M / 1.19M / 1.20M | — |
+
+### gRPC vs RESP3, pub/sub, protobuf & vector (local)
+
+gRPC vs RESP3 (`bench/bench-grpc.py`, 100k req, 64B, Python clients):
+
+| test | ops/sec | p50 (ms) | p99 (ms) |
+|------|--------:|---------:|---------:|
+| RESP3 SET (sequential) | 47,628 | 0.021 | 0.028 |
+| RESP3 GET (sequential) | 53,730 | 0.019 | 0.023 |
+| RESP3 SET (pipelined, batch=100) | 194,830 | 0.005 | 0.006 |
+| RESP3 GET (pipelined, batch=100) | **281,934** | 0.004 | 0.004 |
+| gRPC SET (unary) | 23,514 | 0.041 | 0.064 |
+| gRPC GET (unary) | 23,782 | 0.041 | 0.059 |
+
+pub/sub fan-out (`bench/bench-pubsub.py`, 10k msgs):
+
+| test | pub msg/s | fanout msg/s | p99 (ms) |
+|------|----------:|-------------:|---------:|
+| 1 sub, 64B, SUBSCRIBE | 28,837 | 28,837 | 0.081 |
+| 10 sub, 64B, SUBSCRIBE | 7,465 | 74,651 | 0.739 |
+| 100 sub, 64B, SUBSCRIBE | 766 | 76,574 | 9.547 |
+| 1 sub, 1KB, SUBSCRIBE | 29,663 | 29,663 | 0.078 |
+| 10 sub, 1KB, SUBSCRIBE | 7,065 | 70,649 | 0.803 |
+| 100 sub, 1KB, SUBSCRIBE | 724 | 72,404 | 10.420 |
+| 10 sub, 64B, PSUBSCRIBE | 7,935 | 79,351 | 0.719 |
+| 100 sub, 64B, PSUBSCRIBE | 737 | 73,675 | 10.145 |
+
+protobuf storage overhead (`bench/bench-proto.py`, 100k req, 28B `bench.User`):
+
+| test | ops/sec | p50 (ms) | p99 (ms) |
+|------|--------:|---------:|---------:|
+| raw SET | 48,847 | 0.021 | 0.025 |
+| PROTO.SET | 51,982 | 0.020 | 0.024 |
+| raw GET | 53,135 | 0.019 | 0.024 |
+| PROTO.GET | 51,888 | 0.020 | 0.024 |
+| PROTO.GETFIELD | 51,962 | 0.020 | 0.024 |
+| PROTO.SETFIELD | 48,827 | 0.021 | 0.025 |
+
+vector similarity (`bench/bench-vector.py`, 100k random 128-dim vectors, cosine, k=10, M=16, ef=64):
+
+| metric | ember (RESP, p=4) | ember (gRPC) |
+|--------|------------------:|-------------:|
+| insert (vectors/sec) | **8,344** | 7,959 |
+| query (queries/sec) | 3,571 | **4,393** |
+| query p50 (ms) | 0.277 | **0.225** |
+| query p99 (ms) | 0.336 | **0.284** |
+| memory (RSS) | **40 MB** | 45 MB |
+
+---
+
+## comparison benchmarks (GCP c2-standard-8)
+
+head-to-head comparisons against Redis, Dragonfly, ChromaDB, pgvector, and Qdrant tested on GCP c2-standard-8 (8 vCPU Intel Xeon @ 3.10GHz), Ubuntu 22.04.
 
 ### throughput (requests/sec)
 

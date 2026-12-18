@@ -72,7 +72,7 @@ echo "then measures steady-state throughput under memory pressure."
 echo ""
 
 # start with tight memory limit to force eviction quickly
-$EMBER_BIN --port $EMBER_PORT --max-memory 32M > /dev/null 2>&1 &
+$EMBER_BIN --port $EMBER_PORT --max-memory 32M --eviction-policy allkeys-lru > /dev/null 2>&1 &
 sleep 1
 redis-cli -p $EMBER_PORT PING > /dev/null || { echo "ember failed to start"; exit 1; }
 

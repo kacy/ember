@@ -87,7 +87,7 @@ the other important optimization lives one layer up: the RESP connection handler
 
 **main code:** `crates/ember-core/src/keyspace/`, `crates/ember-core/src/types/`
 
-each shard owns a `Keyspace`, which is mostly an `AHashMap<CompactString, Entry>`.
+each shard owns a `Keyspace`, backed by an `IndexMap<CompactString, Entry, ahash::RandomState>`. using `IndexMap` keeps hash lookups fast while enabling O(1) random sampling for active expiry/eviction and backward cursor-stable `SCAN`.
 
 an `Entry` stores:
 
@@ -107,12 +107,12 @@ the value enum covers the Redis-style core types plus optional feature-gated one
 | string | `Bytes` | cheap cloning and slicing |
 | list | `VecDeque<Bytes>` | efficient push/pop at both ends |
 | sorted set | boxed `SortedSet` | custom structure, exposed as `zset` |
-| hash | boxed `HashValue` | packed representation for small hashes, hashmap for larger ones |
-| set | boxed `HashSet<String>` | plain hash set storage |
+| hash | boxed `HashValue` | packed representation for small hashes, `IndexMap` for larger ones |
+| set | boxed `SetValue` | `IndexSet<String, ahash::RandomState>` for O(1) random sampling and cursor-stable `SSCAN` |
 | vector | `VectorSet` | only when `--features vector` is enabled |
 | proto | `{ type_name, data }` | only when `--features protobuf` is enabled |
 
-the hash implementation is worth calling out. small hashes stay in a compact packed layout for better locality and lower overhead, then promote to a full hashmap once they grow. that keeps common cases like user-profile style hashes cheap.
+the hash implementation is worth calling out. small hashes stay in a compact packed layout for better locality and lower overhead, then promote to an `IndexMap` once they grow (giving O(count) `HSCAN` and O(1) `HRANDFIELD`). that keeps common cases like user-profile style hashes cheap.
 
 ## expiration, memory, and eviction
 
@@ -137,7 +137,7 @@ large collections are also freed lazily. if dropping a value would be expensive,
 
 **main code:** `crates/ember-protocol/src/parse.rs`, `crates/ember-server/src/connection/`, `crates/ember-server/src/connection_common.rs`
 
-the RESP3 parser is single-pass and can work in zero-copy mode when the caller has a `Bytes` buffer. it also has hard limits for nesting depth, array size, and bulk string size so malformed input cannot force absurd allocations.
+the RESP3 request parser (`parse_request`) scans flat command arrays in two passes using `memchr` and a stack span array, so incomplete frames allocate nothing and parsed bulk values are copied out rather than pinning large read buffers in the keyspace. the general frame parser (`parse_frame`) enforces hard limits on nesting depth, array size, and bulk string size so malformed input cannot force absurd allocations.
 
 the sharded RESP handler in `crates/ember-server/src/connection/mod.rs` follows a two-phase pattern:
 
@@ -163,7 +163,7 @@ TLS is not a separate server architecture. it uses the same connection machinery
 
 ## persistence and recovery
 
-**main code:** `crates/ember-persistence/src/aof.rs`, `crates/ember-persistence/src/snapshot.rs`, `crates/ember-persistence/src/recovery.rs`, `crates/ember-core/src/shard/persistence.rs`
+**main code:** `crates/ember-persistence/src/aof/`, `crates/ember-persistence/src/snapshot.rs`, `crates/ember-persistence/src/recovery.rs`, `crates/ember-core/src/shard/persistence.rs`
 
 persistence is per-shard:
 
@@ -196,15 +196,15 @@ memory limits are off during replay, since every recovered key was stored once a
 
 when the `encryption` feature is enabled and a key file is given, AOF records and snapshot entries are encrypted with AES-256-GCM. a header flag marks an encrypted file (see `ember-persistence/src/frame.rs`).
 
-encryption is done per record, not per file. that keeps incremental replay simple and avoids decrypting an entire file just to read one record. each record gets a random nonce.
+encryption is done per record, not per file. that keeps incremental replay simple and avoids decrypting an entire file just to read one record. each record uses a deterministic counter nonce derived from its record position under a per-file key, eliminating nonce reuse risk.
 
-each file header holds a random 16-byte salt, and the file's records are encrypted with a key derived from the master key and that salt using HKDF-SHA256. no key encrypts more than one file, which keeps random nonces far from the AES-GCM collision limit, and a record copied into another file fails to decrypt. each record is also authenticated with its position in the file, so records can't be reordered, repeated or removed from the middle. to append to an existing AOF, the writer first counts the records already in it.
+each file header holds a random 16-byte salt, and the file's records are encrypted with a key derived from the master key and that salt using HKDF-SHA256 (bound to the file type, format version, and shard ID). no key encrypts more than one file, so a record copied into another file or shard fails to decrypt. each record is also authenticated with its position in the file, so records can't be reordered, repeated, or removed from the middle. to append to an existing AOF, the writer first counts the records already in it.
 
 with a key, plaintext files are refused, since anyone who can write to the data directory could otherwise swap one in. two changes go undetected: an AOF cut short after a whole record, which looks the same as a crash during a write, and a whole file replaced by an older one encrypted with the same key.
 
 ## clustering and replication
 
-**main code:** `crates/ember-cluster/src/`, `crates/ember-server/src/cluster.rs`, `crates/ember-server/src/replication.rs`
+**main code:** `crates/ember-cluster/src/`, `crates/ember-server/src/cluster/`, `crates/ember-server/src/replication.rs`
 
 the cluster layer sits above the local shard engine.
 
@@ -281,4 +281,4 @@ if you are tracing a bug through the stack, the usual starting points are:
 - `crates/ember-core/src/shard/mod.rs` for shard execution
 - `crates/ember-core/src/keyspace/` for data structure behavior
 - `crates/ember-persistence/src/` for durability and replay
-- `crates/ember-server/src/cluster.rs` and `crates/ember-cluster/src/` for distributed behavior
+- `crates/ember-server/src/cluster/` and `crates/ember-cluster/src/` for distributed behavior
