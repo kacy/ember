@@ -10,6 +10,7 @@ use tonic::{Code, Request, Response, Status};
 
 use crate::helpers::{ServerOptions, TestServer};
 
+#[allow(clippy::result_large_err)]
 mod proto {
     tonic::include_proto!("ember.v1");
 }
@@ -17,7 +18,33 @@ mod proto {
 use proto::ember_cache_client::EmberCacheClient;
 use proto::pipeline_request::Command as PipeCmd;
 use proto::pipeline_response::Result as PipeResult;
-use proto::*;
+use proto::{
+    AppendRequest, ArrayResponse, BgRewriteAofRequest, BgSaveRequest, BitcountRequest,
+    BitopRequest, BitposRequest, CopyRequest, DbSizeRequest, DecrByRequest, DecrRequest,
+    DelRequest, EchoRequest, ExistsRequest, ExpireRequest, ExpireatRequest, ExpiretimeRequest,
+    FieldValue, FlushDbRequest, GetDelRequest, GetExRequest, GetRangeRequest, GetRequest,
+    GetResponse, GetbitRequest, GetsetRequest, HDelRequest, HExistsRequest, HGetAllRequest,
+    HGetRequest, HIncrByRequest, HKeysRequest, HLenRequest, HScanRequest, HSetRequest,
+    HValsRequest, HmGetRequest, HrandfieldRequest, IncrByFloatRequest, IncrByRequest, IncrRequest,
+    InfoRequest, IntResponse, KeyValue, KeysRequest, LIndexRequest, LInsertRequest, LLenRequest,
+    LMoveRequest, LPopRequest, LPosRequest, LPushRequest, LRangeRequest, LRemRequest, LSetRequest,
+    LTrimRequest, LastSaveRequest, LmpopRequest, MGetRequest, MSetRequest, MsetnxRequest,
+    PExpireRequest, PTtlRequest, PersistRequest, PexpireatRequest, PexpiretimeRequest, PingRequest,
+    PingResponse, PipelineRequest, PipelineResponse, PubSubChannelsRequest, PubSubNumPatRequest,
+    PubSubNumSubRequest, PublishRequest, RPopRequest, RPushRequest, RandomKeyRequest,
+    RenameRequest, SAddRequest, SCardRequest, SDiffRequest, SDiffStoreRequest, SInterRequest,
+    SInterStoreRequest, SIsMemberRequest, SMembersRequest, SMisMemberRequest, SPopRequest,
+    SRandMemberRequest, SRemRequest, SScanRequest, SUnionRequest, SUnionStoreRequest, ScanRequest,
+    ScoreMember, SetRangeRequest, SetRequest, SetResponse, SetbitRequest, SintercardRequest,
+    SlowLogGetRequest, SlowLogLenRequest, SlowLogResetRequest, SmoveRequest, StrlenRequest,
+    SubscribeEvent, SubscribeRequest, TimeRequest, TouchRequest, TtlRequest, TtlResponse,
+    TypeRequest, TypeResponse, UnlinkRequest, VAddBatchEntry, VAddBatchRequest, VAddRequest,
+    VCardRequest, VDimRequest, VGetRequest, VInfoRequest, VRemRequest, VSimRequest, VectorMetric,
+    ZAddRequest, ZCardRequest, ZCountRequest, ZDiffRequest, ZIncrByRequest, ZInterRequest,
+    ZPopMaxRequest, ZPopMinRequest, ZRangeByScoreRequest, ZRangeRequest, ZRangeResponse,
+    ZRankRequest, ZRemRequest, ZRevRangeByScoreRequest, ZRevRangeRequest, ZRevRankRequest,
+    ZScanRequest, ZScoreRequest, ZUnionRequest, ZmpopRequest, ZrandmemberRequest,
+};
 
 type Client = EmberCacheClient<Channel>;
 

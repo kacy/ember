@@ -1,25 +1,23 @@
-//! Protobuf command handlers.
-//!
-//! All items in this module are gated behind `#[cfg(feature = "protobuf")]`.
+//! Protobuf command handlers (`PROTO.REGISTER`, `PROTO.SCHEMAS`, `PROTO.DESCRIBE`,
+//! `PROTO.GETFIELD`, `PROTO.SCAN`, `PROTO.FIND`).
 
+use bytes::Bytes;
+use ember_core::{ProtoFindRequest, ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
-#[cfg(feature = "protobuf")]
 use super::ExecCtx;
-#[cfg(feature = "protobuf")]
-use bytes::Bytes;
-#[cfg(feature = "protobuf")]
-use ember_core::{ShardRequest, ShardResponse};
 
-#[cfg(feature = "protobuf")]
+fn protobuf_disabled() -> Frame {
+    Frame::Error("ERR protobuf support is not enabled".into())
+}
+
 pub(in crate::connection) async fn proto_register(
     name: String,
     descriptor: Bytes,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    let registry = match cx.engine.schema_registry() {
-        Some(r) => r,
-        None => return Frame::Error("ERR protobuf support is not enabled".into()),
+    let Some(registry) = cx.engine.schema_registry() else {
+        return protobuf_disabled();
     };
     let result = {
         let mut reg = match registry.write() {
@@ -52,30 +50,25 @@ pub(in crate::connection) async fn proto_register(
     }
 }
 
-#[cfg(feature = "protobuf")]
-pub(in crate::connection) async fn proto_schemas(cx: &ExecCtx<'_>) -> Frame {
-    let registry = match cx.engine.schema_registry() {
-        Some(r) => r,
-        None => return Frame::Error("ERR protobuf support is not enabled".into()),
+pub(in crate::connection) fn proto_schemas(cx: &ExecCtx<'_>) -> Frame {
+    let Some(registry) = cx.engine.schema_registry() else {
+        return protobuf_disabled();
     };
     let reg = match registry.read() {
         Ok(r) => r,
         Err(_) => return Frame::Error("ERR schema registry lock poisoned".into()),
     };
-    let names = reg.schema_names();
     Frame::Array(
-        names
+        reg.schema_names()
             .into_iter()
             .map(|n| Frame::Bulk(Bytes::from(n)))
             .collect(),
     )
 }
 
-#[cfg(feature = "protobuf")]
-pub(in crate::connection) async fn proto_describe(name: String, cx: &ExecCtx<'_>) -> Frame {
-    let registry = match cx.engine.schema_registry() {
-        Some(r) => r,
-        None => return Frame::Error("ERR protobuf support is not enabled".into()),
+pub(in crate::connection) fn proto_describe(name: String, cx: &ExecCtx<'_>) -> Frame {
+    let Some(registry) = cx.engine.schema_registry() else {
+        return protobuf_disabled();
     };
     let reg = match registry.read() {
         Ok(r) => r,
@@ -92,20 +85,19 @@ pub(in crate::connection) async fn proto_describe(name: String, cx: &ExecCtx<'_>
     }
 }
 
-#[cfg(feature = "protobuf")]
 pub(in crate::connection) async fn proto_get_field(
     key: String,
     field_path: String,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    let registry = match cx.engine.schema_registry() {
-        Some(r) => r,
-        None => return Frame::Error("ERR protobuf support is not enabled".into()),
+    let Some(registry) = cx.engine.schema_registry() else {
+        return protobuf_disabled();
     };
     let idx = cx.engine.shard_for_key(&key);
     let req = ShardRequest::ProtoGet { key };
     match cx.engine.send_to_shard(idx, req).await {
-        Ok(ShardResponse::ProtoValue(Some((type_name, data, _ttl)))) => {
+        Ok(ShardResponse::ProtoValue(Some(boxed))) => {
+            let (type_name, data, _ttl) = *boxed;
             let reg = match registry.read() {
                 Ok(r) => r,
                 Err(_) => return Frame::Error("ERR schema registry lock poisoned".into()),
@@ -117,12 +109,12 @@ pub(in crate::connection) async fn proto_get_field(
         }
         Ok(ShardResponse::ProtoValue(None)) => Frame::Null,
         Ok(ShardResponse::WrongType) => super::wrongtype_error(),
+        Ok(ShardResponse::Err(msg)) => Frame::Error(msg),
         Ok(other) => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
         Err(e) => Frame::Error(format!("ERR {e}")),
     }
 }
 
-#[cfg(feature = "protobuf")]
 pub(in crate::connection) async fn proto_scan(
     cursor: u64,
     pattern: Option<String>,
@@ -131,76 +123,17 @@ pub(in crate::connection) async fn proto_scan(
     cx: &ExecCtx<'_>,
 ) -> Frame {
     if cx.engine.schema_registry().is_none() {
-        return Frame::Error("ERR protobuf support is not enabled".into());
+        return protobuf_disabled();
     }
-
-    // cursor encoding: (shard_id << 48) | position_within_shard — same as SCAN
-    let shard_count = cx.engine.shard_count();
-    let count = count.unwrap_or(10);
-
-    let (shard_id, position) = if cursor == 0 {
-        (0usize, 0u64)
-    } else {
-        let shard_id = (cursor >> 48) as usize;
-        let position = cursor & 0xFFFF_FFFF_FFFF;
-        if shard_id >= shard_count {
-            return Frame::Array(vec![Frame::Bulk(Bytes::from("0")), Frame::Array(vec![])]);
-        }
-        (shard_id, position)
-    };
-
-    let mut all_keys = Vec::new();
-    let mut current_shard = shard_id;
-    let mut current_pos = position;
-
-    while all_keys.len() < count && current_shard < shard_count {
-        let req = ShardRequest::ProtoScan {
-            cursor: current_pos,
-            count: count.saturating_sub(all_keys.len()),
-            pattern: pattern.clone(),
-            type_name: type_name.clone(),
-        };
-        match cx.engine.send_to_shard(current_shard, req).await {
-            Ok(ShardResponse::Scan {
-                cursor: next_pos,
-                keys,
-            }) => {
-                all_keys.extend(keys);
-                if next_pos == 0 {
-                    current_shard += 1;
-                    current_pos = 0;
-                } else {
-                    current_pos = next_pos;
-                    break;
-                }
-            }
-            Ok(other) => {
-                return Frame::Error(format!("ERR unexpected shard response: {other:?}"));
-            }
-            Err(e) => {
-                return Frame::Error(format!("ERR {e}"));
-            }
-        }
-    }
-
-    let next_cursor = if current_shard >= shard_count {
-        0
-    } else {
-        ((current_shard as u64) << 48) | current_pos
-    };
-
-    let cursor_str = next_cursor.to_string();
-    let keys_frames: Vec<Frame> = all_keys
-        .into_iter()
-        .map(|k| Frame::Bulk(Bytes::from(k)))
-        .collect();
-    Frame::Array(vec![
-        Frame::Bulk(Bytes::from(cursor_str)),
-        Frame::Array(keys_frames),
-    ])
+    super::shard_scan(cursor, count, cx, |pos, rem| ShardRequest::ProtoScan {
+        cursor: pos,
+        count: rem,
+        pattern: pattern.clone(),
+        type_name: type_name.clone(),
+    })
+    .await
 }
 
-#[cfg(feature = "protobuf")]
 pub(in crate::connection) async fn proto_find(
     cursor: u64,
     field_path: String,
@@ -211,78 +144,17 @@ pub(in crate::connection) async fn proto_find(
     cx: &ExecCtx<'_>,
 ) -> Frame {
     if cx.engine.schema_registry().is_none() {
-        return Frame::Error("ERR protobuf support is not enabled".into());
+        return protobuf_disabled();
     }
-
-    let shard_count = cx.engine.shard_count();
-    let count = count.unwrap_or(10);
-
-    let (shard_id, position) = if cursor == 0 {
-        (0usize, 0u64)
-    } else {
-        let shard_id = (cursor >> 48) as usize;
-        let position = cursor & 0xFFFF_FFFF_FFFF;
-        if shard_id >= shard_count {
-            return Frame::Array(vec![Frame::Bulk(Bytes::from("0")), Frame::Array(vec![])]);
-        }
-        (shard_id, position)
-    };
-
-    let mut all_keys = Vec::new();
-    let mut current_shard = shard_id;
-    let mut current_pos = position;
-
-    while all_keys.len() < count && current_shard < shard_count {
-        let req = ShardRequest::ProtoFind {
-            cursor: current_pos,
-            count: count.saturating_sub(all_keys.len()),
+    super::shard_scan(cursor, count, cx, |pos, rem| {
+        ShardRequest::ProtoFind(Box::new(ProtoFindRequest {
+            cursor: pos,
+            count: rem,
             pattern: pattern.clone(),
             type_name: type_name.clone(),
             field_path: field_path.clone(),
             field_value: field_value.clone(),
-        };
-        match cx.engine.send_to_shard(current_shard, req).await {
-            Ok(ShardResponse::Scan {
-                cursor: next_pos,
-                keys,
-            }) => {
-                all_keys.extend(keys);
-                if next_pos == 0 {
-                    current_shard += 1;
-                    current_pos = 0;
-                } else {
-                    current_pos = next_pos;
-                    break;
-                }
-            }
-            Ok(other) => {
-                return Frame::Error(format!("ERR unexpected shard response: {other:?}"));
-            }
-            Err(e) => {
-                return Frame::Error(format!("ERR {e}"));
-            }
-        }
-    }
-
-    let next_cursor = if current_shard >= shard_count {
-        0
-    } else {
-        ((current_shard as u64) << 48) | current_pos
-    };
-
-    let cursor_str = next_cursor.to_string();
-    let keys_frames: Vec<Frame> = all_keys
-        .into_iter()
-        .map(|k| Frame::Bulk(Bytes::from(k)))
-        .collect();
-    Frame::Array(vec![
-        Frame::Bulk(Bytes::from(cursor_str)),
-        Frame::Array(keys_frames),
-    ])
-}
-
-/// Returns an error when protobuf support is not compiled in.
-#[cfg(not(feature = "protobuf"))]
-pub(in crate::connection) fn not_compiled() -> Frame {
-    Frame::Error("ERR unknown command (protobuf support not compiled)".into())
+        }))
+    })
+    .await
 }

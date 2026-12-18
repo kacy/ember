@@ -4,7 +4,7 @@
 //! a custom HTTP server serving both `/metrics` and `/health`. The hot path
 //! records per-command counters and latency histograms through the `metrics`
 //! crate's global recorder. A background stats poller periodically broadcasts
-//! `ShardRequest::Stats` and updates gauge values.
+//! `ShardRequest::Stats` and updates gauge and counter values.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use ember_core::{Engine, KeyspaceStats, ShardRequest, ShardResponse};
 use http_body_util::Full;
+use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -21,6 +22,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::server::ServerContext;
@@ -48,6 +50,12 @@ const HISTOGRAM_BUCKETS: &[f64] = &[
 /// querying shards on every HTTP request.
 pub struct MemoryUsedBytes(AtomicU64);
 
+impl Default for MemoryUsedBytes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemoryUsedBytes {
     pub fn new() -> Self {
         Self(AtomicU64::new(0))
@@ -68,6 +76,34 @@ impl std::fmt::Debug for MemoryUsedBytes {
             .field(&self.load())
             .finish()
     }
+}
+
+/// Sums per-shard [`ShardResponse::Stats`] replies into a single server-wide
+/// [`KeyspaceStats`] snapshot. Shared between the metrics poller and `INFO`.
+pub(crate) fn aggregate_keyspace_stats(responses: &[ShardResponse]) -> KeyspaceStats {
+    let mut total = KeyspaceStats {
+        key_count: 0,
+        used_bytes: 0,
+        keys_with_expiry: 0,
+        keys_expired: 0,
+        keys_evicted: 0,
+        oom_rejections: 0,
+        keyspace_hits: 0,
+        keyspace_misses: 0,
+    };
+    for r in responses {
+        if let ShardResponse::Stats(stats) = r {
+            total.key_count += stats.key_count;
+            total.used_bytes += stats.used_bytes;
+            total.keys_with_expiry += stats.keys_with_expiry;
+            total.keys_expired += stats.keys_expired;
+            total.keys_evicted += stats.keys_evicted;
+            total.oom_rejections += stats.oom_rejections;
+            total.keyspace_hits += stats.keyspace_hits;
+            total.keyspace_misses += stats.keyspace_misses;
+        }
+    }
+    total
 }
 
 /// Installs the prometheus recorder without starting an HTTP server.
@@ -102,16 +138,28 @@ const HTTP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// descriptors.
 ///
 /// Also spawns the prometheus upkeep task (required when using `install_recorder`
-/// instead of `install`).
-pub fn spawn_http_server(addr: SocketAddr, handle: PrometheusHandle, ctx: Arc<ServerContext>) {
+/// instead of `install`). Both tasks stop when `shutdown` signals `true`.
+pub fn spawn_http_server(
+    addr: SocketAddr,
+    handle: PrometheusHandle,
+    ctx: Arc<ServerContext>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     // spawn periodic upkeep for histogram aggregation
     let upkeep_handle = handle.clone();
+    let mut upkeep_shutdown = shutdown.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let stop = crate::server::wait_shutdown(&mut upkeep_shutdown);
+        tokio::pin!(stop);
+
         loop {
-            interval.tick().await;
-            upkeep_handle.run_upkeep();
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                _ = interval.tick() => upkeep_handle.run_upkeep(),
+            }
         }
     });
 
@@ -126,15 +174,21 @@ pub fn spawn_http_server(addr: SocketAddr, handle: PrometheusHandle, ctx: Arc<Se
 
         info!("metrics and health endpoint on http://{addr}");
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONNECTIONS));
+        let stop = crate::server::wait_shutdown(&mut shutdown);
+        tokio::pin!(stop);
 
         loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    warn!("metrics listener accept error: {e}");
-                    tokio::time::sleep(crate::server::ACCEPT_ERROR_BACKOFF).await;
-                    continue;
-                }
+            let (stream, peer) = tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                res = listener.accept() => match res {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        warn!("metrics listener accept error: {e}");
+                        tokio::time::sleep(crate::server::ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                },
             };
             if crate::server::is_protected_mode_violation(&ctx, Some(peer.ip())) {
                 continue;
@@ -150,7 +204,7 @@ pub fn spawn_http_server(addr: SocketAddr, handle: PrometheusHandle, ctx: Arc<Se
                 let service = service_fn(move |req| {
                     let handle = handle.clone();
                     let ctx = Arc::clone(&ctx);
-                    async move { handle_request(req, &handle, &ctx).await }
+                    async move { handle_request(req, &handle, &ctx) }
                 });
 
                 let connection = http1::Builder::new()
@@ -169,43 +223,57 @@ pub fn spawn_http_server(addr: SocketAddr, handle: PrometheusHandle, ctx: Arc<Se
     });
 }
 
+/// Builds an HTTP response infallibly without `Response::builder().expect(...)`.
+fn make_response(
+    status: StatusCode,
+    content_type: Option<&'static str>,
+    body: Bytes,
+) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(body));
+    *resp.status_mut() = status;
+    if let Some(ct) = content_type {
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+    }
+    resp
+}
+
 /// Routes HTTP requests to the appropriate handler.
-async fn handle_request(
+fn handle_request(
     req: Request<hyper::body::Incoming>,
     handle: &PrometheusHandle,
     ctx: &ServerContext,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let response = match req.uri().path() {
-        "/metrics" => {
-            let body = handle.render();
-            Response::builder()
-                .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
-                .body(Full::new(Bytes::from(body)))
-                .expect("static builder never fails")
-        }
-        "/health" => build_health_response(ctx).await,
-        _ => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Full::new(Bytes::from_static(b"not found")))
-            .expect("static builder never fails"),
+        "/metrics" => make_response(
+            StatusCode::OK,
+            Some("text/plain; version=0.0.4; charset=utf-8"),
+            Bytes::from(handle.render()),
+        ),
+        "/health" => build_health_response(ctx),
+        _ => make_response(
+            StatusCode::NOT_FOUND,
+            None,
+            Bytes::from_static(b"not found"),
+        ),
     };
 
     Ok(response)
 }
 
-/// Builds the /health JSON response.
+/// Builds the `/health` JSON response.
 ///
 /// Returns 200 for healthy servers, 503 for unhealthy. A standalone
 /// (non-cluster) node is healthy if it's running. A cluster node is
-/// healthy only when all 16384 slots are covered (cluster_state:ok).
-async fn build_health_response(ctx: &ServerContext) -> Response<Full<Bytes>> {
+/// healthy only when all 16384 slots are covered (`cluster_state:ok`).
+fn build_health_response(ctx: &ServerContext) -> Response<Full<Bytes>> {
     let uptime = ctx.start_time.elapsed().as_secs();
     let used_bytes = ctx.memory_used_bytes.load();
     // the limit CONFIG SET maxmemory last applied, not the startup one
     let max_bytes = ctx.max_memory_limit.load(Ordering::Relaxed);
 
     let (cluster_json, is_healthy) = if let Some(ref coordinator) = ctx.cluster {
-        let summary = coordinator.health_summary().await;
+        let summary = coordinator.health_summary();
         let healthy = summary.state == "ok";
         let json = serde_json::json!({
             "enabled": true,
@@ -237,76 +305,86 @@ async fn build_health_response(ctx: &ServerContext) -> Response<Full<Bytes>> {
         "cluster": cluster_json,
     });
 
-    Response::builder()
-        .status(code)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
-        .expect("static builder never fails")
+    make_response(
+        code,
+        Some("application/json"),
+        Bytes::from(body.to_string()),
+    )
+}
+
+/// Increments a Prometheus counter by the delta since the previous poll.
+fn update_counter(name: &'static str, current: u64, last: &mut u64) {
+    let delta = current.saturating_sub(*last);
+    if delta > 0 {
+        counter!(name).increment(delta);
+    }
+    *last = current;
 }
 
 /// Spawns a background task that polls shard stats and publishes them
-/// as prometheus gauges and counters.
+/// as prometheus gauges and counters. Stops when `shutdown` signals `true`.
 ///
 /// Keeps `ember-core` free of metrics dependencies — the poller
 /// pulls stats through the existing `ShardRequest::Stats` broadcast.
-pub fn spawn_stats_poller(engine: Engine, ctx: Arc<ServerContext>, poll_interval: Duration) {
+pub fn spawn_stats_poller(
+    engine: Engine,
+    ctx: Arc<ServerContext>,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let stop = crate::server::wait_shutdown(&mut shutdown);
+        tokio::pin!(stop);
 
-        // track cumulative totals from the previous poll so we can publish
-        // expired/evicted as monotonically-increasing counters rather than gauges.
+        // track cumulative shard totals from the previous poll so all
+        // monotonic `*_total` metrics are published as Prometheus counters.
         let mut last_expired: u64 = 0;
         let mut last_evicted: u64 = 0;
+        let mut last_oom: u64 = 0;
+        let mut last_hits: u64 = 0;
+        let mut last_misses: u64 = 0;
 
         loop {
-            interval.tick().await;
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                _ = interval.tick() => {}
+            }
 
             match engine.broadcast(|| ShardRequest::Stats).await {
                 Ok(responses) => {
-                    let mut total = KeyspaceStats {
-                        key_count: 0,
-                        used_bytes: 0,
-                        keys_with_expiry: 0,
-                        keys_expired: 0,
-                        keys_evicted: 0,
-                        oom_rejections: 0,
-                        keyspace_hits: 0,
-                        keyspace_misses: 0,
-                    };
-                    for r in &responses {
-                        if let ShardResponse::Stats(stats) = r {
-                            total.key_count += stats.key_count;
-                            total.used_bytes += stats.used_bytes;
-                            total.keys_with_expiry += stats.keys_with_expiry;
-                            total.keys_expired += stats.keys_expired;
-                            total.keys_evicted += stats.keys_evicted;
-                            total.oom_rejections += stats.oom_rejections;
-                            total.keyspace_hits += stats.keyspace_hits;
-                            total.keyspace_misses += stats.keyspace_misses;
-                        }
-                    }
+                    let total = aggregate_keyspace_stats(&responses);
 
                     gauge!("ember_keys_total").set(total.key_count as f64);
                     gauge!("ember_memory_used_bytes").set(total.used_bytes as f64);
-                    gauge!("ember_oom_rejections_total").set(total.oom_rejections as f64);
-                    gauge!("ember_keyspace_hits_total").set(total.keyspace_hits as f64);
-                    gauge!("ember_keyspace_misses_total").set(total.keyspace_misses as f64);
 
-                    // expired and evicted are cumulative totals from shards —
-                    // publish the delta so prometheus sees a proper counter.
-                    let expired = total.keys_expired;
-                    let evicted = total.keys_evicted;
-                    let delta_expired = expired.saturating_sub(last_expired);
-                    let delta_evicted = evicted.saturating_sub(last_evicted);
-                    if delta_expired > 0 {
-                        counter!("ember_expired_keys_total").increment(delta_expired);
-                    }
-                    if delta_evicted > 0 {
-                        counter!("ember_evicted_keys_total").increment(delta_evicted);
-                    }
-                    last_expired = expired;
-                    last_evicted = evicted;
+                    update_counter(
+                        "ember_oom_rejections_total",
+                        total.oom_rejections,
+                        &mut last_oom,
+                    );
+                    update_counter(
+                        "ember_keyspace_hits_total",
+                        total.keyspace_hits,
+                        &mut last_hits,
+                    );
+                    update_counter(
+                        "ember_keyspace_misses_total",
+                        total.keyspace_misses,
+                        &mut last_misses,
+                    );
+                    update_counter(
+                        "ember_expired_keys_total",
+                        total.keys_expired,
+                        &mut last_expired,
+                    );
+                    update_counter(
+                        "ember_evicted_keys_total",
+                        total.keys_evicted,
+                        &mut last_evicted,
+                    );
 
                     // replication lag — how many records each replica is behind.
                     // published as max and count so alerting rules are straightforward.
@@ -379,7 +457,7 @@ mod tests {
 
     #[test]
     fn memory_used_bytes_store_and_load() {
-        let m = MemoryUsedBytes::new();
+        let m = MemoryUsedBytes::default();
         assert_eq!(m.load(), 0);
         m.store(42_000);
         assert_eq!(m.load(), 42_000);
@@ -391,5 +469,41 @@ mod tests {
         m.store(1024);
         let s = format!("{m:?}");
         assert!(s.contains("1024"));
+    }
+
+    #[test]
+    fn aggregate_keyspace_stats_sums_shards() {
+        let responses = vec![
+            ShardResponse::Stats(Box::new(KeyspaceStats {
+                key_count: 10,
+                used_bytes: 1000,
+                keys_with_expiry: 3,
+                keys_expired: 2,
+                keys_evicted: 1,
+                oom_rejections: 4,
+                keyspace_hits: 50,
+                keyspace_misses: 5,
+            })),
+            ShardResponse::Stats(Box::new(KeyspaceStats {
+                key_count: 20,
+                used_bytes: 2500,
+                keys_with_expiry: 7,
+                keys_expired: 8,
+                keys_evicted: 2,
+                oom_rejections: 1,
+                keyspace_hits: 70,
+                keyspace_misses: 15,
+            })),
+            ShardResponse::Ok,
+        ];
+        let total = aggregate_keyspace_stats(&responses);
+        assert_eq!(total.key_count, 30);
+        assert_eq!(total.used_bytes, 3500);
+        assert_eq!(total.keys_with_expiry, 10);
+        assert_eq!(total.keys_expired, 10);
+        assert_eq!(total.keys_evicted, 3);
+        assert_eq!(total.oom_rejections, 5);
+        assert_eq!(total.keyspace_hits, 120);
+        assert_eq!(total.keyspace_misses, 20);
     }
 }

@@ -2,42 +2,37 @@
 //!
 //! Useful for scripting and CI pipelines:
 //!
-//!   echo "SET mykey hello" | ember-cli
+//!   echo 'SET mykey "hello world"' | ember-cli
 //!   ember-cli < commands.txt
 //!
 //! Blank lines and lines beginning with `#` are treated as comments and
-//! skipped. Each non-empty line is split on whitespace and sent as a RESP3
-//! command. Results are printed to stdout; errors go to stderr.
+//! skipped. Each non-empty line is tokenized (supporting single and double
+//! quotes) and sent as a RESP3 command. Results are printed to stdout;
+//! server and transport errors go to stderr.
 
 use std::io::{self, BufRead};
 use std::process::ExitCode;
 
 use colored::Colorize;
-use ember_client::Client;
+use ember_client::TlsClientConfig;
+use ember_protocol::Frame;
 
+use crate::connect;
 use crate::format::format_response;
-use crate::tls::TlsClientConfig;
+use crate::repl::tokenize;
 
 /// Reads commands from stdin line by line and executes them against the server.
 ///
-/// Exits with failure if any command cannot be sent (i.e. the connection
-/// breaks). Server-level errors (e.g. wrong type, wrong arity) are printed
-/// to stderr but do not stop processing.
-pub fn run_batch(
+/// Exits with failure if stdin cannot be read, a line has invalid quoting, or
+/// the connection breaks. Server-level errors (e.g. wrong type, wrong arity)
+/// are printed to stderr and do not stop processing.
+pub(crate) fn run_batch(
     host: &str,
     port: u16,
     password: Option<&str>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("{}", format!("failed to create runtime: {e}").red());
-            return ExitCode::FAILURE;
-        }
-    };
-
-    rt.block_on(run_batch_async(host, port, password, tls))
+    connect::run_with_runtime(run_batch_async(host, port, password, tls))
 }
 
 async fn run_batch_async(
@@ -46,60 +41,52 @@ async fn run_batch_async(
     password: Option<&str>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let conn = match tls {
-        Some(tls) => Client::connect_tls(host, port, tls).await,
-        None => Client::connect(host, port).await,
-    };
-    let mut conn = match conn {
+    let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                format!("could not connect to {host}:{port}: {e}").red()
-            );
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
 
-    if let Some(pw) = password {
-        if let Err(e) = conn.auth(pw).await {
-            eprintln!("{}", format!("authentication failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-    }
-
+    let mut exit_code = ExitCode::SUCCESS;
     let stdin = io::stdin();
-    for line in stdin.lock().lines() {
+
+    for (idx, line) in stdin.lock().lines().enumerate() {
         let line = match line {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("{}", format!("read error: {e}").red());
-                conn.disconnect().await;
-                return ExitCode::FAILURE;
+                exit_code = ExitCode::FAILURE;
+                break;
             }
         };
 
         let trimmed = line.trim();
-
-        // skip blank lines and comments
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
 
-        let tokens: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let tokens = match tokenize(trimmed) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{}", format!("parse error on line {}: {e}", idx + 1).red());
+                exit_code = ExitCode::FAILURE;
+                break;
+            }
+        };
+        if tokens.is_empty() {
+            continue;
+        }
 
-        match conn.send(&refs).await {
+        match conn.send(&tokens).await {
+            Ok(frame @ Frame::Error(_)) => eprintln!("{}", format_response(&frame)),
             Ok(frame) => println!("{}", format_response(&frame)),
             Err(e) => {
                 eprintln!("{}", format!("error: {e}").red());
-                conn.disconnect().await;
-                return ExitCode::FAILURE;
+                exit_code = ExitCode::FAILURE;
+                break;
             }
         }
     }
 
     conn.disconnect().await;
-    ExitCode::SUCCESS
+    exit_code
 }

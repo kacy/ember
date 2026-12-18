@@ -1,9 +1,9 @@
-//! Sorted set command handlers.
+//! Multi-key sorted set command handlers (`ZMPOP`, `ZUNION`, `ZINTER`, `ZDIFF`, `*STORE`).
 
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use ember_core::{ShardRequest, ShardResponse};
+use ember_core::{ScoreSide, ShardRequest, ShardResponse, ZAddFlags};
 use ember_protocol::Frame;
 
 use super::{ExecCtx, SetOp};
@@ -14,31 +14,24 @@ pub(in crate::connection) async fn zmpop(
     count: usize,
     cx: &ExecCtx<'_>,
 ) -> Frame {
+    let side = if min { ScoreSide::Min } else { ScoreSide::Max };
     for key in &keys {
         let idx = cx.engine.shard_for_key(key);
         let req = ShardRequest::ZmpopSingle {
             key: key.clone(),
-            min,
+            side,
             count,
         };
         match cx.engine.send_to_shard(idx, req).await {
-            Ok(ShardResponse::ZPopResult(members)) if !members.is_empty() => {
-                let pairs: Vec<Frame> = members
-                    .into_iter()
-                    .flat_map(|(m, s)| {
-                        vec![
-                            Frame::Bulk(Bytes::from(m)),
-                            Frame::Bulk(Bytes::from(format!("{s}"))),
-                        ]
-                    })
-                    .collect();
+            Ok(ShardResponse::ScoredArray(members)) if !members.is_empty() => {
                 return Frame::Array(vec![
                     Frame::Bulk(Bytes::from(key.clone())),
-                    Frame::Array(pairs),
+                    super::scored_to_frame(members, true),
                 ]);
             }
-            Ok(ShardResponse::ZPopResult(_)) | Ok(ShardResponse::Value(None)) => continue,
+            Ok(ShardResponse::ScoredArray(_)) | Ok(ShardResponse::Value(None)) => continue,
             Ok(ShardResponse::WrongType) => return super::wrongtype_error(),
+            Ok(ShardResponse::Err(msg)) => return Frame::Error(msg),
             Ok(other) => return Frame::Error(format!("ERR unexpected shard response: {other:?}")),
             Err(e) => return Frame::Error(format!("ERR {e}")),
         }
@@ -76,7 +69,7 @@ pub(in crate::connection) async fn zset_op_store(
             SetOp::Diff => ShardRequest::ZDiffStore { dest, keys },
         };
         super::route_to_shard(cx, dest_idx, req, |resp| match resp {
-            ShardResponse::ZStoreResult { count, .. } => Frame::Integer(count as i64),
+            ShardResponse::Len(count) => Frame::Integer(count as i64),
             other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
         })
         .await
@@ -87,11 +80,7 @@ pub(in crate::connection) async fn zset_op_store(
                 let add = (!items.is_empty()).then(|| ShardRequest::ZAdd {
                     key: dest.clone(),
                     members: items.into_iter().map(|(m, s)| (s, m)).collect(),
-                    nx: false,
-                    xx: false,
-                    gt: false,
-                    lt: false,
-                    ch: false,
+                    flags: ZAddFlags::default(),
                 });
                 super::store_result(cx, &dest, add, count).await
             }
@@ -164,45 +153,4 @@ async fn combine(
     let mut items: Vec<(String, f64)> = acc.into_iter().collect();
     items.sort_by(|(am, a), (bm, b)| a.total_cmp(b).then_with(|| am.cmp(bm)));
     Ok(items)
-}
-
-pub(in crate::connection) async fn zrandmember(
-    key: String,
-    count: Option<i64>,
-    with_scores: bool,
-    cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::ZRandMember {
-        key,
-        count,
-        with_scores,
-    };
-    match cx.engine.send_to_shard(idx, req).await {
-        Ok(ShardResponse::ZRandMemberResult(pairs)) => {
-            if count.is_none() {
-                // no count: return a single bulk string (or nil if empty)
-                match pairs.into_iter().next() {
-                    Some((member, _)) => Frame::Bulk(Bytes::from(member)),
-                    None => Frame::Null,
-                }
-            } else {
-                // with count: return array, interleaved with scores if requested
-                let frames: Vec<Frame> = pairs
-                    .into_iter()
-                    .flat_map(|(m, s)| {
-                        let mut items = vec![Frame::Bulk(Bytes::from(m))];
-                        if let Some(score) = s {
-                            items.push(Frame::Bulk(Bytes::from(score.to_string())));
-                        }
-                        items
-                    })
-                    .collect();
-                Frame::Array(frames)
-            }
-        }
-        Ok(ShardResponse::WrongType) => super::wrongtype_error(),
-        Ok(other) => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
-        Err(e) => Frame::Error(format!("ERR {e}")),
-    }
 }

@@ -21,7 +21,7 @@ use crate::pubsub::PubSubManager;
 pub const FLAG_K: u32 = 0x01;
 /// Emit keyevent events on `__keyevent@<db>__:<event>` channels.
 pub const FLAG_E: u32 = 0x02;
-/// Generic commands: DEL, EXPIRE, RENAME, LPUSH (notify on key itself).
+/// Generic commands: DEL, EXPIRE, RENAME, etc.
 pub const FLAG_G: u32 = 0x04;
 /// String commands: SET, GETSET, INCR, APPEND, etc.
 pub const FLAG_DOLLAR: u32 = 0x08;
@@ -93,7 +93,8 @@ pub fn parse_keyspace_event_flags(s: &str) -> u32 {
 /// - `__keyspace@0__:<key>` with message `<event>` (when FLAG_K is set)
 /// - `__keyevent@0__:<event>` with message `<key>` (when FLAG_E is set)
 ///
-/// No-op when neither K nor E is set for this event type.
+/// No-op when neither K nor E is set for this event type, or when no pub/sub
+/// subscriber is active.
 pub fn notify_keyspace_event(
     flags: u32,
     event_flag: u32,
@@ -107,6 +108,10 @@ pub fn notify_keyspace_event(
     }
     // event type not enabled
     if flags & event_flag == 0 {
+        return;
+    }
+    // skip channel/payload formatting when nobody is subscribed
+    if !pubsub.has_subscribers() {
         return;
     }
 
@@ -124,6 +129,8 @@ pub fn notify_keyspace_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pubsub::Subscriber;
+    use std::sync::Arc;
 
     #[test]
     fn empty_string_returns_zero() {
@@ -149,6 +156,7 @@ mod tests {
         assert!(flags & FLAG_X != 0);
         assert!(flags & FLAG_H != 0);
         assert!(flags & FLAG_S != 0);
+        assert!(flags & FLAG_D != 0);
         // K and E are NOT included in A
         assert_eq!(flags & FLAG_K, 0);
         assert_eq!(flags & FLAG_E, 0);
@@ -170,5 +178,26 @@ mod tests {
             parse_keyspace_event_flags("Kx"),
             parse_keyspace_event_flags("KxQ")
         );
+    }
+
+    #[tokio::test]
+    async fn notifies_matching_subscribers() {
+        let pubsub = Arc::new(PubSubManager::new());
+        let flags = parse_keyspace_event_flags("KE$");
+
+        // no subscribers yet — returns cleanly
+        notify_keyspace_event(flags, FLAG_DOLLAR, "set", "foo", &pubsub);
+
+        let mut sub = Subscriber::new(Arc::clone(&pubsub));
+        sub.subscribe("__keyspace@0__:foo");
+        sub.subscribe("__keyevent@0__:set");
+
+        notify_keyspace_event(flags, FLAG_DOLLAR, "set", "foo", &pubsub);
+        let first = sub.recv().await;
+        let second = sub.recv().await;
+        assert_eq!(&*first.channel, "__keyspace@0__:foo");
+        assert_eq!(&first.data[..], b"set");
+        assert_eq!(&*second.channel, "__keyevent@0__:set");
+        assert_eq!(&second.data[..], b"foo");
     }
 }

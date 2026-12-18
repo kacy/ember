@@ -54,10 +54,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -65,13 +63,14 @@ use ember_cluster::ClusterSecret;
 use ember_core::{Engine, ShardRequest, ShardResponse};
 use ember_persistence::aof::AofRecord;
 use ember_persistence::snapshot;
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, ReadBuf,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, Semaphore};
-use tokio::time::{Instant, Sleep};
+use tokio::sync::{broadcast, mpsc, watch, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
+
+use crate::server::ACCEPT_ERROR_BACKOFF;
+use crate::write_timeout::IdleTimeout;
 
 // -- protocol constants --
 
@@ -132,6 +131,14 @@ const REPLICA_QUEUE_LIMIT: usize = 256 * 1024 * 1024;
 /// The most requests a replica collects before sending them to its shards.
 const MAX_BATCH: usize = 4096;
 
+/// Encoded byte length of a single `MSG_ACK` frame (`tag: 1 + shard: 2 + offset: 8`).
+const ACK_FRAME_LEN: usize = 11;
+
+/// Estimated bytes per serialized `MSG_RECORD` frame for pre-sizing `BytesMut`.
+const EST_RECORD_FRAME_BYTES: usize = 64;
+
+type Conn = IdleTimeout<TcpStream>;
+
 /// Tracks each replica's acknowledged offset per shard for WAIT.
 ///
 /// A replica starts at offset 0 on every shard. It acknowledges the
@@ -147,6 +154,14 @@ pub struct ReplicaTracker {
     next_id: AtomicU64,
     /// Full syncs started since the server started.
     full_syncs: AtomicU64,
+    /// Wakes `WAIT` commands whenever a replica acknowledges or disconnects.
+    notify: Notify,
+}
+
+impl Default for ReplicaTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ReplicaTracker {
@@ -155,7 +170,17 @@ impl ReplicaTracker {
             acked: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             full_syncs: AtomicU64::new(0),
+            notify: Notify::new(),
         }
+    }
+
+    /// Returns a future that resolves on the next replica ACK or disconnect.
+    ///
+    /// Callers (such as `WAIT`) should create and enable this future before
+    /// checking [`count_caught_up`](Self::count_caught_up) so no wakeup is
+    /// missed between the check and the await.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 
     /// Registers a replica of a primary with `shards` shards. Returns its
@@ -170,18 +195,34 @@ impl ReplicaTracker {
 
     /// Removes a replica connection from tracking.
     pub fn remove(&self, replica_id: u64) {
-        if let Ok(mut map) = self.acked.lock() {
-            map.remove(&replica_id);
+        let removed = self
+            .acked
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&replica_id))
+            .is_some();
+        if removed {
+            self.notify.notify_waiters();
         }
     }
 
     /// Records that a replica applied `shard`'s events up to `offset`.
     /// Offsets only move forward.
     pub fn update(&self, replica_id: u64, shard: usize, offset: u64) {
-        if let Ok(mut map) = self.acked.lock() {
+        let updated = if let Ok(mut map) = self.acked.lock() {
             if let Some(acked) = map.get_mut(&replica_id).and_then(|a| a.get_mut(shard)) {
-                *acked = Some(acked.map_or(offset, |a| a.max(offset)));
+                let next = Some(acked.map_or(offset, |a| a.max(offset)));
+                let changed = *acked != next;
+                *acked = next;
+                changed
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if updated {
+            self.notify.notify_waiters();
         }
     }
 
@@ -229,12 +270,18 @@ impl ReplicaTracker {
                             .iter()
                             .zip(current)
                             .map(|(a, c)| c.saturating_sub(a.unwrap_or(0)))
-                            .sum()
+                            .fold(0u64, u64::saturating_add)
                     })
                     .collect()
             })
             .unwrap_or_default()
     }
+}
+
+/// Sums per-shard applied offsets with saturation so corrupt network-supplied
+/// offsets can never trigger an overflow panic/abort.
+fn total_applied(applied: &[u64]) -> u64 {
+    applied.iter().copied().fold(0u64, u64::saturating_add)
 }
 
 /// The tag that proves the holder of `secret` speaks as `role`, answering
@@ -274,150 +321,6 @@ async fn within<T>(
     })
 }
 
-/// A connection whose reads and writes fail with `TimedOut` after waiting
-/// [`REPL_TIMEOUT`] without progress.
-///
-/// Replication connections stay open indefinitely, so a peer that stops
-/// responding must not hold one forever. Heartbeats keep a quiet but
-/// healthy connection busy.
-struct IdleTimeout<S> {
-    inner: S,
-    read: Deadline,
-    write: Deadline,
-}
-
-type Conn = IdleTimeout<TcpStream>;
-
-impl<S> IdleTimeout<S> {
-    fn new(inner: S) -> Self {
-        Self {
-            inner,
-            read: Deadline::new(),
-            write: Deadline::new(),
-        }
-    }
-}
-
-/// The point at which one direction of an [`IdleTimeout`] gives up.
-struct Deadline {
-    sleep: Pin<Box<Sleep>>,
-    /// Set while an operation is waiting, from its first `Pending`.
-    armed: bool,
-}
-
-impl Deadline {
-    fn new() -> Self {
-        Self {
-            sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
-            armed: false,
-        }
-    }
-
-    /// Passes on the inner operation's `poll`, or fails it once it has
-    /// been pending for [`REPL_TIMEOUT`].
-    fn check<T>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        if poll.is_ready() {
-            self.armed = false;
-            return poll;
-        }
-        if !self.armed {
-            self.sleep.as_mut().reset(Instant::now() + REPL_TIMEOUT);
-            self.armed = true;
-        }
-        match self.sleep.as_mut().poll(cx) {
-            Poll::Ready(()) => {
-                self.armed = false;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "replication peer stopped responding",
-                )))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for IdleTimeout<S> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
-        this.read.check(cx, poll)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
-        this.write.check(cx, poll)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let poll = Pin::new(&mut this.inner).poll_flush(cx);
-        this.write.check(cx, poll)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-}
-
-// -- framed I/O primitives --
-//
-// generic over AsyncRead/AsyncWrite so they work with both raw TcpStream
-// and BufWriter<TcpStream>. the primary-side write path wraps the stream
-// in a BufWriter, so small writes (tag, shard_id, offset, length) are
-// coalesced into a single syscall per record rather than 4-5 separate ones.
-
-async fn write_u8(w: &mut (impl AsyncWrite + Unpin), val: u8) -> std::io::Result<()> {
-    w.write_all(&[val]).await
-}
-
-async fn write_u16_le(w: &mut (impl AsyncWrite + Unpin), val: u16) -> std::io::Result<()> {
-    w.write_all(&val.to_le_bytes()).await
-}
-
-async fn write_u32_le(w: &mut (impl AsyncWrite + Unpin), val: u32) -> std::io::Result<()> {
-    w.write_all(&val.to_le_bytes()).await
-}
-
-async fn write_u64_le(w: &mut (impl AsyncWrite + Unpin), val: u64) -> std::io::Result<()> {
-    w.write_all(&val.to_le_bytes()).await
-}
-
-async fn read_u8(r: &mut (impl AsyncRead + Unpin)) -> std::io::Result<u8> {
-    let mut buf = [0u8; 1];
-    r.read_exact(&mut buf).await?;
-    Ok(buf[0])
-}
-
-async fn read_u16_le(r: &mut (impl AsyncRead + Unpin)) -> std::io::Result<u16> {
-    let mut buf = [0u8; 2];
-    r.read_exact(&mut buf).await?;
-    Ok(u16::from_le_bytes(buf))
-}
-
-async fn read_u32_le(r: &mut (impl AsyncRead + Unpin)) -> std::io::Result<u32> {
-    let mut buf = [0u8; 4];
-    r.read_exact(&mut buf).await?;
-    Ok(u32::from_le_bytes(buf))
-}
-
-async fn read_u64_le(r: &mut (impl AsyncRead + Unpin)) -> std::io::Result<u64> {
-    let mut buf = [0u8; 8];
-    r.read_exact(&mut buf).await?;
-    Ok(u64::from_le_bytes(buf))
-}
-
 /// Reads a `len`-byte body into `buf`. The buffer grows as the bytes
 /// arrive, so a corrupt length can't make the reader allocate memory the
 /// sender never fills.
@@ -427,8 +330,9 @@ async fn read_body(
     buf: &mut Vec<u8>,
 ) -> io::Result<()> {
     buf.clear();
-    let read = r.take(u64::from(len)).read_to_end(buf).await?;
-    if read != len as usize {
+    let expected = u64::from(len);
+    let read = r.take(expected).read_to_end(buf).await?;
+    if u64::try_from(read) != Ok(expected) {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(())
@@ -444,11 +348,11 @@ async fn expect_tag(
     expected: u8,
     label: &str,
 ) -> io::Result<()> {
-    let tag = read_u8(stream).await?;
+    let tag = stream.read_u8().await?;
     if tag != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("expected {label} ({}), got {tag}", expected),
+            format!("expected {label} ({expected}), got {tag}"),
         ));
     }
     Ok(())
@@ -470,19 +374,19 @@ pub struct ReplicationServer {
 
 impl ReplicationServer {
     /// Binds the TCP listener on `addr` and starts accepting replica
-    /// connections. `addr` uses the server's configured bind IP, so a
-    /// server bound to loopback does not expose its dataset on every
-    /// interface.
+    /// connections until `shutdown` signals `true`. `addr` uses the server's
+    /// configured bind IP, so a server bound to loopback does not expose its
+    /// dataset on every interface.
     ///
-    /// Runs indefinitely in the background; returns the bound address
-    /// immediately after spawning the accept loop task.
+    /// Returns the bound address immediately after spawning the accept loop task.
     pub async fn start(
         engine: Arc<Engine>,
         primary_id: String,
         addr: SocketAddr,
         tracker: Arc<ReplicaTracker>,
         secret: Option<Arc<ClusterSecret>>,
-    ) -> std::io::Result<SocketAddr> {
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<SocketAddr> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         info!(%addr, "replication server listening");
@@ -496,26 +400,34 @@ impl ReplicationServer {
 
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         tokio::spawn(async move {
+            let shutdown_fut = crate::server::wait_shutdown(&mut shutdown);
+            tokio::pin!(shutdown_fut);
+
             loop {
-                match listener.accept().await {
-                    Ok((stream, peer)) => {
-                        let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
-                            warn!(%peer, "too many replication handshakes; closing connection");
+                let (stream, peer) = tokio::select! {
+                    biased;
+                    _ = &mut shutdown_fut => break,
+                    result = listener.accept() => match result {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            error!("replication accept error: {e}");
+                            tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                             continue;
-                        };
-                        debug!(%peer, "replica connected");
-                        let server = Arc::clone(&server);
-                        tokio::spawn(async move {
-                            if let Err(e) = server.handle_replica(stream, permit).await {
-                                debug!(%peer, "replication connection closed: {e}");
-                            }
-                        });
+                        }
+                    },
+                };
+
+                let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
+                    warn!(%peer, "too many replication handshakes; closing connection");
+                    continue;
+                };
+                debug!(%peer, "replica connected");
+                let server = Arc::clone(&server);
+                tokio::spawn(async move {
+                    if let Err(e) = server.handle_replica(stream, permit).await {
+                        debug!(%peer, "replication connection closed: {e}");
                     }
-                    Err(e) => {
-                        error!("replication accept error: {e}");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
+                });
             }
         });
 
@@ -529,11 +441,11 @@ impl ReplicationServer {
         &self,
         stream: TcpStream,
         permit: tokio::sync::OwnedSemaphorePermit,
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         // wrap in a 64 KiB write buffer so the 4-5 small framing writes
         // (tag, shard_id, offset, length) per record are coalesced into
         // a single syscall. reads are delegated to the inner stream.
-        let mut stream = BufWriter::with_capacity(65536, IdleTimeout::new(stream));
+        let mut stream = BufWriter::with_capacity(65536, IdleTimeout::new(stream, REPL_TIMEOUT));
         let handshake = within(HANDSHAKE_TIMEOUT, "handshake", self.handshake(&mut stream)).await;
         // the status or error reply may still be in the buffer
         let flushed = stream.flush().await;
@@ -544,7 +456,7 @@ impl ReplicationServer {
         // subscribe before snapshotting so we don't miss events that
         // happen between snapshot and incremental stream start
         let Some(rx) = self.engine.subscribe_replication() else {
-            return Err(std::io::Error::other(
+            return Err(io::Error::other(
                 "replication channel not configured on this engine",
             ));
         };
@@ -565,10 +477,15 @@ impl ReplicationServer {
         // the schemas go first: the snapshots hold PROTO values of their
         // types, and later PROTO commands need them on the replica too
         for (name, descriptor) in self.schemas() {
-            write_u8(&mut stream, MSG_SCHEMA).await?;
-            write_u32_le(&mut stream, name.len() as u32).await?;
+            let name_len = u32::try_from(name.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "schema name too large"))?;
+            let desc_len = u32::try_from(descriptor.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "schema descriptor too large")
+            })?;
+            stream.write_u8(MSG_SCHEMA).await?;
+            stream.write_u32_le(name_len).await?;
             stream.write_all(name.as_bytes()).await?;
-            write_u32_le(&mut stream, descriptor.len() as u32).await?;
+            stream.write_u32_le(desc_len).await?;
             stream.write_all(&descriptor).await?;
         }
         for shard_idx in 0..self.engine.shard_count() {
@@ -577,7 +494,7 @@ impl ReplicationServer {
                 .send_to_shard(shard_idx, ShardRequest::SerializeSnapshot)
                 .await
                 .map_err(|e| {
-                    std::io::Error::other(format!("shard {shard_idx} serialize failed: {e:?}"))
+                    io::Error::other(format!("shard {shard_idx} serialize failed: {e:?}"))
                 })?;
 
             let (shard_id, offset, data) = match resp {
@@ -587,71 +504,81 @@ impl ReplicationServer {
                     data,
                 } => (shard_id, offset, data),
                 other => {
-                    return Err(std::io::Error::other(format!(
+                    return Err(io::Error::other(format!(
                         "unexpected shard response: {other:?}"
                     )));
                 }
             };
 
-            let data_len = u32::try_from(data.len()).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "snapshot too large")
-            })?;
+            let data_len = u32::try_from(data.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot too large"))?;
 
-            write_u8(&mut stream, MSG_SHARD_SYNC).await?;
-            write_u16_le(&mut stream, shard_id).await?;
-            write_u32_le(&mut stream, data_len).await?;
+            stream.write_u8(MSG_SHARD_SYNC).await?;
+            stream.write_u16_le(shard_id).await?;
+            stream.write_u32_le(data_len).await?;
             stream.write_all(&data).await?;
 
-            write_u8(&mut stream, MSG_SHARD_OFFSET).await?;
-            write_u16_le(&mut stream, shard_id).await?;
-            write_u64_le(&mut stream, offset).await?;
+            stream.write_u8(MSG_SHARD_OFFSET).await?;
+            stream.write_u16_le(shard_id).await?;
+            stream.write_u64_le(offset).await?;
         }
 
         stream.flush().await?;
         info!("full sync complete, starting incremental stream");
 
         // --- split stream for concurrent read (ACKs) and write (records) ---
-        // Take the inner TcpStream back from BufWriter, then split.
-        let inner = stream.into_inner();
-        let (read_half, write_inner) = tokio::io::split(inner);
-        let mut writer = BufWriter::with_capacity(65536, write_inner);
+        // Unwrap to the raw TcpStream and use lock-free into_split() instead
+        // of tokio::io::split's BiLock, wrapping each half with REPL_TIMEOUT.
+        let tcp = stream.into_inner().into_inner();
+        let (read_half, write_half) = tcp.into_split();
+        let mut ack_reader = IdleTimeout::new(read_half, REPL_TIMEOUT);
+        let mut writer =
+            BufWriter::with_capacity(65536, IdleTimeout::new(write_half, REPL_TIMEOUT));
 
         // Register this replica and spawn an ACK reader task.
         // WAIT counts the replica once it acknowledges having loaded these
         let replica_id = self.tracker.register(self.engine.shard_count());
         let tracker = Arc::clone(&self.tracker);
-        let mut ack_reader = read_half;
 
         let mut ack_task = AbortOnDrop(tokio::spawn(async move {
             loop {
-                match read_u8(&mut ack_reader).await {
+                match ack_reader.read_u8().await {
                     Ok(MSG_ACK) => {
                         let ack = async {
-                            let shard = read_u16_le(&mut ack_reader).await?;
-                            let offset = read_u64_le(&mut ack_reader).await?;
-                            std::io::Result::Ok((shard, offset))
+                            let shard = ack_reader.read_u16_le().await?;
+                            let offset = ack_reader.read_u64_le().await?;
+                            io::Result::Ok((shard, offset))
                         };
                         match ack.await {
                             Ok((shard, offset)) => tracker.update(replica_id, shard.into(), offset),
-                            Err(_) => break,
+                            Err(e) => return Err(e),
                         }
                     }
-                    Ok(_) => {} // unknown or future message types — ignore
-                    Err(_) => break,
+                    Ok(MSG_PING) => {}
+                    Ok(other) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unexpected message type from replica: {other}"),
+                        ));
+                    }
+                    Err(e) => return Err(e),
                 }
             }
         }));
 
         // --- incremental stream ---
-        // the ACK reader ends when the replica goes quiet for REPL_TIMEOUT
-        // or disconnects. stop streaming then too: heartbeats alone would
-        // keep a dead replica's connection open
+        // the ACK reader ends when the replica goes quiet for REPL_TIMEOUT,
+        // sends an invalid tag, or disconnects. stop streaming then too:
+        // heartbeats alone would keep a dead replica's connection open.
         let result = tokio::select! {
             result = stream_records(&mut writer, &mut queue, &queued) => result,
-            _ = &mut ack_task.0 => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the replica stopped acknowledging",
-            )),
+            ack_res = &mut ack_task.0 => match ack_res {
+                Ok(Err(e)) => Err(e),
+                Ok(Ok(())) | Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the replica stopped acknowledging",
+                )),
+            },
         };
 
         drop(forwarder);
@@ -677,32 +604,36 @@ impl ReplicationServer {
     /// Checks the replica's version and shard count, and that both sides
     /// hold the cluster secret.
     async fn handshake(&self, stream: &mut BufWriter<Conn>) -> io::Result<()> {
-        let replica_version = read_u8(stream).await?;
+        let replica_version = stream.read_u8().await?;
         if replica_version != REPL_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported replication version: {replica_version}"),
             ));
         }
-        let replica_shards = read_u16_le(stream).await?;
+        let replica_shards = stream.read_u16_le().await?;
         let mut replica_nonce = [0u8; NONCE_LEN];
         stream.read_exact(&mut replica_nonce).await?;
-        let our_shards = self.engine.shard_count() as u16;
 
-        write_u8(stream, REPL_VERSION).await?;
-        write_u16_le(stream, our_shards).await?;
+        let our_shards = u16::try_from(self.engine.shard_count())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shard count exceeds u16"))?;
         let id_bytes = self.primary_id.as_bytes();
-        write_u8(stream, id_bytes.len() as u8).await?;
+        let id_len = u8::try_from(id_bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "primary id exceeds u8"))?;
+
+        stream.write_u8(REPL_VERSION).await?;
+        stream.write_u16_le(our_shards).await?;
+        stream.write_u8(id_len).await?;
         stream.write_all(id_bytes).await?;
 
         if replica_shards != our_shards {
-            write_u8(stream, STATUS_SHARD_MISMATCH).await?;
+            stream.write_u8(STATUS_SHARD_MISMATCH).await?;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("shard count mismatch: replica={replica_shards} primary={our_shards}"),
             ));
         }
-        write_u8(stream, STATUS_OK).await?;
+        stream.write_u8(STATUS_OK).await?;
 
         // each side proves it holds the cluster secret by signing a fresh
         // nonce from the other, so a captured answer can't be replayed.
@@ -718,13 +649,13 @@ impl ReplicationServer {
         let mut tag = [0u8; ember_cluster::TAG_LEN];
         stream.read_exact(&mut tag).await?;
         if !auth_ok(secret, REPLICA_ROLE, &nonce, &tag) {
-            write_u8(stream, STATUS_AUTH_FAILED).await?;
+            stream.write_u8(STATUS_AUTH_FAILED).await?;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "replica failed cluster authentication",
             ));
         }
-        write_u8(stream, STATUS_OK).await
+        stream.write_u8(STATUS_OK).await
     }
 }
 
@@ -746,7 +677,8 @@ async fn forward_events(
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
-        let mut frames = BytesMut::new();
+        let mut frames =
+            BytesMut::with_capacity(event.records.len().saturating_mul(EST_RECORD_FRAME_BYTES));
         for (offset, record) in (event.offset..).zip(event.records.iter()) {
             let bytes = match record.to_bytes() {
                 Ok(bytes) => bytes,
@@ -783,16 +715,16 @@ async fn forward_events(
 /// it is stale: it sends MSG_RESYNC instead, so the replica starts over
 /// with a full sync.
 async fn stream_records(
-    writer: &mut BufWriter<tokio::io::WriteHalf<Conn>>,
+    writer: &mut BufWriter<IdleTimeout<OwnedWriteHalf>>,
     queue: &mut mpsc::UnboundedReceiver<Bytes>,
     queued: &AtomicUsize,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     loop {
         let frame = match tokio::time::timeout(HEARTBEAT_INTERVAL, queue.recv()).await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(_) => {
-                write_u8(writer, MSG_PING).await?;
+                writer.write_u8(MSG_PING).await?;
                 writer.flush().await?;
                 continue;
             }
@@ -806,7 +738,7 @@ async fn stream_records(
             writer.flush().await?;
         }
     }
-    write_u8(writer, MSG_RESYNC).await?;
+    writer.write_u8(MSG_RESYNC).await?;
     writer.flush().await
 }
 
@@ -881,9 +813,9 @@ impl ReplicationClient {
     /// Performs full sync + incremental stream for one connection session.
     /// Resets `backoff` once the handshake succeeds, so a replica that ran
     /// fine for hours does not wait the maximum delay after one drop.
-    async fn sync(&self, stream: TcpStream, backoff: &mut Duration) -> std::io::Result<()> {
+    async fn sync(&self, stream: TcpStream, backoff: &mut Duration) -> io::Result<()> {
         // reads come through a buffer; writes go straight to the socket
-        let mut stream = BufReader::with_capacity(65536, IdleTimeout::new(stream));
+        let mut stream = BufReader::with_capacity(65536, IdleTimeout::new(stream, REPL_TIMEOUT));
         let (primary_id, primary_shards) = self.handshake(&mut stream).await?;
 
         info!(primary_id = %primary_id, "handshake ok, loading full sync");
@@ -894,22 +826,23 @@ impl ReplicationClient {
         self.engine
             .broadcast_ok(|| ShardRequest::FlushDb)
             .await
-            .map_err(|e| std::io::Error::other(format!("flush before sync failed: {e}")))?;
+            .map_err(|e| io::Error::other(format!("flush before sync failed: {e}")))?;
 
         // receive per-shard snapshots and the offset each one covers
-        let mut batch = Batch::new(usize::from(primary_shards));
-        let mut snapshot_offsets = vec![0u64; usize::from(primary_shards)];
+        let shard_count = usize::from(primary_shards);
+        let mut batch = Batch::new(shard_count);
+        let mut snapshot_offsets = vec![0u64; shard_count];
         // the snapshot buffer holds the largest shard's snapshot, so it is
         // freed once the full sync is in, not kept for the whole stream
         let mut snap_buf = Vec::new();
-        let mut tag = read_u8(&mut stream).await?;
+        let mut tag = stream.read_u8().await?;
         while tag == MSG_SCHEMA {
             self.load_schema(&mut stream, &mut snap_buf).await?;
-            tag = read_u8(&mut stream).await?;
+            tag = stream.read_u8().await?;
         }
         for i in 0..primary_shards {
             if i > 0 {
-                tag = read_u8(&mut stream).await?;
+                tag = stream.read_u8().await?;
             }
             if tag != MSG_SHARD_SYNC {
                 return Err(io::Error::new(
@@ -917,29 +850,35 @@ impl ReplicationClient {
                     format!("expected MSG_SHARD_SYNC ({MSG_SHARD_SYNC}), got {tag}"),
                 ));
             }
-            let shard_id = read_u16_le(&mut stream).await?;
-            let snap_len = read_u32_le(&mut stream).await?;
+            let shard_id = stream.read_u16_le().await?;
+            let snap_len = stream.read_u32_le().await?;
             read_body(&mut stream, snap_len, &mut snap_buf).await?;
             self.apply_snapshot(&mut batch, shard_id, &snap_buf).await?;
 
             expect_tag(&mut stream, MSG_SHARD_OFFSET, "MSG_SHARD_OFFSET").await?;
-            let offset_shard = read_u16_le(&mut stream).await?;
-            let offset = read_u64_le(&mut stream).await?;
+            let offset_shard = stream.read_u16_le().await?;
+            let offset = stream.read_u64_le().await?;
             if let Some(slot) = snapshot_offsets.get_mut(usize::from(offset_shard)) {
                 *slot = offset;
             }
         }
         drop(snap_buf);
         batch.apply(&self.engine).await?;
+
         let mut applied = snapshot_offsets.clone();
-        let mut acks = Vec::new();
-        for (shard, offset) in snapshot_offsets.iter().enumerate() {
+        let mut acks = Vec::with_capacity(shard_count.saturating_mul(ACK_FRAME_LEN));
+        for (shard, &offset) in snapshot_offsets.iter().enumerate() {
+            let shard_u16 = u16::try_from(shard)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shard id exceeds u16"))?;
             acks.push(MSG_ACK);
-            acks.extend_from_slice(&(shard as u16).to_le_bytes());
+            acks.extend_from_slice(&shard_u16.to_le_bytes());
             acks.extend_from_slice(&offset.to_le_bytes());
         }
-        stream.write_all(&acks).await?;
-        self.applied.store(applied.iter().sum(), Ordering::Relaxed);
+        if !acks.is_empty() {
+            stream.write_all(&acks).await?;
+        }
+        self.applied
+            .store(total_applied(&applied), Ordering::Relaxed);
 
         info!("full sync applied, starting incremental replay");
 
@@ -947,17 +886,17 @@ impl ReplicationClient {
         // is applied and acknowledged once the buffered input is used up
         let mut record_bytes = Vec::new();
         loop {
-            let msg = read_u8(&mut stream).await?;
+            let msg = stream.read_u8().await?;
             match msg {
                 MSG_RECORD => {
-                    let shard_id = read_u16_le(&mut stream).await?;
-                    let offset = read_u64_le(&mut stream).await?;
-                    let record_len = read_u32_le(&mut stream).await?;
+                    let shard_id = stream.read_u16_le().await?;
+                    let offset = stream.read_u64_le().await?;
+                    let record_len = stream.read_u32_le().await?;
                     read_body(&mut stream, record_len, &mut record_bytes).await?;
 
                     let record = AofRecord::from_bytes(&record_bytes).map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
                             format!("invalid AOF record: {e}"),
                         )
                     })?;
@@ -973,27 +912,29 @@ impl ReplicationClient {
                     // count, so the primary's shard id picks the same shard a
                     // key lookup would, and it also covers keyless records
                     let request = (!in_snapshot)
-                        .then(|| ember_core::from_aof_record(&record))
+                        .then(|| ember_core::from_aof_record(record))
                         .flatten();
                     batch.push(shard_id, request, Some(offset));
                 }
-                MSG_PING => write_u8(&mut stream, MSG_PING).await?,
+                MSG_PING => {
+                    stream.write_u8(MSG_PING).await?;
+                }
                 MSG_RESYNC => {
                     info!("primary requested resync; reconnecting");
                     return Ok(());
                 }
                 other => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
                         format!("unknown replication message type: {other}"),
                     ));
                 }
             }
 
             // acknowledge once the records are applied, so WAIT can count
-            // this replica
-            if stream.buffer().is_empty() || batch.is_full() {
-                let mut acks = Vec::new();
+            // this replica. skip empty batches (e.g. after MSG_PING).
+            if !batch.is_empty() && (stream.buffer().is_empty() || batch.is_full()) {
+                acks.clear();
                 for (shard, offset) in batch.apply(&self.engine).await? {
                     acks.push(MSG_ACK);
                     acks.extend_from_slice(&shard.to_le_bytes());
@@ -1002,8 +943,11 @@ impl ReplicationClient {
                         *slot = offset;
                     }
                 }
-                stream.write_all(&acks).await?;
-                self.applied.store(applied.iter().sum(), Ordering::Relaxed);
+                if !acks.is_empty() {
+                    stream.write_all(&acks).await?;
+                    self.applied
+                        .store(total_applied(&applied), Ordering::Relaxed);
+                }
             }
         }
     }
@@ -1011,33 +955,43 @@ impl ReplicationClient {
     /// Checks the primary's version and shard count, and that both sides
     /// hold the cluster secret. Returns the primary's id and shard count.
     async fn handshake(&self, stream: &mut BufReader<Conn>) -> io::Result<(String, u16)> {
-        let our_shards = self.engine.shard_count() as u16;
+        let our_shards = u16::try_from(self.engine.shard_count())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shard count exceeds u16"))?;
         let nonce: [u8; NONCE_LEN] = rand::random();
-        write_u8(stream, REPL_VERSION).await?;
-        write_u16_le(stream, our_shards).await?;
+        stream.write_u8(REPL_VERSION).await?;
+        stream.write_u16_le(our_shards).await?;
         stream.write_all(&nonce).await?;
 
-        let primary_version = read_u8(stream).await?;
+        let primary_version = stream.read_u8().await?;
         if primary_version != REPL_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported primary replication version: {primary_version}"),
             ));
         }
-        let primary_shards = read_u16_le(stream).await?;
-        let id_len = read_u8(stream).await? as usize;
+        let primary_shards = stream.read_u16_le().await?;
+        let id_len = usize::from(stream.read_u8().await?);
         let mut id_buf = vec![0u8; id_len];
         stream.read_exact(&mut id_buf).await?;
         let primary_id = String::from_utf8_lossy(&id_buf).into_owned();
 
-        if read_u8(stream).await? == STATUS_SHARD_MISMATCH {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "shard count mismatch with primary {primary_id}: \
-                     ours={our_shards} primary={primary_shards}"
-                ),
-            ));
+        match stream.read_u8().await? {
+            STATUS_OK => {}
+            STATUS_SHARD_MISMATCH => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "shard count mismatch with primary {primary_id}: \
+                         ours={our_shards} primary={primary_shards}"
+                    ),
+                ));
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected handshake status from primary {primary_id}: {other}"),
+                ));
+            }
         }
 
         // the primary proves it holds the cluster secret before this node
@@ -1056,11 +1010,20 @@ impl ReplicationClient {
         stream
             .write_all(&auth_tag(secret, REPLICA_ROLE, &primary_nonce))
             .await?;
-        if read_u8(stream).await? == STATUS_AUTH_FAILED {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("primary {primary_id} rejected our cluster credentials"),
-            ));
+        match stream.read_u8().await? {
+            STATUS_OK => {}
+            STATUS_AUTH_FAILED => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("primary {primary_id} rejected our cluster credentials"),
+                ));
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected auth status from primary {primary_id}: {other}"),
+                ));
+            }
         }
         Ok((primary_id, primary_shards))
     }
@@ -1072,11 +1035,11 @@ impl ReplicationClient {
         stream: &mut (impl AsyncRead + Unpin),
         buf: &mut Vec<u8>,
     ) -> io::Result<()> {
-        let name_len = read_u32_le(stream).await?;
+        let name_len = stream.read_u32_le().await?;
         read_body(stream, name_len, buf).await?;
         let name = String::from_utf8(std::mem::take(buf))
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "schema name isn't UTF-8"))?;
-        let descriptor_len = read_u32_le(stream).await?;
+        let descriptor_len = stream.read_u32_le().await?;
         read_body(stream, descriptor_len, buf).await?;
         #[cfg(feature = "protobuf")]
         if let Some(registry) = self.engine.schema_registry() {
@@ -1098,10 +1061,10 @@ impl ReplicationClient {
         batch: &mut Batch,
         shard_id: u16,
         data: &[u8],
-    ) -> std::io::Result<()> {
+    ) -> io::Result<()> {
         let (_, entries) = snapshot::read_snapshot_from_bytes(data).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
                 format!("snapshot parse error: {e}"),
             )
         })?;
@@ -1117,7 +1080,7 @@ impl ReplicationClient {
                 },
             };
             let data = snapshot::serialize_snap_value(&entry.value)
-                .map_err(|e| std::io::Error::other(format!("snapshot value encode failed: {e}")))?;
+                .map_err(|e| io::Error::other(format!("snapshot value encode failed: {e}")))?;
             let request = ShardRequest::RestoreKey {
                 key: entry.key,
                 ttl_ms,
@@ -1153,6 +1116,7 @@ struct Batch {
     /// The newest offset collected for each shard.
     acks: Vec<Option<u64>>,
     len: usize,
+    has_acks: bool,
 }
 
 impl Batch {
@@ -1161,6 +1125,7 @@ impl Batch {
             requests: (0..shards).map(|_| Vec::new()).collect(),
             acks: vec![None; shards],
             len: 0,
+            has_acks: false,
         }
     }
 
@@ -1172,9 +1137,14 @@ impl Batch {
             requests.push(request);
             self.len += 1;
         }
-        if let Some(ack) = self.acks.get_mut(shard) {
-            *ack = offset.or(*ack);
+        if let (Some(offset), Some(ack)) = (offset, self.acks.get_mut(shard)) {
+            *ack = Some(offset);
+            self.has_acks = true;
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0 && !self.has_acks
     }
 
     fn is_full(&self) -> bool {
@@ -1224,12 +1194,17 @@ impl Batch {
                 }
             }
         }
-        Ok(self
-            .acks
+        self.has_acks = false;
+        self.acks
             .iter_mut()
             .enumerate()
-            .filter_map(|(shard, ack)| Some((shard as u16, ack.take()?)))
-            .collect())
+            .filter_map(|(shard, ack)| {
+                let offset = ack.take()?;
+                Some(u16::try_from(shard).map(|s| (s, offset)).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "shard id exceeds u16")
+                }))
+            })
+            .collect()
     }
 }
 
@@ -1237,6 +1212,7 @@ impl Batch {
 mod tests {
     use super::*;
     use ember_core::{EngineConfig, Value};
+    use tokio::time::Instant;
 
     fn secret(password: &str) -> Option<Arc<ClusterSecret>> {
         Some(Arc::new(ClusterSecret::from_password(password)))
@@ -1247,8 +1223,7 @@ mod tests {
             key: key.into(),
             value: Bytes::from_static(value.as_bytes()),
             expire: None,
-            nx: false,
-            xx: false,
+            condition: ember_core::SetCondition::Always,
         }
     }
 
@@ -1262,8 +1237,11 @@ mod tests {
     }
 
     /// Starts a primary with one shard holding `greeting = hello`. Returns
-    /// its replication address and engine.
-    async fn start_primary(secret: Option<Arc<ClusterSecret>>) -> (SocketAddr, Arc<Engine>) {
+    /// its replication address, engine, and shutdown sender (keep alive for
+    /// the duration of the test).
+    async fn start_primary(
+        secret: Option<Arc<ClusterSecret>>,
+    ) -> (SocketAddr, Arc<Engine>, watch::Sender<bool>) {
         let (tx, _) = broadcast::channel(16);
         let config = EngineConfig {
             replication_tx: Some(tx),
@@ -1276,11 +1254,18 @@ mod tests {
             .unwrap();
         let addr = "127.0.0.1:0".parse().unwrap();
         let tracker = Arc::new(ReplicaTracker::new());
-        let addr =
-            ReplicationServer::start(Arc::clone(&engine), "primary".into(), addr, tracker, secret)
-                .await
-                .unwrap();
-        (addr, engine)
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let addr = ReplicationServer::start(
+            Arc::clone(&engine),
+            "primary".into(),
+            addr,
+            tracker,
+            secret,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+        (addr, engine, shutdown_tx)
     }
 
     fn client(secret: Option<Arc<ClusterSecret>>) -> ReplicationClient {
@@ -1305,15 +1290,15 @@ mod tests {
         let denied = |result: io::Result<()>| matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
 
         // a primary with another secret, or none, can't feed this replica
-        let (primary, _) = start_primary(secret("other")).await;
+        let (primary, _, _s1) = start_primary(secret("other")).await;
         assert!(denied(sync_once(&client(secret("ours")), primary).await));
-        let (open_primary, _) = start_primary(None).await;
+        let (open_primary, _, _s2) = start_primary(None).await;
         assert!(denied(
             sync_once(&client(secret("ours")), open_primary).await
         ));
 
         // a replica without the secret gets nothing
-        let (primary, _) = start_primary(secret("ours")).await;
+        let (primary, _, _s3) = start_primary(secret("ours")).await;
         assert!(denied(sync_once(&client(None), primary).await));
 
         // with the same secret the replica syncs, then streams until the
@@ -1328,7 +1313,7 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeats_keep_a_quiet_connection_open() {
-        let (primary, primary_engine) = start_primary(None).await;
+        let (primary, primary_engine, _shutdown) = start_primary(None).await;
         let replica = Arc::new(client(None));
         let session = tokio::spawn({
             let replica = Arc::clone(&replica);
@@ -1358,7 +1343,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_primary_drops_a_peer_that_never_finishes_the_handshake() {
-        let (primary, _) = start_primary(None).await;
+        let (primary, _, _shutdown) = start_primary(None).await;
         let start = Instant::now();
         let mut peer = TcpStream::connect(primary).await.unwrap();
         // the primary closes the connection without a byte
@@ -1394,6 +1379,52 @@ mod tests {
         let result = replica.sync(stream, &mut backoff).await;
         assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
         assert!(start.elapsed() >= REPL_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn replica_rejects_unknown_handshake_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 3 + NONCE_LEN];
+            stream.read_exact(&mut request).await.unwrap();
+            // send an unrecognized status byte (99)
+            let reply = vec![REPL_VERSION, 1, 0, 1, b'p', 99];
+            stream.write_all(&reply).await.unwrap();
+        });
+
+        let replica = client(None);
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn total_applied_saturates_on_overflow() {
+        assert_eq!(total_applied(&[u64::MAX, 10]), u64::MAX);
+        assert_eq!(total_applied(&[3, 4, 5]), 12);
+    }
+
+    #[tokio::test]
+    async fn tracker_notifies_waiters_on_update_and_remove() {
+        let tracker = Arc::new(ReplicaTracker::new());
+        let id = tracker.register(1);
+
+        let notified = tracker.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tracker.update(id, 0, 5);
+        tokio::time::timeout(Duration::from_millis(100), notified)
+            .await
+            .expect("update should wake waiters");
+
+        let notified = tracker.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tracker.remove(id);
+        tokio::time::timeout(Duration::from_millis(100), notified)
+            .await
+            .expect("remove should wake waiters");
     }
 
     #[test]

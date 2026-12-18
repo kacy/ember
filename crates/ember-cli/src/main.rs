@@ -6,23 +6,22 @@
 //! management and benchmarking.
 
 mod batch;
-mod bench_conn;
 mod benchmark;
 mod cluster;
 mod commands;
+mod connect;
 mod format;
 mod repl;
-mod tls;
 mod watch;
 
 use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use ember_client::Client;
-
-use crate::tls::TlsClientConfig;
+use ember_client::TlsClientConfig;
 
 /// Interactive CLI client for ember.
 #[derive(Parser)]
@@ -47,7 +46,7 @@ struct Args {
     /// Path to a CA certificate (PEM) for verifying the server.
     /// Defaults to the system trust store when not set.
     #[arg(long)]
-    tls_ca_cert: Option<String>,
+    tls_ca_cert: Option<PathBuf>,
 
     /// Skip TLS certificate verification (insecure, for development only).
     #[arg(long)]
@@ -85,93 +84,42 @@ enum Mode {
     Raw(Vec<OsString>),
 }
 
-impl Args {
-    /// Builds a `TlsClientConfig` from the CLI flags.
-    ///
-    /// `--tls-ca-cert` and `--tls-insecure` turn TLS on too: connecting in
-    /// plaintext when asked to check the server's certificate would send
-    /// the password unprotected. Returns `None` when no TLS flag is set.
-    fn tls_config(&self) -> Option<TlsClientConfig> {
-        if !(self.tls || self.tls_ca_cert.is_some() || self.tls_insecure) {
-            return None;
-        }
-        Some(TlsClientConfig {
-            ca_cert: self.tls_ca_cert.clone(),
-            insecure: self.tls_insecure,
-        })
-    }
-}
-
 fn main() -> ExitCode {
     let args = Args::parse();
-    let tls = args.tls_config();
+    let tls =
+        match connect::build_tls_config(args.tls, args.tls_ca_cert.as_deref(), args.tls_insecure) {
+            Ok(tls) => tls,
+            Err(code) => return code,
+        };
+
+    let host = &args.host;
+    let port = args.port;
+    let password = args.password.as_deref();
+    let tls_ref = tls.as_ref();
 
     match args.mode {
         None => {
-            if is_stdin_tty() {
-                // interactive REPL mode
-                repl::run_repl(
-                    &args.host,
-                    args.port,
-                    args.password.as_deref(),
-                    tls.as_ref(),
-                );
-                ExitCode::SUCCESS
+            if std::io::stdin().is_terminal() {
+                repl::run_repl(host, port, password, tls_ref)
             } else {
-                // batch mode: stdin is a pipe or redirected file
-                batch::run_batch(
-                    &args.host,
-                    args.port,
-                    args.password.as_deref(),
-                    tls.as_ref(),
-                )
+                batch::run_batch(host, port, password, tls_ref)
             }
         }
-        Some(Mode::Watch { key, interval_ms }) => watch::run_watch(
-            &args.host,
-            args.port,
-            args.password.as_deref(),
-            tls.as_ref(),
-            &key,
-            interval_ms,
-        ),
-        Some(Mode::Cluster { cmd }) => cluster::run_cluster(
-            &cmd,
-            &args.host,
-            args.port,
-            args.password.as_deref(),
-            tls.as_ref(),
-        ),
-        Some(Mode::Benchmark(bench_args)) => benchmark::run_benchmark(
-            &bench_args,
-            &args.host,
-            args.port,
-            args.password.as_deref(),
-            tls.as_ref(),
-        ),
+        Some(Mode::Watch { key, interval_ms }) => {
+            watch::run_watch(host, port, password, tls_ref, &key, interval_ms)
+        }
+        Some(Mode::Cluster { cmd }) => cluster::run_cluster(&cmd, host, port, password, tls_ref),
+        Some(Mode::Benchmark(bench_args)) => {
+            benchmark::run_benchmark(&bench_args, host, port, password, tls_ref)
+        }
         Some(Mode::Raw(raw)) => {
             let tokens: Vec<String> = raw
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
-            run_oneshot(
-                &args.host,
-                args.port,
-                args.password.as_deref(),
-                tls.as_ref(),
-                &tokens,
-            )
+            run_oneshot(host, port, password, tls_ref, &tokens)
         }
     }
-}
-
-/// Returns `true` when stdin is connected to an interactive terminal.
-///
-/// When stdin is a pipe or redirected file this returns `false`, which
-/// triggers batch mode.
-fn is_stdin_tty() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
 }
 
 /// Sends a single command and prints the response.
@@ -182,39 +130,13 @@ fn run_oneshot(
     tls: Option<&TlsClientConfig>,
     command: &[String],
 ) -> ExitCode {
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("{}", format!("failed to create runtime: {e}").red());
-            return ExitCode::FAILURE;
-        }
-    };
-
-    rt.block_on(async {
-        let mut conn = match match tls {
-            Some(tls) => Client::connect_tls(host, port, tls).await,
-            None => Client::connect(host, port).await,
-        } {
+    connect::run_with_runtime(async {
+        let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
             Ok(c) => c,
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    format!("could not connect to {host}:{port}: {e}").red()
-                );
-                return ExitCode::FAILURE;
-            }
+            Err(code) => return code,
         };
 
-        if let Some(pw) = password {
-            if let Err(e) = conn.auth(pw).await {
-                eprintln!("{}", format!("authentication failed: {e}").red());
-                conn.disconnect().await;
-                return ExitCode::FAILURE;
-            }
-        }
-
-        let refs: Vec<&str> = command.iter().map(String::as_str).collect();
-        let exit_code = match conn.send(&refs).await {
+        let exit_code = match conn.send(command).await {
             Ok(frame) => {
                 println!("{}", format::format_response(&frame));
                 ExitCode::SUCCESS

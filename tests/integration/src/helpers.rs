@@ -1,11 +1,11 @@
 //! Test helpers for spawning an ember-server and sending commands.
 
 use std::collections::BTreeSet;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -22,6 +22,8 @@ pub struct TestServer {
     /// gRPC port, populated when the server was started with `grpc: true`.
     pub grpc_port: Option<u16>,
     _data_dir: Option<tempfile::TempDir>,
+    /// Temp config file passed via `--config`, removed on drop.
+    _temp_config: Option<tempfile::TempPath>,
     /// Temp file holding server stderr for diagnostics on failure.
     stderr_path: Option<PathBuf>,
 }
@@ -46,7 +48,7 @@ pub struct ServerOptions {
     pub protobuf: bool,
     /// Number of shards (defaults to 2 for test coverage).
     pub shards: Option<usize>,
-    /// PEM certificate file for the TLS listener (requires tls_cert_file).
+    /// PEM certificate file for the TLS listener (requires tls_key_file).
     pub tls_cert_file: Option<PathBuf>,
     /// PEM private key file for the TLS listener (requires tls_cert_file).
     pub tls_key_file: Option<PathBuf>,
@@ -79,10 +81,11 @@ impl TestServer {
     pub fn start_with(opts: ServerOptions) -> Self {
         let binary = server_binary();
 
-        // cluster servers need consecutive ports for data and gossip.
-        // use deterministic allocation to avoid races and overlap.
+        // cluster servers bind data (port), gossip (port + 1), and
+        // replication (port + 1 + 2 = port + 3). reserve 4 consecutive
+        // ports so adjacent cluster nodes never collide.
         let port = if opts.cluster_enabled {
-            allocate_ports(3)
+            allocate_ports(4)
         } else {
             find_free_port()
         };
@@ -137,15 +140,23 @@ impl TestServer {
         if let Some(max) = opts.maxclients {
             cmd.arg("--maxclients").arg(max.to_string());
         }
-        if let Some(capacity) = opts.replication_broadcast_capacity {
-            let path = std::env::temp_dir().join(format!("ember-test-{port}.toml"));
-            std::fs::write(
-                &path,
-                format!("[engine]\nreplication-broadcast-capacity = {capacity}\n"),
+        let temp_config = if let Some(capacity) = opts.replication_broadcast_capacity {
+            let mut file = tempfile::Builder::new()
+                .prefix(&format!("ember-test-{port}-"))
+                .suffix(".toml")
+                .tempfile()
+                .expect("failed to create the test config");
+            write!(
+                file,
+                "[engine]\nreplication-broadcast-capacity = {capacity}\n"
             )
             .expect("failed to write the test config");
-            cmd.arg("--config").arg(path);
-        }
+            let path = file.into_temp_path();
+            cmd.arg("--config").arg(&*path);
+            Some(path)
+        } else {
+            None
+        };
 
         let data_dir = if opts.appendonly || opts.cluster_enabled {
             if opts.appendonly {
@@ -237,6 +248,7 @@ impl TestServer {
             tls_port,
             grpc_port,
             _data_dir: data_dir,
+            _temp_config: temp_config,
             stderr_path,
         };
 
@@ -261,8 +273,6 @@ impl TestServer {
     /// Checks if a bootstrapped cluster node is ready by sending CLUSTER INFO
     /// over a blocking TCP connection and looking for `cluster_state:ok`.
     fn check_cluster_ready_sync(port: u16) -> bool {
-        use std::io::{Read, Write};
-
         let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}")) else {
             return false;
         };
@@ -289,8 +299,6 @@ impl TestServer {
     /// Used as a readiness probe — stronger than a bare TCP connect check
     /// because it confirms the command dispatcher is running.
     fn ping_ready_sync(port: u16) -> bool {
-        use std::io::{Read, Write};
-
         let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}")) else {
             return false;
         };
@@ -368,14 +376,12 @@ impl TestClient {
     }
 
     /// Writes raw bytes to the server without reading a reply.
-    #[allow(dead_code)]
     pub async fn write_raw(&mut self, data: &[u8]) {
         self.stream.write_all(data).await.unwrap();
     }
 
     /// Sends a command with raw byte arguments and returns the parsed response.
     /// Useful for binary data like protobuf descriptors.
-    #[allow(dead_code)]
     pub async fn cmd_raw(&mut self, args: &[&[u8]]) -> Frame {
         let parts: Vec<Frame> = args
             .iter()
@@ -385,54 +391,15 @@ impl TestClient {
 
         let mut out = BytesMut::new();
         frame.serialize(&mut out);
-        self.stream.write_all(&out).await.unwrap();
+        self.write_raw(&out).await;
 
-        loop {
-            match parse_frame(&self.buf) {
-                Ok(Some((frame, consumed))) => {
-                    let _ = self.buf.split_to(consumed);
-                    return frame;
-                }
-                Ok(None) => {
-                    let n = self.stream.read_buf(&mut self.buf).await.unwrap();
-                    if n == 0 {
-                        panic!("server closed connection while waiting for response");
-                    }
-                }
-                Err(e) => panic!("protocol error: {e}"),
-            }
-        }
+        self.read_frame().await
     }
 
     /// Sends a command and returns the parsed response frame.
     pub async fn cmd(&mut self, args: &[&str]) -> Frame {
-        // build RESP3 array
-        let parts: Vec<Frame> = args
-            .iter()
-            .map(|a| Frame::Bulk(Bytes::copy_from_slice(a.as_bytes())))
-            .collect();
-        let frame = Frame::Array(parts);
-
-        let mut out = BytesMut::new();
-        frame.serialize(&mut out);
-        self.stream.write_all(&out).await.unwrap();
-
-        // read response
-        loop {
-            match parse_frame(&self.buf) {
-                Ok(Some((frame, consumed))) => {
-                    let _ = self.buf.split_to(consumed);
-                    return frame;
-                }
-                Ok(None) => {
-                    let n = self.stream.read_buf(&mut self.buf).await.unwrap();
-                    if n == 0 {
-                        panic!("server closed connection while waiting for response");
-                    }
-                }
-                Err(e) => panic!("protocol error: {e}"),
-            }
-        }
+        let raw_args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+        self.cmd_raw(&raw_args).await
     }
 
     /// Sends a command and extracts the bulk string value.
@@ -505,34 +472,69 @@ impl TestClient {
     }
 }
 
-/// Monotonic counter for port allocation, seeded from the process ID so
-/// that back-to-back test runs don't collide with stale server processes.
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(0);
+/// Shared port allocator state for all test servers in this process.
+///
+/// Tracks both the monotonic cursor used for contiguous cluster port blocks
+/// and the set of every port already handed out, so `allocate_ports` and
+/// `find_free_port` never return overlapping ports.
+struct PortPool {
+    next: u16,
+    handed_out: BTreeSet<u16>,
+}
+
+impl PortPool {
+    fn new() -> Self {
+        // Seed from the process ID so back-to-back test runs start in a
+        // different range and don't collide with recently-exited servers.
+        Self {
+            next: 10_000 + (std::process::id() as u16 % 20_000),
+            handed_out: BTreeSet::new(),
+        }
+    }
+}
+
+fn port_pool() -> MutexGuard<'static, PortPool> {
+    static PORTS: OnceLock<Mutex<PortPool>> = OnceLock::new();
+    PORTS
+        .get_or_init(|| Mutex::new(PortPool::new()))
+        .lock()
+        .unwrap()
+}
 
 /// Allocates a block of `count` consecutive, verified-free ports.
 ///
-/// Uses a monotonic counter to avoid overlap between tests, and binds
-/// each port to confirm availability before returning. Falls back to
-/// scanning forward if a port is occupied (e.g. by a CI runner service).
+/// Uses a monotonic cursor to avoid overlap between tests, skips any port
+/// already handed out in this process, and binds each port (TCP and UDP) to
+/// confirm availability before returning. Falls back to scanning forward if
+/// a port is occupied (e.g. by a CI runner service).
 fn allocate_ports(count: u16) -> u16 {
-    PORT_COUNTER
-        .compare_exchange(
-            0,
-            10_000 + (std::process::id() as u16 % 20_000),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        )
-        .ok();
+    assert!(count > 0, "must allocate at least one port");
 
-    loop {
-        let base = PORT_COUNTER.fetch_add(count, Ordering::Relaxed);
-        let all_free = (0..count)
-            .all(|offset| TcpListener::bind(format!("127.0.0.1:{}", base + offset)).is_ok());
+    let mut pool = port_pool();
+    for _ in 0..=(u16::MAX / count) {
+        let base = pool.next;
+        pool.next = base.checked_add(count).unwrap_or(10_000);
+
+        let Some(end) = base.checked_add(count - 1) else {
+            continue;
+        };
+        let range = base..=end;
+
+        if range.clone().any(|p| pool.handed_out.contains(&p)) {
+            continue;
+        }
+
+        let all_free = range.clone().all(|p| {
+            TcpListener::bind(("127.0.0.1", p)).is_ok() && UdpSocket::bind(("127.0.0.1", p)).is_ok()
+        });
         if all_free {
+            pool.handed_out.extend(range);
             return base;
         }
-        // port occupied — counter already advanced, try the next block
+        // port occupied — cursor already advanced, try the next block
     }
+
+    panic!("failed to allocate {count} consecutive free ports");
 }
 
 /// Finds a free TCP port by binding to port 0.
@@ -541,11 +543,10 @@ fn allocate_ports(count: u16) -> u16 {
 /// handed out in this process are skipped. Otherwise a server could get the
 /// same port for two listeners.
 fn find_free_port() -> u16 {
-    static HANDED_OUT: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
     loop {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        if HANDED_OUT.lock().unwrap().insert(port) {
+        if port_pool().handed_out.insert(port) {
             return port;
         }
     }
@@ -553,20 +554,25 @@ fn find_free_port() -> u16 {
 
 /// Locates a binary in the cargo target directory.
 fn find_binary(name: &str) -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    // test binary is in target/debug/deps/ — go up to target/debug/
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
+    let exe = std::env::current_exe().unwrap();
+    let bin_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+
+    // Walk up from the test binary to find the profile output directory
+    // (e.g. target/debug/). Works for both legacy target/<profile>/deps/<test>
+    // and Cargo 1.100+'s target/<profile>/build/<pkg>/<hash>/out/<test> layout.
+    if let Some(found) = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join(&bin_name))
+        .find(|candidate| candidate.is_file())
+    {
+        return found;
     }
-    path.push(name);
-    if !path.exists() {
-        panic!(
-            "{name} binary not found. run `cargo build` first.\nlooked at: {}",
-            path.display()
-        );
-    }
-    path
+
+    panic!(
+        "{name} binary not found. run `cargo build` first.\nsearched ancestors of: {}",
+        exe.display()
+    );
 }
 
 /// Locates the ember-server binary in the cargo target directory.
@@ -671,5 +677,5 @@ pub fn run_cli(port: u16, args: &[&str]) -> std::process::Output {
         .arg("127.0.0.1")
         .args(args)
         .output()
-        .expect("failed to run emberkv-cli")
+        .expect("failed to run ember-cli")
 }

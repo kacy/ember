@@ -1,9 +1,10 @@
 //! Per-user access control (ACL) for ember.
 //!
-//! Provides command and key permissions per user. ACL is always active: the
-//! `default` user takes its password from `requirepass` (or has none), and
-//! `--aclfile` or ACL SETUSER add more users. A user with access to every
-//! command and key skips the detailed checks through two boolean flags.
+//! Provides command, key, and pub/sub channel permissions per user. ACL is
+//! always active: the `default` user takes its password from `requirepass`
+//! (or has none), and `--aclfile` or ACL SETUSER add more users. A user with
+//! access to every command, key, and channel skips the detailed checks
+//! through three boolean flags (`allcommands`, `allkeys`, `allchannels`).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,10 +15,6 @@ use ember_protocol::command::category as cat;
 use ember_protocol::types::Frame;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-
-// ---------------------------------------------------------------------------
-// categories
-// ---------------------------------------------------------------------------
 
 /// All category flags OR'd together.
 const ALL_CATEGORIES: u64 = cat::READ
@@ -61,10 +58,9 @@ const CATEGORY_NAMES: &[(&str, u64)] = &[
 
 /// Resolves a category name (case-insensitive) to its bitmask.
 pub fn category_from_name(name: &str) -> Option<u64> {
-    let lower = name.to_ascii_lowercase();
     CATEGORY_NAMES
         .iter()
-        .find(|(n, _)| *n == lower)
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, v)| *v)
 }
 
@@ -82,10 +78,6 @@ pub fn category_name(flag: u64) -> &'static str {
 pub fn all_category_names() -> Vec<&'static str> {
     CATEGORY_NAMES.iter().map(|(name, _)| *name).collect()
 }
-
-// ---------------------------------------------------------------------------
-// AclUser
-// ---------------------------------------------------------------------------
 
 /// A single ACL user with command and key permissions.
 #[derive(Debug, Clone)]
@@ -252,10 +244,6 @@ fn sha256_hash(password: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-// ---------------------------------------------------------------------------
-// rule parsing
-// ---------------------------------------------------------------------------
-
 /// Applies a single SETUSER rule token to a user.
 ///
 /// Rules follow Redis ACL syntax:
@@ -390,7 +378,7 @@ pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
             }
             // `allkeys` already matches every key. adding a pattern after it
             // must not narrow access down to that one pattern.
-            if !user.allkeys {
+            if !user.allkeys && !user.key_patterns.iter().any(|p| p == pattern) {
                 user.key_patterns.push(pattern.to_string());
             }
         }
@@ -401,12 +389,9 @@ pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// permission check
-// ---------------------------------------------------------------------------
-
 /// Checks whether a user has permission to execute a command.
 ///
+/// `cmd_name` must already be lowercase (as returned by `Command::command_name`).
 /// Returns `None` if allowed, or `Some(Frame::Error(...))` if denied.
 /// The caller should check `allcommands && allkeys && allchannels` before
 /// calling this function as a fast path — this function handles the
@@ -418,13 +403,10 @@ pub fn check_permission(
     categories: u64,
 ) -> Option<Frame> {
     // check command permission
-    if !user.allcommands {
-        let lower_name = cmd_name.to_ascii_lowercase();
-        if !user.may_run(&lower_name, categories) {
-            return Some(Frame::Error(format!(
-                "NOPERM this user has no permissions to run the '{lower_name}' command"
-            )));
-        }
+    if !user.allcommands && !user.may_run(cmd_name, categories) {
+        return Some(Frame::Error(format!(
+            "NOPERM this user has no permissions to run the '{cmd_name}' command"
+        )));
     }
 
     // check key permission
@@ -480,10 +462,6 @@ fn format_patterns(prefix: char, all: bool, patterns: &[String]) -> Vec<String> 
     }
 }
 
-// ---------------------------------------------------------------------------
-// ACL state
-// ---------------------------------------------------------------------------
-
 /// Shared ACL state. Protected by RwLock — writes happen only on
 /// ACL SETUSER/DELUSER (admin operations), reads on AUTH.
 #[derive(Debug)]
@@ -534,12 +512,6 @@ impl AclState {
         self.users.get(name)
     }
 
-    /// Returns a clone of a user wrapped in Arc for caching on connections.
-    #[allow(dead_code)]
-    pub fn get_user_arc(&self, name: &str) -> Option<Arc<AclUser>> {
-        self.users.get(name).cloned().map(Arc::new)
-    }
-
     /// Creates or updates a user by applying rules. The rules apply all
     /// together or, if one is invalid, not at all.
     pub fn set_user(&mut self, name: &str, rules: &[String]) -> Result<(), String> {
@@ -573,15 +545,12 @@ impl AclState {
 
     /// Formats all users for ACL LIST output.
     pub fn list(&self) -> Vec<String> {
-        let mut result = Vec::new();
-        let mut names: Vec<_> = self.users.keys().collect();
-        names.sort();
-        for name in names {
-            if let Some(user) = self.users.get(name) {
-                result.push(format_user_line(name, user));
-            }
-        }
-        result
+        let mut entries: Vec<(&String, &AclUser)> = self.users.iter().collect();
+        entries.sort_by_key(|(name, _)| *name);
+        entries
+            .into_iter()
+            .map(|(name, user)| format_user_line(name, user))
+            .collect()
     }
 
     /// Formats a single user for ACL GETUSER output.
@@ -589,10 +558,6 @@ impl AclState {
         self.users.get(name).map(format_user_detail)
     }
 }
-
-// ---------------------------------------------------------------------------
-// formatting
-// ---------------------------------------------------------------------------
 
 /// Formats a user as a single-line ACL LIST entry.
 fn format_user_line(name: &str, user: &AclUser) -> String {
@@ -619,8 +584,8 @@ fn format_user_line(name: &str, user: &AclUser) -> String {
 
     parts.push(format_commands(user));
     parts.extend(format_patterns('~', user.allkeys, &user.key_patterns));
-    // a user without channels gets no channel rule, which ACL SETUSER reads
-    // back the same way, since new users start without channels
+    // emit `resetchannels` when a user has no channel rules so replaying the
+    // line onto an existing user clears any prior channels, matching Redis
     let channels = format_patterns('&', user.allchannels, &user.channel_patterns);
     if channels.is_empty() {
         parts.push("resetchannels".into());
@@ -682,9 +647,11 @@ fn format_user_detail(user: &AclUser) -> Frame {
 }
 
 fn hex_encode(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(64);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
 }
@@ -717,10 +684,6 @@ fn format_commands(user: &AclUser) -> String {
             .join(" "),
     }
 }
-
-// ---------------------------------------------------------------------------
-// convenience type alias
-// ---------------------------------------------------------------------------
 
 /// The ACL users shared by every connection, plus a generation number that
 /// changes whenever a user is added, changed or deleted. Connections compare
@@ -765,11 +728,7 @@ const LOCK_POISONED: &str = "ERR ACL state lock poisoned";
 
 /// Checks a username and password against the ACL users and returns a copy
 /// of the user on success. Every AUTH path calls this.
-pub fn authenticate(
-    acl: &SharedAclState,
-    username: &str,
-    password: &str,
-) -> Result<AclUser, String> {
+pub fn authenticate(acl: &Acl, username: &str, password: &str) -> Result<AclUser, String> {
     let state = acl.read().map_err(|_| LOCK_POISONED.to_string())?;
     match state.get_user(username) {
         Some(user) if username == "default" && user.nopass => {
@@ -782,10 +741,9 @@ pub fn authenticate(
     }
 }
 
-/// Runs ACL LIST, USERS, GETUSER, SETUSER, DELUSER and CAT. Both connection
-/// handlers call this. ACL WHOAMI needs the connection's user, so the
-/// handlers answer it themselves.
-pub fn run_admin_command(acl: &SharedAclState, cmd: ember_protocol::Command) -> Frame {
+/// Runs ACL LIST, USERS, GETUSER, SETUSER, DELUSER, and CAT. ACL WHOAMI needs
+/// the connection's user, so the connection handler answers it directly.
+pub fn run_admin_command(acl: &Acl, cmd: ember_protocol::Command) -> Frame {
     use ember_protocol::Command;
 
     let bulk_array = |items: Vec<String>| {
@@ -819,10 +777,6 @@ pub fn run_admin_command(acl: &SharedAclState, cmd: ember_protocol::Command) -> 
     };
     reply.unwrap_or_else(|| Frame::Error(LOCK_POISONED.into()))
 }
-
-// ---------------------------------------------------------------------------
-// ACL CAT handler
-// ---------------------------------------------------------------------------
 
 /// Handles the ACL CAT command.
 ///
@@ -873,10 +827,6 @@ fn commands_in_category(flag: u64) -> Vec<&'static str> {
     names.dedup();
     names
 }
-
-// ---------------------------------------------------------------------------
-// tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -998,6 +948,7 @@ mod tests {
     #[test]
     fn rule_key_patterns() {
         let mut user = AclUser::new();
+        apply_rule(&mut user, "~user:*").unwrap();
         apply_rule(&mut user, "~user:*").unwrap();
         assert_eq!(user.key_patterns, vec!["user:*"]);
         assert!(!user.allkeys);

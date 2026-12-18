@@ -27,16 +27,21 @@ mod slowlog;
 mod tls;
 mod write_timeout;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use ember_cluster::{gossip_port, ClusterSecret, GossipConfig, NodeId};
+use ember_core::{EngineConfig, ReplicationEvent, ShardPersistenceConfig};
+use tracing::info;
 
 use crate::cluster::ClusterCoordinator;
 use crate::config::{build_engine_config, parse_eviction_policy, parse_fsync_policy, EmberConfig};
-use clap::Parser;
-use ember_cluster::{GossipConfig, NodeId};
-use ember_core::{ReplicationEvent, ShardPersistenceConfig};
-use tracing::info;
+
+/// Timeout applied to connect, read, and write in `--healthcheck`.
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
 #[command(name = "ember-server", about = "ember cache server")]
@@ -78,8 +83,8 @@ struct Args {
     appendfsync: Option<String>,
 
     /// automatically trigger a background snapshot every N seconds. 0 = disabled
-    #[arg(long, default_value_t = 0, env = "EMBER_SAVE_INTERVAL")]
-    save_interval: u64,
+    #[arg(long, env = "EMBER_SAVE_INTERVAL")]
+    save_interval: Option<u64>,
 
     /// port for prometheus metrics HTTP endpoint (0 = disabled)
     #[arg(long, env = "EMBER_METRICS_PORT")]
@@ -213,7 +218,7 @@ struct Args {
     /// path to a file containing the cluster auth password (alternative to
     /// --cluster-auth-pass). the file contents are trimmed of trailing whitespace.
     #[arg(long, env = "EMBER_CLUSTER_AUTH_PASS_FILE")]
-    cluster_auth_pass_file: Option<std::path::PathBuf>,
+    cluster_auth_pass_file: Option<PathBuf>,
 
     /// perform a health check against the running server and exit.
     /// connects to the configured port, sends PING, expects PONG.
@@ -225,7 +230,7 @@ struct Args {
 /// Applies CLI overrides to an `EmberConfig`. Only `Some` values from the
 /// CLI args take effect — this preserves the resolution order:
 /// defaults → TOML file → env vars → CLI flags.
-fn apply_args(cfg: &mut config::EmberConfig, args: &Args) {
+fn apply_args(cfg: &mut EmberConfig, args: &Args) {
     if let Some(ref host) = args.host {
         cfg.bind = host.clone();
     }
@@ -250,8 +255,8 @@ fn apply_args(cfg: &mut config::EmberConfig, args: &Args) {
     if let Some(ref fsync) = args.appendfsync {
         cfg.appendfsync = fsync.clone();
     }
-    if args.save_interval > 0 {
-        cfg.save_interval_secs = args.save_interval;
+    if let Some(secs) = args.save_interval {
+        cfg.save_interval_secs = secs;
     }
     if let Some(port) = args.metrics_port {
         cfg.metrics_port = port;
@@ -331,6 +336,34 @@ fn apply_args(cfg: &mut config::EmberConfig, args: &Args) {
     }
 }
 
+/// Prints `msg` to stderr and exits with code 1.
+fn exit_err(msg: impl std::fmt::Display) -> ! {
+    eprintln!("{msg}");
+    std::process::exit(1);
+}
+
+/// Parses a yes/no boolean config option (accepting yes/true/1 and no/false/0).
+fn parse_yes_no(value: &str, option: &str) -> bool {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" => true,
+        "no" | "false" | "0" => false,
+        _ => exit_err(format!("{option} must be 'yes' or 'no'")),
+    }
+}
+
+/// Loads `EmberConfig` from defaults → optional TOML file → CLI/env overrides,
+/// validates compile-time feature requirements, and resolves `--requirepass-file`.
+fn resolve_config(args: &Args) -> EmberConfig {
+    let mut cfg = match &args.config {
+        Some(path) => EmberConfig::from_file(path).unwrap_or_else(|e| exit_err(e)),
+        None => EmberConfig::default(),
+    };
+    apply_args(&mut cfg, args);
+    check_features(&cfg);
+    resolve_password(&mut cfg, args);
+    cfg
+}
+
 /// Exits if the config asks for a feature this build doesn't have, so a
 /// server that was meant to encrypt its files never writes them in plain
 /// text.
@@ -343,20 +376,10 @@ fn check_features(cfg: &EmberConfig) {
     }
 }
 
-/// Prints `msg` to stderr and exits with code 1.
-///
-/// Used throughout `main` to normalize the error-and-exit pattern for
-/// argument validation failures. The `!` return type lets the compiler
-/// verify that call sites don't need to produce a value after the call.
-fn exit_err(msg: impl std::fmt::Display) -> ! {
-    eprintln!("{msg}");
-    std::process::exit(1);
-}
-
 /// Builds the ACL state: the `default` user from `requirepass`, plus any
 /// users in the ACL file. Exits on an unreadable or invalid file.
 fn build_acl_state(cfg: &EmberConfig) -> acl::SharedAclState {
-    let mut state = acl::AclState::new(cfg.requirepass().as_deref());
+    let mut state = acl::AclState::new(cfg.requirepass());
     if !cfg.aclfile.is_empty() {
         let contents = std::fs::read_to_string(&cfg.aclfile).unwrap_or_else(|e| {
             exit_err(format!(
@@ -375,8 +398,6 @@ fn build_acl_state(cfg: &EmberConfig) -> acl::SharedAclState {
 /// Resolves the password from either `--requirepass` or `--requirepass-file`.
 /// The two options are mutually exclusive. Exits on error.
 fn resolve_password(cfg: &mut EmberConfig, args: &Args) {
-    // CLI --requirepass already applied to cfg via apply_args. We just
-    // need to handle --requirepass-file (which has no TOML equivalent).
     if !cfg.requirepass.is_empty() && args.requirepass_file.is_some() {
         exit_err("error: --requirepass and --requirepass-file are mutually exclusive");
     }
@@ -404,21 +425,18 @@ fn resolve_password(cfg: &mut EmberConfig, args: &Args) {
 
 /// Resolves the cluster auth secret from config + optional file flag.
 /// The config value and --cluster-auth-pass-file are mutually exclusive.
-fn resolve_cluster_secret(
-    cfg: &EmberConfig,
-    args: &Args,
-) -> Option<std::sync::Arc<ember_cluster::ClusterSecret>> {
+fn resolve_cluster_secret(cfg: &EmberConfig, args: &Args) -> Option<Arc<ClusterSecret>> {
     if !cfg.cluster.auth_pass.is_empty() && args.cluster_auth_pass_file.is_some() {
         exit_err("error: --cluster-auth-pass and --cluster-auth-pass-file are mutually exclusive");
     }
     if !cfg.cluster.auth_pass.is_empty() {
-        return Some(std::sync::Arc::new(
-            ember_cluster::ClusterSecret::from_password(&cfg.cluster.auth_pass),
-        ));
+        return Some(Arc::new(ClusterSecret::from_password(
+            &cfg.cluster.auth_pass,
+        )));
     }
     if let Some(ref path) = args.cluster_auth_pass_file {
-        match ember_cluster::ClusterSecret::from_file(path) {
-            Ok(secret) => return Some(std::sync::Arc::new(secret)),
+        match ClusterSecret::from_file(path) {
+            Ok(secret) => return Some(Arc::new(secret)),
             Err(e) => exit_err(format!(
                 "error: failed to read --cluster-auth-pass-file '{}': {e}",
                 path.display()
@@ -435,7 +453,7 @@ fn parse_bind_addr(host: &str, port: u16, label: &str) -> SocketAddr {
     match host
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .parse::<std::net::IpAddr>()
+        .parse::<IpAddr>()
     {
         Ok(ip) => SocketAddr::new(ip, port),
         Err(e) => {
@@ -443,6 +461,35 @@ fn parse_bind_addr(host: &str, port: u16, label: &str) -> SocketAddr {
                 exit_err(format!("invalid bind address '{host}:{port}': {e}"));
             } else {
                 exit_err(format!("invalid {label} bind address '{host}:{port}': {e}"));
+            }
+        }
+    }
+}
+
+/// Rejects any duplicate ports across the enabled TCP listeners (plain RESP,
+/// TLS RESP, metrics HTTP, and gRPC).
+fn check_port_collisions(cfg: &EmberConfig) {
+    let mut ports: Vec<(&str, u16)> = Vec::new();
+    if cfg.port != 0 {
+        ports.push(("port", cfg.port));
+    }
+    if let Some(p) = cfg.tls_port() {
+        ports.push(("tls-port", p));
+    }
+    if let Some(p) = cfg.metrics_port() {
+        ports.push(("metrics-port", p));
+    }
+    #[cfg(feature = "grpc")]
+    if cfg.grpc_port != 0 {
+        ports.push(("the gRPC port", cfg.grpc_port));
+    }
+
+    for i in 0..ports.len() {
+        for j in (i + 1)..ports.len() {
+            let (name_a, port_a) = ports[i];
+            let (name_b, port_b) = ports[j];
+            if port_a == port_b {
+                exit_err(format!("{name_a} and {name_b} are both {port_a}; move one"));
             }
         }
     }
@@ -456,18 +503,11 @@ fn build_persistence_config(
         ember_persistence::encryption::EncryptionKey,
     >,
 ) -> Option<ShardPersistenceConfig> {
-    let data_dir = cfg.data_dir_path();
-
-    if !cfg.appendonly && data_dir.is_none() {
-        return None;
-    }
-
-    let data_dir = data_dir.unwrap_or_else(|| {
-        if cfg.appendonly {
-            exit_err("--data-dir is required when --appendonly is set");
-        }
-        PathBuf::from(".")
-    });
+    let data_dir = match cfg.data_dir_path() {
+        Some(dir) => dir,
+        None if cfg.appendonly => exit_err("--data-dir is required when --appendonly is set"),
+        None => return None,
+    };
 
     let fsync_policy = parse_fsync_policy(&cfg.appendfsync)
         .unwrap_or_else(|e| exit_err(format!("invalid appendfsync value: {e}")));
@@ -481,20 +521,160 @@ fn build_persistence_config(
     })
 }
 
-/// Sends PING to the running server and returns 0 on success, 1 on failure.
-fn healthcheck(host: &str, port: u16) -> i32 {
+/// Validates and constructs TLS listener settings when `tls-port` is configured.
+fn init_tls(cfg: &EmberConfig) -> Option<(SocketAddr, tls::TlsConfig)> {
+    let tls_port = cfg.tls_port()?;
+
+    if cfg.tls_cert_file.is_empty() || cfg.tls_key_file.is_empty() {
+        exit_err("tls-port requires tls-cert-file and tls-key-file");
+    }
+
+    let auth_clients = parse_yes_no(&cfg.tls_auth_clients, "tls-auth-clients");
+    if auth_clients && cfg.tls_ca_cert_file.is_empty() {
+        // without a CA there is nothing to verify client certificates
+        // against, so TLS would quietly accept every client
+        exit_err("tls-auth-clients requires tls-ca-cert-file");
+    }
+
+    let tls_addr = parse_bind_addr(&cfg.bind, tls_port, "TLS");
+    info!(
+        tls_port = tls_port,
+        cert = %cfg.tls_cert_file,
+        "TLS enabled"
+    );
+
+    Some((
+        tls_addr,
+        tls::TlsConfig {
+            cert_file: cfg.tls_cert_file.clone(),
+            key_file: cfg.tls_key_file.clone(),
+            ca_cert_file: (!cfg.tls_ca_cert_file.is_empty()).then(|| cfg.tls_ca_cert_file.clone()),
+            auth_clients,
+        },
+    ))
+}
+
+/// Initializes the cluster coordinator and starts its gossip tasks when cluster
+/// mode is enabled.
+async fn init_cluster(
+    cfg: &EmberConfig,
+    addr: SocketAddr,
+    engine_config: &EngineConfig,
+    cluster_secret: Option<Arc<ClusterSecret>>,
+) -> Option<Arc<ClusterCoordinator>> {
+    if !cfg.cluster.enabled {
+        return None;
+    }
+
+    if gossip_port(cfg.port, cfg.cluster.port_offset).is_none() {
+        exit_err(format!(
+            "error: port {} + cluster-port-offset {} exceeds u16 range",
+            cfg.port, cfg.cluster.port_offset
+        ));
+    }
+
+    // cluster requires a data directory for nodes.conf persistence.
+    let cluster_data_dir = engine_config
+        .persistence
+        .as_ref()
+        .map(|p| p.data_dir.clone())
+        .unwrap_or_else(|| exit_err("error: data-dir is required when cluster is enabled"));
+
+    let gossip_config = GossipConfig {
+        gossip_port_offset: cfg.cluster.port_offset,
+        probe_timeout: Duration::from_millis(match cfg.cluster.gossip.probe_timeout_ms {
+            0 => cfg.cluster.node_timeout_ms / 2,
+            ms => ms,
+        }),
+        protocol_period: Duration::from_millis(cfg.cluster.gossip.protocol_period_ms),
+        suspicion_mult: cfg.cluster.gossip.suspicion_multiplier,
+        indirect_probes: cfg.cluster.gossip.indirect_probes,
+        max_piggyback: cfg.cluster.gossip.max_piggyback,
+    };
+
+    let conf_path = cluster_data_dir.join("nodes.conf");
+    let restored = conf_path.exists();
+
+    let coordinator = if restored {
+        let data = std::fs::read_to_string(&conf_path)
+            .unwrap_or_else(|e| exit_err(format!("failed to read nodes.conf: {e}")));
+        let coord = ClusterCoordinator::from_config(
+            &data,
+            addr,
+            gossip_config,
+            cluster_data_dir.clone(),
+            cluster_secret,
+        )
+        .unwrap_or_else(|e| exit_err(format!("failed to parse nodes.conf: {e}")));
+        info!("cluster mode: restored from nodes.conf");
+        coord
+    } else {
+        let local_id = NodeId::new();
+        let coord = ClusterCoordinator::new(
+            local_id,
+            addr,
+            gossip_config,
+            cfg.cluster.bootstrap,
+            Some(cluster_data_dir.clone()),
+            cluster_secret,
+        )
+        .unwrap_or_else(|e| exit_err(format!("error: {e}")));
+        if cfg.cluster.bootstrap {
+            info!("cluster mode: bootstrapped with all 16384 slots");
+        } else {
+            info!("cluster mode: waiting for CLUSTER MEET");
+        }
+        coord
+    };
+
+    let coordinator = Arc::new(coordinator);
+
+    if let Err(e) = coordinator.spawn_gossip(addr).await {
+        exit_err(format!("failed to start cluster gossip: {e}"));
+    }
+
+    if !restored {
+        if let Err(e) = coordinator.save_config().await {
+            exit_err(format!("failed to save initial nodes.conf: {e}"));
+        }
+    }
+
+    Some(coordinator)
+}
+
+/// Resolves the target loopback/bound address for `--healthcheck`, connects
+/// with timeouts, sends PING, and exits with 0 on `+PONG\r\n` or 1 on failure.
+fn run_healthcheck(args: &Args) -> ! {
+    // build config to find the correct port; ignore errors and fall back to default
+    let mut cfg = match &args.config {
+        Some(path) => EmberConfig::from_file(path).unwrap_or_default(),
+        None => EmberConfig::default(),
+    };
+    apply_args(&mut cfg, args);
+    if cfg.port == 0 {
+        exit_err("--healthcheck connects to the plaintext port, which port 0 turns off");
+    }
+    let bound = parse_bind_addr(&cfg.bind, cfg.port, "");
+    let target_ip = match bound.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    std::process::exit(healthcheck(SocketAddr::new(target_ip, cfg.port)));
+}
+
+/// Sends PING to `addr` with bounded connect/read/write timeouts and returns 0
+/// on `+PONG\r\n`, 1 on any failure.
+fn healthcheck(addr: SocketAddr) -> i32 {
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::time::Duration;
 
-    let addr = format!("{host}:{port}");
-    let mut stream = match TcpStream::connect(&addr) {
+    let mut stream = match TcpStream::connect_timeout(&addr, HEALTHCHECK_TIMEOUT) {
         Ok(s) => s,
         Err(_) => return 1,
     };
-    if stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .is_err()
+    if stream.set_read_timeout(Some(HEALTHCHECK_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(HEALTHCHECK_TIMEOUT)).is_err()
     {
         return 1;
     }
@@ -523,30 +703,12 @@ async fn main() {
 
     let args = Args::parse();
 
-    // --healthcheck: ping the running server and exit
     if args.healthcheck {
-        // build config to find the correct port; ignore errors and fall back to default
-        let mut cfg = match &args.config {
-            Some(path) => EmberConfig::from_file(path).unwrap_or_default(),
-            None => EmberConfig::default(),
-        };
-        apply_args(&mut cfg, &args);
-        let port = cfg.port;
-        if port == 0 {
-            exit_err("--healthcheck connects to the plaintext port, which port 0 turns off");
-        }
-        let host = if cfg.bind == "0.0.0.0" || cfg.bind == "::" {
-            "127.0.0.1".to_string()
-        } else {
-            cfg.bind.clone()
-        };
-        std::process::exit(healthcheck(&host, port));
+        run_healthcheck(&args);
     }
 
-    // --config-template: dump defaults and exit
     if args.config_template {
-        let cfg = EmberConfig::default();
-        match cfg.to_toml() {
+        match EmberConfig::default().to_toml() {
             Ok(toml) => {
                 println!("{toml}");
                 std::process::exit(0);
@@ -555,19 +717,11 @@ async fn main() {
         }
     }
 
-    // build EmberConfig: defaults → TOML file → CLI/env overrides
-    let mut cfg = match &args.config {
-        Some(path) => EmberConfig::from_file(path).unwrap_or_else(|e| exit_err(e)),
-        None => EmberConfig::default(),
-    };
-    apply_args(&mut cfg, &args);
-    check_features(&cfg);
-
-    // resolve file-based credentials
-    resolve_password(&mut cfg, &args);
+    let cfg = resolve_config(&args);
     let cluster_secret = resolve_cluster_secret(&cfg, &args);
 
     let addr = parse_bind_addr(&cfg.bind, cfg.port, "");
+    check_port_collisions(&cfg);
 
     let max_memory = cfg
         .max_memory_bytes()
@@ -577,12 +731,10 @@ async fn main() {
         .unwrap_or_else(|e| exit_err(format!("invalid maxmemory-policy value: {e}")));
 
     let shard_count = cfg.resolved_shard_count();
-
     if shard_count == 0 {
         exit_err("shards must be at least 1");
     }
 
-    // load encryption key if configured
     #[cfg(feature = "encryption")]
     let encryption_key = if !cfg.encryption_key_file.is_empty() {
         match ember_persistence::encryption::EncryptionKey::from_file(std::path::Path::new(
@@ -596,8 +748,8 @@ async fn main() {
     };
 
     #[cfg(feature = "encryption")]
-    if encryption_key.is_some() && !cfg.appendonly && cfg.data_dir.is_empty() {
-        exit_err("--encryption-key-file requires --data-dir and --appendonly");
+    if encryption_key.is_some() && cfg.data_dir.is_empty() {
+        exit_err("--encryption-key-file requires --data-dir");
     }
 
     let persistence = build_persistence_config(
@@ -628,10 +780,8 @@ async fn main() {
         persistence,
         cfg.engine.shard_channel_buffer,
     );
-    engine_config.shard.expiry_interval =
-        std::time::Duration::from_millis(cfg.active_expiry_interval_ms);
-    engine_config.shard.fsync_interval =
-        std::time::Duration::from_secs(cfg.aof_fsync_interval_secs);
+    engine_config.shard.expiry_interval = Duration::from_millis(cfg.active_expiry_interval_ms);
+    engine_config.shard.fsync_interval = Duration::from_secs(cfg.aof_fsync_interval_secs);
 
     #[cfg(feature = "protobuf")]
     if cfg.protobuf {
@@ -661,27 +811,22 @@ async fn main() {
         }
     }
 
-    // derive connection limits from config
     let limits = cfg
         .connection_limits()
         .unwrap_or_else(|e| exit_err(format!("invalid connection limit: {e}")));
 
-    // install prometheus recorder and prepare HTTP server address
-    let metrics_handle = if let Some(metrics_port) = cfg.metrics_port() {
+    let metrics_handle = cfg.metrics_port().map(|metrics_port| {
         let metrics_addr = parse_bind_addr(&cfg.bind, metrics_port, "metrics");
-        let handle = match metrics::install_recorder() {
-            Ok(h) => h,
-            Err(e) => exit_err(format!("failed to install metrics recorder: {e}")),
-        };
-        Some((metrics_addr, handle))
-    } else {
-        None
-    };
+        let handle = metrics::install_recorder()
+            .unwrap_or_else(|e| exit_err(format!("failed to install metrics recorder: {e}")));
+        (metrics_addr, handle)
+    });
 
     let slowlog_config = slowlog::SlowLogConfig {
-        slower_than: std::time::Duration::from_micros(cfg.slowlog_log_slower_than.max(0) as u64),
+        slower_than: u64::try_from(cfg.slowlog_log_slower_than)
+            .ok()
+            .map(Duration::from_micros),
         max_len: cfg.slowlog_max_len,
-        enabled: cfg.slowlog_log_slower_than >= 0,
     };
 
     info!(shards = shard_count, "ember server starting...");
@@ -709,60 +854,7 @@ async fn main() {
         );
     }
 
-    // build TLS config if tls-port is set
-    let tls_config = if let Some(tls_port) = cfg.tls_port() {
-        if cfg.tls_cert_file.is_empty() || cfg.tls_key_file.is_empty() {
-            exit_err("tls-port requires tls-cert-file and tls-key-file");
-        }
-
-        let auth_clients = match cfg.tls_auth_clients.to_lowercase().as_str() {
-            "yes" | "true" | "1" => true,
-            "no" | "false" | "0" => false,
-            _ => exit_err("tls-auth-clients must be 'yes' or 'no'"),
-        };
-        if auth_clients && cfg.tls_ca_cert_file.is_empty() {
-            // without a CA there is nothing to verify client certificates
-            // against, so TLS would quietly accept every client
-            exit_err("tls-auth-clients requires tls-ca-cert-file");
-        }
-
-        // both listeners set SO_REUSEPORT, so a shared port would bind
-        // without error and split connections between plain and TLS
-        if cfg.port == tls_port {
-            exit_err(format!("tls-port and port are both {tls_port}; move one"));
-        }
-
-        #[cfg(feature = "grpc")]
-        if cfg.grpc_port == tls_port {
-            exit_err(format!(
-                "tls-port and the gRPC port are both {tls_port}; move one, or disable gRPC with --no-grpc"
-            ));
-        }
-
-        let tls_addr = parse_bind_addr(&cfg.bind, tls_port, "TLS");
-
-        info!(
-            tls_port = tls_port,
-            cert = %cfg.tls_cert_file,
-            "TLS enabled"
-        );
-
-        Some((
-            tls_addr,
-            tls::TlsConfig {
-                cert_file: cfg.tls_cert_file.clone(),
-                key_file: cfg.tls_key_file.clone(),
-                ca_cert_file: if cfg.tls_ca_cert_file.is_empty() {
-                    None
-                } else {
-                    Some(cfg.tls_ca_cert_file.clone())
-                },
-                auth_clients,
-            },
-        ))
-    } else {
-        None
-    };
+    let tls_config = init_tls(&cfg);
 
     // port 0 turns the plaintext listener off, which leaves nothing to
     // serve without TLS. cluster nodes reach each other on the plaintext
@@ -790,100 +882,8 @@ async fn main() {
         engine_config.replication_tx = Some(repl_tx);
     }
 
-    // build cluster coordinator if cluster mode is enabled
-    let cluster: Option<Arc<ClusterCoordinator>> = if cfg.cluster.enabled {
-        if cfg.port.checked_add(cfg.cluster.port_offset).is_none() {
-            exit_err(format!(
-                "error: port {} + cluster-port-offset {} exceeds u16 range",
-                cfg.port, cfg.cluster.port_offset
-            ));
-        }
+    let cluster = init_cluster(&cfg, addr, &engine_config, cluster_secret).await;
 
-        // cluster requires a data directory for nodes.conf persistence.
-        let cluster_data_dir = engine_config
-            .persistence
-            .as_ref()
-            .map(|p| p.data_dir.clone())
-            .unwrap_or_else(|| exit_err("error: data-dir is required when cluster is enabled"));
-
-        let gossip_config = GossipConfig {
-            gossip_port_offset: cfg.cluster.port_offset,
-            probe_timeout: std::time::Duration::from_millis(
-                match cfg.cluster.gossip.probe_timeout_ms {
-                    0 => cfg.cluster.node_timeout_ms / 2,
-                    ms => ms,
-                },
-            ),
-            protocol_period: std::time::Duration::from_millis(
-                cfg.cluster.gossip.protocol_period_ms,
-            ),
-            suspicion_mult: cfg.cluster.gossip.suspicion_multiplier,
-            indirect_probes: cfg.cluster.gossip.indirect_probes,
-            max_piggyback: cfg.cluster.gossip.max_piggyback,
-        };
-
-        let conf_path = cluster_data_dir.join("nodes.conf");
-
-        let (coordinator, event_rx) = if conf_path.exists() {
-            // restore from saved config
-            let data = std::fs::read_to_string(&conf_path)
-                .unwrap_or_else(|e| exit_err(format!("failed to read nodes.conf: {e}")));
-
-            let (coord, rx) = ClusterCoordinator::from_config(
-                &data,
-                addr,
-                gossip_config,
-                cluster_data_dir.clone(),
-                cluster_secret.clone(),
-            )
-            .unwrap_or_else(|e| exit_err(format!("failed to parse nodes.conf: {e}")));
-
-            info!("cluster mode: restored from nodes.conf");
-            (coord, rx)
-        } else if cfg.cluster.bootstrap {
-            let local_id = NodeId::new();
-            let (coord, rx) = ClusterCoordinator::new(
-                local_id,
-                addr,
-                gossip_config,
-                true,
-                Some(cluster_data_dir.clone()),
-                cluster_secret.clone(),
-            )
-            .unwrap_or_else(|e| exit_err(format!("error: {e}")));
-            info!("cluster mode: bootstrapped with all 16384 slots");
-            (coord, rx)
-        } else {
-            let local_id = NodeId::new();
-            let (coord, rx) = ClusterCoordinator::new(
-                local_id,
-                addr,
-                gossip_config,
-                false,
-                Some(cluster_data_dir.clone()),
-                cluster_secret.clone(),
-            )
-            .unwrap_or_else(|e| exit_err(format!("error: {e}")));
-            info!("cluster mode: waiting for CLUSTER MEET");
-            (coord, rx)
-        };
-
-        let coordinator = Arc::new(coordinator);
-
-        // spawn gossip networking tasks
-        coordinator.spawn_gossip(addr, event_rx).await;
-
-        // save initial config (for new clusters)
-        if !conf_path.exists() {
-            coordinator.save_config().await;
-        }
-
-        Some(coordinator)
-    } else {
-        None
-    };
-
-    // build grpc address if enabled
     #[cfg(feature = "grpc")]
     let grpc_addr = if cfg.grpc_port != 0 {
         let addr = parse_bind_addr(&cfg.bind, cfg.grpc_port, "gRPC");
@@ -893,41 +893,32 @@ async fn main() {
         None
     };
 
-    // build runtime config registry from resolved config
-    let config_registry = Arc::new(cfg.to_registry());
-
+    let config_registry = cfg.to_registry();
     let acl = build_acl_state(&cfg);
-    let protected_mode = match cfg.protected_mode.to_lowercase().as_str() {
-        "yes" | "true" | "1" => true,
-        "no" | "false" | "0" => false,
-        _ => exit_err("protected-mode must be 'yes' or 'no'"),
-    };
+    let protected_mode = parse_yes_no(&cfg.protected_mode, "protected-mode");
 
-    let config_path = args.config.clone();
-
-    let result = server::run_threaded(
+    let result = server::run_threaded(server::ServerArgs {
         addr,
         shard_count,
-        engine_config,
-        Some(cfg.maxclients),
-        metrics_handle,
+        config: engine_config,
+        max_connections: Some(cfg.maxclients),
+        metrics: metrics_handle,
         slowlog_config,
         acl,
         protected_mode,
-        tls_config,
+        tls: tls_config,
         cluster,
         config_registry,
         limits,
-        config_path,
-        cfg.save_interval_secs,
+        config_path: args.config,
+        save_interval_secs: cfg.save_interval_secs,
         #[cfg(feature = "grpc")]
         grpc_addr,
-    )
+    })
     .await;
 
     if let Err(e) = result {
-        eprintln!("server error: {e}");
-        std::process::exit(1);
+        exit_err(format!("server error: {e}"));
     }
 }
 

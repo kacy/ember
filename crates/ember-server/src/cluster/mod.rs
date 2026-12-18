@@ -10,23 +10,34 @@
 //! gossip as well, and a promoted replica claims its slots at a new epoch.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use ember_cluster::{
-    key_slot, ClusterNode, ClusterSecret, ClusterState, ConfigParseError, Election, GossipConfig,
-    GossipEngine, GossipEvent, GossipMessage, MigrationManager, NodeId, NodeRole, SlotRange,
-    SLOT_COUNT,
+    gossip_port, ClusterNode, ClusterSecret, ClusterState, ConfigParseError, Election,
+    GossipConfig, GossipEngine, MigrationManager, NodeId, NodeRole, PeerRole, SLOT_COUNT,
 };
 use ember_core::Engine;
 use ember_protocol::Frame;
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex, RwLock};
-use tracing::{debug, error, info, warn};
+use tokio::sync::Notify;
+use tracing::error;
 
-/// Where a command's keys are served, from [`ClusterCoordinator::check_slot_with_migration`].
+mod commands;
+mod failover;
+mod gossip;
+mod replication;
+
+pub(crate) use self::failover::FailoverMode;
+
+/// Minimum gossip protocol period passed to `tokio::time::interval`.
+const MIN_PROTOCOL_PERIOD: Duration = Duration::from_millis(1);
+
+/// Where a command's keys are served, from [`ClusterCoordinator::check_command`].
 #[derive(Debug, PartialEq)]
 pub enum SlotCheck {
     /// Run the command here.
@@ -38,11 +49,6 @@ pub enum SlotCheck {
     AskIfMissing { slot: u16, addr: String },
 }
 
-mod commands;
-mod failover;
-mod gossip;
-mod replication;
-
 /// Snapshot of cluster health for the /health HTTP endpoint.
 pub struct ClusterHealthSummary {
     pub state: String,
@@ -52,42 +58,42 @@ pub struct ClusterHealthSummary {
 
 /// Integration struct wrapping cluster crate types for the running server.
 ///
-/// Thread-safe via interior mutability: `RwLock` for state (many readers,
-/// rare writers) and `Mutex` for gossip (single writer during ticks).
+/// Thread-safe via interior mutability: standard synchronous locks protect
+/// fast in-memory topology/gossip/migration state (never held across `.await`),
+/// while `save_lock` serializes async disk writes to `nodes.conf`.
 pub struct ClusterCoordinator {
     state: RwLock<ClusterState>,
     gossip: Mutex<GossipEngine>,
-    migration: std::sync::RwLock<MigrationManager>,
+    migration: RwLock<MigrationManager>,
     local_id: NodeId,
     gossip_port_offset: u16,
+    gossip_protocol_period: Duration,
     /// local data-plane bind address (used to compute replication port)
     bind_addr: SocketAddr,
-    /// bound UDP socket for gossip, set after spawn_gossip
-    udp_socket: Mutex<Option<Arc<UdpSocket>>>,
+    /// bound UDP socket for gossip, initialized once by `spawn_gossip`
+    udp_socket: OnceLock<Arc<UdpSocket>>,
     /// directory for nodes.conf persistence (None disables saving)
     data_dir: Option<PathBuf>,
     /// held for the whole of each nodes.conf save, so saves don't share
     /// the tmp file and the last one written holds the newest state
-    save_lock: Mutex<()>,
+    save_lock: tokio::sync::Mutex<()>,
     /// engine handle for replication; set once during startup
-    engine: std::sync::OnceLock<Arc<Engine>>,
-    /// temporarily pauses writes on this node during failover coordination.
-    /// set by the primary when a replica requests failover; prevents new
-    /// mutations from arriving after the replica has decided to promote.
-    writes_paused: std::sync::atomic::AtomicBool,
+    engine: OnceLock<Arc<Engine>>,
     /// in-progress automatic failover election (we are the candidate).
     election: Mutex<Option<ElectionAttempt>>,
     /// set while this node runs election rounds, so failure reports that
     /// overlap don't start a second, concurrent election
-    electing: std::sync::atomic::AtomicBool,
+    electing: AtomicBool,
+    /// wakes an in-progress election round as soon as this node promotes
+    election_notify: Notify,
     /// the replication offset this replica has applied, summed over the
     /// shards. gossip advertises it so replicas of a failed primary can
     /// rank themselves in an election.
-    repl_offset: Arc<std::sync::atomic::AtomicU64>,
+    repl_offset: Arc<AtomicU64>,
     /// the replica this node last voted for to replace each failed
     /// primary, and when. it votes for one replica per failed primary at a
     /// time, so two replicas of the same primary can't both win.
-    failover_votes: Mutex<HashMap<NodeId, (NodeId, std::time::Instant)>>,
+    failover_votes: Mutex<HashMap<NodeId, (NodeId, Instant)>>,
     /// optional shared secret for authenticating cluster transport messages.
     secret: Option<Arc<ClusterSecret>>,
     /// the task pulling data from our primary, while this node is a replica
@@ -95,7 +101,7 @@ pub struct ClusterCoordinator {
 }
 
 /// Tracks an in-progress automatic failover election that this node initiated.
-struct ElectionAttempt {
+pub(super) struct ElectionAttempt {
     inner: Election,
     /// The primaries allowed to vote, fixed when the election starts. Votes
     /// from anyone else are ignored.
@@ -110,15 +116,20 @@ impl std::fmt::Debug for ClusterCoordinator {
     }
 }
 
+/// Converts a topology node's role and primary link to gossip's [`PeerRole`].
+fn node_peer_role(node: &ClusterNode) -> PeerRole {
+    match node.role {
+        NodeRole::Primary => PeerRole::Primary,
+        NodeRole::Replica => PeerRole::Replica(node.replicates),
+    }
+}
+
 impl ClusterCoordinator {
     /// Creates a new cluster coordinator.
     ///
-    /// Returns the coordinator and a receiver for gossip events that
-    /// should be consumed by a background task.
-    ///
     /// # Errors
     ///
-    /// Returns an error if `bind_addr.port() + gossip_config.gossip_port_offset` overflows u16.
+    /// Returns an error if `bind_addr.port() + gossip_config.gossip_port_offset` overflows `u16`.
     pub fn new(
         local_id: NodeId,
         bind_addr: SocketAddr,
@@ -126,23 +137,22 @@ impl ClusterCoordinator {
         bootstrap: bool,
         data_dir: Option<PathBuf>,
         secret: Option<Arc<ClusterSecret>>,
-    ) -> Result<(Self, mpsc::Receiver<GossipEvent>), String> {
-        let (event_tx, event_rx) = mpsc::channel(256);
-
+    ) -> Result<Self, String> {
         let port_offset = gossip_config.gossip_port_offset;
-        let gossip_port = bind_addr.port().checked_add(port_offset).ok_or_else(|| {
+        let protocol_period = gossip_config.protocol_period.max(MIN_PROTOCOL_PERIOD);
+        let port = gossip_port(bind_addr.port(), port_offset).ok_or_else(|| {
             format!(
                 "gossip port overflow: {} + {} exceeds u16 range",
                 bind_addr.port(),
                 port_offset
             )
         })?;
-        let gossip_addr = SocketAddr::new(bind_addr.ip(), gossip_port);
+        let gossip_addr = SocketAddr::new(bind_addr.ip(), port);
 
-        let mut gossip = GossipEngine::new(local_id, gossip_addr, gossip_config, event_tx);
+        let mut gossip = GossipEngine::new(local_id, gossip_addr, gossip_config);
 
         let state = if bootstrap {
-            let mut node = ClusterNode::new_primary_with_offset(local_id, bind_addr, port_offset);
+            let mut node = ClusterNode::new(local_id, bind_addr, PeerRole::Primary, port_offset);
             node.set_myself();
             let cs = ClusterState::single_node(node);
             // Populate local_slots so Welcome replies correctly advertise all owned slots
@@ -151,33 +161,21 @@ impl ClusterCoordinator {
             cs
         } else {
             let mut cs = ClusterState::new(local_id);
-            let mut node = ClusterNode::new_primary_with_offset(local_id, bind_addr, port_offset);
+            let mut node = ClusterNode::new(local_id, bind_addr, PeerRole::Primary, port_offset);
             node.set_myself();
             cs.add_node(node);
             cs
         };
 
-        let coordinator = Self {
-            state: RwLock::new(state),
-            gossip: Mutex::new(gossip),
-            migration: std::sync::RwLock::new(MigrationManager::new()),
-            local_id,
-            gossip_port_offset: port_offset,
+        Ok(Self::from_parts(
+            state,
+            gossip,
+            port_offset,
+            protocol_period,
             bind_addr,
-            udp_socket: Mutex::new(None),
             data_dir,
-            engine: std::sync::OnceLock::new(),
-            writes_paused: std::sync::atomic::AtomicBool::new(false),
-            election: Mutex::new(None),
-            electing: std::sync::atomic::AtomicBool::new(false),
-            repl_offset: Arc::default(),
-            failover_votes: Mutex::new(HashMap::new()),
-            save_lock: Mutex::new(()),
-            replication_task: Mutex::new(None),
             secret,
-        };
-
-        Ok((coordinator, event_rx))
+        ))
     }
 
     /// Restores a cluster coordinator from a previously saved `nodes.conf`.
@@ -190,76 +188,133 @@ impl ClusterCoordinator {
         gossip_config: GossipConfig,
         data_dir: PathBuf,
         secret: Option<Arc<ClusterSecret>>,
-    ) -> Result<(Self, mpsc::Receiver<GossipEvent>), ConfigParseError> {
+    ) -> Result<Self, ConfigParseError> {
         let (state, incarnation) = ClusterState::from_nodes_conf(data)?;
         let local_id = state.local_id;
         let port_offset = gossip_config.gossip_port_offset;
+        let protocol_period = gossip_config.protocol_period.max(MIN_PROTOCOL_PERIOD);
 
-        let (event_tx, event_rx) = mpsc::channel(256);
-
-        let gossip_port = bind_addr.port().checked_add(port_offset).ok_or_else(|| {
+        let port = gossip_port(bind_addr.port(), port_offset).ok_or_else(|| {
             ConfigParseError::InvalidAddress(format!(
                 "gossip port overflow: {} + {} exceeds u16 range",
                 bind_addr.port(),
                 port_offset
             ))
         })?;
-        let gossip_addr = SocketAddr::new(bind_addr.ip(), gossip_port);
+        let gossip_addr = SocketAddr::new(bind_addr.ip(), port);
 
-        let mut gossip = GossipEngine::new(local_id, gossip_addr, gossip_config, event_tx);
+        let mut gossip = GossipEngine::new(local_id, gossip_addr, gossip_config);
 
         // restore incarnation so we don't regress
         gossip.set_incarnation(incarnation);
 
-        // seed gossip with known peers so it can reconnect
-        // with the roles and slots saved for them, so this node doesn't
-        // describe its peers as primaries without slots until gossip
+        let mut slots_by_node = state.slot_map.slots_by_node();
+
+        // seed gossip with known peers with their saved roles and slots, so
+        // this node doesn't describe them as empty primaries until gossip
         // catches up
         for node in state.nodes.values() {
             if node.id != local_id {
                 gossip.add_known_node(
                     node.id,
                     node.cluster_bus_addr,
-                    node.replicates,
-                    state.slot_map.slots_for_node(node.id),
+                    node_peer_role(node),
+                    slots_by_node.remove(&node.id).unwrap_or_default(),
                     node.config_epoch,
                 );
             }
         }
 
         // set local slots and role in gossip engine
-        let local_slots = state.slot_map.slots_for_node(local_id);
+        let local_slots = slots_by_node.remove(&local_id).unwrap_or_default();
         gossip.set_local_slots(local_slots, state.local_epoch());
-        gossip.set_local_role(state.nodes.get(&local_id).and_then(|n| n.replicates));
+        let local_role = state.local_node().map_or(PeerRole::Primary, node_peer_role);
+        gossip.set_local_role(local_role);
 
-        let coordinator = Self {
-            state: RwLock::new(state),
-            gossip: Mutex::new(gossip),
-            migration: std::sync::RwLock::new(MigrationManager::new()),
-            local_id,
-            gossip_port_offset: port_offset,
+        Ok(Self::from_parts(
+            state,
+            gossip,
+            port_offset,
+            protocol_period,
             bind_addr,
-            udp_socket: Mutex::new(None),
-            data_dir: Some(data_dir),
-            engine: std::sync::OnceLock::new(),
-            writes_paused: std::sync::atomic::AtomicBool::new(false),
-            election: Mutex::new(None),
-            electing: std::sync::atomic::AtomicBool::new(false),
-            repl_offset: Arc::default(),
-            failover_votes: Mutex::new(HashMap::new()),
-            save_lock: Mutex::new(()),
-            replication_task: Mutex::new(None),
+            Some(data_dir),
             secret,
-        };
-
-        Ok((coordinator, event_rx))
+        ))
     }
 
-    /// Returns a snapshot of cluster health for the /health HTTP endpoint.
-    ///
-    /// Acquires a read lock briefly to copy out the summary values.
-    pub async fn health_summary(&self) -> ClusterHealthSummary {
-        let state = self.state.read().await;
+    fn from_parts(
+        state: ClusterState,
+        gossip: GossipEngine,
+        gossip_port_offset: u16,
+        gossip_protocol_period: Duration,
+        bind_addr: SocketAddr,
+        data_dir: Option<PathBuf>,
+        secret: Option<Arc<ClusterSecret>>,
+    ) -> Self {
+        let local_id = state.local_id;
+        Self {
+            state: RwLock::new(state),
+            gossip: Mutex::new(gossip),
+            migration: RwLock::new(MigrationManager::new()),
+            local_id,
+            gossip_port_offset,
+            gossip_protocol_period,
+            bind_addr,
+            udp_socket: OnceLock::new(),
+            data_dir,
+            save_lock: tokio::sync::Mutex::new(()),
+            engine: OnceLock::new(),
+            election: Mutex::new(None),
+            electing: AtomicBool::new(false),
+            election_notify: Notify::new(),
+            repl_offset: Arc::default(),
+            failover_votes: Mutex::new(HashMap::new()),
+            secret,
+            replication_task: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn read_state(&self) -> RwLockReadGuard<'_, ClusterState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn write_state(&self) -> RwLockWriteGuard<'_, ClusterState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn lock_gossip(&self) -> MutexGuard<'_, GossipEngine> {
+        self.gossip.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn read_migration(&self) -> RwLockReadGuard<'_, MigrationManager> {
+        self.migration.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn write_migration(&self) -> RwLockWriteGuard<'_, MigrationManager> {
+        self.migration.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn lock_election(&self) -> MutexGuard<'_, Option<ElectionAttempt>> {
+        self.election.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn lock_failover_votes(&self) -> MutexGuard<'_, HashMap<NodeId, (NodeId, Instant)>> {
+        self.failover_votes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn lock_replication_task(
+        &self,
+    ) -> MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
+        self.replication_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns a snapshot of cluster health for the `/health` HTTP endpoint.
+    pub fn health_summary(&self) -> ClusterHealthSummary {
+        let state = self.read_state();
         let assigned = SLOT_COUNT as usize - state.slot_map.unassigned_count();
         ClusterHealthSummary {
             state: state.state.to_string(),
@@ -270,98 +325,67 @@ impl ClusterCoordinator {
 
     /// Whether `addr` is the client address of a node in the cluster.
     /// MIGRATE only sends keys, and the credentials given to it, to these.
-    pub async fn is_node_addr(&self, addr: std::net::SocketAddr) -> bool {
-        let state = self.state.read().await;
-        state.nodes.values().any(|node| node.addr == addr)
+    pub fn is_node_addr(&self, addr: SocketAddr) -> bool {
+        self.read_state()
+            .nodes
+            .values()
+            .any(|node| node.addr == addr)
     }
 
-    // -- cluster command handlers --
-
-    // -- slot migration (SETSLOT) commands --
-
-    // -- slot ownership check --
-
-    // -- replication --
+    /// Returns this node's current cluster role.
+    pub fn get_role(&self) -> NodeRole {
+        self.read_state()
+            .local_node()
+            .map_or(NodeRole::Primary, |n| n.role)
+    }
 
     /// Returns `true` if this node is currently configured as a replica.
-    pub async fn is_replica(&self) -> bool {
-        let state = self.state.read().await;
-        state
-            .nodes
-            .get(&self.local_id)
-            .map(|n| n.role == NodeRole::Replica)
-            .unwrap_or(false)
+    pub fn is_replica(&self) -> bool {
+        self.get_role() == NodeRole::Replica
     }
 
-    /// Returns `true` if writes are temporarily paused on this node.
-    ///
-    /// Set by the primary during failover coordination to prevent new mutations
-    /// from arriving after the replica has committed to promoting.
-    pub fn is_writes_paused(&self) -> bool {
-        self.writes_paused
-            .load(std::sync::atomic::Ordering::Acquire)
+    /// Returns the primary node ID this node replicates, if it is a replica.
+    pub fn replicates(&self) -> Option<NodeId> {
+        self.read_state()
+            .local_node()
+            .filter(|n| n.role == NodeRole::Replica)
+            .and_then(|n| n.replicates)
     }
-
-    /// Pauses write commands on this node.
-    ///
-    /// Called by the primary when a replica requests a coordinated failover,
-    /// ensuring no new writes arrive after the replica decides to promote.
-    #[allow(dead_code)]
-    pub fn pause_writes(&self) {
-        self.writes_paused
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Resumes write commands after a failover pause.
-    #[allow(dead_code)]
-    pub fn resume_writes(&self) {
-        self.writes_paused
-            .store(false, std::sync::atomic::Ordering::Release);
-    }
-
-    // -- automatic failover --
 
     /// Persists the current cluster state to `nodes.conf` in the data directory.
     ///
     /// Writes a tmp file and renames it over the old one, so a crash
     /// mid-write leaves the previous config. The file write and fsyncs run
-    /// on a blocking thread. This is called after every topology mutation.
-    pub async fn save_config(&self) {
+    /// on a blocking thread. Returns an error if persistence failed.
+    pub async fn save_config(&self) -> io::Result<()> {
         let Some(ref dir) = self.data_dir else {
-            return;
+            return Ok(());
         };
-        // render the state while holding the lock, so a later save always
+        // render the state while holding save_lock, so a later save always
         // writes a state at least as new as an earlier one
         let _saving = self.save_lock.lock().await;
 
-        let incarnation = {
-            let gossip = self.gossip.lock().await;
-            gossip.local_incarnation()
-        };
-        let content = {
-            let state = self.state.read().await;
-            state.to_nodes_conf(incarnation)
-        };
+        let incarnation = self.lock_gossip().local_incarnation();
+        let content = self.read_state().to_nodes_conf(incarnation);
 
         let dir = dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             write_atomic(&dir, "nodes.conf", content.as_bytes())
         })
         .await
-        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-        if let Err(e) = written {
+        .unwrap_or_else(|e| Err(io::Error::other(e)));
+        if let Err(ref e) = written {
             error!("failed to save nodes.conf: {e}");
         }
+        written
     }
-
-    // -- gossip networking --
 }
 
 /// Writes data to a temporary file and atomically renames it to the target path.
 ///
 /// Ensures the file is fully flushed before rename so a crash mid-write
 /// never leaves a partial `nodes.conf`.
-fn write_atomic(dir: &std::path::Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     use std::io::Write;
 
     let target = dir.join(name);

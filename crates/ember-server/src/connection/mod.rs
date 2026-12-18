@@ -6,6 +6,7 @@
 //! are dispatched to shards without waiting, then responses are
 //! collected in order.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -22,6 +23,17 @@ use crate::connection_common::{
     TransactionState,
 };
 use crate::metrics::on_auth_failure;
+use crate::pubsub::PubSubManager;
+use crate::server::ServerContext;
+use crate::slowlog::SlowLog;
+use crate::write_timeout::WriteTimeout;
+
+pub(crate) mod dispatch;
+pub(crate) mod exec;
+mod execute;
+mod handler;
+mod response;
+mod route;
 
 /// Read buffer limit for a connection that has not authenticated yet. Big
 /// enough for AUTH with a long password.
@@ -32,17 +44,32 @@ const OUTPUT_FLUSH_BYTES: usize = 1024 * 1024;
 
 /// Largest capacity an idle connection buffer keeps.
 const RETAINED_BUFFER_MAX: usize = 1024 * 1024;
-use crate::pubsub::PubSubManager;
-use crate::server::ServerContext;
-use crate::slowlog::SlowLog;
-use crate::write_timeout::WriteTimeout;
 
-pub(crate) mod dispatch;
-mod exec;
-mod execute;
-mod handler;
-mod response;
-mod route;
+/// Default write timeout when idle timeout is disabled (`None`).
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Shared per-connection dependencies bundled to avoid long parameter lists.
+#[derive(Clone, Copy)]
+pub(super) struct ConnDeps<'a> {
+    pub engine: &'a Engine,
+    pub ctx: &'a ServerContext,
+    pub slow_log: &'a SlowLog,
+    pub pubsub: &'a Arc<PubSubManager>,
+    pub peer_addr: &'a str,
+    pub client_id: u64,
+}
+
+impl<'a> ConnDeps<'a> {
+    #[inline]
+    pub(super) fn as_exec(&self) -> exec::ExecCtx<'a> {
+        exec::ExecCtx {
+            engine: self.engine,
+            ctx: self.ctx,
+            pubsub: self.pubsub,
+            slow_log: self.slow_log,
+        }
+    }
+}
 
 /// A command that has been dispatched to a shard but not yet resolved.
 ///
@@ -67,128 +94,19 @@ pub(super) enum PendingResponse {
     },
 }
 
-/// Lightweight tag that guides ShardResponse → Frame conversion in the
-/// collect phase. Avoids keeping the full Command alive while waiting.
+/// Lightweight tag for the few commands whose RESP3 formatting differs from
+/// the 1:1 default mapping in [`response::resolve_shard_response`].
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ResponseTag {
-    /// GET: Value(Some(String)) → Bulk, Value(None) → Null, WrongType → error
-    Get,
-    /// SET: Ok → Simple("OK"), Value(None) → Null, OutOfMemory → error
-    Set,
-    /// EXPIRE/PERSIST/PEXPIRE: Bool → Integer(0/1)
-    BoolToInt,
-    /// TTL: Ttl(Seconds) → Integer, NoExpiry → -1, NotFound → -2
-    Ttl,
-    /// PTTL: Ttl(Milliseconds) → Integer, NoExpiry → -1, NotFound → -2
-    Pttl,
-    /// INCR/DECR/INCRBY/DECRBY: Integer → Integer, with WrongType/OOM/Err
-    IntResult,
-    /// APPEND/STRLEN/LPUSH/RPUSH/LLEN/HLEN/SADD/SREM/SCARD/ZCARD: Len → Integer
-    LenResult,
-    /// INCRBYFLOAT: BulkString → Bulk
-    FloatResult,
-    /// LPOP/RPOP: Value(Some(String)) → Bulk, Value(None) → Null
-    PopResult,
-    /// LRANGE: Array → Array of Bulk
-    ArrayResult,
-    /// TYPE: TypeName → Simple
-    TypeResult,
-    /// ZADD: ZAddLen → Integer
-    ZAddResult,
-    /// ZREM: ZRemLen → Integer
-    ZRemResult,
-    /// ZSCORE: Score(Some) → Bulk, Score(None) → Null
-    ZScoreResult,
-    /// ZRANK/ZREVRANK: Rank(Some) → Integer, Rank(None) → Null
-    ZRankResult,
-    /// ZRANGE/ZREVRANGE/ZRANGEBYSCORE/ZREVRANGEBYSCORE: ScoredArray → Array
-    ZRangeResult { with_scores: bool },
-    /// ZINCRBY: ZIncrByResult → Bulk (score as string)
-    ZIncrByResult,
-    /// ZPOPMIN/ZPOPMAX: ZPopResult → Array of member/score pairs
-    ZPopResult,
-    /// HSET: Len → Integer (with OOM)
-    HSetResult,
-    /// HGET: Value(Some(String)) → Bulk, Value(None) → Null
-    HGetResult,
-    /// HGETALL: HashFields → Array of alternating field/value
-    HGetAllResult,
-    /// HDEL: HDelLen → Integer
-    HDelResult,
-    /// HEXISTS: Bool → Integer(0/1) (with WrongType)
-    HExistsResult,
-    /// HINCRBY: Integer → Integer (with WrongType/OOM/Err prefixed)
-    HIncrByResult,
-    /// HKEYS/SMEMBERS: StringArray → Array of Bulk
-    StringArrayResult,
-    /// HVALS: Array → Array of Bulk
-    HValsResult,
-    /// HMGET: OptionalArray → Array of Bulk/Null
-    HMGetResult,
-    /// SISMEMBER: Bool → Integer(0/1) (with WrongType)
-    SIsMemberResult,
-    /// SMISMEMBER: BoolArray → Array of Integer(0/1)
-    SMisMemberResult,
-    /// SSCAN/HSCAN/ZSCAN: CollectionScan → cursor + array
-    CollectionScanResult,
-    /// RENAME: Ok → Simple("OK"), Err → Error
-    RenameResult,
-    /// COPY: Bool(true) → Integer(1), Bool(false) → Integer(0), Err → Error
-    CopyResult,
-    /// OBJECT ENCODING: EncodingName(Some) → Bulk, EncodingName(None) → Null
-    EncodingResult,
-    /// Len result with OOM possible (LPUSH/RPUSH/SADD)
-    LenResultOom,
-    /// Vector VADD result
-    #[cfg(feature = "vector")]
-    VAddResult,
-    /// Vector VADD_BATCH result
-    #[cfg(feature = "vector")]
-    VAddBatchResult,
-    /// Vector VSIM result
-    #[cfg(feature = "vector")]
-    VSimResult { with_scores: bool },
-    /// Vector VREM result
-    #[cfg(feature = "vector")]
-    VRemResult,
-    /// Vector VGET result
-    #[cfg(feature = "vector")]
-    VGetResult,
-    /// Vector VCARD/VDIM result
-    #[cfg(feature = "vector")]
-    VIntResult,
-    /// Vector VINFO result
-    #[cfg(feature = "vector")]
-    VInfoResult,
-    /// LINDEX: Value(Some(String)) → Bulk, Value(None) → Null, WrongType
-    LIndexResult,
-    /// LSET: Ok → Simple("OK"), Err → Error, WrongType
-    LSetResult,
-    /// LTRIM: Ok → Simple("OK"), WrongType
-    LTrimResult,
-    /// LINSERT: Integer → Integer, WrongType, OOM
-    LInsertResult,
-    /// LREM: Len → Integer, WrongType
-    LRemResult,
-    /// LPOS: IntegerArray → Array/Null/Integer depending on COUNT
-    LPosResult { count: Option<usize> },
-    /// SORT: Array → Array of Bulk, WrongType → error
-    SortResult,
-    /// PROTO.SET: Ok → Simple("OK"), Value(None) → Null
+    /// Standard 1:1 `ShardResponse` → `Frame` conversion.
+    Default,
+    /// Omit scores/distances when `WITHSCORES` was not requested (`ZRANGE*`, `VSIM`).
+    StripScores,
+    /// Return only the first element or `Null` when `COUNT` was omitted (`LPOS`, `HRANDFIELD`, `ZRANDMEMBER`).
+    FirstOrNull,
+    /// Map `ShardResponse::Ok` to `Frame::Integer(1)` (`PROTO.DELFIELD`).
     #[cfg(feature = "protobuf")]
-    ProtoSetResult,
-    /// PROTO.GET result
-    #[cfg(feature = "protobuf")]
-    ProtoGetResult,
-    /// PROTO.TYPE result
-    #[cfg(feature = "protobuf")]
-    ProtoTypeResult,
-    /// PROTO.SETFIELD result
-    #[cfg(feature = "protobuf")]
-    ProtoSetFieldResult,
-    /// PROTO.DELFIELD result
-    #[cfg(feature = "protobuf")]
-    ProtoDelFieldResult,
+    OkAsOne,
 }
 
 /// Result of preparing a pipelined command before the batch dispatch phase.
@@ -196,7 +114,7 @@ pub(super) enum ResponseTag {
 /// `Immediate` commands (errors, fixed replies) are resolved during
 /// preparation. `Routed` commands carry the shard index and request so the
 /// caller can group them by shard for batch dispatch. `Execute` commands
-/// (multi-key, broadcast, server) run through `execute`.
+/// (multi-key, broadcast, server) run through `execute::execute_other`.
 pub(super) enum PreparedDispatch {
     /// Already resolved — no shard send needed.
     Immediate(PendingResponse),
@@ -206,8 +124,12 @@ pub(super) enum PreparedDispatch {
         start: Option<Instant>,
         cmd_name: &'static str,
     },
-    /// Runs through `execute`, after every command before it has finished.
-    Execute { cmd: Command, was_asking: bool },
+    /// Runs through `execute::execute_other`, after every command before it has finished.
+    Execute {
+        cmd: Command,
+        start: Option<Instant>,
+        cmd_name: &'static str,
+    },
 }
 
 /// A command routed to a shard during the batch-dispatch prepare phase.
@@ -228,21 +150,17 @@ pub async fn handle<S>(
     stream: S,
     peer_addr: SocketAddr,
     engine: Engine,
-    ctx: &Arc<ServerContext>,
-    slow_log: &Arc<SlowLog>,
+    ctx: &ServerContext,
+    slow_log: &SlowLog,
     pubsub: &Arc<PubSubManager>,
     client_id: u64,
-) -> Result<(), Box<dyn std::error::Error>>
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // `timeout 0` keeps idle clients forever, but a client that stops
-    // reading its replies still gets cut off, or it would hold its
-    // connection and buffers forever
-    let write_timeout = match ctx.limits.idle_timeout {
-        Duration::MAX => Duration::from_secs(300),
-        idle => idle,
-    };
+    // `timeout 0` (`None`) keeps idle clients forever, but a client that stops
+    // reading its replies still gets cut off so it cannot hold buffers forever.
+    let write_timeout = ctx.limits.idle_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT);
     let mut stream = WriteTimeout::new(stream, write_timeout);
     // per-connection auth + ACL state.
     let mut session = Session::new(ctx);
@@ -256,11 +174,19 @@ where
     // per-connection transaction state for MULTI/EXEC/DISCARD
     let mut tx_state = TransactionState::None;
     // per-connection WATCH state: (key, version_at_watch_time)
-    let mut watched_keys: Vec<(String, Option<u64>)> = Vec::new();
+    let mut watched_keys: Vec<(String, u64)> = Vec::new();
 
     // cache the peer address string once; avoids an allocation per command
     // on the MONITOR hot path where every command needs a string representation.
     let peer_addr_str = peer_addr.to_string();
+    let deps = ConnDeps {
+        engine: &engine,
+        ctx,
+        slow_log,
+        pubsub,
+        peer_addr: &peer_addr_str,
+        client_id,
+    };
 
     let mut buf = BytesMut::with_capacity(ctx.limits.buf_capacity);
     let mut out = BytesMut::with_capacity(ctx.limits.buf_capacity);
@@ -277,7 +203,6 @@ where
     let mut skip_read = false;
 
     loop {
-        // guard against unbounded buffer growth from incomplete frames
         // QUIT from the previous batch: every reply before it is written
         if quit_requested {
             let _ = stream.write_all(b"+OK\r\n").await;
@@ -290,12 +215,18 @@ where
 
         if !skip_read {
             // read some data — returns 0 on clean disconnect, times out
-            // after idle_timeout to reclaim resources from abandoned connections
-            match tokio::time::timeout(ctx.limits.idle_timeout, stream.read_buf(&mut buf)).await {
-                Ok(Ok(0)) => return Ok(()),
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(e.into()),
-                Err(_) => return Ok(()), // idle timeout — close silently
+            // after idle_timeout (when configured) to reclaim resources
+            let read_result = match ctx.limits.idle_timeout {
+                Some(timeout) => {
+                    match tokio::time::timeout(timeout, stream.read_buf(&mut buf)).await {
+                        Ok(res) => res,
+                        Err(_) => return Ok(()), // idle timeout — close silently
+                    }
+                }
+                None => stream.read_buf(&mut buf).await,
+            };
+            if read_result? == 0 {
+                return Ok(());
             }
         }
 
@@ -322,9 +253,7 @@ where
         // be processed in parallel rather than serially.
         //
         // uses split_to(consumed) which is O(1) pointer adjustment —
-        // unconsumed bytes stay in the buffer without copying. bulk
-        // strings are copied during parsing rather than zero-copy sliced,
-        // which is negligible for small values (the common case).
+        // unconsumed bytes stay in the buffer without copying.
         out.clear();
         frames.clear();
         // a buffer that grew for one large request or reply goes back to
@@ -404,13 +333,8 @@ where
                         frame,
                         &mut tx_state,
                         &mut watched_keys,
-                        &engine,
-                        ctx,
-                        slow_log,
-                        pubsub,
+                        &deps,
                         &mut asking,
-                        &peer_addr_str,
-                        client_id,
                         &session,
                     )
                     .await;
@@ -440,13 +364,8 @@ where
                         frame,
                         &mut tx_state,
                         &mut watched_keys,
-                        &engine,
-                        ctx,
-                        slow_log,
-                        pubsub,
+                        &deps,
                         &mut asking,
-                        &peer_addr_str,
-                        client_id,
                         &session,
                     )
                     .await;
@@ -457,31 +376,24 @@ where
                 // per-connection reusable mpsc channel instead of allocating
                 // a oneshot per command, and avoids the pipeline machinery
                 // (shard buckets, batch dispatch, pending result vec).
-                // safe: branch entered only when frames.len() == 1
                 let Some(frame) = frames.pop() else {
                     continue;
                 };
-                let prepared = dispatch::prepare_command(
-                    frame,
-                    &engine,
-                    ctx,
-                    slow_log,
-                    &mut asking,
-                    &peer_addr_str,
-                    &session,
-                )
-                .await;
+                let prepared = dispatch::prepare_command(frame, &deps, &mut asking, &session).await;
                 match prepared {
                     PreparedDispatch::Immediate(pr) => {
                         let response = response::resolve_response(pr, ctx, slow_log, pubsub).await;
                         ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
                         response.serialize(&mut out);
                     }
-                    PreparedDispatch::Execute { cmd, was_asking } => {
-                        let response = execute::execute(
-                            cmd, &engine, ctx, slow_log, pubsub, was_asking, client_id,
-                        )
-                        .await;
+                    PreparedDispatch::Execute {
+                        cmd,
+                        start,
+                        cmd_name,
+                    } => {
+                        let response =
+                            execute::execute_other(cmd, &deps.as_exec(), client_id).await;
+                        dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &response);
                         ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
                         response.serialize(&mut out);
                     }
@@ -507,14 +419,7 @@ where
                         if let Some(notify) = route.notify {
                             notify.send(&frame, ctx, pubsub);
                         }
-                        if let Some(start) = start {
-                            let elapsed = start.elapsed();
-                            slow_log.maybe_record(elapsed, cmd_name);
-                            if ctx.metrics_enabled {
-                                let is_error = matches!(&frame, Frame::Error(_));
-                                crate::metrics::record_command(cmd_name, elapsed, is_error);
-                            }
-                        }
+                        dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &frame);
                         ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
                         frame.serialize(&mut out);
                     }
@@ -539,16 +444,8 @@ where
                 // phase 1: prepare
                 for frame in frames.drain(..) {
                     let idx = result.len();
-                    let prepared = dispatch::prepare_command(
-                        frame,
-                        &engine,
-                        ctx,
-                        slow_log,
-                        &mut asking,
-                        &peer_addr_str,
-                        &session,
-                    )
-                    .await;
+                    let prepared =
+                        dispatch::prepare_command(frame, &deps, &mut asking, &session).await;
                     match prepared {
                         PreparedDispatch::Immediate(pr) => {
                             result.push(pr);
@@ -562,7 +459,11 @@ where
                             result.push(PendingResponse::Immediate(Frame::Null));
                             shard_buckets[route.shard_idx].push((idx, route, start, cmd_name));
                         }
-                        PreparedDispatch::Execute { cmd, was_asking } => {
+                        PreparedDispatch::Execute {
+                            cmd,
+                            start,
+                            cmd_name,
+                        } => {
                             // this command doesn't go through the batches, so
                             // the ones before it must finish first, or it
                             // would run before their writes
@@ -578,10 +479,9 @@ where
                                     *pending = PendingResponse::Immediate(frame);
                                 }
                             }
-                            let response = execute::execute(
-                                cmd, &engine, ctx, slow_log, pubsub, was_asking, client_id,
-                            )
-                            .await;
+                            let response =
+                                execute::execute_other(cmd, &deps.as_exec(), client_id).await;
+                            dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &response);
                             result.push(PendingResponse::Immediate(response));
                             resolved = result.len();
                         }
@@ -618,57 +518,61 @@ where
                     frame,
                     &mut tx_state,
                     &mut watched_keys,
-                    &engine,
-                    ctx,
-                    slow_log,
-                    pubsub,
+                    &deps,
                     &mut asking,
-                    &peer_addr_str,
-                    client_id,
                     &session,
                 )
                 .await
                 .serialize(&mut out);
-            } else if let Some(err) = session.check_frame(&frame) {
-                err.serialize(&mut out);
             } else {
-                // replies to the earlier frames go out first
-                if !out.is_empty() {
-                    stream.write_all(&out).await?;
-                    out.clear();
-                }
-                if is_monitor_frame(&frame) {
-                    stream.write_all(b"+OK\r\n").await?;
-                    handler::handle_monitor_mode(
-                        &mut stream,
-                        &mut buf,
-                        ctx,
-                        &mut session,
-                        &peer_addr_str,
-                    )
-                    .await?;
-                    return Ok(());
-                } else if is_subscribe_frame(&frame) {
-                    let exit = handler::handle_subscriber_mode(
-                        &mut stream,
-                        &mut buf,
-                        &mut out,
-                        ctx,
-                        pubsub,
-                        &mut session,
-                        frame,
-                    )
-                    .await?;
-                    if let handler::SubscriberExit::Close = exit {
-                        return Ok(());
+                match session.parse_and_check(frame) {
+                    Err(err) => err.serialize(&mut out),
+                    Ok(cmd) => {
+                        // replies to the earlier frames go out first
+                        if !out.is_empty() {
+                            stream.write_all(&out).await?;
+                            out.clear();
+                        }
+                        match cmd {
+                            Command::Monitor => {
+                                stream.write_all(b"+OK\r\n").await?;
+                                handler::handle_monitor_mode(
+                                    &mut stream,
+                                    &mut buf,
+                                    ctx,
+                                    &mut session,
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            Command::Subscribe { .. }
+                            | Command::Unsubscribe { .. }
+                            | Command::PSubscribe { .. }
+                            | Command::PUnsubscribe { .. } => {
+                                let exit = handler::handle_subscriber_mode(
+                                    &mut stream,
+                                    &mut buf,
+                                    &mut out,
+                                    ctx,
+                                    pubsub,
+                                    &mut session,
+                                    cmd,
+                                )
+                                .await?;
+                                if let handler::SubscriberExit::Close = exit {
+                                    return Ok(());
+                                }
+                                // commands sent after the last UNSUBSCRIBE may
+                                // already be in the buffer
+                                skip_read = !buf.is_empty();
+                            }
+                            cmd => {
+                                handler::handle_blocking_pop_cmd(cmd, &deps, &mut asking)
+                                    .await
+                                    .serialize(&mut out);
+                            }
+                        }
                     }
-                    // commands sent after the last UNSUBSCRIBE may
-                    // already be in the buffer
-                    skip_read = !buf.is_empty();
-                } else {
-                    handler::handle_blocking_pop_cmd(frame, &engine, ctx, slow_log, &mut asking)
-                        .await
-                        .serialize(&mut out);
                 }
             }
         }
@@ -764,7 +668,7 @@ async fn send_batches(
 /// Peeks at the command name from a raw frame without consuming it.
 ///
 /// Returns a `&'static str` for known transaction commands, avoiding
-/// the heap allocations of to_vec + from_utf8 + to_ascii_uppercase.
+/// heap allocations.
 pub(super) fn peek_command_name(frame: &Frame) -> Option<&'static str> {
     if let Frame::Array(parts) = frame {
         if let Some(Frame::Bulk(name)) = parts.first() {

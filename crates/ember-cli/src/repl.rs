@@ -6,72 +6,54 @@
 
 use std::borrow::Cow;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use colored::Colorize;
+use ember_client::{ClientError, TlsClientConfig};
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
-
-use ember_client::{Client, ClientError};
 
 use crate::commands::{
     command_names, commands_by_group, find_command, has_subcommands, subcommands,
 };
+use crate::connect;
 use crate::format::format_response;
-use crate::tls::TlsClientConfig;
 
-// ANSI escape sequences for terminal coloring. Defined as constants so a
-// color change requires updating one place rather than grep-and-replace.
 const RESET: &str = "\x1b[0m";
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
 const BOLD_CYAN: &str = "\x1b[1;36m";
 const DIM: &str = "\x1b[2m";
 
+/// Local-only commands that the REPL handles without sending to the server.
+const LOCAL_COMMANDS: &[&str] = &["HELP", "QUIT", "EXIT", "CLEAR"];
+
 /// Runs the interactive REPL loop.
 ///
 /// Blocks the calling thread. Uses `tokio::runtime::Runtime` internally
 /// because rustyline needs the main thread for terminal I/O.
-pub fn run_repl(host: &str, port: u16, password: Option<&str>, tls: Option<&TlsClientConfig>) {
-    let rt = match tokio::runtime::Runtime::new() {
+pub(crate) fn run_repl(
+    host: &str,
+    port: u16,
+    password: Option<&str>,
+    tls: Option<&TlsClientConfig>,
+) -> ExitCode {
+    let rt = match connect::create_runtime() {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("{}", format!("failed to create runtime: {e}").red());
-            return;
-        }
+        Err(code) => return code,
     };
 
-    // connect to server
-    let mut conn = match rt.block_on(async {
-        match tls {
-            Some(tls) => Client::connect_tls(host, port, tls).await,
-            None => Client::connect(host, port).await,
-        }
-    }) {
+    let mut conn = match rt.block_on(connect::connect_and_auth(host, port, password, tls)) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                format!("could not connect to {host}:{port}: {e}").red()
-            );
-            return;
-        }
+        Err(code) => return code,
     };
 
-    // authenticate if needed
-    if let Some(pw) = password {
-        if let Err(e) = rt.block_on(conn.auth(pw)) {
-            eprintln!("{}", format!("authentication failed: {e}").red());
-            rt.block_on(conn.disconnect());
-            return;
-        }
-    }
-
-    // set up rustyline
     let config = Config::builder()
         .completion_type(CompletionType::List)
         .build();
@@ -81,10 +63,10 @@ pub fn run_repl(host: &str, port: u16, password: Option<&str>, tls: Option<&TlsC
         Err(e) => {
             eprintln!("{}", format!("failed to create editor: {e}").red());
             rt.block_on(conn.disconnect());
-            return;
+            return ExitCode::FAILURE;
         }
     };
-    rl.set_helper(Some(EmberHelper));
+    rl.set_helper(Some(EmberHelper::new()));
 
     let history_path = history_file();
     if let Some(ref path) = history_path {
@@ -92,6 +74,7 @@ pub fn run_repl(host: &str, port: u16, password: Option<&str>, tls: Option<&TlsC
     }
 
     let prompt = format!("{host}:{port}> ");
+    let reconnect_cfg = connect::client_config(tls);
 
     loop {
         match rl.readline(&prompt) {
@@ -101,28 +84,26 @@ pub fn run_repl(host: &str, port: u16, password: Option<&str>, tls: Option<&TlsC
                     continue;
                 }
 
-                // don't save commands with passwords to history
                 if !has_secret(trimmed) {
                     let _ = rl.add_history_entry(trimmed);
                 }
 
-                // handle local commands
                 let first_word = trimmed.split_whitespace().next().unwrap_or("");
-                match first_word.to_lowercase().as_str() {
-                    "quit" | "exit" => break,
-                    "clear" => {
-                        print!("\x1B[2J\x1B[1;1H");
-                        let _ = std::io::stdout().flush();
-                        continue;
-                    }
-                    "help" => {
-                        handle_help(trimmed);
-                        continue;
-                    }
-                    _ => {}
+                if first_word.eq_ignore_ascii_case("quit")
+                    || first_word.eq_ignore_ascii_case("exit")
+                {
+                    break;
+                }
+                if first_word.eq_ignore_ascii_case("clear") {
+                    print!("\x1B[2J\x1B[1;1H");
+                    let _ = std::io::stdout().flush();
+                    continue;
+                }
+                if first_word.eq_ignore_ascii_case("help") {
+                    handle_help(trimmed);
+                    continue;
                 }
 
-                // tokenize and send to server
                 let tokens = match tokenize(trimmed) {
                     Ok(t) => t,
                     Err(e) => {
@@ -130,24 +111,27 @@ pub fn run_repl(host: &str, port: u16, password: Option<&str>, tls: Option<&TlsC
                         continue;
                     }
                 };
-
                 if tokens.is_empty() {
                     continue;
                 }
 
-                let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
-                match rt.block_on(conn.send(&refs)) {
+                match rt.block_on(conn.send(&tokens)) {
                     Ok(frame) => {
                         println!("{}", format_response(&frame));
                     }
-                    // a failure partway through a reply leaves the
-                    // connection unusable, so start a new one
+                    // A failure partway through a reply leaves the connection
+                    // unusable, so establish a fresh one.
                     Err(e) if conn.is_broken() => {
                         if !matches!(e, ClientError::Disconnected) {
                             eprintln!("{}", format!("error: {e}").red());
                         }
                         eprintln!("{}", "connection lost, reconnecting...".yellow());
-                        match rt.block_on(reconnect(host, port, password, tls)) {
+                        match rt.block_on(connect::connect_raw(
+                            host,
+                            port,
+                            password,
+                            &reconnect_cfg,
+                        )) {
                             Ok(new_conn) => {
                                 conn = new_conn;
                                 eprintln!("{}", "reconnected".green());
@@ -163,14 +147,8 @@ pub fn run_repl(host: &str, port: u16, password: Option<&str>, tls: Option<&TlsC
                     }
                 }
             }
-            Err(ReadlineError::Interrupted) => {
-                // Ctrl-C — just show a new prompt
-                continue;
-            }
-            Err(ReadlineError::Eof) => {
-                // Ctrl-D — exit
-                break;
-            }
+            Err(ReadlineError::Interrupted) => continue,
+            Err(ReadlineError::Eof) => break,
             Err(e) => {
                 eprintln!("{}", format!("readline error: {e}").red());
                 break;
@@ -179,46 +157,59 @@ pub fn run_repl(host: &str, port: u16, password: Option<&str>, tls: Option<&TlsC
     }
 
     if let Some(ref path) = history_path {
-        let _ = rl.save_history(path);
-        // restrict history file permissions — it may contain key names
-        // and values from previous sessions
-        #[cfg(unix)]
+        save_history_private(&mut rl, path);
+    }
+
+    rt.block_on(conn.disconnect());
+    ExitCode::SUCCESS
+}
+
+/// Saves REPL history after ensuring the file exists with `0o600` permissions
+/// on Unix so history entries are never written to a world-readable file.
+fn save_history_private(rl: &mut Editor<EmberHelper, DefaultHistory>, path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
     }
-
-    // graceful shutdown — send QUIT and close the TCP stream
-    rt.block_on(conn.disconnect());
+    let _ = rl.save_history(path);
 }
 
-/// Establishes a new connection, authenticating if a password is provided.
-async fn reconnect(
-    host: &str,
-    port: u16,
-    password: Option<&str>,
-    tls: Option<&TlsClientConfig>,
-) -> Result<Client, ClientError> {
-    let mut conn = match tls {
-        Some(tls) => Client::connect_tls(host, port, tls).await?,
-        None => Client::connect(host, port).await?,
-    };
-    if let Some(pw) = password {
-        conn.auth(pw).await?;
-    }
-    Ok(conn)
-}
-
-/// Handles the `help` local command.
+/// Handles the `help` local command (`help`, `help <cmd>`, `help <cmd> <sub>`).
 fn handle_help(input: &str) {
-    let parts: Vec<&str> = input.split_whitespace().collect();
+    let mut parts = input.split_whitespace();
+    let _ = parts.next(); // skip "help"
 
-    if parts.len() >= 2 {
-        // help for a specific command
-        let name = parts[1];
+    if let Some(name) = parts.next() {
+        let sub = parts.next();
         match find_command(name) {
             Some(cmd) => {
+                let subs = subcommands(cmd.name);
+                if let Some(sub) = sub {
+                    if let Some(&matched) = subs.iter().find(|s| s.eq_ignore_ascii_case(sub)) {
+                        println!("  {} {}", cmd.name.bold(), matched.bold());
+                        println!("  {} {}", cmd.name.dimmed(), cmd.args.dimmed());
+                        println!("  {}", cmd.summary);
+                        println!("  group: {}", cmd.group);
+                        return;
+                    } else if !subs.is_empty() {
+                        println!(
+                            "unknown subcommand '{} {}'. available: {}",
+                            cmd.name,
+                            sub,
+                            subs.join(", ")
+                        );
+                        return;
+                    }
+                }
+
                 println!(
                     "  {} {}\n  {}\n  group: {}",
                     cmd.name.bold(),
@@ -226,15 +217,17 @@ fn handle_help(input: &str) {
                     cmd.summary,
                     cmd.group,
                 );
+                if !subs.is_empty() {
+                    println!("  subcommands: {}", subs.join(", ").dimmed());
+                }
             }
             None => {
-                println!("unknown command '{}'. try just 'help' for a list.", name);
+                println!("unknown command '{name}'. try just 'help' for a list.");
             }
         }
         return;
     }
 
-    // full help listing
     println!("{}", "ember commands:".bold());
     println!();
     for (group, cmds) in commands_by_group() {
@@ -266,8 +259,8 @@ fn history_file() -> Option<PathBuf> {
 ///
 /// # Errors
 ///
-/// Returns an error on unmatched quotes.
-pub fn tokenize(input: &str) -> Result<Vec<String>, String> {
+/// Returns an error on unmatched quotes or a trailing backslash.
+pub(crate) fn tokenize(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -284,7 +277,7 @@ pub fn tokenize(input: &str) -> Result<Vec<String>, String> {
             }
             '"' => {
                 in_token = true;
-                chars.next(); // consume opening quote
+                chars.next();
                 loop {
                     match chars.next() {
                         None => return Err("unmatched double quote".into()),
@@ -299,7 +292,7 @@ pub fn tokenize(input: &str) -> Result<Vec<String>, String> {
             }
             '\'' => {
                 in_token = true;
-                chars.next(); // consume opening quote
+                chars.next();
                 loop {
                     match chars.next() {
                         None => return Err("unmatched single quote".into()),
@@ -324,15 +317,34 @@ pub fn tokenize(input: &str) -> Result<Vec<String>, String> {
 }
 
 // -----------------------------------------------------------------------
-// rustyline helper (completer + stubs)
+// rustyline helper (completer, hinter, highlighter)
 // -----------------------------------------------------------------------
 
-struct EmberHelper;
+struct EmberHelper {
+    color: bool,
+}
+
+impl EmberHelper {
+    fn new() -> Self {
+        Self {
+            color: colored::control::SHOULD_COLORIZE.should_colorize(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_color(color: bool) -> Self {
+        Self { color }
+    }
+}
 
 impl Helper for EmberHelper {}
 
-/// Local-only commands that the REPL handles without sending to the server.
-const LOCAL_COMMANDS: &[&str] = &["HELP", "QUIT", "EXIT", "CLEAR"];
+/// Returns `true` if `haystack` starts with `needle` ignoring ASCII case.
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
 
 impl Completer for EmberHelper {
     type Candidate = Pair;
@@ -345,44 +357,36 @@ impl Completer for EmberHelper {
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let prefix = &line[..pos];
 
-        // check if we're completing a subcommand (second token)
-        if let Some(space_idx) = prefix.find(' ') {
-            let first = prefix[..space_idx].trim();
-            if has_subcommands(first) {
-                let rest = &prefix[space_idx + 1..];
-                // don't complete if there's already a second space (third token)
-                if !rest.contains(' ') {
-                    let upper = rest.trim_start().to_uppercase();
-                    let subs = subcommands(first);
-                    let matches: Vec<Pair> = subs
-                        .iter()
-                        .filter(|s| s.starts_with(&upper))
-                        .map(|s| Pair {
-                            display: s.to_string(),
-                            replacement: format!("{s} "),
-                        })
-                        .collect();
-                    let start = space_idx + 1 + rest.len() - rest.trim_start().len();
-                    return Ok((start, matches));
-                }
+        // Second token: complete subcommands for multi-word commands.
+        if let Some((first, rest)) = prefix.split_once(' ') {
+            let first = first.trim();
+            if has_subcommands(first) && !rest.contains(' ') {
+                let trimmed = rest.trim_start();
+                let start = prefix.len() - trimmed.len();
+                let matches = subcommands(first)
+                    .iter()
+                    .filter(|s| starts_with_ignore_ascii_case(s, trimmed))
+                    .map(|s| Pair {
+                        display: (*s).to_string(),
+                        replacement: format!("{s} "),
+                    })
+                    .collect();
+                return Ok((start, matches));
             }
             return Ok((pos, vec![]));
         }
 
-        // first token: complete command names + local commands
-        let upper = prefix.to_uppercase();
+        // First token: complete command names + local commands.
         let mut matches: Vec<Pair> = command_names()
-            .into_iter()
-            .filter(|name| name.starts_with(&upper))
+            .filter(|name| starts_with_ignore_ascii_case(name, prefix))
             .map(|name| Pair {
                 display: name.to_string(),
                 replacement: format!("{name} "),
             })
             .collect();
 
-        // also complete local commands
         for &local in LOCAL_COMMANDS {
-            if local.starts_with(&upper) {
+            if starts_with_ignore_ascii_case(local, prefix) {
                 matches.push(Pair {
                     display: local.to_string(),
                     replacement: format!("{} ", local.to_lowercase()),
@@ -398,53 +402,35 @@ impl Hinter for EmberHelper {
     type Hint = String;
 
     fn hint(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> Option<Self::Hint> {
-        // only show hints when cursor is at the end of the line
         if pos != line.len() {
             return None;
         }
 
         let trimmed = line.trim_start();
-        if trimmed.is_empty() {
-            return None;
-        }
+        let (first, after_space) = trimmed.split_once(' ')?;
 
-        // extract the first token
-        let first_end = trimmed.find(' ').unwrap_or(trimmed.len());
-        let first = &trimmed[..first_end];
-
-        // if still typing the first token (no space yet), no hint
-        if !trimmed.contains(' ') {
-            return None;
-        }
-
-        // for multi-word commands, show subcommand list as hint
+        // For multi-word commands, hint available subcommands or complete the partial token.
         if has_subcommands(first) {
-            let after_space = &trimmed[first_end + 1..];
-            // only hint if subcommand token is not started or partial
             if after_space.trim().is_empty() || !after_space.contains(' ') {
                 let subs = subcommands(first);
-                let upper = after_space.trim().to_uppercase();
-                if upper.is_empty() {
+                let partial = after_space.trim();
+                if partial.is_empty() {
                     return Some(format!(" {}", subs.join("|")));
                 }
-                // show matching subcommand's full name
                 for &sub in subs {
-                    if sub.starts_with(&upper) && sub != upper {
-                        return Some(sub[upper.len()..].to_string());
+                    if starts_with_ignore_ascii_case(sub, partial)
+                        && !sub.eq_ignore_ascii_case(partial)
+                    {
+                        return Some(sub[partial.len()..].to_string());
                     }
                 }
             }
             return None;
         }
 
-        // show args hint for known commands
         if let Some(cmd) = find_command(first) {
-            if !cmd.args.is_empty() {
-                let after_space = &trimmed[first_end + 1..];
-                // only show hint if user hasn't typed any arguments yet
-                if after_space.trim().is_empty() {
-                    return Some(cmd.args.to_string());
-                }
+            if !cmd.args.is_empty() && after_space.trim().is_empty() {
+                return Some(cmd.args.to_string());
             }
         }
 
@@ -454,34 +440,33 @@ impl Hinter for EmberHelper {
 
 impl Highlighter for EmberHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
-        if line.is_empty() {
+        if line.is_empty() || !self.color {
             return Cow::Borrowed(line);
         }
 
-        let trimmed_start = line.len() - line.trim_start().len();
-        let trimmed = &line[trimmed_start..];
-        let first_end = trimmed.find(' ').unwrap_or(trimmed.len());
-        let first = &trimmed[..first_end];
-        let rest = &trimmed[first_end..];
+        let trimmed = line.trim_start();
+        let leading_ws = &line[..line.len() - trimmed.len()];
+        let (first, rest) = match trimmed.split_once(' ') {
+            Some((f, r)) => (f, Some(r)),
+            None => (trimmed, None),
+        };
 
         let is_known = find_command(first).is_some()
             || LOCAL_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(first));
 
-        let highlighted_cmd = if is_known {
-            format!("{BOLD_CYAN}{first}{RESET}") // bold cyan
-        } else {
-            format!("{RED}{first}{RESET}") // red
-        };
+        let cmd_color = if is_known { BOLD_CYAN } else { RED };
+        let mut out = String::with_capacity(line.len() + 32);
+        out.push_str(leading_ws);
+        out.push_str(cmd_color);
+        out.push_str(first);
+        out.push_str(RESET);
 
-        // highlight quoted strings in rest
-        let highlighted_rest = highlight_quotes(rest);
+        if let Some(rest) = rest {
+            out.push(' ');
+            push_highlighted_quotes(&mut out, rest);
+        }
 
-        Cow::Owned(format!(
-            "{}{}{}",
-            &line[..trimmed_start],
-            highlighted_cmd,
-            highlighted_rest,
-        ))
+        Cow::Owned(out)
     }
 
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
@@ -493,7 +478,10 @@ impl Highlighter for EmberHelper {
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
-        Cow::Owned(format!("{DIM}{hint}{RESET}")) // dim
+        if !self.color {
+            return Cow::Borrowed(hint);
+        }
+        Cow::Owned(format!("{DIM}{hint}{RESET}"))
     }
 
     fn highlight_char(
@@ -502,14 +490,13 @@ impl Highlighter for EmberHelper {
         _pos: usize,
         _kind: rustyline::highlight::CmdKind,
     ) -> bool {
-        true // re-highlight on every keystroke
+        self.color
     }
 }
 
-/// Highlights quoted strings in green within the argument portion.
-fn highlight_quotes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 32);
-    let mut chars = s.chars().peekable();
+/// Appends `s` to `out`, wrapping single- and double-quoted literals in green.
+fn push_highlighted_quotes(out: &mut String, s: &str) {
+    let mut chars = s.chars();
 
     while let Some(ch) = chars.next() {
         match ch {
@@ -552,36 +539,49 @@ fn highlight_quotes(s: &str) -> String {
             _ => out.push(ch),
         }
     }
-
-    out
 }
 
 impl Validator for EmberHelper {}
 
-/// Whether a command line may hold a password: AUTH, HELLO or MIGRATE with
-/// AUTH, ACL SETUSER, or CONFIG SET of a password setting. Words are
-/// compared without the quotes the REPL accepts around them.
+/// Whether a command line may hold a password: `AUTH`, `HELLO` or `MIGRATE`
+/// with `AUTH`/`AUTH2`, `ACL SETUSER`, or `CONFIG SET` of a password/auth
+/// setting (`requirepass`, `masterauth`, etc.).
 fn has_secret(line: &str) -> bool {
-    let words: Vec<String> = line
+    let words: Vec<&str> = line
         .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c| c == '"' || c == '\'')
-                .to_ascii_lowercase()
-        })
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
         .collect();
-    let word = |i: usize| words.get(i).map_or("", String::as_str);
-    match word(0) {
-        "auth" => true,
-        "acl" => word(1) == "setuser",
-        "hello" | "migrate" => words.iter().any(|w| w == "auth" || w == "auth2"),
-        "config" => word(1) == "set" && word(2).contains("pass"),
-        _ => false,
+    let word = |i: usize| words.get(i).copied().unwrap_or("");
+    let w0 = word(0);
+    if w0.eq_ignore_ascii_case("auth") {
+        return true;
     }
+    if w0.eq_ignore_ascii_case("acl") {
+        return word(1).eq_ignore_ascii_case("setuser");
+    }
+    if w0.eq_ignore_ascii_case("hello") || w0.eq_ignore_ascii_case("migrate") {
+        return words
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("auth") || w.eq_ignore_ascii_case("auth2"));
+    }
+    if w0.eq_ignore_ascii_case("config") && word(1).eq_ignore_ascii_case("set") {
+        let param = word(2).to_ascii_lowercase();
+        return param.contains("pass") || param.contains("auth");
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use rustyline::completion::Completer;
+    use rustyline::highlight::Highlighter;
+    use rustyline::hint::Hinter;
+    use rustyline::history::DefaultHistory;
+    use rustyline::Context;
+
+    use super::{
+        has_secret, push_highlighted_quotes, tokenize, EmberHelper, BOLD_CYAN, GREEN, RED,
+    };
 
     #[test]
     fn commands_with_passwords_stay_out_of_history() {
@@ -592,6 +592,8 @@ mod tests {
             "MIGRATE host 6379 k 0 5000 AUTH pw",
             "HELLO 3 AUTH user pw",
             "CONFIG SET requirepass pw",
+            "CONFIG SET masterauth pw",
+            "config set MASTERAUTH pw",
         ] {
             assert!(has_secret(line), "{line}");
         }
@@ -602,12 +604,12 @@ mod tests {
 
     #[test]
     fn tokenize_simple() {
-        assert_eq!(tokenize("SET foo bar").unwrap(), vec!["SET", "foo", "bar"],);
+        assert_eq!(tokenize("SET foo bar").unwrap(), vec!["SET", "foo", "bar"]);
     }
 
     #[test]
     fn tokenize_extra_whitespace() {
-        assert_eq!(tokenize("  GET   key  ").unwrap(), vec!["GET", "key"],);
+        assert_eq!(tokenize("  GET   key  ").unwrap(), vec!["GET", "key"]);
     }
 
     #[test]
@@ -644,7 +646,6 @@ mod tests {
 
     #[test]
     fn tokenize_single_quotes_no_escaping() {
-        // single quotes are literal — no backslash processing
         assert_eq!(
             tokenize(r"SET key 'a\b'").unwrap(),
             vec!["SET", "key", r"a\b"],
@@ -653,126 +654,129 @@ mod tests {
 
     #[test]
     fn tokenize_empty_quoted_string() {
-        assert_eq!(tokenize(r#"SET key """#).unwrap(), vec!["SET", "key", ""],);
+        assert_eq!(tokenize(r#"SET key """#).unwrap(), vec!["SET", "key", ""]);
     }
 
     #[test]
-    fn tokenize_unmatched_double_quote() {
+    fn tokenize_unmatched_quotes() {
         assert!(tokenize(r#"SET key "hello"#).is_err());
-    }
-
-    #[test]
-    fn tokenize_unmatched_single_quote() {
         assert!(tokenize("SET key 'hello").is_err());
     }
 
     #[test]
-    fn tokenize_empty_input() {
+    fn tokenize_empty_and_whitespace() {
         assert_eq!(tokenize("").unwrap(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn tokenize_whitespace_only() {
         assert_eq!(tokenize("   ").unwrap(), Vec::<String>::new());
     }
 
     #[test]
     fn tokenize_adjacent_quoted_and_unquoted() {
-        // "foo"bar should produce "foobar" — quotes don't force token boundaries
-        assert_eq!(tokenize(r#""foo"bar"#).unwrap(), vec!["foobar"],);
+        assert_eq!(tokenize(r#""foo"bar"#).unwrap(), vec!["foobar"]);
     }
 
     #[test]
     fn tokenize_tabs() {
-        assert_eq!(tokenize("GET\tkey").unwrap(), vec!["GET", "key"],);
+        assert_eq!(tokenize("GET\tkey").unwrap(), vec!["GET", "key"]);
     }
 
     // -- highlighter tests --
 
     #[test]
     fn highlight_known_command_bold_cyan() {
-        let h = EmberHelper;
+        let h = EmberHelper::with_color(true);
         let result = h.highlight("SET key val", 0);
-        // known command should be bold cyan
-        assert!(result.contains("\x1b[1;36m"));
+        assert!(result.contains(BOLD_CYAN));
         assert!(result.contains("SET"));
     }
 
     #[test]
     fn highlight_unknown_command_red() {
-        let h = EmberHelper;
+        let h = EmberHelper::with_color(true);
         let result = h.highlight("FOOBAR key", 0);
-        assert!(result.contains("\x1b[31m"));
+        assert!(result.contains(RED));
         assert!(result.contains("FOOBAR"));
     }
 
     #[test]
     fn highlight_local_command_bold_cyan() {
-        let h = EmberHelper;
+        let h = EmberHelper::with_color(true);
         let result = h.highlight("help SET", 0);
-        assert!(result.contains("\x1b[1;36m"));
+        assert!(result.contains(BOLD_CYAN));
+    }
+
+    #[test]
+    fn highlight_memory_command_bold_cyan() {
+        let h = EmberHelper::with_color(true);
+        let result = h.highlight("MEMORY USAGE mykey", 0);
+        assert!(result.contains(BOLD_CYAN));
+    }
+
+    #[test]
+    fn highlight_disabled_emits_no_ansi() {
+        let h = EmberHelper::with_color(false);
+        let line = r#"SET key "hello""#;
+        assert_eq!(h.highlight(line, 0).as_ref(), line);
+        assert_eq!(h.highlight_hint("key value").as_ref(), "key value");
     }
 
     #[test]
     fn highlight_empty_line() {
-        let h = EmberHelper;
-        let result = h.highlight("", 0);
-        assert_eq!(result.as_ref(), "");
+        let h = EmberHelper::with_color(true);
+        assert_eq!(h.highlight("", 0).as_ref(), "");
     }
 
     #[test]
     fn highlight_quoted_strings_green() {
-        let result = highlight_quotes(r#" "hello world""#);
-        assert!(result.contains("\x1b[32m"));
+        let mut out = String::new();
+        push_highlighted_quotes(&mut out, r#" "hello world""#);
+        assert!(out.contains(GREEN));
     }
 
-    // -- hinter tests --
+    // -- hinter & completer tests --
 
     #[test]
     fn hint_shows_args_for_known_command() {
-        let h = EmberHelper;
-        let hint = h.hint(
-            "SET ",
-            4,
-            &Context::new(&rustyline::history::DefaultHistory::new()),
-        );
-        assert!(hint.is_some());
-        let hint = hint.unwrap();
-        assert!(hint.contains("key"));
+        let h = EmberHelper::with_color(false);
+        let history = DefaultHistory::new();
+        let hint = h.hint("SET ", 4, &Context::new(&history));
+        assert!(hint.unwrap().contains("key"));
     }
 
     #[test]
-    fn hint_shows_subcommands_for_cluster() {
-        let h = EmberHelper;
-        let hint = h.hint(
-            "CLUSTER ",
-            8,
-            &Context::new(&rustyline::history::DefaultHistory::new()),
-        );
-        assert!(hint.is_some());
-        let hint = hint.unwrap();
-        assert!(hint.contains("INFO"));
+    fn hint_shows_subcommands_for_cluster_and_memory() {
+        let h = EmberHelper::with_color(false);
+        let history = DefaultHistory::new();
+
+        let cluster_hint = h.hint("CLUSTER ", 8, &Context::new(&history)).unwrap();
+        assert!(cluster_hint.contains("INFO"));
+
+        let memory_hint = h.hint("MEMORY ", 7, &Context::new(&history)).unwrap();
+        assert!(memory_hint.contains("USAGE"));
     }
 
     #[test]
     fn hint_none_for_unknown_command() {
-        let h = EmberHelper;
-        let hint = h.hint(
-            "FOOBAR ",
-            7,
-            &Context::new(&rustyline::history::DefaultHistory::new()),
-        );
-        assert!(hint.is_none());
+        let h = EmberHelper::with_color(false);
+        let history = DefaultHistory::new();
+        assert!(h.hint("FOOBAR ", 7, &Context::new(&history)).is_none());
     }
 
     #[test]
     fn hint_none_when_cursor_not_at_end() {
-        let h = EmberHelper;
-        let hint = h.hint(
-            "SET key",
-            3,
-            &Context::new(&rustyline::history::DefaultHistory::new()),
-        );
-        assert!(hint.is_none());
+        let h = EmberHelper::with_color(false);
+        let history = DefaultHistory::new();
+        assert!(h.hint("SET key", 3, &Context::new(&history)).is_none());
+    }
+
+    #[test]
+    fn complete_subcommand_case_insensitive() {
+        let h = EmberHelper::with_color(false);
+        let history = DefaultHistory::new();
+        let (start, pairs) = h
+            .complete("cluster add", 11, &Context::new(&history))
+            .unwrap();
+        assert_eq!(start, 8);
+        let displays: Vec<&str> = pairs.iter().map(|p| p.display.as_str()).collect();
+        assert_eq!(displays, vec!["ADDSLOTS", "ADDSLOTSRANGE"]);
     }
 }

@@ -25,13 +25,15 @@
 //! }
 //! ```
 
-use bytes::Bytes;
 use ember_protocol::types::Frame;
+
+use crate::frame_builder::{self, Cmd};
 
 /// A batch of commands to be sent in a single network round-trip.
 ///
 /// Build the pipeline with the typed builder methods, then execute it
-/// with [`Client::execute_pipeline`].
+/// with [`Client::execute_pipeline`](crate::Client::execute_pipeline).
+#[derive(Debug, Clone, Default)]
 pub struct Pipeline {
     pub(crate) cmds: Vec<Frame>,
 }
@@ -40,6 +42,13 @@ impl Pipeline {
     /// Creates an empty pipeline.
     pub fn new() -> Self {
         Self { cmds: Vec::new() }
+    }
+
+    /// Creates an empty pipeline with pre-allocated capacity for `capacity` commands.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            cmds: Vec::with_capacity(capacity),
+        }
     }
 
     /// Returns the number of queued commands.
@@ -52,236 +61,250 @@ impl Pipeline {
         self.cmds.is_empty()
     }
 
-    /// Queues a raw command from string slices.
-    ///
-    /// Useful for commands not covered by the typed builders.
-    pub fn send(self, args: &[&str]) -> Self {
-        let parts = args
-            .iter()
-            .map(|s| Frame::Bulk(Bytes::copy_from_slice(s.as_bytes())))
-            .collect();
-        self.push(Frame::Array(parts))
+    /// Removes all queued commands while keeping allocated capacity.
+    pub fn clear(&mut self) {
+        self.cmds.clear();
     }
 
-    // --- string commands ---
+    /// Queues a raw command from byte-convertible tokens (`&[&str]`, `&[&[u8]]`, etc.).
+    ///
+    /// Useful for commands not covered by the typed builders.
+    pub fn send<S: AsRef<[u8]>>(self, args: &[S]) -> Self {
+        self.push(frame_builder::cmd_raw(args))
+    }
+
+    /// Appends a raw command in place without consuming `self`.
+    ///
+    /// Convenient when building a pipeline inside a loop.
+    pub fn push_cmd<S: AsRef<[u8]>>(&mut self, args: &[S]) -> &mut Self {
+        self.cmds.push(frame_builder::cmd_raw(args));
+        self
+    }
+
+    // --- strings ---
 
     /// Queues a `GET key` command.
     pub fn get(self, key: &str) -> Self {
-        self.push(array2(b"GET", key.as_bytes()))
+        self.push(frame_builder::cmd2(b"GET", key))
     }
 
     /// Queues a `SET key value` command.
     pub fn set(self, key: &str, value: impl AsRef<[u8]>) -> Self {
-        self.push(array3(b"SET", key.as_bytes(), value.as_ref()))
+        self.push(frame_builder::cmd3(b"SET", key, value))
     }
 
-    /// Queues a `DEL key [key ...]` command.
-    pub fn del(self, keys: &[&str]) -> Self {
-        self.push(array_with_keys(b"DEL", keys))
-    }
-
-    /// Queues an `EXPIRE key seconds` command.
-    pub fn expire(self, key: &str, seconds: u64) -> Self {
-        let secs = seconds.to_string();
-        self.push(array3(b"EXPIRE", key.as_bytes(), secs.as_bytes()))
+    /// Queues a `STRLEN key` command.
+    pub fn strlen(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"STRLEN", key))
     }
 
     /// Queues an `INCR key` command.
     pub fn incr(self, key: &str) -> Self {
-        self.push(array2(b"INCR", key.as_bytes()))
+        self.push(frame_builder::cmd2(b"INCR", key))
     }
 
     /// Queues a `DECR key` command.
     pub fn decr(self, key: &str) -> Self {
-        self.push(array2(b"DECR", key.as_bytes()))
+        self.push(frame_builder::cmd2(b"DECR", key))
     }
 
     /// Queues an `INCRBY key delta` command.
     pub fn incrby(self, key: &str, delta: i64) -> Self {
-        let d = delta.to_string();
-        self.push(array3(b"INCRBY", key.as_bytes(), d.as_bytes()))
-    }
-
-    /// Queues a `PING` command.
-    pub fn ping(self) -> Self {
-        self.push(Frame::Array(vec![Frame::Bulk(Bytes::from_static(b"PING"))]))
-    }
-
-    /// Queues an `EXISTS key [key ...]` command.
-    pub fn exists(self, keys: &[&str]) -> Self {
-        self.push(array_with_keys(b"EXISTS", keys))
-    }
-
-    /// Queues a `TTL key` command.
-    pub fn ttl(self, key: &str) -> Self {
-        self.push(array2(b"TTL", key.as_bytes()))
-    }
-
-    // --- list commands ---
-
-    /// Queues an `LPUSH key value [value ...]` command.
-    pub fn lpush<V: AsRef<[u8]>>(self, key: &str, values: &[V]) -> Self {
-        self.push(array_with_cmd_key_values(b"LPUSH", key, values))
-    }
-
-    /// Queues an `RPUSH key value [value ...]` command.
-    pub fn rpush<V: AsRef<[u8]>>(self, key: &str, values: &[V]) -> Self {
-        self.push(array_with_cmd_key_values(b"RPUSH", key, values))
-    }
-
-    /// Queues an `LPOP key` command.
-    pub fn lpop(self, key: &str) -> Self {
-        self.push(array2(b"LPOP", key.as_bytes()))
-    }
-
-    /// Queues an `RPOP key` command.
-    pub fn rpop(self, key: &str) -> Self {
-        self.push(array2(b"RPOP", key.as_bytes()))
-    }
-
-    /// Queues an `LLEN key` command.
-    pub fn llen(self, key: &str) -> Self {
-        self.push(array2(b"LLEN", key.as_bytes()))
-    }
-
-    // --- hash commands ---
-
-    /// Queues an `HGET key field` command.
-    pub fn hget(self, key: &str, field: &str) -> Self {
-        self.push(array3(b"HGET", key.as_bytes(), field.as_bytes()))
-    }
-
-    /// Queues an `HSET key field value [field value ...]` command.
-    pub fn hset<V: AsRef<[u8]>>(self, key: &str, pairs: &[(&str, V)]) -> Self {
-        let mut parts = Vec::with_capacity(2 + pairs.len() * 2);
-        parts.push(Frame::Bulk(Bytes::from_static(b"HSET")));
-        parts.push(Frame::Bulk(Bytes::copy_from_slice(key.as_bytes())));
-        for (field, val) in pairs {
-            parts.push(Frame::Bulk(Bytes::copy_from_slice(field.as_bytes())));
-            parts.push(Frame::Bulk(Bytes::copy_from_slice(val.as_ref())));
-        }
-        self.push(Frame::Array(parts))
-    }
-
-    /// Queues an `HDEL key field [field ...]` command.
-    pub fn hdel(self, key: &str, fields: &[&str]) -> Self {
-        self.push(array_with_key_and_keys(b"HDEL", key, fields))
-    }
-
-    /// Queues an `HINCRBY key field delta` command.
-    pub fn hincrby(self, key: &str, field: &str, delta: i64) -> Self {
-        let d = delta.to_string();
-        self.push(Frame::Array(vec![
-            Frame::Bulk(Bytes::from_static(b"HINCRBY")),
-            Frame::Bulk(Bytes::copy_from_slice(key.as_bytes())),
-            Frame::Bulk(Bytes::copy_from_slice(field.as_bytes())),
-            Frame::Bulk(Bytes::copy_from_slice(d.as_bytes())),
-        ]))
-    }
-
-    // --- set commands ---
-
-    /// Queues an `SADD key member [member ...]` command.
-    pub fn sadd(self, key: &str, members: &[&str]) -> Self {
-        self.push(array_with_key_and_keys(b"SADD", key, members))
-    }
-
-    /// Queues an `SREM key member [member ...]` command.
-    pub fn srem(self, key: &str, members: &[&str]) -> Self {
-        self.push(array_with_key_and_keys(b"SREM", key, members))
-    }
-
-    /// Queues an `SCARD key` command.
-    pub fn scard(self, key: &str) -> Self {
-        self.push(array2(b"SCARD", key.as_bytes()))
-    }
-
-    // --- sorted set commands ---
-
-    /// Queues a `ZADD key score member [score member ...]` command.
-    pub fn zadd(self, key: &str, members: &[(f64, &str)]) -> Self {
-        let mut parts = Vec::with_capacity(2 + members.len() * 2);
-        parts.push(Frame::Bulk(Bytes::from_static(b"ZADD")));
-        parts.push(Frame::Bulk(Bytes::copy_from_slice(key.as_bytes())));
-        for (score, member) in members {
-            let s = score.to_string();
-            parts.push(Frame::Bulk(Bytes::copy_from_slice(s.as_bytes())));
-            parts.push(Frame::Bulk(Bytes::copy_from_slice(member.as_bytes())));
-        }
-        self.push(Frame::Array(parts))
-    }
-
-    /// Queues a `ZCARD key` command.
-    pub fn zcard(self, key: &str) -> Self {
-        self.push(array2(b"ZCARD", key.as_bytes()))
-    }
-
-    /// Queues a `ZSCORE key member` command.
-    pub fn zscore(self, key: &str, member: &str) -> Self {
-        self.push(array3(b"ZSCORE", key.as_bytes(), member.as_bytes()))
-    }
-
-    // --- more string commands ---
-
-    /// Queues a `STRLEN key` command.
-    pub fn strlen(self, key: &str) -> Self {
-        self.push(array2(b"STRLEN", key.as_bytes()))
+        self.push(
+            Cmd::with_capacity(b"INCRBY", 2)
+                .arg(key)
+                .display_arg(delta)
+                .build(),
+        )
     }
 
     /// Queues an `INCRBYFLOAT key delta` command.
     pub fn incr_by_float(self, key: &str, delta: f64) -> Self {
-        let d = delta.to_string();
-        self.push(array3(b"INCRBYFLOAT", key.as_bytes(), d.as_bytes()))
+        self.push(
+            Cmd::with_capacity(b"INCRBYFLOAT", 2)
+                .arg(key)
+                .display_arg(delta)
+                .build(),
+        )
     }
 
-    // --- key commands ---
+    // --- keys ---
 
-    /// Queues a `TYPE key` command.
-    pub fn key_type(self, key: &str) -> Self {
-        self.push(array2(b"TYPE", key.as_bytes()))
-    }
-
-    /// Queues a `KEYS pattern` command.
-    pub fn keys(self, pattern: &str) -> Self {
-        self.push(array2(b"KEYS", pattern.as_bytes()))
-    }
-
-    /// Queues a `RENAME key newkey` command.
-    pub fn rename(self, key: &str, newkey: &str) -> Self {
-        self.push(array3(b"RENAME", key.as_bytes(), newkey.as_bytes()))
-    }
-
-    /// Queues a `PEXPIRE key millis` command.
-    pub fn pexpire(self, key: &str, millis: u64) -> Self {
-        let ms = millis.to_string();
-        self.push(array3(b"PEXPIRE", key.as_bytes(), ms.as_bytes()))
+    /// Queues a `DEL key [key ...]` command.
+    pub fn del(self, keys: &[&str]) -> Self {
+        self.push(frame_builder::cmd_args(b"DEL", keys))
     }
 
     /// Queues an `UNLINK key [key ...]` command.
     pub fn unlink(self, keys: &[&str]) -> Self {
-        self.push(array_with_keys(b"UNLINK", keys))
+        self.push(frame_builder::cmd_args(b"UNLINK", keys))
     }
 
-    // --- more hash commands ---
+    /// Queues an `EXISTS key [key ...]` command.
+    pub fn exists(self, keys: &[&str]) -> Self {
+        self.push(frame_builder::cmd_args(b"EXISTS", keys))
+    }
+
+    /// Queues an `EXPIRE key seconds` command.
+    pub fn expire(self, key: &str, seconds: u64) -> Self {
+        self.push(
+            Cmd::with_capacity(b"EXPIRE", 2)
+                .arg(key)
+                .display_arg(seconds)
+                .build(),
+        )
+    }
+
+    /// Queues a `PEXPIRE key millis` command.
+    pub fn pexpire(self, key: &str, millis: u64) -> Self {
+        self.push(
+            Cmd::with_capacity(b"PEXPIRE", 2)
+                .arg(key)
+                .display_arg(millis)
+                .build(),
+        )
+    }
+
+    /// Queues a `TTL key` command.
+    pub fn ttl(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"TTL", key))
+    }
+
+    /// Queues a `TYPE key` command.
+    pub fn key_type(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"TYPE", key))
+    }
+
+    /// Queues a `KEYS pattern` command.
+    pub fn keys(self, pattern: &str) -> Self {
+        self.push(frame_builder::cmd2(b"KEYS", pattern))
+    }
+
+    /// Queues a `RENAME key newkey` command.
+    pub fn rename(self, key: &str, newkey: &str) -> Self {
+        self.push(frame_builder::cmd3(b"RENAME", key, newkey))
+    }
+
+    // --- lists ---
+
+    /// Queues an `LPUSH key value [value ...]` command.
+    pub fn lpush<V: AsRef<[u8]>>(self, key: &str, values: &[V]) -> Self {
+        self.push(frame_builder::cmd_key_args(b"LPUSH", key, values))
+    }
+
+    /// Queues an `RPUSH key value [value ...]` command.
+    pub fn rpush<V: AsRef<[u8]>>(self, key: &str, values: &[V]) -> Self {
+        self.push(frame_builder::cmd_key_args(b"RPUSH", key, values))
+    }
+
+    /// Queues an `LPOP key` command.
+    pub fn lpop(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"LPOP", key))
+    }
+
+    /// Queues an `RPOP key` command.
+    pub fn rpop(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"RPOP", key))
+    }
+
+    /// Queues an `LLEN key` command.
+    pub fn llen(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"LLEN", key))
+    }
+
+    // --- hashes ---
+
+    /// Queues an `HGET key field` command.
+    pub fn hget(self, key: &str, field: &str) -> Self {
+        self.push(frame_builder::cmd3(b"HGET", key, field))
+    }
+
+    /// Queues an `HSET key field value [field value ...]` command.
+    pub fn hset<V: AsRef<[u8]>>(self, key: &str, pairs: &[(&str, V)]) -> Self {
+        self.push(
+            Cmd::with_capacity(b"HSET", 1 + pairs.len().saturating_mul(2))
+                .arg(key)
+                .kv_args(pairs)
+                .build(),
+        )
+    }
+
+    /// Queues an `HDEL key field [field ...]` command.
+    pub fn hdel(self, key: &str, fields: &[&str]) -> Self {
+        self.push(frame_builder::cmd_key_args(b"HDEL", key, fields))
+    }
+
+    /// Queues an `HINCRBY key field delta` command.
+    pub fn hincrby(self, key: &str, field: &str, delta: i64) -> Self {
+        self.push(
+            Cmd::with_capacity(b"HINCRBY", 3)
+                .arg(key)
+                .arg(field)
+                .display_arg(delta)
+                .build(),
+        )
+    }
 
     /// Queues an `HMGET key field [field ...]` command.
     pub fn hmget(self, key: &str, fields: &[&str]) -> Self {
-        self.push(array_with_key_and_keys(b"HMGET", key, fields))
+        self.push(frame_builder::cmd_key_args(b"HMGET", key, fields))
     }
 
-    // --- server commands ---
+    // --- sets ---
+
+    /// Queues an `SADD key member [member ...]` command.
+    pub fn sadd(self, key: &str, members: &[&str]) -> Self {
+        self.push(frame_builder::cmd_key_args(b"SADD", key, members))
+    }
+
+    /// Queues an `SREM key member [member ...]` command.
+    pub fn srem(self, key: &str, members: &[&str]) -> Self {
+        self.push(frame_builder::cmd_key_args(b"SREM", key, members))
+    }
+
+    /// Queues an `SCARD key` command.
+    pub fn scard(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"SCARD", key))
+    }
+
+    // --- sorted sets ---
+
+    /// Queues a `ZADD key score member [score member ...]` command.
+    pub fn zadd(self, key: &str, members: &[(f64, &str)]) -> Self {
+        self.push(
+            Cmd::with_capacity(b"ZADD", 1 + members.len().saturating_mul(2))
+                .arg(key)
+                .scored_members(members)
+                .build(),
+        )
+    }
+
+    /// Queues a `ZCARD key` command.
+    pub fn zcard(self, key: &str) -> Self {
+        self.push(frame_builder::cmd2(b"ZCARD", key))
+    }
+
+    /// Queues a `ZSCORE key member` command.
+    pub fn zscore(self, key: &str, member: &str) -> Self {
+        self.push(frame_builder::cmd3(b"ZSCORE", key, member))
+    }
+
+    // --- server & pub/sub ---
+
+    /// Queues a `PING` command.
+    pub fn ping(self) -> Self {
+        self.push(frame_builder::cmd1(b"PING"))
+    }
 
     /// Queues an `ECHO message` command.
     pub fn echo(self, message: &str) -> Self {
-        self.push(array2(b"ECHO", message.as_bytes()))
+        self.push(frame_builder::cmd2(b"ECHO", message))
     }
 
     /// Queues a `PUBLISH channel message` command.
     pub fn publish(self, channel: &str, message: impl AsRef<[u8]>) -> Self {
-        self.push(array3(b"PUBLISH", channel.as_bytes(), message.as_ref()))
+        self.push(frame_builder::cmd3(b"PUBLISH", channel, message))
     }
-
-    // --- internal ---
 
     fn push(mut self, frame: Frame) -> Self {
         self.cmds.push(frame);
@@ -289,65 +312,12 @@ impl Pipeline {
     }
 }
 
-impl Default for Pipeline {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// --- frame construction helpers ---
-// These exist so each builder method stays a one-liner.
-
-fn array2(cmd: &'static [u8], a: &[u8]) -> Frame {
-    Frame::Array(vec![
-        Frame::Bulk(Bytes::from_static(cmd)),
-        Frame::Bulk(Bytes::copy_from_slice(a)),
-    ])
-}
-
-fn array3(cmd: &'static [u8], a: &[u8], b: &[u8]) -> Frame {
-    Frame::Array(vec![
-        Frame::Bulk(Bytes::from_static(cmd)),
-        Frame::Bulk(Bytes::copy_from_slice(a)),
-        Frame::Bulk(Bytes::copy_from_slice(b)),
-    ])
-}
-
-/// `CMD key1 key2 ...`
-fn array_with_keys(cmd: &'static [u8], keys: &[&str]) -> Frame {
-    let mut parts = Vec::with_capacity(1 + keys.len());
-    parts.push(Frame::Bulk(Bytes::from_static(cmd)));
-    for k in keys {
-        parts.push(Frame::Bulk(Bytes::copy_from_slice(k.as_bytes())));
-    }
-    Frame::Array(parts)
-}
-
-/// `CMD key field1 field2 ...`
-fn array_with_key_and_keys(cmd: &'static [u8], key: &str, rest: &[&str]) -> Frame {
-    let mut parts = Vec::with_capacity(2 + rest.len());
-    parts.push(Frame::Bulk(Bytes::from_static(cmd)));
-    parts.push(Frame::Bulk(Bytes::copy_from_slice(key.as_bytes())));
-    for s in rest {
-        parts.push(Frame::Bulk(Bytes::copy_from_slice(s.as_bytes())));
-    }
-    Frame::Array(parts)
-}
-
-/// `CMD key value1 value2 ...`
-fn array_with_cmd_key_values<V: AsRef<[u8]>>(cmd: &'static [u8], key: &str, values: &[V]) -> Frame {
-    let mut parts = Vec::with_capacity(2 + values.len());
-    parts.push(Frame::Bulk(Bytes::from_static(cmd)));
-    parts.push(Frame::Bulk(Bytes::copy_from_slice(key.as_bytes())));
-    for v in values {
-        parts.push(Frame::Bulk(Bytes::copy_from_slice(v.as_ref())));
-    }
-    Frame::Array(parts)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use bytes::Bytes;
+    use ember_protocol::types::Frame;
+
+    use super::Pipeline;
 
     fn bulk(b: &[u8]) -> Frame {
         Frame::Bulk(Bytes::copy_from_slice(b))
@@ -367,60 +337,54 @@ mod tests {
     fn del_multiple_keys() {
         let pipe = Pipeline::new().del(&["a", "b"]);
         assert_eq!(pipe.len(), 1);
-        match &pipe.cmds[0] {
-            Frame::Array(parts) => {
-                assert_eq!(parts.len(), 3); // DEL + 2 keys
-                assert_eq!(parts[0], bulk(b"DEL"));
-                assert_eq!(parts[1], bulk(b"a"));
-                assert_eq!(parts[2], bulk(b"b"));
-            }
-            other => panic!("expected Array, got {other:?}"),
-        }
+        assert_eq!(
+            pipe.cmds[0],
+            Frame::Array(vec![bulk(b"DEL"), bulk(b"a"), bulk(b"b")])
+        );
     }
 
     #[test]
-    fn chaining_accumulates_commands() {
-        let pipe = Pipeline::new()
+    fn chaining_and_in_place_push() {
+        let mut pipe = Pipeline::with_capacity(5)
             .ping()
             .get("k1")
             .set("k2", "v2")
             .incr("counter");
-        assert_eq!(pipe.len(), 4);
-    }
+        pipe.push_cmd(&["ECHO", "hi"]);
+        assert_eq!(pipe.len(), 5);
+        assert_eq!(pipe.clone().len(), 5);
 
-    #[test]
-    fn empty_pipeline() {
-        let pipe = Pipeline::new();
+        pipe.clear();
         assert!(pipe.is_empty());
-        assert_eq!(pipe.len(), 0);
     }
 
     #[test]
-    fn hset_pairs_layout() {
-        let pipe = Pipeline::new().hset("myhash", &[("field1", "val1"), ("field2", "val2")]);
-        match &pipe.cmds[0] {
-            Frame::Array(parts) => {
-                assert_eq!(parts.len(), 6); // HSET + key + 2*(field+val)
-                assert_eq!(parts[0], bulk(b"HSET"));
-                assert_eq!(parts[1], bulk(b"myhash"));
-                assert_eq!(parts[2], bulk(b"field1"));
-                assert_eq!(parts[3], bulk(b"val1"));
-            }
-            other => panic!("expected Array, got {other:?}"),
-        }
-    }
+    fn hset_and_zadd_layouts() {
+        let pipe = Pipeline::new()
+            .hset("myhash", &[("field1", "val1"), ("field2", "val2")])
+            .zadd("leaderboard", &[(1.5, "alice"), (2.0, "bob")]);
 
-    #[test]
-    fn zadd_score_member_layout() {
-        let pipe = Pipeline::new().zadd("leaderboard", &[(1.5, "alice"), (2.0, "bob")]);
-        match &pipe.cmds[0] {
-            Frame::Array(parts) => {
-                assert_eq!(parts.len(), 6); // ZADD + key + 2*(score+member)
-                assert_eq!(parts[0], bulk(b"ZADD"));
-                assert_eq!(parts[2], bulk(b"1.5"));
-                assert_eq!(parts[3], bulk(b"alice"));
-            }
-            other => panic!("expected Array, got {other:?}"),
-        }
+        assert_eq!(
+            pipe.cmds[0],
+            Frame::Array(vec![
+                bulk(b"HSET"),
+                bulk(b"myhash"),
+                bulk(b"field1"),
+                bulk(b"val1"),
+                bulk(b"field2"),
+                bulk(b"val2"),
+            ])
+        );
+        assert_eq!(
+            pipe.cmds[1],
+            Frame::Array(vec![
+                bulk(b"ZADD"),
+                bulk(b"leaderboard"),
+                bulk(b"1.5"),
+                bulk(b"alice"),
+                bulk(b"2"),
+                bulk(b"bob"),
+            ])
+        );
     }
 }

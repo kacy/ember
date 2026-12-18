@@ -3,33 +3,32 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use ember_protocol::Command;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
-use ember_protocol::Command;
-
-use super::proto::*;
-use super::strings::int_response;
-use super::{reply, EmberService};
 use crate::pubsub::Subscriber;
+
+use super::{proto, reply, session_of, EmberService};
 
 pub(super) async fn publish(
     svc: &EmberService,
-    request: Request<PublishRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::PublishRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::Publish {
             channel: r.channel,
             message: Bytes::from(r.message),
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn subscribe(
     svc: &EmberService,
-    request: Request<SubscribeRequest>,
-) -> Result<Response<ReceiverStream<Result<SubscribeEvent, Status>>>, Status> {
+    request: Request<proto::SubscribeRequest>,
+) -> Result<Response<ReceiverStream<Result<proto::SubscribeEvent, Status>>>, Status> {
+    let mut session = session_of(&request);
     let r = request.get_ref();
     if !r.channels.is_empty() {
         svc.authorize(
@@ -54,7 +53,7 @@ pub(super) async fn subscribe(
         ));
     }
 
-    let total_subs = req.channels.len() + req.patterns.len();
+    let total_subs = req.channels.len().saturating_add(req.patterns.len());
     if total_subs > svc.ctx.limits.max_subscriptions_per_conn {
         return Err(Status::invalid_argument(format!(
             "too many subscriptions ({total_subs}), max {}",
@@ -79,9 +78,15 @@ pub(super) async fn subscribe(
         subs.subscribe(ch);
     }
     for pat in &req.patterns {
-        subs.psubscribe(pat);
+        if !subs.psubscribe(pat) {
+            return Err(Status::invalid_argument(format!(
+                "pattern too long ({} bytes)",
+                pat.len()
+            )));
+        }
     }
 
+    let ctx = Arc::clone(&svc.ctx);
     tokio::spawn(async move {
         loop {
             // a client that disconnects ends the stream even on a channel
@@ -91,7 +96,17 @@ pub(super) async fn subscribe(
                 msg = subs.recv() => msg,
                 _ = tx.closed() => break,
             };
-            let event = SubscribeEvent {
+            // Stop delivering to a user that was deleted, disabled, or lost
+            // permission on a subscribed channel/pattern (matching RESP).
+            if !session.check_subscriptions(&ctx, &subs) {
+                let _ = tx
+                    .send(Err(Status::permission_denied(
+                        "NOPERM permissions revoked for active subscription",
+                    )))
+                    .await;
+                break;
+            }
+            let event = proto::SubscribeEvent {
                 kind: if msg.pattern.is_some() {
                     "pmessage"
                 } else {
@@ -113,20 +128,18 @@ pub(super) async fn subscribe(
 
 pub(super) async fn pub_sub_channels(
     svc: &EmberService,
-    request: Request<PubSubChannelsRequest>,
-) -> Result<Response<KeysResponse>, Status> {
+    request: Request<proto::PubSubChannelsRequest>,
+) -> Result<Response<proto::KeysResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::PubSubChannels { pattern: r.pattern })
         .await?;
-    Ok(Response::new(KeysResponse {
-        keys: reply::string_list(frame)?,
-    }))
+    reply::keys_response(frame)
 }
 
 pub(super) async fn pub_sub_num_sub(
     svc: &EmberService,
-    request: Request<PubSubNumSubRequest>,
-) -> Result<Response<PubSubNumSubResponse>, Status> {
+    request: Request<proto::PubSubNumSubRequest>,
+) -> Result<Response<proto::PubSubNumSubResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::PubSubNumSub {
             channels: r.channels,
@@ -135,19 +148,19 @@ pub(super) async fn pub_sub_num_sub(
     let counts = reply::pairs(frame)?
         .into_iter()
         .map(|(channel, count)| {
-            Ok(ChannelCount {
+            Ok(proto::ChannelCount {
                 channel: reply::string(channel)?,
                 count: reply::int(count)?,
             })
         })
         .collect::<Result<_, Status>>()?;
-    Ok(Response::new(PubSubNumSubResponse { counts }))
+    Ok(Response::new(proto::PubSubNumSubResponse { counts }))
 }
 
 pub(super) async fn pub_sub_num_pat(
     svc: &EmberService,
-    request: Request<PubSubNumPatRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::PubSubNumPatRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |_| Command::PubSubNumPat).await?;
-    int_response(frame)
+    reply::int_response(frame)
 }

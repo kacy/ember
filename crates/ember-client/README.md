@@ -116,7 +116,7 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `rpop` | `rpop(key)` | `Option<Bytes>` |
 | `lrange` | `lrange(key, start, stop)` | `Vec<Bytes>` |
 | `llen` | `llen(key)` | `i64` |
-| `lmpop` | `lmpop(&[key, ...], left, count)` | `Option<(String, Vec<Bytes>)>` |
+| `lmpop` | `lmpop(&[key, ...], direction, count)` | `Option<(String, Vec<Bytes>)>` |
 
 ### hashes
 
@@ -145,7 +145,7 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `sismember` | `sismember(key, member)` | `bool` |
 | `scard` | `scard(key)` | `i64` |
 | `smove` | `smove(src, dst, member)` | `bool` |
-| `sintercard` | `sintercard(&[key, ...], limit)` | `i64` (0 = no limit) |
+| `sintercard` | `sintercard(&[key, ...], limit)` | `i64` (`None` = no limit) |
 
 ### sorted sets
 
@@ -158,7 +158,7 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `zrank` | `zrank(key, member)` | `Option<i64>` |
 | `zrem` | `zrem(key, &[member, ...])` | `i64` |
 | `zcard` | `zcard(key)` | `i64` |
-| `zmpop` | `zmpop(&[key, ...], min, count)` | `Option<(String, Vec<(Bytes, f64)>)>` |
+| `zmpop` | `zmpop(&[key, ...], order, count)` | `Option<(String, Vec<(Bytes, f64)>)>` |
 | `zrandmember` | `zrandmember(key, count)` | `Vec<Bytes>` |
 | `zrandmember_withscores` | `zrandmember_withscores(key, count)` | `Vec<(Bytes, f64)>` |
 
@@ -166,11 +166,11 @@ async fn main() -> Result<(), ember_client::ClientError> {
 
 | command | signature | returns |
 |---------|-----------|---------|
-| `getbit` | `getbit(key, offset)` | `i64` (0 or 1) |
-| `setbit` | `setbit(key, offset, value)` | `i64` (old bit value) |
-| `bitcount` | `bitcount(key, range)` | `i64` (`range` is `Option<(i64, i64, &str)>` where unit is `"BYTE"` or `"BIT"`) |
-| `bitpos` | `bitpos(key, bit, range)` | `i64` (position of first matching bit) |
-| `bitop` | `bitop(op, dest, &[key, ...])` | `i64` (length of result string) |
+| `getbit` | `getbit(key, offset)` | `bool` |
+| `setbit` | `setbit(key, offset, value)` | `bool` (previous bit value) |
+| `bitcount` | `bitcount(key, range)` | `i64` (`range` is `Option<(i64, i64, BitUnit)>`) |
+| `bitpos` | `bitpos(key, bit, range)` | `i64` (position of first matching bit, or `-1`) |
+| `bitop` | `bitop(op, dest, &[key, ...])` | `i64` (length of result string; `op` is `BitOp`) |
 
 ### server
 
@@ -211,22 +211,27 @@ client.send(&["COMMAND", "arg1", "arg2"]).await?;
 
 ## pub/sub
 
-`subscribe` and `psubscribe` consume the `Client`, returning a dedicated `Subscriber` handle. This prevents accidentally mixing pub/sub and regular commands on the same connection.
+`subscribe` and `psubscribe` consume the `Client`, returning a dedicated `Subscriber` handle. This prevents accidentally mixing pub/sub and regular commands on the same connection. Call `into_client` to unsubscribe cleanly from all active channels and patterns and reclaim the `Client`.
 
 ```rust
-use ember_client::{Client, Message};
+use ember_client::Client;
 
 let client = Client::connect("127.0.0.1", 6379).await?;
 let mut sub = client.subscribe(&["events", "alerts"]).await?;
 
-loop {
-    match sub.recv().await? {
-        Some(Message { channel, payload, .. }) => {
-            println!("[{}] {}", channel, String::from_utf8_lossy(&payload));
-        }
-        None => break,
-    }
-}
+let msg = sub.recv().await?;
+println!(
+    "[{}] {}",
+    String::from_utf8_lossy(&msg.channel),
+    String::from_utf8_lossy(&msg.data)
+);
+
+// Unsubscribe from a single channel while keeping others active
+sub.unsubscribe(&["alerts"]).await?;
+
+// Unsubscribe from all remaining channels/patterns and reclaim the Client
+let mut client = sub.into_client().await?;
+client.ping().await?;
 ```
 
 Pattern subscriptions work the same way via `psubscribe`. The `Message` type also carries the `pattern` field when using pattern subscriptions.
@@ -262,7 +267,7 @@ client.vadd("embeddings", "doc-2", &[0.8, 0.1, 0.5]).await?;
 // similarity search
 let results = client.vsim("embeddings", &[0.1, 0.8, 0.3], 5).await?;
 for r in results {
-    println!("{}: {:.4}", r.element, r.score);
+    println!("{}: {:.4}", String::from_utf8_lossy(&r.element), r.distance);
 }
 ```
 
@@ -284,7 +289,7 @@ pub struct SlowlogEntry {
     pub id: i64,
     pub timestamp: i64,
     pub duration_us: i64,
-    pub args: Vec<Bytes>,
+    pub command: Vec<Bytes>,
 }
 ```
 
@@ -292,10 +297,9 @@ pub struct SlowlogEntry {
 
 ```rust
 pub struct Message {
-    pub kind: String,    // "message" or "pmessage"
-    pub pattern: Option<Bytes>,
     pub channel: Bytes,
-    pub payload: Bytes,
+    pub data: Bytes,
+    pub pattern: Option<Bytes>,
 }
 ```
 
@@ -303,8 +307,8 @@ pub struct Message {
 
 ```rust
 pub struct SimResult {
-    pub element: String,
-    pub score: f32,
+    pub element: Bytes,
+    pub distance: f32,
 }
 ```
 
@@ -353,15 +357,18 @@ All pipeline methods mirror the async API. The builder is chainable and zero-all
 
 ## errors
 
-`ClientError` covers six cases:
+`ClientError` is `#[non_exhaustive]` and covers:
 
 | variant | meaning |
 |---------|---------|
-| `Io` | TCP-level failure |
+| `Io` | TCP/TLS-level failure |
 | `Protocol` | unexpected RESP3 frame shape |
 | `Server` | server returned an error reply (`WRONGTYPE`, `NOAUTH`, etc.) |
-| `Disconnected` | server closed the connection |
-| `Timeout` | connect or read timed out (5 s / 10 s defaults) |
+| `Disconnected` | server closed the connection or client was disconnected |
+| `AuthFailed` | `AUTH` rejected the provided credentials |
+| `Timeout` | connect or per-frame read timed out (5 s / 10 s defaults) |
+| `ResponseTooLarge` | reply exceeded the 1 GiB safety cap |
+| `InvalidArgument` | caller passed invalid command arguments |
 
 ## tls
 
@@ -370,8 +377,8 @@ ember-client = { version = "0.1", features = ["tls"] }
 ```
 
 ```rust
-use ember_client::{Client, tls::TlsClientConfig};
+use ember_client::{Client, TlsClientConfig};
 
-let tls = TlsClientConfig::default(); // uses native root certs
+let tls = TlsClientConfig::new().prepare()?; // caches native root certs across connections
 let mut client = Client::connect_tls("my-ember-host", 6380, &tls).await?;
 ```

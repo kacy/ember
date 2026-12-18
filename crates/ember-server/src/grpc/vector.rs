@@ -1,50 +1,48 @@
 //! Vector similarity search command handlers for the gRPC service.
 //!
 //! The RESP parser checks these limits for RESP clients. gRPC requests
-//! build their commands directly, so the checks are repeated here. A server
-//! built without the `vector` feature answers every command with an error.
+//! build their commands directly, so the checks are enforced here as well.
+//! A server built without the `vector` feature answers every command with
+//! `Unimplemented`.
 
 use ember_protocol::{Command, Frame};
 use tonic::{Request, Response, Status};
 
-use super::keyspace::bool_response;
-use super::proto::*;
-use super::strings::int_response;
-use super::{reply, EmberService};
+use super::{proto, reply, EmberService};
 
+// Match the RESP parser's limits in `ember_protocol::command::parse::vector`.
 const MAX_VECTOR_DIMS: usize = 65_536;
+const MAX_HNSW_PARAM: u32 = 1_024;
 const MAX_VSIM_COUNT: usize = 10_000;
-const MAX_BATCH: usize = 10_000;
-const MAX_HNSW_M: u32 = 1_024;
-const MAX_HNSW_EF: u32 = 1_024;
+const MAX_VADD_BATCH_SIZE: usize = 10_000;
 
 /// Index options shared by VADD and VADD_BATCH, as the command fields
 /// `(metric, quantization, connectivity, expansion_add)`.
 fn index_options(
-    metric: VectorMetric,
-    quantization: VectorQuantization,
+    metric: proto::VectorMetric,
+    quantization: proto::VectorQuantization,
     connectivity: Option<u32>,
     ef_construction: Option<u32>,
 ) -> Result<(u8, u8, u32, u32), Status> {
-    if let Some(m) = connectivity.filter(|&m| m > MAX_HNSW_M) {
+    if let Some(m) = connectivity.filter(|&m| m > MAX_HNSW_PARAM) {
         return Err(Status::invalid_argument(format!(
-            "connectivity {m} exceeds max {MAX_HNSW_M}"
+            "connectivity {m} exceeds max {MAX_HNSW_PARAM}"
         )));
     }
-    if let Some(ef) = ef_construction.filter(|&ef| ef > MAX_HNSW_EF) {
+    if let Some(ef) = ef_construction.filter(|&ef| ef > MAX_HNSW_PARAM) {
         return Err(Status::invalid_argument(format!(
-            "ef_construction {ef} exceeds max {MAX_HNSW_EF}"
+            "ef_construction {ef} exceeds max {MAX_HNSW_PARAM}"
         )));
     }
     let metric = match metric {
-        VectorMetric::Cosine => 0,
-        VectorMetric::Euclidean => 1,
-        VectorMetric::InnerProduct => 2,
+        proto::VectorMetric::Cosine => 0,
+        proto::VectorMetric::Euclidean => 1,
+        proto::VectorMetric::InnerProduct => 2,
     };
     let quantization = match quantization {
-        VectorQuantization::None => 0,
-        VectorQuantization::F16 => 1,
-        VectorQuantization::I8 => 2,
+        proto::VectorQuantization::None => 0,
+        proto::VectorQuantization::F16 => 1,
+        proto::VectorQuantization::I8 => 2,
     };
     Ok((
         metric,
@@ -54,18 +52,28 @@ fn index_options(
     ))
 }
 
+fn validate_vector(vec: &[f32], label: &str) -> Result<(), Status> {
+    if vec.is_empty() || vec.len() > MAX_VECTOR_DIMS {
+        return Err(Status::invalid_argument(format!(
+            "{label} dimensions {} out of range (1..={MAX_VECTOR_DIMS})",
+            vec.len()
+        )));
+    }
+    if vec.iter().any(|v| !v.is_finite()) {
+        return Err(Status::invalid_argument(format!(
+            "{label} contains non-finite value (NaN or infinity)"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn v_add(
     svc: &EmberService,
-    request: Request<VAddRequest>,
-) -> Result<Response<BoolResponse>, Status> {
+    request: Request<proto::VAddRequest>,
+) -> Result<Response<proto::BoolResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
-            if r.vector.len() > MAX_VECTOR_DIMS {
-                return Err(Status::invalid_argument(format!(
-                    "vector dimensions {} exceeds max {MAX_VECTOR_DIMS}",
-                    r.vector.len()
-                )));
-            }
+            validate_vector(&r.vector, "vector")?;
             let (metric, quantization, connectivity, expansion_add) = index_options(
                 r.metric(),
                 r.quantization(),
@@ -83,37 +91,65 @@ pub(super) async fn v_add(
             })
         })
         .await?;
-    bool_response(frame)
+    reply::bool_response(frame)
 }
 
 pub(super) async fn v_add_batch(
     svc: &EmberService,
-    request: Request<VAddBatchRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::VAddBatchRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     if request.get_ref().entries.is_empty() {
-        return Ok(Response::new(IntResponse { value: 0 }));
+        let cmd = Command::VAddBatch {
+            key: request.get_ref().key.clone(),
+            entries: Vec::new(),
+            dim: 0,
+            metric: 0,
+            quantization: 0,
+            connectivity: 16,
+            expansion_add: 64,
+        };
+        #[cfg(not(feature = "vector"))]
+        {
+            svc.run(&super::session_of(&request), cmd).await?;
+        }
+        #[cfg(feature = "vector")]
+        {
+            svc.authorize(&request, &cmd)?;
+        }
+        return Ok(Response::new(proto::IntResponse { value: 0 }));
     }
     let frame = svc
         .try_call(request, |r| {
-            if r.entries.len() > MAX_BATCH {
+            if r.entries.len() > MAX_VADD_BATCH_SIZE {
                 return Err(Status::invalid_argument(format!(
-                    "batch size {} exceeds max {MAX_BATCH}",
+                    "batch size {} exceeds max {MAX_VADD_BATCH_SIZE}",
                     r.entries.len()
                 )));
             }
-            // every vector must have the first one's dimensions
-            let dim = r.entries[0].vector.len();
+            let Some(first) = r.entries.first() else {
+                return Err(Status::invalid_argument("entries must not be empty"));
+            };
+            // every vector must have the first one's dimensions and finite components
+            let dim = first.vector.len();
             if dim == 0 || dim > MAX_VECTOR_DIMS {
                 return Err(Status::invalid_argument(format!(
-                    "vector dimensions {dim} out of range (1..{MAX_VECTOR_DIMS})"
+                    "vector dimensions {dim} out of range (1..={MAX_VECTOR_DIMS})"
                 )));
             }
-            if let Some(entry) = r.entries.iter().find(|e| e.vector.len() != dim) {
-                return Err(Status::invalid_argument(format!(
-                    "dimension mismatch: expected {dim}, element '{}' has {}",
-                    entry.element,
-                    entry.vector.len()
-                )));
+            for entry in &r.entries {
+                if entry.vector.len() != dim {
+                    return Err(Status::invalid_argument(format!(
+                        "dimension mismatch: expected {dim}, element '{}' has {}",
+                        entry.element,
+                        entry.vector.len()
+                    )));
+                }
+                if entry.vector.iter().any(|v| !v.is_finite()) {
+                    return Err(Status::invalid_argument(format!(
+                        "vector for element '{}' contains non-finite value (NaN or infinity)",
+                        entry.element
+                    )));
+                }
             }
             let (metric, quantization, connectivity, expansion_add) = index_options(
                 r.metric(),
@@ -136,26 +172,36 @@ pub(super) async fn v_add_batch(
             })
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn v_sim(
     svc: &EmberService,
-    request: Request<VSimRequest>,
-) -> Result<Response<VSimResponse>, Status> {
+    request: Request<proto::VSimRequest>,
+) -> Result<Response<proto::VSimResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
-            if r.count as usize > MAX_VSIM_COUNT {
+            validate_vector(&r.query, "query vector")?;
+            let count = reply::to_usize(r.count, "count")?;
+            if count > MAX_VSIM_COUNT {
                 return Err(Status::invalid_argument(format!(
-                    "vsim count {} exceeds max {MAX_VSIM_COUNT}",
-                    r.count
+                    "vsim count {count} exceeds max {MAX_VSIM_COUNT}"
                 )));
             }
+            let ef_search = match r.ef_search {
+                Some(ef) if ef > MAX_HNSW_PARAM => {
+                    return Err(Status::invalid_argument(format!(
+                        "ef_search {ef} exceeds max {MAX_HNSW_PARAM}"
+                    )));
+                }
+                Some(ef) => reply::to_usize(ef, "ef_search")?,
+                None => 0,
+            };
             Ok(Command::VSim {
                 key: r.key,
                 query: r.query,
-                count: r.count as usize,
-                ef_search: r.ef_search.unwrap_or(0) as usize,
+                count,
+                ef_search,
                 with_scores: true,
             })
         })
@@ -163,32 +209,32 @@ pub(super) async fn v_sim(
     let results = reply::pairs(frame)?
         .into_iter()
         .map(|(element, distance)| {
-            Ok(VSimResult {
+            Ok(proto::VSimResult {
                 element: reply::string(element)?,
                 distance: f32_of(distance)?,
             })
         })
         .collect::<Result<_, Status>>()?;
-    Ok(Response::new(VSimResponse { results }))
+    Ok(Response::new(proto::VSimResponse { results }))
 }
 
 pub(super) async fn v_rem(
     svc: &EmberService,
-    request: Request<VRemRequest>,
-) -> Result<Response<BoolResponse>, Status> {
+    request: Request<proto::VRemRequest>,
+) -> Result<Response<proto::BoolResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::VRem {
             key: r.key,
             element: r.element,
         })
         .await?;
-    bool_response(frame)
+    reply::bool_response(frame)
 }
 
 pub(super) async fn v_get(
     svc: &EmberService,
-    request: Request<VGetRequest>,
-) -> Result<Response<VGetResponse>, Status> {
+    request: Request<proto::VGetRequest>,
+) -> Result<Response<proto::VGetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::VGet {
             key: r.key,
@@ -200,7 +246,7 @@ pub(super) async fn v_get(
         .into_iter()
         .map(f32_of)
         .collect::<Result<_, _>>()?;
-    Ok(Response::new(VGetResponse {
+    Ok(Response::new(proto::VGetResponse {
         exists: Some(exists),
         vector,
     }))
@@ -208,27 +254,27 @@ pub(super) async fn v_get(
 
 pub(super) async fn v_card(
     svc: &EmberService,
-    request: Request<VCardRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::VCardRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |r| Command::VCard { key: r.key }).await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn v_dim(
     svc: &EmberService,
-    request: Request<VDimRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::VDimRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |r| Command::VDim { key: r.key }).await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn v_info(
     svc: &EmberService,
-    request: Request<VInfoRequest>,
-) -> Result<Response<VInfoResponse>, Status> {
+    request: Request<proto::VInfoRequest>,
+) -> Result<Response<proto::VInfoResponse>, Status> {
     let frame = svc.call(request, |r| Command::VInfo { key: r.key }).await?;
     let exists = !matches!(frame, Frame::Null);
-    Ok(Response::new(VInfoResponse {
+    Ok(Response::new(proto::VInfoResponse {
         exists,
         info: reply::field_values(frame)?,
     }))

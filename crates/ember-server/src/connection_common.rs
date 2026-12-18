@@ -23,18 +23,14 @@ pub fn clamp_ttl(ttl: u64) -> i64 {
     i64::try_from(ttl).unwrap_or(i64::MAX)
 }
 
-// Default values for connection limits. These serve as documentation
-// fallbacks — the actual values used at runtime come from `ctx.limits`
-// (derived from EmberConfig at startup). Used primarily in tests.
-
 #[cfg(test)]
-/// Default max key length (512KB).
+/// Default max key length (512KB), used in unit tests.
 pub const DEFAULT_MAX_KEY_LEN: usize = 512 * 1024;
 #[cfg(test)]
-/// Default max value length (512MB).
+/// Default max value length (512MB), used in unit tests.
 pub const DEFAULT_MAX_VALUE_LEN: usize = 512 * 1024 * 1024;
 #[cfg(test)]
-/// Default max command memory (128MB total payload per command).
+/// Default max command memory (128MB total payload per command), used in unit tests.
 pub const DEFAULT_MAX_COMMAND_MEMORY: usize = 128 * 1024 * 1024;
 
 /// Checks if a raw frame is an AUTH command (before full parsing).
@@ -63,60 +59,7 @@ pub fn is_command_frame(frame: &Frame, names: &[&[u8]]) -> bool {
 /// Per Redis semantics, only AUTH, PING, ECHO, and QUIT are permitted
 /// on unauthenticated connections.
 pub fn is_allowed_before_auth(frame: &Frame) -> bool {
-    if let Frame::Array(parts) = frame {
-        if let Some(Frame::Bulk(name)) = parts.first() {
-            return name.eq_ignore_ascii_case(b"AUTH")
-                || name.eq_ignore_ascii_case(b"PING")
-                || name.eq_ignore_ascii_case(b"ECHO")
-                || name.eq_ignore_ascii_case(b"QUIT");
-        }
-    }
-    false
-}
-
-/// Result of an AUTH attempt. Carries the user snapshot and username
-/// on success so the connection can cache them for permission checks.
-struct AuthResult {
-    pub response: Frame,
-    pub user: Option<Arc<AclUser>>,
-    pub username: String,
-}
-
-impl AuthResult {
-    fn fail(msg: &str) -> Self {
-        Self {
-            response: Frame::Error(msg.into()),
-            user: None,
-            username: String::new(),
-        }
-    }
-}
-
-/// Attempts to authenticate using an AUTH frame.
-///
-/// Returns an `AuthResult` containing the response frame, and on success,
-/// an `Arc<AclUser>` snapshot and the username string.
-fn try_auth(frame: Frame, ctx: &ServerContext) -> AuthResult {
-    let cmd = match Command::from_frame(frame) {
-        Ok(cmd) => cmd,
-        Err(e) => return AuthResult::fail(&format!("ERR {e}")),
-    };
-
-    let (username, password) = match cmd {
-        Command::Auth { username, password } => {
-            (username.unwrap_or_else(|| "default".into()), password)
-        }
-        _ => return AuthResult::fail("ERR expected AUTH command"),
-    };
-
-    match Session::login(ctx, &username, &password) {
-        Ok(session) => AuthResult {
-            response: Frame::Simple("OK".into()),
-            user: session.user,
-            username,
-        },
-        Err(msg) => AuthResult::fail(&msg),
-    }
+    is_command_frame(frame, &[b"AUTH", b"PING", b"ECHO", b"QUIT"])
 }
 
 /// Who a connection is authenticated as.
@@ -198,15 +141,23 @@ impl Session {
     /// that authenticated, so AUTH on an authenticated connection changes
     /// its permissions. Returns the reply and whether AUTH succeeded.
     pub fn auth(&mut self, frame: Frame, ctx: &ServerContext) -> (Frame, bool) {
-        let generation = ctx.acl.generation();
-        let result = try_auth(frame, ctx);
-        let Some(user) = result.user else {
-            return (result.response, false);
+        let cmd = match Command::from_frame(frame) {
+            Ok(cmd) => cmd,
+            Err(e) => return (Frame::Error(format!("ERR {e}")), false),
         };
-        self.user = Some(user);
-        self.username = result.username;
-        self.generation = generation;
-        (result.response, true)
+        let (username, password) = match cmd {
+            Command::Auth { username, password } => {
+                (username.unwrap_or_else(|| "default".into()), password)
+            }
+            _ => return (Frame::Error("ERR expected AUTH command".into()), false),
+        };
+        match Self::login(ctx, &username, &password) {
+            Ok(session) => {
+                *self = session;
+                (Frame::Simple("OK".into()), true)
+            }
+            Err(msg) => (Frame::Error(msg), false),
+        }
     }
 
     /// Reloads the user if the ACL users changed since it was loaded. A
@@ -261,19 +212,52 @@ impl Session {
         self.check(cmd).is_none()
     }
 
-    /// Parses `frame` and checks it with [`check`](Self::check). Used before
-    /// MONITOR, SUBSCRIBE and blocking pops, which enter their own loops
-    /// instead of going through normal dispatch.
-    pub fn check_frame(&self, frame: &Frame) -> Option<Frame> {
-        match Command::from_frame(frame.clone()) {
-            Ok(cmd) => self.check(&cmd),
-            Err(e) => Some(Frame::Error(format!("ERR {e}"))),
+    /// Parses `frame` and checks it with [`check`](Self::check), returning the
+    /// parsed [`Command`] on success or an error [`Frame`] on parse/ACL failure.
+    pub fn parse_and_check(&self, frame: Frame) -> Result<Command, Frame> {
+        let cmd = Command::from_frame(frame).map_err(|e| Frame::Error(format!("ERR {e}")))?;
+        if let Some(err) = self.check(&cmd) {
+            return Err(err);
         }
+        Ok(cmd)
+    }
+
+    /// Rechecks active pub/sub subscriptions only when the ACL users changed
+    /// since the last check. Returns `false` if the user was revoked or lost
+    /// permission on any subscribed channel or pattern.
+    pub fn check_subscriptions(
+        &mut self,
+        ctx: &ServerContext,
+        subs: &crate::pubsub::Subscriber,
+    ) -> bool {
+        self.refresh(ctx);
+        if !self.users_changed_since_check() {
+            return true;
+        }
+        if !self.is_authenticated() {
+            return false;
+        }
+        if !subs.channels().is_empty() {
+            let cmd = Command::Subscribe {
+                channels: subs.channels().iter().cloned().collect(),
+            };
+            if self.check(&cmd).is_some() {
+                return false;
+            }
+        }
+        if !subs.patterns().is_empty() {
+            let cmd = Command::PSubscribe {
+                patterns: subs.patterns().iter().cloned().collect(),
+            };
+            if self.check(&cmd).is_some() {
+                return false;
+            }
+        }
+        true
     }
 }
 
-/// Handles CONFIG SET for both connection handlers: stores the value, then
-/// applies it to the running server.
+/// Handles CONFIG SET: stores the value, then applies it to the running server.
 pub async fn config_set(
     param: &str,
     value: &str,
@@ -284,7 +268,7 @@ pub async fn config_set(
     // each shard enforces its share of maxmemory, and a share of 0 bytes
     // would refuse every write
     if param.eq_ignore_ascii_case("maxmemory") {
-        if let Ok(total) = crate::config::parse_memory_size(value) {
+        if let Ok(total) = crate::config::parse_byte_size(value) {
             if total > 0 && crate::config::per_shard_memory(total, engine.shard_count()) == 0 {
                 return Frame::Error(format!(
                     "ERR maxmemory {value} is less than one byte per shard ({} shards)",
@@ -357,74 +341,98 @@ pub fn validate_command_sizes(
         }
     }
 
+    let check_val = |len: usize| {
+        (len > max_value_len).then(|| {
+            Frame::Error(format!(
+                "ERR value length {len} exceeds limit of {max_value_len} bytes"
+            ))
+        })
+    };
+    let check_total = |total: usize| {
+        (total > max_command_memory).then(|| {
+            Frame::Error(format!(
+                "ERR command payload {total} bytes exceeds limit of {max_command_memory} bytes"
+            ))
+        })
+    };
+
     // check value sizes for commands that carry payloads
     match cmd {
-        Command::Set { value, .. } | Command::Append { value, .. } => {
-            if value.len() > max_value_len {
-                return Some(Frame::Error(format!(
-                    "ERR value length {} exceeds limit of {max_value_len} bytes",
-                    value.len()
-                )));
+        Command::Set { value, .. }
+        | Command::Append { value, .. }
+        | Command::GetSet { value, .. }
+        | Command::SetRange { value, .. }
+        | Command::LSet { value, .. }
+        | Command::Restore { data: value, .. }
+        | Command::Publish { message: value, .. }
+        | Command::ProtoSet { data: value, .. } => {
+            if let Some(err) = check_val(value.len()) {
+                return Some(err);
+            }
+        }
+        Command::LInsert { pivot, value, .. } => {
+            if let Some(err) = check_val(pivot.len()).or_else(|| check_val(value.len())) {
+                return Some(err);
             }
         }
         Command::MSet { pairs } | Command::MSetNx { pairs } => {
             let mut total = 0usize;
             for (k, v) in pairs {
-                if v.len() > max_value_len {
-                    return Some(Frame::Error(format!(
-                        "ERR value length {} exceeds limit of {max_value_len} bytes",
-                        v.len()
-                    )));
+                if let Some(err) = check_val(v.len()) {
+                    return Some(err);
                 }
                 total = total.saturating_add(k.len()).saturating_add(v.len());
             }
-            if total > max_command_memory {
-                return Some(Frame::Error(format!(
-                    "ERR command payload {total} bytes exceeds limit of {max_command_memory} bytes"
-                )));
+            if let Some(err) = check_total(total) {
+                return Some(err);
             }
         }
         Command::LPush { values, .. } | Command::RPush { values, .. } => {
             let mut total = 0usize;
             for v in values {
-                if v.len() > max_value_len {
-                    return Some(Frame::Error(format!(
-                        "ERR value length {} exceeds limit of {max_value_len} bytes",
-                        v.len()
-                    )));
+                if let Some(err) = check_val(v.len()) {
+                    return Some(err);
                 }
                 total = total.saturating_add(v.len());
             }
-            if total > max_command_memory {
-                return Some(Frame::Error(format!(
-                    "ERR command payload {total} bytes exceeds limit of {max_command_memory} bytes"
-                )));
+            if let Some(err) = check_total(total) {
+                return Some(err);
             }
         }
         Command::HSet { fields, .. } => {
-            for (_, v) in fields {
-                if v.len() > max_value_len {
-                    return Some(Frame::Error(format!(
-                        "ERR value length {} exceeds limit of {max_value_len} bytes",
-                        v.len()
-                    )));
+            let mut total = 0usize;
+            for (f, v) in fields {
+                if let Some(err) = check_val(v.len()) {
+                    return Some(err);
                 }
+                total = total.saturating_add(f.len()).saturating_add(v.len());
+            }
+            if let Some(err) = check_total(total) {
+                return Some(err);
             }
         }
-        Command::Restore { data, .. } => {
-            if data.len() > max_value_len {
-                return Some(Frame::Error(format!(
-                    "ERR value length {} exceeds limit of {max_value_len} bytes",
-                    data.len()
-                )));
+        Command::SAdd { members, .. } => {
+            let mut total = 0usize;
+            for m in members {
+                if let Some(err) = check_val(m.len()) {
+                    return Some(err);
+                }
+                total = total.saturating_add(m.len());
+            }
+            if let Some(err) = check_total(total) {
+                return Some(err);
             }
         }
-        Command::Publish { message, .. } => {
-            if message.len() > max_value_len {
-                return Some(Frame::Error(format!(
-                    "ERR value length {} exceeds limit of {max_value_len} bytes",
-                    message.len()
-                )));
+        Command::ZAdd { members, .. } => {
+            let mut total = 0usize;
+            for (_, m) in members {
+                if let Some(err) = check_val(m.len()) {
+                    return Some(err);
+                }
+                total = total.saturating_add(m.len());
+            }
+            if let Some(err) = check_total(total) {
+                return Some(err);
             }
         }
         _ => {}
@@ -655,7 +663,8 @@ mod tests {
 
     #[test]
     fn oversized_value_in_set_rejected() {
-        let big_val = Bytes::from(vec![0u8; DEFAULT_MAX_VALUE_LEN + 1]);
+        let max_val = 16;
+        let big_val = Bytes::from(vec![0u8; max_val + 1]);
         let cmd = Command::Set {
             key: "k".into(),
             value: big_val,
@@ -663,13 +672,7 @@ mod tests {
             nx: false,
             xx: false,
         };
-        let err = validate_command_sizes(
-            &cmd,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY,
-        )
-        .unwrap();
+        let err = validate_command_sizes(&cmd, DEFAULT_MAX_KEY_LEN, max_val, 1024).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("value length")));
     }
 
@@ -691,19 +694,68 @@ mod tests {
 
     #[test]
     fn oversized_value_in_lpush_rejected() {
-        let big_val = Bytes::from(vec![0u8; DEFAULT_MAX_VALUE_LEN + 1]);
+        let max_val = 16;
+        let big_val = Bytes::from(vec![0u8; max_val + 1]);
         let cmd = Command::LPush {
             key: "mylist".into(),
             values: vec![Bytes::from_static(b"ok"), big_val],
         };
-        let err = validate_command_sizes(
-            &cmd,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY,
-        )
-        .unwrap();
+        let err = validate_command_sizes(&cmd, DEFAULT_MAX_KEY_LEN, max_val, 1024).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("value length")));
+    }
+
+    #[test]
+    fn oversized_value_in_write_commands_rejected() {
+        let max_val = 16;
+        let big = Bytes::from(vec![b'a'; max_val + 1]);
+        let big_str = "a".repeat(max_val + 1);
+        let cmds = [
+            Command::GetSet {
+                key: "k".into(),
+                value: big.clone(),
+            },
+            Command::SetRange {
+                key: "k".into(),
+                offset: 0,
+                value: big.clone(),
+            },
+            Command::LSet {
+                key: "k".into(),
+                index: 0,
+                value: big.clone(),
+            },
+            Command::LInsert {
+                key: "k".into(),
+                before: true,
+                pivot: Bytes::from_static(b"p"),
+                value: big.clone(),
+            },
+            Command::SAdd {
+                key: "k".into(),
+                members: vec![big_str.clone()],
+            },
+            Command::ZAdd {
+                key: "k".into(),
+                flags: Default::default(),
+                members: vec![(1.0, big_str)],
+            },
+            Command::ProtoSet {
+                key: "k".into(),
+                type_name: "T".into(),
+                data: big,
+                expire: None,
+                nx: false,
+                xx: false,
+            },
+        ];
+        for cmd in &cmds {
+            let err = validate_command_sizes(cmd, 64, max_val, 1024);
+            assert!(
+                matches!(err, Some(Frame::Error(ref msg)) if msg.contains("value length")),
+                "{}",
+                cmd.command_name()
+            );
+        }
     }
 
     #[test]

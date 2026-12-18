@@ -1,4 +1,4 @@
-//! Integration tests for the emberkv-cli binary.
+//! Integration tests for the ember-cli binary.
 
 use crate::helpers::{run_cli, ServerOptions, TestServer};
 
@@ -18,8 +18,8 @@ fn cluster_server() -> TestServer {
 
 // -- one-shot mode --
 
-#[tokio::test]
-async fn cli_oneshot_ping() {
+#[test]
+fn cli_oneshot_ping() {
     let server = plain_server();
     let output = run_cli(server.port, &["PING"]);
 
@@ -31,8 +31,8 @@ async fn cli_oneshot_ping() {
     );
 }
 
-#[tokio::test]
-async fn cli_oneshot_set_get() {
+#[test]
+fn cli_oneshot_set_get() {
     let server = plain_server();
 
     let set_out = run_cli(server.port, &["SET", "clikey", "clival"]);
@@ -49,8 +49,8 @@ async fn cli_oneshot_set_get() {
     );
 }
 
-#[tokio::test]
-async fn cli_oneshot_error() {
+#[test]
+fn cli_oneshot_error() {
     let server = plain_server();
     let output = run_cli(server.port, &["NOTAREALCOMMAND"]);
 
@@ -67,8 +67,8 @@ async fn cli_oneshot_error() {
 
 // -- cluster subcommands --
 
-#[tokio::test]
-async fn cli_cluster_info() {
+#[test]
+fn cli_cluster_info() {
     let server = cluster_server();
     let output = run_cli(server.port, &["cluster", "info"]);
 
@@ -80,8 +80,8 @@ async fn cli_cluster_info() {
     );
 }
 
-#[tokio::test]
-async fn cli_cluster_keyslot() {
+#[test]
+fn cli_cluster_keyslot() {
     let server = cluster_server();
     let output = run_cli(server.port, &["cluster", "keyslot", "foo"]);
 
@@ -97,8 +97,8 @@ async fn cli_cluster_keyslot() {
 
 // -- benchmark --
 
-#[tokio::test]
-async fn cli_benchmark_smoke() {
+#[test]
+fn cli_benchmark_smoke() {
     let server = plain_server();
     let output = run_cli(server.port, &["benchmark", "-n", "100", "-c", "2", "-q"]);
 
@@ -117,8 +117,8 @@ async fn cli_benchmark_smoke() {
 
 // -- error handling --
 
-#[tokio::test]
-async fn cli_connection_refused() {
+#[test]
+fn cli_connection_refused() {
     // connect to a port that nothing is listening on
     let output = run_cli(1, &["PING"]);
 

@@ -1,4 +1,4 @@
-//! Set command handlers.
+//! Multi-key set command handlers (`SUNION`, `SINTER`, `SDIFF`, `*STORE`, `SMOVE`, `SINTERCARD`).
 
 use std::collections::HashSet;
 
@@ -6,8 +6,9 @@ use bytes::Bytes;
 use ember_core::{ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
-use super::{ExecCtx, SetOp};
 use crate::keyspace_notifications::FLAG_S;
+
+use super::{ExecCtx, SetOp};
 
 /// SUNION, SINTER and SDIFF. The keys may live on different shards.
 pub(in crate::connection) async fn set_op(op: SetOp, keys: Vec<String>, cx: &ExecCtx<'_>) -> Frame {
@@ -39,7 +40,7 @@ pub(in crate::connection) async fn set_op_store(
             SetOp::Diff => ShardRequest::SDiffStore { dest, keys },
         };
         super::route_to_shard(cx, dest_idx, req, |resp| match resp {
-            ShardResponse::SetStoreResult { count, .. } => Frame::Integer(count as i64),
+            ShardResponse::Len(count) => Frame::Integer(count as i64),
             other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
         })
         .await
@@ -118,45 +119,43 @@ pub(in crate::connection) async fn smove(
             destination,
             member,
         };
-        match cx.engine.send_to_shard(src_idx, req).await {
-            Ok(ShardResponse::Bool(moved)) => Frame::Integer(if moved { 1 } else { 0 }),
-            Ok(ShardResponse::WrongType) => super::wrongtype_error(),
-            Ok(ShardResponse::OutOfMemory) => super::oom_error(),
-            Ok(other) => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
-            Err(e) => Frame::Error(format!("ERR {e}")),
-        }
-    } else {
-        // across shards: check the destination, remove, then add, and put
-        // the member back if the add fails so a failed move changes nothing
-        if let Err(frame) = super::check_type(cx, dst_idx, &destination, "set").await {
-            return frame;
-        }
-        let rem_req = ShardRequest::SRem {
-            key: source.clone(),
-            members: vec![member.clone()],
-        };
-        let removed = match cx.engine.send_to_shard(src_idx, rem_req).await {
-            Ok(ShardResponse::Len(n)) => n,
-            Ok(ShardResponse::WrongType) => return super::wrongtype_error(),
-            Ok(other) => return Frame::Error(format!("ERR unexpected shard response: {other:?}")),
-            Err(e) => return Frame::Error(format!("ERR {e}")),
-        };
-
-        if removed == 0 {
-            return Frame::Integer(0);
-        }
-
-        let add = |key: String| ShardRequest::SAdd {
-            key,
-            members: vec![member.clone()],
-        };
-        let added =
-            super::route_to_shard(cx, dst_idx, add(destination), |_| Frame::Integer(1)).await;
-        if matches!(added, Frame::Error(_)) {
-            let _ = cx.engine.send_to_shard(src_idx, add(source)).await;
-        }
-        added
+        return super::route_to_shard(cx, src_idx, req, |resp| match resp {
+            ShardResponse::Bool(moved) => Frame::Integer(i64::from(moved)),
+            other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
+        })
+        .await;
     }
+
+    // across shards: check the destination, remove, then add, and put
+    // the member back if the add fails so a failed move changes nothing
+    if let Err(frame) = super::check_type(cx, dst_idx, &destination, "set").await {
+        return frame;
+    }
+    let rem_req = ShardRequest::SRem {
+        key: source.clone(),
+        members: vec![member.clone()],
+    };
+    let removed = match cx.engine.send_to_shard(src_idx, rem_req).await {
+        Ok(ShardResponse::Len(n)) => n,
+        Ok(ShardResponse::WrongType) => return super::wrongtype_error(),
+        Ok(ShardResponse::Err(msg)) => return Frame::Error(msg),
+        Ok(other) => return Frame::Error(format!("ERR unexpected shard response: {other:?}")),
+        Err(e) => return Frame::Error(format!("ERR {e}")),
+    };
+
+    if removed == 0 {
+        return Frame::Integer(0);
+    }
+
+    let add = |key: String| ShardRequest::SAdd {
+        key,
+        members: vec![member.clone()],
+    };
+    let added = super::route_to_shard(cx, dst_idx, add(destination), |_| Frame::Integer(1)).await;
+    if matches!(added, Frame::Error(_)) {
+        let _ = cx.engine.send_to_shard(src_idx, add(source)).await;
+    }
+    added
 }
 
 pub(in crate::connection) async fn sintercard(
@@ -164,33 +163,46 @@ pub(in crate::connection) async fn sintercard(
     limit: usize,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    // Fetch members for each key from its owning shard, then intersect.
-    // This handles keys spread across shards without cross-shard calls
-    // inside the keyspace layer.
-    let mut sets: Vec<std::collections::HashSet<String>> = Vec::with_capacity(keys.len());
-    for key in &keys {
-        let idx = cx.engine.shard_for_key(key);
-        let req = ShardRequest::SMembers { key: key.clone() };
-        match cx.engine.send_to_shard(idx, req).await {
-            Ok(ShardResponse::StringArray(members)) => {
-                // an empty set (including missing key) short-circuits to 0
+    let Some(first_key) = keys.first() else {
+        return Frame::Integer(0);
+    };
+
+    // Fast path: all keys live on one shard — compute cardinality in-place.
+    let first_idx = cx.engine.shard_for_key(first_key);
+    if keys.iter().all(|k| cx.engine.shard_for_key(k) == first_idx) {
+        let req = ShardRequest::SInterCard { keys, limit };
+        return super::route_to_shard(cx, first_idx, req, |resp| match resp {
+            ShardResponse::Integer(n) => Frame::Integer(n),
+            other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
+        })
+        .await;
+    }
+
+    // Cross-shard: intersect each shard's keys concurrently, then merge here.
+    let replies = match super::per_shard(cx, SetOp::Inter, keys, |_, keys| ShardRequest::SInter {
+        keys,
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(frame) => return frame,
+    };
+
+    let mut sets: Vec<HashSet<String>> = Vec::with_capacity(replies.len());
+    for resp in replies {
+        match resp {
+            ShardResponse::StringArray(members) => {
                 if members.is_empty() {
                     return Frame::Integer(0);
                 }
                 sets.push(members.into_iter().collect());
             }
-            Ok(ShardResponse::WrongType) => return super::wrongtype_error(),
-            Ok(other) => return Frame::Error(format!("ERR unexpected shard response: {other:?}")),
-            Err(e) => return Frame::Error(format!("ERR {e}")),
+            other => return Frame::Error(format!("ERR unexpected shard response: {other:?}")),
         }
     }
 
-    if sets.is_empty() {
-        return Frame::Integer(0);
-    }
-
-    // Start with the smallest set to minimise comparisons.
-    sets.sort_unstable_by_key(|s| s.len());
+    // Start with the smallest set to minimize comparisons.
+    sets.sort_unstable_by_key(HashSet::len);
     let Some((first, rest)) = sets.split_first() else {
         return Frame::Integer(0);
     };

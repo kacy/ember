@@ -61,14 +61,6 @@ pub fn parse_byte_size(input: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("byte size overflow: '{input}'"))
 }
 
-/// Parses a memory size string. Accepts all formats from `parse_byte_size`
-/// plus "0" as a special value meaning "unlimited".
-///
-/// This is the right function for maxmemory values.
-pub fn parse_memory_size(input: &str) -> Result<usize, String> {
-    parse_byte_size(input)
-}
-
 /// Parses an eviction policy name from a CLI string.
 pub fn parse_eviction_policy(input: &str) -> Result<EvictionPolicy, String> {
     match input.to_ascii_lowercase().as_str() {
@@ -92,14 +84,14 @@ pub fn parse_fsync_policy(input: &str) -> Result<FsyncPolicy, String> {
     }
 }
 
-/// Builds an `EngineConfig` from parsed CLI options.
-///
 /// Splits a server-wide memory limit evenly across shards, rounding down so
 /// the shards together never exceed the total.
 pub fn per_shard_memory(total: usize, shard_count: usize) -> usize {
     total / shard_count.max(1)
 }
 
+/// Builds an `EngineConfig` from parsed server options.
+///
 /// `max_memory` is the total server limit — it gets divided evenly
 /// across shards so each shard enforces its own share.
 pub fn build_engine_config(
@@ -136,7 +128,7 @@ pub fn build_engine_config(
 /// completely empty file is valid. Fields are grouped into sections that
 /// mirror the TOML layout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct EmberConfig {
     // -- server --
     pub bind: String,
@@ -147,36 +139,27 @@ pub struct EmberConfig {
     /// Path to an ACL file with `user <name> <rules...>` lines, loaded at
     /// startup. Empty means only the `default` user exists.
     pub aclfile: String,
-    #[serde(rename = "data-dir")]
     pub data_dir: String,
 
     // -- connections --
     pub maxclients: usize,
-    #[serde(rename = "idle-timeout-secs")]
     pub idle_timeout_secs: u64,
-    #[serde(rename = "max-pipeline-depth")]
     pub max_pipeline_depth: usize,
-    #[serde(rename = "max-auth-failures")]
     pub max_auth_failures: u32,
 
     // -- memory --
     pub maxmemory: String,
-    #[serde(rename = "maxmemory-policy")]
     pub maxmemory_policy: String,
 
     // -- persistence --
     pub appendonly: bool,
     pub appendfsync: String,
-    #[serde(rename = "active-expiry-interval-ms")]
     pub active_expiry_interval_ms: u64,
-    #[serde(rename = "aof-fsync-interval-secs")]
     pub aof_fsync_interval_secs: u64,
     /// automatically trigger a background save every N seconds. 0 = disabled.
-    #[serde(rename = "save-interval-secs")]
     pub save_interval_secs: u64,
     /// Path to a 32-byte key that encrypts the AOF and snapshots. Needs a
     /// build with the `encryption` feature.
-    #[serde(rename = "encryption-key-file")]
     pub encryption_key_file: String,
 
     // -- protobuf and grpc --
@@ -184,27 +167,18 @@ pub struct EmberConfig {
     pub protobuf: bool,
     /// Port for the gRPC listener, which builds with the `grpc` feature
     /// have. 0 disables it.
-    #[serde(rename = "grpc-port")]
     pub grpc_port: u16,
 
     // -- monitoring --
-    #[serde(rename = "metrics-port")]
     pub metrics_port: u16,
-    #[serde(rename = "slowlog-log-slower-than")]
     pub slowlog_log_slower_than: i64,
-    #[serde(rename = "slowlog-max-len")]
     pub slowlog_max_len: usize,
 
     // -- tls --
-    #[serde(rename = "tls-port")]
     pub tls_port: u16,
-    #[serde(rename = "tls-cert-file")]
     pub tls_cert_file: String,
-    #[serde(rename = "tls-key-file")]
     pub tls_key_file: String,
-    #[serde(rename = "tls-ca-cert-file")]
     pub tls_ca_cert_file: String,
-    #[serde(rename = "tls-auth-clients")]
     pub tls_auth_clients: String,
 
     // -- protected mode --
@@ -212,25 +186,17 @@ pub struct EmberConfig {
     /// password and the server is bound to a public address. `no` turns
     /// that off, for a network that is already private, such as a
     /// container's.
-    #[serde(rename = "protected-mode")]
     pub protected_mode: String,
 
     // -- notifications --
-    #[serde(rename = "notify-keyspace-events")]
     pub notify_keyspace_events: String,
 
     // -- protocol limits --
-    #[serde(rename = "max-key-len")]
     pub max_key_len: String,
-    #[serde(rename = "max-value-len")]
     pub max_value_len: String,
-    #[serde(rename = "max-subscriptions-per-connection")]
     pub max_subscriptions_per_connection: usize,
-    #[serde(rename = "max-pattern-len")]
     pub max_pattern_len: usize,
-    #[serde(rename = "read-buffer-capacity")]
     pub read_buffer_capacity: usize,
-    #[serde(rename = "max-buffer-size")]
     pub max_buffer_size: String,
 
     // -- cluster (nested table) --
@@ -284,7 +250,7 @@ impl Default for EmberConfig {
             max_key_len: "512kb".into(),
             max_value_len: "512mb".into(),
             max_subscriptions_per_connection: 10_000,
-            max_pattern_len: 256,
+            max_pattern_len: crate::pubsub::MAX_PATTERN_LEN,
             read_buffer_capacity: 4096,
             max_buffer_size: "64mb".into(),
 
@@ -296,19 +262,15 @@ impl Default for EmberConfig {
 
 /// Cluster-specific configuration (`[cluster]` section).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ClusterConfig {
     pub enabled: bool,
     pub bootstrap: bool,
-    #[serde(rename = "port-offset")]
     pub port_offset: u16,
     /// Ignored. Raft was removed; the key is still accepted so older
     /// config files load.
-    #[serde(rename = "raft-port-offset")]
     pub raft_port_offset: u16,
-    #[serde(rename = "node-timeout-ms")]
     pub node_timeout_ms: u64,
-    #[serde(rename = "auth-pass")]
     pub auth_pass: String,
     pub gossip: GossipSection,
 }
@@ -329,18 +291,13 @@ impl Default for ClusterConfig {
 
 /// Gossip tuning parameters (`[cluster.gossip]` section).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct GossipSection {
-    #[serde(rename = "protocol-period-ms")]
     pub protocol_period_ms: u64,
     /// Direct probe timeout. 0 means half of `node-timeout-ms`.
-    #[serde(rename = "probe-timeout-ms")]
     pub probe_timeout_ms: u64,
-    #[serde(rename = "suspicion-multiplier")]
     pub suspicion_multiplier: u32,
-    #[serde(rename = "indirect-probes")]
     pub indirect_probes: usize,
-    #[serde(rename = "max-piggyback")]
     pub max_piggyback: usize,
 }
 
@@ -358,13 +315,10 @@ impl Default for GossipSection {
 
 /// Engine internal tuning (`[engine]` section).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct EngineInternalsConfig {
-    #[serde(rename = "shard-channel-buffer")]
     pub shard_channel_buffer: usize,
-    #[serde(rename = "replication-broadcast-capacity")]
     pub replication_broadcast_capacity: usize,
-    #[serde(rename = "stats-poll-interval-secs")]
     pub stats_poll_interval_secs: u64,
 }
 
@@ -444,8 +398,8 @@ impl EmberConfig {
             max_buf_size,
             // 0 means no timeout, as with Redis's `timeout 0`
             idle_timeout: match self.idle_timeout_secs {
-                0 => Duration::MAX,
-                secs => Duration::from_secs(secs),
+                0 => None,
+                secs => Some(Duration::from_secs(secs)),
             },
             max_auth_failures: self.max_auth_failures,
             max_subscriptions_per_conn: self.max_subscriptions_per_connection,
@@ -589,22 +543,8 @@ impl EmberConfig {
     }
 
     /// Returns the requirepass value, or `None` if empty.
-    pub fn requirepass(&self) -> Option<String> {
-        if self.requirepass.is_empty() {
-            None
-        } else {
-            Some(self.requirepass.clone())
-        }
-    }
-
-    /// Returns the cluster auth-pass, or `None` if empty.
-    #[allow(dead_code)]
-    pub fn cluster_auth_pass(&self) -> Option<String> {
-        if self.cluster.auth_pass.is_empty() {
-            None
-        } else {
-            Some(self.cluster.auth_pass.clone())
-        }
+    pub fn requirepass(&self) -> Option<&str> {
+        (!self.requirepass.is_empty()).then_some(self.requirepass.as_str())
     }
 }
 
@@ -616,7 +556,8 @@ impl EmberConfig {
 pub struct ConnectionLimits {
     pub buf_capacity: usize,
     pub max_buf_size: usize,
-    pub idle_timeout: Duration,
+    /// Idle read timeout, or `None` when disabled (`idle-timeout-secs = 0`).
+    pub idle_timeout: Option<Duration>,
     pub max_auth_failures: u32,
     pub max_subscriptions_per_conn: usize,
     pub max_pattern_len: usize,
@@ -687,16 +628,15 @@ impl ConfigRegistry {
 
     /// Sets a configuration parameter at runtime.
     ///
-    /// Only parameters in the mutable whitelist can be changed. Numeric
-    /// parameters are validated before storing. Returns the new value on
-    /// success so the caller can apply side-effects.
+    /// Only parameters in the mutable whitelist can be changed. Numeric and
+    /// enum parameters are validated before storing.
     pub fn set(&self, param: &str, value: &str) -> Result<(), String> {
         let key = param.to_ascii_lowercase();
         if !MUTABLE_PARAMS.contains(&key.as_str()) {
             return Err(format!("ERR Unsupported CONFIG parameter: {param}"));
         }
 
-        // validate numeric params before storing — check both parse and bounds
+        // validate numeric and enum params before storing
         match key.as_str() {
             "slowlog-log-slower-than" => {
                 let v = value.parse::<i64>().map_err(|_| {
@@ -715,19 +655,18 @@ impl ConfigRegistry {
             }
             "maxmemory" => {
                 // Allow "0" (unlimited) or a memory string like "100M", "1G".
-                parse_memory_size(value).map_err(|_| {
+                parse_byte_size(value).map_err(|_| {
                     format!("ERR Invalid argument '{value}' for CONFIG SET '{key}'")
                 })?;
             }
-            "maxmemory-policy" => match value.to_ascii_lowercase().as_str() {
-                "noeviction" | "allkeys-lru" => {}
-                _ => {
-                    return Err(format!(
+            "maxmemory-policy" => {
+                parse_eviction_policy(value).map_err(|_| {
+                    format!(
                         "ERR Invalid argument '{value}' for CONFIG SET '{key}': \
-                             supported policies are noeviction and allkeys-lru"
-                    ));
-                }
-            },
+                         supported policies are noeviction and allkeys-lru"
+                    )
+                })?;
+            }
             "notify-keyspace-events" => {} // any string is valid; parsed at runtime
             _ => {}
         }
@@ -742,7 +681,7 @@ impl ConfigRegistry {
         let params = self.params.read().unwrap_or_else(|e| e.into_inner());
         params
             .get("maxmemory")
-            .and_then(|v| parse_memory_size(v).ok())
+            .and_then(|v| parse_byte_size(v).ok())
             .filter(|&n| n > 0)
     }
 
@@ -751,10 +690,7 @@ impl ConfigRegistry {
         let params = self.params.read().unwrap_or_else(|e| e.into_inner());
         params
             .get("maxmemory-policy")
-            .map(|v| match v.to_ascii_lowercase().as_str() {
-                "allkeys-lru" => EvictionPolicy::AllKeysLru,
-                _ => EvictionPolicy::NoEviction,
-            })
+            .and_then(|v| parse_eviction_policy(v).ok())
             .unwrap_or(EvictionPolicy::NoEviction)
     }
 
@@ -812,7 +748,9 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     let permissions = std::fs::metadata(path)?.permissions();
-    let tmp_path = path.with_extension("tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
     // a temp file left by a crash keeps its old permissions when reopened
     let _ = std::fs::remove_file(&tmp_path);
     let mut options = std::fs::OpenOptions::new();
@@ -1046,7 +984,7 @@ mod tests {
         let limits = cfg.connection_limits().unwrap();
         assert_eq!(limits.buf_capacity, 4096);
         assert_eq!(limits.max_buf_size, 64 * 1024 * 1024);
-        assert_eq!(limits.idle_timeout, Duration::from_secs(300));
+        assert_eq!(limits.idle_timeout, Some(Duration::from_secs(300)));
         assert_eq!(limits.max_key_len, 512 * 1024);
         assert_eq!(limits.max_value_len, 512 * 1024 * 1024);
     }
@@ -1067,7 +1005,7 @@ mod tests {
             idle_timeout_secs: 0,
             ..Default::default()
         };
-        assert_eq!(cfg.connection_limits().unwrap().idle_timeout, Duration::MAX);
+        assert_eq!(cfg.connection_limits().unwrap().idle_timeout, None);
     }
 
     #[test]

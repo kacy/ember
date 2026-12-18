@@ -1,6 +1,4 @@
-//! Shared execution context and helpers for command sub-modules.
-
-use std::sync::Arc;
+//! Shared execution context and helpers for multi-key/broadcast command handlers.
 
 use bytes::Bytes;
 use ember_core::{Engine, ShardRequest, ShardResponse, Value};
@@ -10,35 +8,30 @@ use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
 use crate::slowlog::SlowLog;
 
-pub(super) mod acl;
 pub(super) mod cluster;
-pub(super) mod hashes;
 pub(super) mod keyspace;
 pub(super) mod lists;
+#[cfg(feature = "protobuf")]
 pub(super) mod protobuf;
-pub(super) mod pubsub;
 pub(super) mod server;
 pub(super) mod sets;
 pub(super) mod sorted_sets;
 pub(super) mod strings;
-pub(super) mod vector;
 
-/// Shared execution context passed to every command handler.
+/// Shared execution context passed to command handlers.
 ///
-/// Bundles the references that most commands need — engine for shard
-/// routing, server context for config/cluster state, pub/sub manager
-/// for notifications, slow log, and the current client ID.
-pub(in crate::connection) struct ExecCtx<'a> {
+/// Bundles the borrowed server dependencies — engine for shard routing,
+/// server context for config/cluster state, pub/sub manager for
+/// notifications, and slow log.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecCtx<'a> {
     pub engine: &'a Engine,
-    pub ctx: &'a Arc<ServerContext>,
-    pub pubsub: &'a Arc<PubSubManager>,
-    pub slow_log: &'a Arc<SlowLog>,
-    /// Client identifier, available for commands that need per-connection context.
-    #[allow(dead_code)]
-    pub client_id: u64,
+    pub ctx: &'a ServerContext,
+    pub pubsub: &'a PubSubManager,
+    pub slow_log: &'a SlowLog,
 }
 
-impl<'a> ExecCtx<'a> {
+impl ExecCtx<'_> {
     /// Emits keyspace/keyevent notifications for a successful write command.
     ///
     /// No-op when `notify-keyspace-events` is `""` / zero (the common case).
@@ -95,20 +88,9 @@ pub(in crate::connection) fn oom_error() -> Frame {
     Frame::Error("OOM command not allowed when used memory > 'maxmemory'".into())
 }
 
-// ---------------------------------------------------------------------------
-// route_to_shard + response mapper helpers
-//
-// These eliminate the repetitive send → match → error-handling boilerplate
-// from every single-key command handler. The caller only provides the success
-// mapping via `map_ok`; common error variants are handled uniformly.
-// ---------------------------------------------------------------------------
-
-/// Routes a single-key command to its owning shard and maps the response.
+/// Routes a single request to its owning shard and maps the response.
 ///
 /// Handles WrongType, OutOfMemory, Err, and channel errors uniformly.
-/// The caller only maps the success case via `map_ok`. If `map_ok`
-/// doesn't recognise the response variant, it should return a
-/// `Frame::Error("ERR unexpected ...")` itself.
 pub(in crate::connection) async fn route_to_shard<F>(
     cx: &ExecCtx<'_>,
     shard_idx: usize,
@@ -136,28 +118,76 @@ pub(in crate::connection) fn resp_string_value(resp: ShardResponse) -> Frame {
     }
 }
 
-/// Maps `Integer(n)` → `Frame::Integer(n)`.
-pub(in crate::connection) fn resp_integer(resp: ShardResponse) -> Frame {
-    match resp {
-        ShardResponse::Integer(n) => Frame::Integer(n),
-        other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
-    }
-}
+/// Cursor-based multi-shard scan shared by `SCAN`, `PROTO.SCAN`, and `PROTO.FIND`.
+///
+/// Cursor encoding: `(shard_id << 48) | position_within_shard` (16 bits for
+/// shard index, 48 bits for within-shard position; `0` means start/done).
+pub(in crate::connection) async fn shard_scan<F>(
+    cursor: u64,
+    count: Option<usize>,
+    cx: &ExecCtx<'_>,
+    mut make_req: F,
+) -> Frame
+where
+    F: FnMut(u64, usize) -> ShardRequest,
+{
+    let shard_count = cx.engine.shard_count();
+    let count = count.unwrap_or(10);
 
-/// Maps `Bool(b)` → `Frame::Integer(0|1)`.
-pub(in crate::connection) fn resp_bool_int(resp: ShardResponse) -> Frame {
-    match resp {
-        ShardResponse::Bool(b) => Frame::Integer(i64::from(b)),
-        other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
-    }
-}
+    let (mut current_shard, mut current_pos) = if cursor == 0 {
+        (0usize, 0u64)
+    } else {
+        let shard_id = (cursor >> 48) as usize;
+        let position = cursor & 0xFFFF_FFFF_FFFF;
+        if shard_id >= shard_count {
+            return Frame::Array(vec![
+                Frame::Bulk(Bytes::from_static(b"0")),
+                Frame::Array(vec![]),
+            ]);
+        }
+        (shard_id, position)
+    };
 
-/// Maps `BulkString(val)` → `Frame::Bulk(Bytes::from(val))`.
-pub(in crate::connection) fn resp_bulk_string(resp: ShardResponse) -> Frame {
-    match resp {
-        ShardResponse::BulkString(val) => Frame::Bulk(Bytes::from(val)),
-        other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
+    let mut all_keys = Vec::new();
+    while all_keys.len() < count && current_shard < shard_count {
+        let req = make_req(current_pos, count.saturating_sub(all_keys.len()));
+        match cx.engine.send_to_shard(current_shard, req).await {
+            Ok(ShardResponse::Scan {
+                cursor: next_pos,
+                keys,
+            }) => {
+                all_keys.extend(keys);
+                if next_pos == 0 {
+                    current_shard += 1;
+                    current_pos = 0;
+                } else {
+                    current_pos = next_pos;
+                    break;
+                }
+            }
+            Ok(ShardResponse::Err(msg)) => return Frame::Error(msg),
+            Ok(other) => {
+                return Frame::Error(format!("ERR unexpected shard response: {other:?}"));
+            }
+            Err(e) => return Frame::Error(format!("ERR {e}")),
+        }
     }
+
+    let next_cursor = if current_shard >= shard_count {
+        0
+    } else {
+        ((current_shard as u64) << 48) | current_pos
+    };
+
+    Frame::Array(vec![
+        Frame::Bulk(Bytes::from(next_cursor.to_string())),
+        Frame::Array(
+            all_keys
+                .into_iter()
+                .map(|k| Frame::Bulk(Bytes::from(k)))
+                .collect(),
+        ),
+    ])
 }
 
 /// A set operation over several keys, for SUNION/SINTER/SDIFF and the
@@ -278,7 +308,7 @@ pub(in crate::connection) fn scored_to_frame(
     for (member, score) in items {
         frames.push(Frame::Bulk(Bytes::from(member)));
         if with_scores {
-            frames.push(Frame::Bulk(Bytes::from(format!("{score}"))));
+            frames.push(Frame::Bulk(Bytes::from(score.to_string())));
         }
     }
     Frame::Array(frames)

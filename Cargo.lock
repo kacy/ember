@@ -690,15 +690,12 @@ name = "ember-cluster"
 version = "0.4.10"
 dependencies = [
  "bytes",
- "crc32fast",
  "ember-protocol",
  "hmac",
  "rand",
  "sha2",
- "subtle",
  "tempfile",
  "thiserror 2.0.18",
- "tokio",
  "tracing",
  "uuid",
 ]
@@ -710,7 +707,6 @@ dependencies = [
  "bytes",
  "ember-client",
  "ember-protocol",
- "ember-server",
  "hyper-util",
  "prost 0.13.5",
  "prost-reflect",
@@ -734,7 +730,6 @@ dependencies = [
  "bytes",
  "crc32fast",
  "hkdf",
- "rand",
  "sha2",
  "tempfile",
  "thiserror 2.0.18",
@@ -764,7 +759,6 @@ dependencies = [
  "ember-persistence",
  "ember-protocol",
  "emberkv-core",
- "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -804,13 +798,8 @@ dependencies = [
  "ember-client",
  "ember-protocol",
  "rand",
- "rustls",
- "rustls-native-certs",
- "rustls-pki-types",
  "rustyline",
- "thiserror 2.0.18",
  "tokio",
- "tokio-rustls",
 ]
 
 [[package]]
@@ -925,7 +914,6 @@ checksum = "8b147ee9d1f6d097cef9ce628cd2ee62288d963e16fb287bd9286455b241382d"
 dependencies = [
  "futures-channel",
  "futures-core",
- "futures-executor",
  "futures-io",
  "futures-sink",
  "futures-task",
@@ -949,32 +937,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e3450815272ef58cec6d564423f6e755e25379b217b0bc688e295ba24df6b1d"
 
 [[package]]
-name = "futures-executor"
-version = "0.3.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baf29c38818342a3b26b5b923639e7b1f4a61fc5e76102d4b1981c6dc7a7579d"
-dependencies = [
- "futures-core",
- "futures-task",
- "futures-util",
-]
-
-[[package]]
 name = "futures-io"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cecba35d7ad927e23624b22ad55235f2239cfa44fd10428eecbeba6d6a717718"
-
-[[package]]
-name = "futures-macro"
-version = "0.3.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e835b70203e41293343137df5c0664546da5745f82ec9b84d40be8336958447b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
 
 [[package]]
 name = "futures-sink"
@@ -994,13 +960,9 @@ version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "389ca41296e6190b48053de0321d02a77f32f8a5d2461dd38762c0593805c6d6"
 dependencies = [
- "futures-channel",
  "futures-core",
- "futures-io",
- "futures-macro",
  "futures-sink",
  "futures-task",
- "memchr",
  "pin-project-lite",
  "slab",
 ]

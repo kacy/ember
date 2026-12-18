@@ -1,48 +1,15 @@
-//! String and bitmap command handlers.
+//! Multi-key string and bitmap command handlers (`BITOP`, `MGET`, `MSET`, `MSETNX`).
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use ember_core::{ShardRequest, ShardResponse, Value};
-use ember_protocol::{command::BitOpKind, Frame, SetExpire};
+use ember_core::{SetCondition, ShardRequest, ShardResponse, Value};
+use ember_protocol::{command::BitOpKind, Frame};
+
+use crate::keyspace_notifications::{notify_keyspace_event, FLAG_DOLLAR};
 
 use super::ExecCtx;
-
-pub(in crate::connection) async fn getbit(key: String, offset: u64, cx: &ExecCtx<'_>) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::GetBit { key, offset };
-    super::route_to_shard(cx, idx, req, super::resp_integer).await
-}
-
-pub(in crate::connection) async fn setbit(
-    key: String,
-    offset: u64,
-    value: u8,
-    cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::SetBit { key, offset, value };
-    super::route_to_shard(cx, idx, req, super::resp_integer).await
-}
-
-pub(in crate::connection) async fn bitcount(
-    key: String,
-    range: Option<ember_protocol::command::BitRange>,
-    cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::BitCount { key, range };
-    super::route_to_shard(cx, idx, req, super::resp_integer).await
-}
-
-pub(in crate::connection) async fn bitpos(
-    key: String,
-    bit: u8,
-    range: Option<ember_protocol::command::BitRange>,
-    cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::BitPos { key, bit, range };
-    super::route_to_shard(cx, idx, req, super::resp_integer).await
-}
 
 pub(in crate::connection) async fn bitop(
     op: BitOpKind,
@@ -51,8 +18,7 @@ pub(in crate::connection) async fn bitop(
     cx: &ExecCtx<'_>,
 ) -> Frame {
     // Read source keys from their respective shards, then compute the
-    // bitwise result here and write it to dest's shard. This is
-    // necessary because source keys may live on different shards.
+    // bitwise result here and write it to dest's shard.
     let responses = match cx
         .engine
         .route_multi(&keys, |k| ShardRequest::Get { key: k })
@@ -66,7 +32,6 @@ pub(in crate::connection) async fn bitop(
     for r in responses {
         match r {
             ShardResponse::Value(Some(Value::String(b))) => sources.push(b),
-            ShardResponse::Value(None) => sources.push(Bytes::new()),
             ShardResponse::WrongType => return super::wrongtype_error(),
             _ => sources.push(Bytes::new()),
         }
@@ -122,8 +87,7 @@ pub(in crate::connection) async fn bitop(
             key: dest,
             value: Bytes::from(result),
             expire: None,
-            nx: false,
-            xx: false,
+            condition: SetCondition::Always,
         }
     };
     match cx.engine.send_to_shard(dest_idx, req).await {
@@ -131,57 +95,10 @@ pub(in crate::connection) async fn bitop(
             Frame::Integer(result_len as i64)
         }
         Ok(ShardResponse::OutOfMemory) => super::oom_error(),
+        Ok(ShardResponse::Err(msg)) => Frame::Error(msg),
         Ok(other) => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
         Err(e) => Frame::Error(format!("ERR {e}")),
     }
-}
-
-pub(in crate::connection) async fn getdel(key: String, cx: &ExecCtx<'_>) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::GetDel { key };
-    super::route_to_shard(cx, idx, req, super::resp_string_value).await
-}
-
-pub(in crate::connection) async fn getex(
-    key: String,
-    expire: Option<Option<SetExpire>>,
-    cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    // convert SetExpire into an Option<Option<u64>> (milliseconds from now)
-    let expire_ms: Option<Option<u64>> = expire.map(|opt| {
-        opt.map(|se| match se {
-            SetExpire::Ex(s) => s.saturating_mul(1_000),
-            SetExpire::Px(ms) => ms,
-            SetExpire::ExAt(ts) => {
-                use std::time::{SystemTime, UNIX_EPOCH};
-                let now_s = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                ts.saturating_sub(now_s).saturating_mul(1_000)
-            }
-            SetExpire::PxAt(ts_ms) => {
-                use std::time::{SystemTime, UNIX_EPOCH};
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                ts_ms.saturating_sub(now_ms)
-            }
-        })
-    });
-    let req = ShardRequest::GetEx {
-        key,
-        expire: expire_ms,
-    };
-    super::route_to_shard(cx, idx, req, super::resp_string_value).await
-}
-
-pub(in crate::connection) async fn getset(key: String, value: Bytes, cx: &ExecCtx<'_>) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::GetSet { key, value };
-    super::route_to_shard(cx, idx, req, super::resp_string_value).await
 }
 
 pub(in crate::connection) async fn mget(keys: Vec<String>, cx: &ExecCtx<'_>) -> Frame {
@@ -195,9 +112,7 @@ pub(in crate::connection) async fn mget(keys: Vec<String>, cx: &ExecCtx<'_>) -> 
                 .into_iter()
                 .map(|r| match r {
                     ShardResponse::Value(Some(Value::String(data))) => Frame::Bulk(data),
-                    ShardResponse::Value(None) => Frame::Null,
-                    // MGET on wrong type returns null per Redis behavior
-                    ShardResponse::WrongType => Frame::Null,
+                    // MGET on missing or wrong-type keys returns null per Redis behavior
                     _ => Frame::Null,
                 })
                 .collect();
@@ -209,32 +124,35 @@ pub(in crate::connection) async fn mget(keys: Vec<String>, cx: &ExecCtx<'_>) -> 
 
 pub(in crate::connection) async fn mset(pairs: Vec<(String, Bytes)>, cx: &ExecCtx<'_>) -> Frame {
     // Fan out individual SET requests — MSET always succeeds (or OOMs).
-    // We build a HashMap for O(1) value lookups during routing. If there
-    // are duplicate keys in pairs, the HashMap keeps the last value, which
-    // matches Redis semantics (last write wins).
+    // A HashMap keeps the last value for duplicate keys (Redis last-write-wins).
     let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
-    let values: std::collections::HashMap<String, Bytes> = pairs.into_iter().collect();
+    let values: HashMap<String, Bytes> = pairs.into_iter().collect();
 
     match cx
         .engine
         .route_multi(&keys, |k| {
-            // Safe: k comes from keys, which came from pairs, so it exists in values.
             let value = values.get(&k).cloned().unwrap_or_default();
             ShardRequest::Set {
                 key: k,
                 value,
                 expire: None,
-                nx: false,
-                xx: false,
+                condition: SetCondition::Always,
             }
         })
         .await
     {
         Ok(responses) => {
-            // check if any SET failed due to OOM
             for r in &responses {
-                if matches!(r, ShardResponse::OutOfMemory) {
-                    return super::oom_error();
+                match r {
+                    ShardResponse::OutOfMemory => return super::oom_error(),
+                    ShardResponse::Err(msg) => return Frame::Error(msg.clone()),
+                    _ => {}
+                }
+            }
+            let flags = cx.ctx.keyspace_event_flags.load(Ordering::Relaxed);
+            if flags != 0 {
+                for key in &keys {
+                    notify_keyspace_event(flags, FLAG_DOLLAR, "set", key, cx.pubsub);
                 }
             }
             Frame::Simple("OK".into())
@@ -244,24 +162,13 @@ pub(in crate::connection) async fn mset(pairs: Vec<(String, Bytes)>, cx: &ExecCt
 }
 
 pub(in crate::connection) async fn msetnx(pairs: Vec<(String, Bytes)>, cx: &ExecCtx<'_>) -> Frame {
-    // MSETNX is all-or-nothing: set all keys only if none exist.
-    //
-    // We implement this with two fan-out passes:
-    //   1. Check existence of every key across all shards.
-    //   2. If all are absent, write all pairs.
-    //
-    // This is not atomic across shards (no distributed transaction),
-    // but matches Redis cluster semantics where MSETNX pairs must
-    // share a hash slot. For single-node mode it is correct.
     if pairs.is_empty() {
-        // unreachable in practice (the parser enforces arity); message kept
-        // in the canonical WrongArity format for consistency
         return Frame::Error("ERR wrong number of arguments for 'MSETNX' command".into());
     }
 
     let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
 
-    // phase 1: check existence
+    // phase 1: check existence across shards
     let exists_responses = match cx
         .engine
         .route_multi(&keys, |k| ShardRequest::Exists { key: k })
@@ -271,15 +178,15 @@ pub(in crate::connection) async fn msetnx(pairs: Vec<(String, Bytes)>, cx: &Exec
         Err(e) => return Frame::Error(format!("ERR {e}")),
     };
 
-    let any_exists = exists_responses
+    if exists_responses
         .iter()
-        .any(|r| matches!(r, ShardResponse::Bool(true)));
-    if any_exists {
+        .any(|r| matches!(r, ShardResponse::Bool(true)))
+    {
         return Frame::Integer(0);
     }
 
     // phase 2: write all pairs
-    let values: std::collections::HashMap<String, Bytes> = pairs.into_iter().collect();
+    let values: HashMap<String, Bytes> = pairs.into_iter().collect();
     match cx
         .engine
         .route_multi(&keys, |k| {
@@ -288,16 +195,23 @@ pub(in crate::connection) async fn msetnx(pairs: Vec<(String, Bytes)>, cx: &Exec
                 key: k,
                 value,
                 expire: None,
-                nx: false,
-                xx: false,
+                condition: SetCondition::Always,
             }
         })
         .await
     {
         Ok(responses) => {
             for r in &responses {
-                if matches!(r, ShardResponse::OutOfMemory) {
-                    return super::oom_error();
+                match r {
+                    ShardResponse::OutOfMemory => return super::oom_error(),
+                    ShardResponse::Err(msg) => return Frame::Error(msg.clone()),
+                    _ => {}
+                }
+            }
+            let flags = cx.ctx.keyspace_event_flags.load(Ordering::Relaxed);
+            if flags != 0 {
+                for key in &keys {
+                    notify_keyspace_event(flags, FLAG_DOLLAR, "set", key, cx.pubsub);
                 }
             }
             Frame::Integer(1)

@@ -1,29 +1,67 @@
-//! The gRPC listener: accepts connections within `maxclients`, and runs
-//! the TLS handshake when TLS is configured.
+//! The gRPC listener: accepts connections within `maxclients`, updates
+//! connection counters/metrics, runs the TLS handshake when configured,
+//! and exits cleanly on shutdown.
 
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 use tracing::warn;
 
+use crate::server::{ServerContext, ACCEPT_ERROR_BACKOFF};
+
+/// Stream of accepted gRPC connections passed to `Server::serve_with_incoming`.
+pub(crate) type GrpcIncoming = ReceiverStream<io::Result<Conn>>;
+
 /// An accepted gRPC connection. It holds one of the `maxclients` places
-/// while open, and reports its TCP addresses so protected mode can check
-/// the peer.
+/// while open, tracks active connection metrics via [`Drop`], and reports
+/// its TCP addresses so protected mode can check the peer.
 pub(crate) struct Conn {
     io: Io,
     info: TcpConnectInfo,
     _permit: OwnedSemaphorePermit,
+    ctx: Arc<ServerContext>,
+}
+
+impl Conn {
+    fn new(
+        io: Io,
+        info: TcpConnectInfo,
+        permit: OwnedSemaphorePermit,
+        ctx: Arc<ServerContext>,
+    ) -> Self {
+        ctx.connections_accepted.fetch_add(1, Ordering::Relaxed);
+        ctx.connections_active.fetch_add(1, Ordering::Relaxed);
+        if ctx.metrics_enabled {
+            crate::metrics::on_connection_accepted();
+        }
+        Self {
+            io,
+            info,
+            _permit: permit,
+            ctx,
+        }
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.ctx.connections_active.fetch_sub(1, Ordering::Relaxed);
+        if self.ctx.metrics_enabled {
+            crate::metrics::on_connection_closed();
+        }
+    }
 }
 
 enum Io {
@@ -84,26 +122,41 @@ impl AsyncWrite for Conn {
 /// Each connection takes a place from `clients`, the semaphore RESP
 /// connections share, and is closed when none is left. With `tls`, each
 /// handshake runs in its own task, so a slow client doesn't hold up the
-/// others.
+/// others. Stops accepting cleanly when `shutdown` signals `true`.
 pub(crate) async fn incoming(
     addr: SocketAddr,
     tls: Option<TlsAcceptor>,
     clients: Arc<Semaphore>,
-) -> io::Result<ReceiverStream<io::Result<Conn>>> {
+    ctx: Arc<ServerContext>,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<GrpcIncoming> {
     let listener = TcpListener::bind(addr).await?;
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
-        while !tx.is_closed() {
-            let (stream, peer) = match listener.accept().await {
+        while !tx.is_closed() && !*shutdown.borrow() {
+            let accepted = tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                res = listener.accept() => res,
+            };
+            let (stream, peer) = match accepted {
                 Ok(conn) => conn,
                 Err(e) => {
                     warn!("gRPC accept error: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };
             let Ok(permit) = Arc::clone(&clients).try_acquire_owned() else {
                 warn!("connection limit reached, dropping gRPC connection from {peer}");
+                if ctx.metrics_enabled {
+                    crate::metrics::on_connection_rejected();
+                }
                 continue;
             };
             let _ = stream.set_nodelay(true);
@@ -111,22 +164,17 @@ pub(crate) async fn incoming(
             let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
             let info = stream.connect_info();
             let Some(acceptor) = tls.clone() else {
-                let conn = Conn {
-                    io: Io::Plain(stream),
-                    info,
-                    _permit: permit,
-                };
-                let _ = tx.send(Ok(conn)).await;
+                let conn = Conn::new(Io::Plain(stream), info, permit, Arc::clone(&ctx));
+                if tx.send(Ok(conn)).await.is_err() {
+                    break;
+                }
                 continue;
             };
             let tx = tx.clone();
+            let ctx = Arc::clone(&ctx);
             tokio::spawn(async move {
                 if let Some(stream) = crate::server::tls_handshake(acceptor, stream, peer).await {
-                    let conn = Conn {
-                        io: Io::Tls(Box::new(stream)),
-                        info,
-                        _permit: permit,
-                    };
+                    let conn = Conn::new(Io::Tls(Box::new(stream)), info, permit, ctx);
                     let _ = tx.send(Ok(conn)).await;
                 }
             });
