@@ -7,14 +7,17 @@
 //!
 //! Only compiled when the `protobuf` feature is enabled.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use ember_protocol::Frame;
+use prost_reflect::prost::Message;
 use prost_reflect::{
     DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, ReflectMessage,
 };
+use smallvec::SmallVec;
 use thiserror::Error;
 
 /// Maximum allowed size for a `FileDescriptorSet` in bytes (10 MB).
@@ -64,14 +67,10 @@ pub enum SchemaError {
     TooManySchemas(usize, usize),
 }
 
-/// A registered schema: the raw descriptor bytes and the parsed pool.
+/// A registered schema: the raw descriptor bytes and its message type names.
 struct RegisteredSchema {
     /// Raw `FileDescriptorSet` bytes, kept for persistence.
     descriptor_bytes: Bytes,
-    /// Parsed descriptor pool. Used during registration to build the
-    /// message cache, and in tests to construct dynamic messages.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pool: DescriptorPool,
     /// All message type full names in this schema.
     message_types: Vec<String>,
 }
@@ -80,9 +79,6 @@ struct RegisteredSchema {
 ///
 /// Each schema is identified by a user-chosen name (e.g. "users/v1")
 /// and contains one or more message type definitions.
-///
-/// Debug is implemented manually because `DescriptorPool` doesn't
-/// derive it.
 pub struct SchemaRegistry {
     schemas: HashMap<String, RegisteredSchema>,
     /// Flattened index of message type full name -> descriptor, built from
@@ -116,6 +112,15 @@ impl SchemaRegistry {
         name: String,
         descriptor_bytes: Bytes,
     ) -> Result<Vec<String>, SchemaError> {
+        self.register_with_limit(name, descriptor_bytes, MAX_DESCRIPTOR_BYTES)
+    }
+
+    fn register_with_limit(
+        &mut self,
+        name: String,
+        descriptor_bytes: Bytes,
+        max_descriptor_bytes: usize,
+    ) -> Result<Vec<String>, SchemaError> {
         if self.schemas.contains_key(&name) {
             return Err(SchemaError::AlreadyExists(name));
         }
@@ -124,41 +129,14 @@ impl SchemaRegistry {
             return Err(SchemaError::TooManySchemas(self.schemas.len(), MAX_SCHEMAS));
         }
 
-        if descriptor_bytes.len() > MAX_DESCRIPTOR_BYTES {
+        if descriptor_bytes.len() > max_descriptor_bytes {
             return Err(SchemaError::DescriptorTooLarge(
                 descriptor_bytes.len(),
-                MAX_DESCRIPTOR_BYTES,
+                max_descriptor_bytes,
             ));
         }
 
-        let pool = DescriptorPool::decode(descriptor_bytes.as_ref())
-            .map_err(|e| SchemaError::InvalidDescriptor(e.to_string()))?;
-
-        let message_types: Vec<String> = pool
-            .all_messages()
-            .map(|m| m.full_name().to_owned())
-            .collect();
-
-        if message_types.is_empty() {
-            return Err(SchemaError::InvalidDescriptor(
-                "no message types found in descriptor".into(),
-            ));
-        }
-
-        for desc in pool.all_messages() {
-            self.message_cache.insert(desc.full_name().to_owned(), desc);
-        }
-
-        self.schemas.insert(
-            name,
-            RegisteredSchema {
-                descriptor_bytes,
-                pool,
-                message_types: message_types.clone(),
-            },
-        );
-
-        Ok(message_types)
+        self.decode_and_insert(name, descriptor_bytes, true)
     }
 
     /// Validates that `data` is a valid encoding of `message_type`.
@@ -166,18 +144,19 @@ impl SchemaRegistry {
     /// Checks the value size limit before decoding.
     /// Searches all registered schemas for the type name.
     pub fn validate(&self, message_type: &str, data: &[u8]) -> Result<(), SchemaError> {
-        if data.len() > MAX_PROTO_VALUE_BYTES {
-            return Err(SchemaError::ValueTooLarge(
-                data.len(),
-                MAX_PROTO_VALUE_BYTES,
-            ));
+        self.validate_with_limit(message_type, data, MAX_PROTO_VALUE_BYTES)
+    }
+
+    fn validate_with_limit(
+        &self,
+        message_type: &str,
+        data: &[u8],
+        max_value_bytes: usize,
+    ) -> Result<(), SchemaError> {
+        if data.len() > max_value_bytes {
+            return Err(SchemaError::ValueTooLarge(data.len(), max_value_bytes));
         }
-
-        let descriptor = self.find_message(message_type)?;
-
-        DynamicMessage::decode(descriptor, data)
-            .map_err(|e| SchemaError::ValidationFailed(e.to_string()))?;
-
+        let _ = self.decode_message(message_type, data)?;
         Ok(())
     }
 
@@ -208,19 +187,32 @@ impl SchemaRegistry {
         if self.schemas.contains_key(&name) {
             return;
         }
+        if let Err(e) = self.decode_and_insert(name.clone(), descriptor_bytes, false) {
+            tracing::warn!(schema = %name, "failed to restore schema: {e}");
+        }
+    }
 
-        let pool = match DescriptorPool::decode(descriptor_bytes.as_ref()) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(schema = %name, "failed to restore schema: {e}");
-                return;
-            }
-        };
+    /// Decodes a `FileDescriptorSet` and inserts the schema and its message
+    /// descriptors into the registry.
+    fn decode_and_insert(
+        &mut self,
+        name: String,
+        descriptor_bytes: Bytes,
+        require_messages: bool,
+    ) -> Result<Vec<String>, SchemaError> {
+        let pool = DescriptorPool::decode(descriptor_bytes.as_ref())
+            .map_err(|e| SchemaError::InvalidDescriptor(e.to_string()))?;
 
         let message_types: Vec<String> = pool
             .all_messages()
             .map(|m| m.full_name().to_owned())
             .collect();
+
+        if require_messages && message_types.is_empty() {
+            return Err(SchemaError::InvalidDescriptor(
+                "no message types found in descriptor".into(),
+            ));
+        }
 
         for desc in pool.all_messages() {
             self.message_cache.insert(desc.full_name().to_owned(), desc);
@@ -230,10 +222,11 @@ impl SchemaRegistry {
             name,
             RegisteredSchema {
                 descriptor_bytes,
-                pool,
-                message_types,
+                message_types: message_types.clone(),
             },
         );
+
+        Ok(message_types)
     }
 
     /// Reads a single field from an encoded protobuf message.
@@ -248,9 +241,7 @@ impl SchemaRegistry {
         data: &[u8],
         field_path: &str,
     ) -> Result<Frame, SchemaError> {
-        let descriptor = self.find_message(type_name)?;
-        let msg = DynamicMessage::decode(descriptor, data)
-            .map_err(|e| SchemaError::ValidationFailed(e.to_string()))?;
+        let msg = self.decode_message(type_name, data)?;
         let (value, field_desc) = resolve_field_path(&msg, field_path)?;
         value_to_frame(&value, &field_desc)
     }
@@ -267,9 +258,7 @@ impl SchemaRegistry {
         data: &[u8],
         field_path: &str,
     ) -> Result<String, SchemaError> {
-        let descriptor = self.find_message(type_name)?;
-        let msg = DynamicMessage::decode(descriptor, data)
-            .map_err(|e| SchemaError::ValidationFailed(e.to_string()))?;
+        let msg = self.decode_message(type_name, data)?;
         let (value, field_desc) = resolve_field_path(&msg, field_path)?;
         value_to_comparison_string(&value, &field_desc)
     }
@@ -289,19 +278,11 @@ impl SchemaRegistry {
         field_path: &str,
         raw_value: &str,
     ) -> Result<Bytes, SchemaError> {
-        let descriptor = self.find_message(type_name)?;
-        let mut msg = DynamicMessage::decode(descriptor, data)
-            .map_err(|e| SchemaError::ValidationFailed(e.to_string()))?;
-
-        let (parent, leaf_name, leaf_desc) = resolve_field_path_mut(&mut msg, field_path)?;
+        let mut msg = self.decode_message(type_name, data)?;
+        let (parent, leaf_desc) = resolve_field_path_mut(&mut msg, field_path)?;
         let parsed = parse_field_value(raw_value, &leaf_desc)?;
-        parent.set_field_by_name(&leaf_name, parsed);
-
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf)
-            .map_err(|e| SchemaError::ValidationFailed(format!("re-encode failed: {e}")))?;
-        Ok(Bytes::from(buf))
+        parent.set_field(&leaf_desc, parsed);
+        encode_message(&msg)
     }
 
     /// Clears a single field in an encoded protobuf message, resetting it
@@ -315,18 +296,17 @@ impl SchemaRegistry {
         data: &[u8],
         field_path: &str,
     ) -> Result<Bytes, SchemaError> {
+        let mut msg = self.decode_message(type_name, data)?;
+        let (parent, leaf_desc) = resolve_field_path_mut(&mut msg, field_path)?;
+        parent.clear_field(&leaf_desc);
+        encode_message(&msg)
+    }
+
+    /// Decodes `data` into a `DynamicMessage` for `type_name`.
+    fn decode_message(&self, type_name: &str, data: &[u8]) -> Result<DynamicMessage, SchemaError> {
         let descriptor = self.find_message(type_name)?;
-        let mut msg = DynamicMessage::decode(descriptor, data)
-            .map_err(|e| SchemaError::ValidationFailed(e.to_string()))?;
-
-        let (parent, leaf_name, _leaf_desc) = resolve_field_path_mut(&mut msg, field_path)?;
-        parent.clear_field_by_name(&leaf_name);
-
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf)
-            .map_err(|e| SchemaError::ValidationFailed(format!("re-encode failed: {e}")))?;
-        Ok(Bytes::from(buf))
+        DynamicMessage::decode(descriptor, data)
+            .map_err(|e| SchemaError::ValidationFailed(e.to_string()))
     }
 
     /// Looks up a message descriptor by full name. O(1) via the
@@ -339,27 +319,31 @@ impl SchemaRegistry {
     }
 }
 
-/// Walks a dot-separated field path through a `DynamicMessage`, returning
-/// the leaf value (owned) and its field descriptor.
-///
-/// Intermediate path segments must be message-typed fields. The leaf
-/// segment is the target field whose value is returned.
-fn resolve_field_path(
-    msg: &DynamicMessage,
-    path: &str,
-) -> Result<(prost_reflect::Value, FieldDescriptor), SchemaError> {
+/// Encodes a `DynamicMessage` into serialized protobuf bytes.
+fn encode_message(msg: &DynamicMessage) -> Result<Bytes, SchemaError> {
+    let mut buf = Vec::with_capacity(msg.encoded_len());
+    msg.encode(&mut buf)
+        .map_err(|e| SchemaError::ValidationFailed(format!("re-encode failed: {e}")))?;
+    Ok(Bytes::from(buf))
+}
+
+/// Splits and validates a dot-separated field path without heap allocation
+/// for paths within [`MAX_FIELD_PATH_DEPTH`].
+fn parse_field_path(path: &str) -> Result<SmallVec<[&str; MAX_FIELD_PATH_DEPTH]>, SchemaError> {
     if path.is_empty() {
         return Err(SchemaError::FieldNotFound("empty field path".into()));
     }
 
-    let segments: Vec<&str> = path.split('.').collect();
-    for seg in &segments {
+    let mut segments = SmallVec::<[&str; MAX_FIELD_PATH_DEPTH]>::new();
+    for seg in path.split('.') {
         if seg.is_empty() {
             return Err(SchemaError::FieldNotFound(format!(
                 "invalid field path '{path}': empty segment"
             )));
         }
+        segments.push(seg);
     }
+
     if segments.len() > MAX_FIELD_PATH_DEPTH {
         return Err(SchemaError::PathTooDeep(
             segments.len(),
@@ -367,49 +351,57 @@ fn resolve_field_path(
         ));
     }
 
-    // fast path: single-segment reads can borrow directly without cloning
-    if segments.len() == 1 {
-        let field_desc = msg
-            .descriptor()
-            .get_field_by_name(segments[0])
-            .ok_or_else(|| SchemaError::FieldNotFound(segments[0].to_string()))?;
-        let value = msg.get_field(&field_desc).into_owned();
-        return Ok((value, field_desc));
-    }
+    Ok(segments)
+}
 
-    // multi-segment: clone is unavoidable due to prost-reflect API
-    let mut current_msg = msg.clone();
+/// Walks a dot-separated field path through a `DynamicMessage`, returning
+/// the leaf value (owned) and its field descriptor.
+///
+/// Intermediate path segments must be message-typed fields. Present nested
+/// messages are borrowed directly without cloning the root message.
+fn resolve_field_path(
+    msg: &DynamicMessage,
+    path: &str,
+) -> Result<(prost_reflect::Value, FieldDescriptor), SchemaError> {
+    let segments = parse_field_path(path)?;
+    let (leaf, parents) = segments
+        .split_last()
+        .ok_or_else(|| SchemaError::FieldNotFound("empty field path".into()))?;
 
-    for (i, segment) in segments.iter().enumerate() {
-        let field_desc = current_msg
+    let mut current = Cow::Borrowed(msg);
+    for &segment in parents {
+        let field_desc = current
             .descriptor()
             .get_field_by_name(segment)
-            .ok_or_else(|| SchemaError::FieldNotFound(segment.to_string()))?;
+            .ok_or_else(|| SchemaError::FieldNotFound(segment.to_owned()))?;
 
-        let value = current_msg.get_field(&field_desc).into_owned();
-
-        if i == segments.len() - 1 {
-            return Ok((value, field_desc));
-        }
-
-        // intermediate segment — must be a message type
-        match value {
-            prost_reflect::Value::Message(nested) => {
-                current_msg = nested;
-            }
-            _ => {
-                return Err(SchemaError::FieldNotFound(format!(
-                    "'{segment}' is not a message field, cannot traverse further"
-                )));
-            }
-        }
+        current = match current {
+            Cow::Borrowed(m) => match m.get_field(&field_desc) {
+                Cow::Borrowed(prost_reflect::Value::Message(nested)) => Cow::Borrowed(nested),
+                Cow::Owned(prost_reflect::Value::Message(nested)) => Cow::Owned(nested),
+                _ => {
+                    return Err(SchemaError::FieldNotFound(format!(
+                        "'{segment}' is not a message field, cannot traverse further"
+                    )));
+                }
+            },
+            Cow::Owned(m) => match m.get_field(&field_desc).into_owned() {
+                prost_reflect::Value::Message(nested) => Cow::Owned(nested),
+                _ => {
+                    return Err(SchemaError::FieldNotFound(format!(
+                        "'{segment}' is not a message field, cannot traverse further"
+                    )));
+                }
+            },
+        };
     }
 
-    // the loop always returns at the leaf segment, but if the segments vec
-    // were somehow empty after validation, return a clear error instead of panicking
-    Err(SchemaError::FieldNotFound(
-        "failed to resolve field path".into(),
-    ))
+    let field_desc = current
+        .descriptor()
+        .get_field_by_name(leaf)
+        .ok_or_else(|| SchemaError::FieldNotFound((*leaf).to_owned()))?;
+    let value = current.get_field(&field_desc).into_owned();
+    Ok((value, field_desc))
 }
 
 /// Converts a `prost_reflect::Value` + its field descriptor into a RESP3 frame.
@@ -420,13 +412,6 @@ fn value_to_frame(
     value: &prost_reflect::Value,
     field_desc: &FieldDescriptor,
 ) -> Result<Frame, SchemaError> {
-    // reject repeated and map fields up front
-    if field_desc.is_list() || field_desc.is_map() {
-        return Err(SchemaError::ValidationFailed(
-            "use PROTO.GET for repeated/map fields".into(),
-        ));
-    }
-
     match value {
         prost_reflect::Value::String(s) => Ok(Frame::Bulk(Bytes::from(s.clone()))),
         prost_reflect::Value::Bytes(b) => Ok(Frame::Bulk(b.clone())),
@@ -442,15 +427,13 @@ fn value_to_frame(
         }
         prost_reflect::Value::F32(n) => Ok(Frame::Bulk(Bytes::from(format!("{n}")))),
         prost_reflect::Value::F64(n) => Ok(Frame::Bulk(Bytes::from(format!("{n}")))),
-        prost_reflect::Value::Bool(b) => Ok(Frame::Integer(if *b { 1 } else { 0 })),
+        prost_reflect::Value::Bool(b) => Ok(Frame::Integer(i64::from(*b))),
         prost_reflect::Value::EnumNumber(n) => {
-            // look up the enum value name from the descriptor
             if let Kind::Enum(enum_desc) = field_desc.kind() {
                 if let Some(val) = enum_desc.get_value(*n) {
                     return Ok(Frame::Bulk(Bytes::from(val.name().to_owned())));
                 }
             }
-            // fallback: return the numeric value
             Ok(Frame::Integer(i64::from(*n)))
         }
         prost_reflect::Value::Message(_) => Err(SchemaError::ValidationFailed(
@@ -473,11 +456,6 @@ fn value_to_comparison_string(
     value: &prost_reflect::Value,
     field_desc: &FieldDescriptor,
 ) -> Result<String, SchemaError> {
-    if field_desc.is_list() || field_desc.is_map() {
-        return Err(SchemaError::ValidationFailed(
-            "PROTO.FIND does not support repeated/map fields".into(),
-        ));
-    }
     match value {
         prost_reflect::Value::String(s) => Ok(s.clone()),
         prost_reflect::Value::Bytes(b) => Ok(String::from_utf8_lossy(b).into_owned()),
@@ -509,81 +487,43 @@ fn value_to_comparison_string(
 }
 
 /// Walks a dot-separated field path through a mutable `DynamicMessage`,
-/// returning the parent message (mutably), the leaf field name, and its
-/// descriptor. Used by `set_field` and `clear_field`.
-///
-/// For a simple path like `"name"`, returns `(msg, "name", desc)`.
-/// For a nested path like `"address.city"`, drills into the `address`
-/// message field and returns `(address_msg, "city", city_desc)`.
+/// returning the parent message (mutably) and the leaf field descriptor.
+/// Used by `set_field` and `clear_field`.
 fn resolve_field_path_mut<'a>(
     msg: &'a mut DynamicMessage,
     path: &str,
-) -> Result<(&'a mut DynamicMessage, String, FieldDescriptor), SchemaError> {
-    if path.is_empty() {
-        return Err(SchemaError::FieldNotFound("empty field path".into()));
-    }
+) -> Result<(&'a mut DynamicMessage, FieldDescriptor), SchemaError> {
+    let segments = parse_field_path(path)?;
+    let (leaf, parents) = segments
+        .split_last()
+        .ok_or_else(|| SchemaError::FieldNotFound("empty field path".into()))?;
 
-    let segments: Vec<&str> = path.split('.').collect();
-    for seg in &segments {
-        if seg.is_empty() {
-            return Err(SchemaError::FieldNotFound(format!(
-                "invalid field path '{path}': empty segment"
-            )));
-        }
-    }
-    if segments.len() > MAX_FIELD_PATH_DEPTH {
-        return Err(SchemaError::PathTooDeep(
-            segments.len(),
-            MAX_FIELD_PATH_DEPTH,
-        ));
-    }
-
-    // for a single segment, just verify the field exists and return
-    if segments.len() == 1 {
-        let field_desc = msg
-            .descriptor()
-            .get_field_by_name(segments[0])
-            .ok_or_else(|| SchemaError::FieldNotFound(segments[0].to_string()))?;
-        return Ok((msg, segments[0].to_string(), field_desc));
-    }
-
-    // walk intermediate segments mutably, stopping before the leaf
     let mut current = msg;
-    for segment in &segments[..segments.len() - 1] {
+    for &segment in parents {
         let field_desc = current
             .descriptor()
             .get_field_by_name(segment)
-            .ok_or_else(|| SchemaError::FieldNotFound(segment.to_string()))?;
+            .ok_or_else(|| SchemaError::FieldNotFound(segment.to_owned()))?;
 
-        // a repeated or map field holds a list or map, not one message
-        if !matches!(field_desc.kind(), Kind::Message(_))
-            || field_desc.is_list()
-            || field_desc.is_map()
-        {
-            return Err(SchemaError::FieldNotFound(format!(
-                "'{segment}' is not a message field, cannot traverse further"
-            )));
-        }
-
-        // ensure the nested message exists (get or init default)
-        if !current.has_field_by_name(segment) {
-            let Kind::Message(nested_desc) = field_desc.kind() else {
+        // A repeated or map field holds a list or map, not a single message.
+        let nested_desc = match field_desc.kind() {
+            Kind::Message(desc) if !field_desc.is_list() && !field_desc.is_map() => desc,
+            _ => {
                 return Err(SchemaError::FieldNotFound(format!(
-                    "'{segment}' is not a message field"
+                    "'{segment}' is not a message field, cannot traverse further"
                 )));
-            };
-            current.set_field_by_name(
-                segment,
+            }
+        };
+
+        if !current.has_field(&field_desc) {
+            current.set_field(
+                &field_desc,
                 prost_reflect::Value::Message(DynamicMessage::new(nested_desc)),
             );
         }
 
-        // get mutable reference to the nested message
-        let val = current.get_field_by_name_mut(segment).ok_or_else(|| {
-            SchemaError::FieldNotFound(format!("failed to get mutable reference to '{segment}'"))
-        })?;
-        current = match val {
-            prost_reflect::Value::Message(ref mut nested) => nested,
+        current = match current.get_field_mut(&field_desc) {
+            prost_reflect::Value::Message(nested) => nested,
             _ => {
                 return Err(SchemaError::FieldNotFound(format!(
                     "'{segment}' is not a message field"
@@ -592,15 +532,12 @@ fn resolve_field_path_mut<'a>(
         };
     }
 
-    let leaf = segments
-        .last()
-        .ok_or_else(|| SchemaError::FieldNotFound("failed to resolve field path".into()))?;
     let leaf_desc = current
         .descriptor()
         .get_field_by_name(leaf)
-        .ok_or_else(|| SchemaError::FieldNotFound(leaf.to_string()))?;
+        .ok_or_else(|| SchemaError::FieldNotFound((*leaf).to_owned()))?;
 
-    Ok((current, leaf.to_string(), leaf_desc))
+    Ok((current, leaf_desc))
 }
 
 /// Parses a raw string value into a `prost_reflect::Value` based on the
@@ -697,15 +634,13 @@ impl Default for SchemaRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost_reflect::prost_types::{
+        DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
+    };
 
     /// Builds a minimal FileDescriptorSet containing a single message type.
     /// Uses prost-reflect's own encoding rather than shelling out to protoc.
     fn make_descriptor(package: &str, message_name: &str, field_name: &str) -> Bytes {
-        use prost_reflect::prost::Message;
-        use prost_reflect::prost_types::{
-            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
-        };
-
         let fds = FileDescriptorSet {
             file: vec![FileDescriptorProto {
                 name: Some(format!("{package}.proto")),
@@ -728,6 +663,12 @@ mod tests {
         let mut buf = Vec::new();
         fds.encode(&mut buf).expect("encode descriptor");
         Bytes::from(buf)
+    }
+
+    fn encode_msg(msg: &DynamicMessage) -> Vec<u8> {
+        let mut buf = Vec::new();
+        msg.encode(&mut buf).unwrap();
+        buf
     }
 
     #[test]
@@ -767,17 +708,11 @@ mod tests {
         let desc = make_descriptor("test", "User", "name");
         registry.register("users".into(), desc).unwrap();
 
-        // encode a valid User message with name = "alice"
-        let pool = &registry.schemas["users"].pool;
-        let msg_desc = pool.get_message_by_name("test.User").unwrap();
+        let msg_desc = registry.find_message("test.User").unwrap();
         let mut msg = DynamicMessage::new(msg_desc);
         msg.set_field_by_name("name", prost_reflect::Value::String("alice".into()));
 
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf).unwrap();
-
-        registry.validate("test.User", &buf).unwrap();
+        registry.validate("test.User", &encode_msg(&msg)).unwrap();
     }
 
     #[test]
@@ -839,14 +774,10 @@ mod tests {
 
     /// Helper: encode a test.User message with the given name.
     fn encode_user(registry: &SchemaRegistry, name: &str) -> Vec<u8> {
-        let pool = &registry.schemas["users"].pool;
-        let msg_desc = pool.get_message_by_name("test.User").unwrap();
+        let msg_desc = registry.find_message("test.User").unwrap();
         let mut msg = DynamicMessage::new(msg_desc);
         msg.set_field_by_name("name", prost_reflect::Value::String(name.into()));
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf).unwrap();
-        buf
+        encode_msg(&msg)
     }
 
     #[test]
@@ -866,13 +797,8 @@ mod tests {
         let desc = make_descriptor("test", "User", "name");
         registry.register("users".into(), desc).unwrap();
 
-        // encode an empty message (no fields set)
-        let pool = &registry.schemas["users"].pool;
-        let msg_desc = pool.get_message_by_name("test.User").unwrap();
-        let msg = DynamicMessage::new(msg_desc);
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf).unwrap();
+        let msg_desc = registry.find_message("test.User").unwrap();
+        let buf = encode_msg(&DynamicMessage::new(msg_desc));
 
         // default string should be empty
         let frame = registry.get_field("test.User", &buf, "name").unwrap();
@@ -881,10 +807,6 @@ mod tests {
 
     #[test]
     fn get_field_int() {
-        use prost_reflect::prost_types::{
-            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
-        };
-
         let fds = FileDescriptorSet {
             file: vec![FileDescriptorProto {
                 name: Some("test.proto".into()),
@@ -904,30 +826,25 @@ mod tests {
             }],
         };
         let mut desc_buf = Vec::new();
-        use prost_reflect::prost::Message;
         fds.encode(&mut desc_buf).unwrap();
-        let desc = Bytes::from(desc_buf);
 
         let mut registry = SchemaRegistry::new();
-        registry.register("counters".into(), desc.clone()).unwrap();
+        registry
+            .register("counters".into(), Bytes::from(desc_buf))
+            .unwrap();
 
-        let pool = &registry.schemas["counters"].pool;
-        let msg_desc = pool.get_message_by_name("test.Counter").unwrap();
+        let msg_desc = registry.find_message("test.Counter").unwrap();
         let mut msg = DynamicMessage::new(msg_desc);
         msg.set_field_by_name("count", prost_reflect::Value::I32(42));
-        let mut buf = Vec::new();
-        msg.encode(&mut buf).unwrap();
 
-        let frame = registry.get_field("test.Counter", &buf, "count").unwrap();
+        let frame = registry
+            .get_field("test.Counter", &encode_msg(&msg), "count")
+            .unwrap();
         assert_eq!(frame, Frame::Integer(42));
     }
 
     #[test]
     fn get_field_bool() {
-        use prost_reflect::prost_types::{
-            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
-        };
-
         let fds = FileDescriptorSet {
             file: vec![FileDescriptorProto {
                 name: Some("test.proto".into()),
@@ -947,21 +864,20 @@ mod tests {
             }],
         };
         let mut desc_buf = Vec::new();
-        use prost_reflect::prost::Message;
         fds.encode(&mut desc_buf).unwrap();
-        let desc = Bytes::from(desc_buf);
 
         let mut registry = SchemaRegistry::new();
-        registry.register("flags".into(), desc).unwrap();
+        registry
+            .register("flags".into(), Bytes::from(desc_buf))
+            .unwrap();
 
-        let pool = &registry.schemas["flags"].pool;
-        let msg_desc = pool.get_message_by_name("test.Flag").unwrap();
+        let msg_desc = registry.find_message("test.Flag").unwrap();
         let mut msg = DynamicMessage::new(msg_desc);
         msg.set_field_by_name("active", prost_reflect::Value::Bool(true));
-        let mut buf = Vec::new();
-        msg.encode(&mut buf).unwrap();
 
-        let frame = registry.get_field("test.Flag", &buf, "active").unwrap();
+        let frame = registry
+            .get_field("test.Flag", &encode_msg(&msg), "active")
+            .unwrap();
         assert_eq!(frame, Frame::Integer(1));
     }
 
@@ -969,10 +885,6 @@ mod tests {
     /// Outer { Inner inner = 1; repeated Inner items = 2; }
     /// where Inner { string value = 1; }
     fn make_nested_descriptor() -> Bytes {
-        use prost_reflect::prost_types::{
-            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
-        };
-
         let fds = FileDescriptorSet {
             file: vec![FileDescriptorProto {
                 name: Some("test.proto".into()),
@@ -1016,7 +928,6 @@ mod tests {
             }],
         };
         let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
         fds.encode(&mut buf).unwrap();
         Bytes::from(buf)
     }
@@ -1027,9 +938,8 @@ mod tests {
         let mut registry = SchemaRegistry::new();
         registry.register("nested".into(), desc).unwrap();
 
-        let pool = &registry.schemas["nested"].pool;
-        let outer_desc = pool.get_message_by_name("test.Outer").unwrap();
-        let inner_desc = pool.get_message_by_name("test.Inner").unwrap();
+        let outer_desc = registry.find_message("test.Outer").unwrap();
+        let inner_desc = registry.find_message("test.Inner").unwrap();
 
         let mut inner = DynamicMessage::new(inner_desc);
         inner.set_field_by_name("value", prost_reflect::Value::String("hello".into()));
@@ -1037,12 +947,8 @@ mod tests {
         let mut outer = DynamicMessage::new(outer_desc);
         outer.set_field_by_name("inner", prost_reflect::Value::Message(inner));
 
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        outer.encode(&mut buf).unwrap();
-
         let frame = registry
-            .get_field("test.Outer", &buf, "inner.value")
+            .get_field("test.Outer", &encode_msg(&outer), "inner.value")
             .unwrap();
         assert_eq!(frame, Frame::Bulk(Bytes::from("hello")));
     }
@@ -1075,10 +981,6 @@ mod tests {
 
     /// Builds a descriptor with string, int32, and bool fields for mutation testing.
     fn make_multi_field_descriptor() -> Bytes {
-        use prost_reflect::prost_types::{
-            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
-        };
-
         let fds = FileDescriptorSet {
             file: vec![FileDescriptorProto {
                 name: Some("test.proto".into()),
@@ -1114,23 +1016,18 @@ mod tests {
             }],
         };
         let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
         fds.encode(&mut buf).unwrap();
         Bytes::from(buf)
     }
 
     /// Helper: encode a test.Profile message with initial values.
     fn encode_profile(registry: &SchemaRegistry, name: &str, age: i32, active: bool) -> Vec<u8> {
-        let pool = &registry.schemas["profiles"].pool;
-        let msg_desc = pool.get_message_by_name("test.Profile").unwrap();
+        let msg_desc = registry.find_message("test.Profile").unwrap();
         let mut msg = DynamicMessage::new(msg_desc);
         msg.set_field_by_name("name", prost_reflect::Value::String(name.into()));
         msg.set_field_by_name("age", prost_reflect::Value::I32(age));
         msg.set_field_by_name("active", prost_reflect::Value::Bool(active));
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf).unwrap();
-        buf
+        encode_msg(&msg)
     }
 
     #[test]
@@ -1144,13 +1041,11 @@ mod tests {
             .set_field("test.Profile", &data, "name", "bob")
             .unwrap();
 
-        // verify the field was updated
         let frame = registry
             .get_field("test.Profile", &new_data, "name")
             .unwrap();
         assert_eq!(frame, Frame::Bulk(Bytes::from("bob")));
 
-        // verify other fields are preserved
         let frame = registry
             .get_field("test.Profile", &new_data, "age")
             .unwrap();
@@ -1226,13 +1121,11 @@ mod tests {
         let data = encode_profile(&registry, "alice", 25, true);
         let new_data = registry.clear_field("test.Profile", &data, "name").unwrap();
 
-        // string default is empty
         let frame = registry
             .get_field("test.Profile", &new_data, "name")
             .unwrap();
         assert_eq!(frame, Frame::Bulk(Bytes::from("")));
 
-        // other fields preserved
         let frame = registry
             .get_field("test.Profile", &new_data, "age")
             .unwrap();
@@ -1244,10 +1137,12 @@ mod tests {
     #[test]
     fn descriptor_size_limit_exceeded() {
         let mut registry = SchemaRegistry::new();
-        // craft a payload larger than MAX_DESCRIPTOR_BYTES
-        let oversized = Bytes::from(vec![0u8; MAX_DESCRIPTOR_BYTES + 1]);
-        let err = registry.register("huge".into(), oversized).unwrap_err();
-        assert!(matches!(err, SchemaError::DescriptorTooLarge(_, _)));
+        let limit = 1024;
+        let oversized = Bytes::from(vec![0u8; limit + 1]);
+        let err = registry
+            .register_with_limit("huge".into(), oversized, limit)
+            .unwrap_err();
+        assert!(matches!(err, SchemaError::DescriptorTooLarge(1025, 1024)));
     }
 
     #[test]
@@ -1256,12 +1151,8 @@ mod tests {
         let mut registry = SchemaRegistry::new();
         registry.register("nested".into(), desc).unwrap();
 
-        let pool = &registry.schemas["nested"].pool;
-        let outer_desc = pool.get_message_by_name("test.Outer").unwrap();
-        let msg = DynamicMessage::new(outer_desc);
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf).unwrap();
+        let outer_desc = registry.find_message("test.Outer").unwrap();
+        let buf = encode_msg(&DynamicMessage::new(outer_desc));
 
         // 17 segments exceeds the limit of 16
         let deep_path = (0..17)
@@ -1321,21 +1212,16 @@ mod tests {
         let mut registry = SchemaRegistry::new();
         registry.register("nested".into(), desc).unwrap();
 
-        let pool = &registry.schemas["nested"].pool;
-        let outer_desc = pool.get_message_by_name("test.Outer").unwrap();
-        let inner_desc = pool.get_message_by_name("test.Inner").unwrap();
+        let outer_desc = registry.find_message("test.Outer").unwrap();
+        let inner_desc = registry.find_message("test.Inner").unwrap();
 
         let mut inner = DynamicMessage::new(inner_desc);
         inner.set_field_by_name("value", prost_reflect::Value::String("hello".into()));
         let mut outer = DynamicMessage::new(outer_desc);
         outer.set_field_by_name("inner", prost_reflect::Value::Message(inner));
 
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        outer.encode(&mut buf).unwrap();
-
         let new_data = registry
-            .set_field("test.Outer", &buf, "inner.value", "world")
+            .set_field("test.Outer", &encode_msg(&outer), "inner.value", "world")
             .unwrap();
 
         let frame = registry
@@ -1350,24 +1236,18 @@ mod tests {
         let mut registry = SchemaRegistry::new();
         registry.register("nested".into(), desc).unwrap();
 
-        let pool = &registry.schemas["nested"].pool;
-        let outer_desc = pool.get_message_by_name("test.Outer").unwrap();
-        let inner_desc = pool.get_message_by_name("test.Inner").unwrap();
+        let outer_desc = registry.find_message("test.Outer").unwrap();
+        let inner_desc = registry.find_message("test.Inner").unwrap();
 
         let mut inner = DynamicMessage::new(inner_desc);
         inner.set_field_by_name("value", prost_reflect::Value::String("hello".into()));
         let mut outer = DynamicMessage::new(outer_desc);
         outer.set_field_by_name("inner", prost_reflect::Value::Message(inner));
 
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        outer.encode(&mut buf).unwrap();
-
         let new_data = registry
-            .clear_field("test.Outer", &buf, "inner.value")
+            .clear_field("test.Outer", &encode_msg(&outer), "inner.value")
             .unwrap();
 
-        // cleared string field returns empty default
         let frame = registry
             .get_field("test.Outer", &new_data, "inner.value")
             .unwrap();
@@ -1380,16 +1260,9 @@ mod tests {
         let mut registry = SchemaRegistry::new();
         registry.register("nested".into(), desc).unwrap();
 
-        // create an Outer with no inner field set
-        let pool = &registry.schemas["nested"].pool;
-        let outer_desc = pool.get_message_by_name("test.Outer").unwrap();
-        let outer = DynamicMessage::new(outer_desc);
+        let outer_desc = registry.find_message("test.Outer").unwrap();
+        let buf = encode_msg(&DynamicMessage::new(outer_desc));
 
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        outer.encode(&mut buf).unwrap();
-
-        // set_field should auto-init the intermediate Inner message
         let new_data = registry
             .set_field("test.Outer", &buf, "inner.value", "auto")
             .unwrap();
@@ -1414,10 +1287,6 @@ mod tests {
 
     /// Builds a descriptor with a single uint64 field.
     fn make_uint64_descriptor() -> Bytes {
-        use prost_reflect::prost_types::{
-            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
-        };
-
         let fds = FileDescriptorSet {
             file: vec![FileDescriptorProto {
                 name: Some("test.proto".into()),
@@ -1437,7 +1306,6 @@ mod tests {
             }],
         };
         let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
         fds.encode(&mut buf).unwrap();
         Bytes::from(buf)
     }
@@ -1448,16 +1316,13 @@ mod tests {
         let mut registry = SchemaRegistry::new();
         registry.register("bignums".into(), desc).unwrap();
 
-        let pool = &registry.schemas["bignums"].pool;
-        let msg_desc = pool.get_message_by_name("test.BigNum").unwrap();
+        let msg_desc = registry.find_message("test.BigNum").unwrap();
         let mut msg = DynamicMessage::new(msg_desc);
         msg.set_field_by_name("val", prost_reflect::Value::U64(u64::MAX));
 
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf).unwrap();
-
-        let frame = registry.get_field("test.BigNum", &buf, "val").unwrap();
+        let frame = registry
+            .get_field("test.BigNum", &encode_msg(&msg), "val")
+            .unwrap();
         assert_eq!(frame, Frame::Bulk(Bytes::from("18446744073709551615")));
     }
 
@@ -1467,16 +1332,13 @@ mod tests {
         let mut registry = SchemaRegistry::new();
         registry.register("bignums".into(), desc).unwrap();
 
-        let pool = &registry.schemas["bignums"].pool;
-        let msg_desc = pool.get_message_by_name("test.BigNum").unwrap();
+        let msg_desc = registry.find_message("test.BigNum").unwrap();
         let mut msg = DynamicMessage::new(msg_desc);
         msg.set_field_by_name("val", prost_reflect::Value::U64(42));
 
-        let mut buf = Vec::new();
-        use prost_reflect::prost::Message;
-        msg.encode(&mut buf).unwrap();
-
-        let frame = registry.get_field("test.BigNum", &buf, "val").unwrap();
+        let frame = registry
+            .get_field("test.BigNum", &encode_msg(&msg), "val")
+            .unwrap();
         assert_eq!(frame, Frame::Integer(42));
     }
 
@@ -1488,9 +1350,12 @@ mod tests {
         let desc = make_descriptor("test", "User", "name");
         registry.register("users".into(), desc).unwrap();
 
-        let oversized = vec![0u8; MAX_PROTO_VALUE_BYTES + 1];
-        let err = registry.validate("test.User", &oversized).unwrap_err();
-        assert!(matches!(err, SchemaError::ValueTooLarge(_, _)));
+        let limit = 1024;
+        let oversized = vec![0u8; limit + 1];
+        let err = registry
+            .validate_with_limit("test.User", &oversized, limit)
+            .unwrap_err();
+        assert!(matches!(err, SchemaError::ValueTooLarge(1025, 1024)));
     }
 
     #[test]
@@ -1499,11 +1364,13 @@ mod tests {
         let desc = make_descriptor("test", "User", "name");
         registry.register("users".into(), desc).unwrap();
 
-        // a value exactly at the limit should pass the size check
-        // (it will fail validation since it's not valid protobuf, but
-        // it should NOT fail with ValueTooLarge)
-        let at_limit = vec![0u8; MAX_PROTO_VALUE_BYTES];
-        let err = registry.validate("test.User", &at_limit).unwrap_err();
+        // A value exactly at the limit passes the size check (it fails
+        // protobuf decoding instead of ValueTooLarge).
+        let limit = 1024;
+        let at_limit = vec![0u8; limit];
+        let err = registry
+            .validate_with_limit("test.User", &at_limit, limit)
+            .unwrap_err();
         assert!(
             !matches!(err, SchemaError::ValueTooLarge(_, _)),
             "expected validation error, not size limit"
@@ -1514,7 +1381,6 @@ mod tests {
     fn schema_count_limit() {
         let mut registry = SchemaRegistry::new();
 
-        // register up to the limit
         for i in 0..MAX_SCHEMAS {
             let desc = make_descriptor(&format!("pkg{i}"), &format!("Msg{i}"), "val");
             registry
@@ -1522,7 +1388,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed to register schema {i}: {e}"));
         }
 
-        // the next one should fail
         let desc = make_descriptor("overflow", "Overflow", "val");
         let err = registry.register("overflow".into(), desc).unwrap_err();
         assert!(matches!(err, SchemaError::TooManySchemas(_, _)));

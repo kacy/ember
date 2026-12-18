@@ -1,38 +1,80 @@
-use super::*;
+//! Sorted set operations on [`Keyspace`].
+
+use ahash::AHashMap;
+use rand::Rng;
+use smallvec::SmallVec;
+
+use crate::glob::glob_match;
+use crate::types::sorted_set::{AddOutcome, ScoreBound, SortedSet, ZAddFlags};
+use crate::types::Value;
+
+use super::{IncrFloatError, Keyspace, WriteError, WrongType, ZAddResult};
 
 fn empty_zset() -> Value {
     Value::SortedSet(Box::default())
 }
 
+/// Normalizes `NaN` score sums (e.g. `+inf + -inf`) to `0.0`, matching Redis.
+#[inline]
+fn normalize_score(score: f64) -> f64 {
+    if score.is_nan() {
+        0.0
+    } else {
+        score
+    }
+}
+
 impl Keyspace {
     /// Adds members with scores to a sorted set, with optional ZADD flags.
     ///
-    /// Creates the sorted set if the key doesn't exist. Returns a
-    /// `ZAddResult` containing the count for the client response and the
-    /// list of members that were actually applied (for AOF correctness).
-    /// Returns `Err(WriteError::WrongType)` on type mismatch, or
-    /// `Err(WriteError::OutOfMemory)` if the memory limit is reached.
+    /// Creates the sorted set if the key doesn't exist (unless `XX` is set).
+    /// Returns a [`ZAddResult`] containing the count for the client response
+    /// and the list of members that were actually applied (for AOF correctness).
     pub fn zadd(
         &mut self,
         key: &str,
         members: &[(f64, String)],
         flags: &ZAddFlags,
     ) -> Result<ZAddResult, WriteError> {
-        // worst-case estimate: assume all members are new
-        let increase = members
-            .iter()
-            .map(|(_, m)| SortedSet::estimated_member_cost(m))
-            .sum();
+        let existing_idx = self.live_index(key);
+        if let Some(idx) = existing_idx {
+            if self.entries[idx].value.as_zset().is_none() {
+                return Err(WriteError::WrongType);
+            }
+        }
+        if members.is_empty() || (existing_idx.is_none() && flags.xx) {
+            return Ok(ZAddResult {
+                count: 0,
+                applied: Vec::new(),
+            });
+        }
+
+        // XX only updates existing members (zero growth); otherwise worst-case all are new
+        let increase = if flags.xx {
+            0
+        } else {
+            members
+                .iter()
+                .map(|(_, m)| SortedSet::estimated_member_cost(m))
+                .sum()
+        };
+
         self.edit_or_create(key, Value::as_zset_mut, empty_zset, increase, |zset| {
             let mut count = 0;
             let mut applied = Vec::new();
             for (score, member) in members {
-                let result = zset.add_with_flags(member, *score, flags);
-                if result.added || result.updated {
-                    applied.push((*score, member.clone()));
-                }
-                if result.added || (flags.ch && result.updated) {
-                    count += 1;
+                match zset.add_with_flags(member, *score, flags) {
+                    AddOutcome::Added => {
+                        applied.push((*score, member.clone()));
+                        count += 1;
+                    }
+                    AddOutcome::Updated => {
+                        applied.push((*score, member.clone()));
+                        if flags.ch {
+                            count += 1;
+                        }
+                    }
+                    AddOutcome::Unchanged => {}
                 }
             }
             let changed = !applied.is_empty();
@@ -43,8 +85,6 @@ impl Keyspace {
     /// Removes members from a sorted set. Returns the names of members
     /// that were actually removed (for AOF correctness). Deletes the key
     /// if the set becomes empty.
-    ///
-    /// Returns `Err(WrongType)` if the key holds a non-sorted-set value.
     pub fn zrem(&mut self, key: &str, members: &[String]) -> Result<Vec<String>, WrongType> {
         let removed = self.edit(key, Value::as_zset_mut, |zset| {
             let removed: Vec<String> = members.iter().filter(|m| zset.remove(m)).cloned().collect();
@@ -55,61 +95,43 @@ impl Keyspace {
     }
 
     /// Returns the score for a member in a sorted set.
-    ///
-    /// Returns `Ok(None)` if the key or member doesn't exist.
-    /// Returns `Err(WrongType)` on type mismatch.
     pub fn zscore(&mut self, key: &str, member: &str) -> Result<Option<f64>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(None);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => Ok(ss.score(member)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| ss.score(member))?
+            .flatten())
     }
 
     /// Returns the 0-based rank of a member in a sorted set (lowest score = 0).
-    ///
-    /// Returns `Ok(None)` if the key or member doesn't exist.
-    /// Returns `Err(WrongType)` on type mismatch.
     pub fn zrank(&mut self, key: &str, member: &str) -> Result<Option<usize>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(None);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => Ok(ss.rank(member)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| ss.rank(member))?
+            .flatten())
     }
 
-    /// Returns a range of members from a sorted set by rank.
+    /// Returns `(member, score)` pairs from a sorted set by rank range.
     ///
-    /// Supports negative indices. If `with_scores` is true, the result
-    /// includes `(member, score)` pairs; otherwise just members.
-    /// Returns `Err(WrongType)` on type mismatch.
+    /// Supports negative indices (`-1` is the highest-scoring member).
     pub fn zrange(
         &mut self,
         key: &str,
         start: i64,
         stop: i64,
     ) -> Result<Vec<(String, f64)>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => {
-                let items = ss.range_by_rank(start, stop);
-                Ok(items.into_iter().map(|(m, s)| (m.to_owned(), s)).collect())
-            }
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| {
+                ss.range_by_rank(start, stop)
+                    .into_iter()
+                    .map(|(m, s)| (m.to_owned(), s))
+                    .collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Incrementally iterates members of a sorted set.
     ///
     /// Returns the next cursor and a batch of member-score pairs. A returned
     /// cursor of `0` means the iteration is complete. Pattern matching
-    /// (MATCH) filters on member names.
+    /// (`MATCH`) filters on member names.
     pub fn scan_sorted_set(
         &mut self,
         key: &str,
@@ -117,52 +139,35 @@ impl Keyspace {
         count: usize,
         pattern: Option<&str>,
     ) -> Result<(u64, Vec<(String, f64)>), WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok((0, vec![]));
-        };
-        let Value::SortedSet(ref ss) = entry.value else {
-            return Err(WrongType);
-        };
-
-        let target = if count == 0 { 10 } else { count };
-        let mut result = Vec::with_capacity(target.min(ss.len()));
-        let mut pos = 0u64;
-        let mut done = true;
-
-        for (member, score) in ss.iter() {
-            if pos < cursor {
-                pos += 1;
-                continue;
-            }
-            if let Some(pat) = pattern {
-                if !glob_match(pat, member) {
-                    pos += 1;
-                    continue;
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| {
+                let target = if count == 0 { 10 } else { count };
+                let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+                if start >= ss.len() {
+                    return (0, Vec::new());
                 }
-            }
-            result.push((member.to_owned(), score));
-            pos += 1;
-            if result.len() >= target {
-                done = false;
-                break;
-            }
-        }
-
-        Ok(if done { (0, result) } else { (pos, result) })
+                let mut result = Vec::with_capacity(target.min(ss.len() - start));
+                let mut pos = start;
+                for (member, score) in ss.range_iter(start, ss.len()) {
+                    pos += 1;
+                    if pattern.is_none_or(|pat| glob_match(pat, member)) {
+                        result.push((member.to_owned(), score));
+                        if result.len() >= target {
+                            break;
+                        }
+                    }
+                }
+                let next = if pos >= ss.len() { 0 } else { pos as u64 };
+                (next, result)
+            })?
+            .unwrap_or_else(|| (0, Vec::new())))
     }
 
     /// Returns the reverse rank of a member (highest score = 0).
-    ///
-    /// Returns `Ok(None)` if the key or member doesn't exist.
-    /// Returns `Err(WrongType)` on type mismatch.
     pub fn zrevrank(&mut self, key: &str, member: &str) -> Result<Option<usize>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(None);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => Ok(ss.rev_rank(member)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| ss.rev_rank(member))?
+            .flatten())
     }
 
     /// Returns a range of members in reverse rank order (highest first).
@@ -172,16 +177,14 @@ impl Keyspace {
         start: i64,
         stop: i64,
     ) -> Result<Vec<(String, f64)>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => {
-                let items = ss.rev_range_by_rank(start, stop);
-                Ok(items.into_iter().map(|(m, s)| (m.to_owned(), s)).collect())
-            }
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| {
+                ss.rev_range_by_rank(start, stop)
+                    .into_iter()
+                    .map(|(m, s)| (m.to_owned(), s))
+                    .collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Counts members with scores in the given bounds.
@@ -191,36 +194,47 @@ impl Keyspace {
         min: ScoreBound,
         max: ScoreBound,
     ) -> Result<usize, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(0);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => Ok(ss.count_by_score(min, max)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| ss.count_by_score(min, max))?
+            .unwrap_or(0))
     }
 
     /// Increments the score of a member in a sorted set. If the member
     /// doesn't exist, it is added with the increment as its score.
     /// If the key doesn't exist, a new sorted set is created.
     ///
-    /// Returns the new score.
+    /// Validates finiteness before enforcing memory limits or mutating.
     pub fn zincrby(
         &mut self,
         key: &str,
         increment: f64,
         member: &str,
     ) -> Result<f64, IncrFloatError> {
-        // worst case: member is new
-        let increase = SortedSet::estimated_member_cost(member);
-        self.edit_or_create(key, Value::as_zset_mut, empty_zset, increase, |zset| {
-            // scores stay finite, so sums and sorts never meet NaN
-            let old = zset.score(member).unwrap_or(0.0);
-            if !(old + increment).is_finite() {
-                return (Err(IncrFloatError::NanOrInfinity), false);
+        let (existing_score, member_exists) = match self.live_index(key) {
+            None => (0.0, false),
+            Some(idx) => {
+                let Some(zset) = self.entries[idx].value.as_zset() else {
+                    return Err(IncrFloatError::WrongType);
+                };
+                match zset.score(member) {
+                    Some(score) => (score, true),
+                    None => (0.0, false),
+                }
             }
-            (Ok(zset.incr(member, increment)), true)
-        })?
+        };
+        if !increment.is_finite() || !(existing_score + increment).is_finite() {
+            return Err(IncrFloatError::NanOrInfinity);
+        }
+
+        let increase = if member_exists {
+            0
+        } else {
+            SortedSet::estimated_member_cost(member)
+        };
+        let score = self.edit_or_create(key, Value::as_zset_mut, empty_zset, increase, |zset| {
+            (zset.incr(member, increment), true)
+        })?;
+        Ok(score)
     }
 
     /// Returns members with scores in the given range, in ascending order.
@@ -232,16 +246,14 @@ impl Keyspace {
         offset: usize,
         count: Option<usize>,
     ) -> Result<Vec<(String, f64)>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => {
-                let items = ss.range_by_score(min, max, offset, count);
-                Ok(items.into_iter().map(|(m, s)| (m.to_owned(), s)).collect())
-            }
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| {
+                ss.range_by_score(min, max, offset, count)
+                    .into_iter()
+                    .map(|(m, s)| (m.to_owned(), s))
+                    .collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Returns members with scores in the given range, in descending order.
@@ -253,16 +265,14 @@ impl Keyspace {
         offset: usize,
         count: Option<usize>,
     ) -> Result<Vec<(String, f64)>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::SortedSet(ss) => {
-                let items = ss.rev_range_by_score(min, max, offset, count);
-                Ok(items.into_iter().map(|(m, s)| (m.to_owned(), s)).collect())
-            }
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| {
+                ss.rev_range_by_score(min, max, offset, count)
+                    .into_iter()
+                    .map(|(m, s)| (m.to_owned(), s))
+                    .collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Removes and returns up to `count` members with the lowest scores.
@@ -292,132 +302,178 @@ impl Keyspace {
     }
 
     /// Returns the number of members in a sorted set, or 0 if the key doesn't exist.
-    ///
-    /// Returns `Err(WrongType)` on type mismatch.
     pub fn zcard(&mut self, key: &str) -> Result<usize, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(entry) => match &entry.value {
-                Value::SortedSet(ss) => Ok(ss.len()),
-                _ => Err(WrongType),
-            },
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, SortedSet::len)?
+            .unwrap_or(0))
     }
 
     /// Returns members in the first sorted set that are not in any of the others.
     ///
-    /// Missing keys are treated as empty sets. Results are ordered by score
-    /// then by member name.
+    /// Missing keys are treated as empty sets. All keys are checked for
+    /// `WrongType`. Results are ordered by score then by member name.
     pub fn zdiff(&mut self, keys: &[String]) -> Result<Vec<(String, f64)>, WrongType> {
         if keys.is_empty() {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
         for key in keys {
             self.remove_if_expired(key);
         }
-        let first: Vec<(String, f64)> = match self.entries.get(keys[0].as_str()) {
-            None => return Ok(vec![]),
-            Some(e) => match &e.value {
-                Value::SortedSet(ss) => ss.iter().map(|(m, s)| (m.to_owned(), s)).collect(),
-                _ => return Err(WrongType),
-            },
+
+        let first_idx = match self.entries.get_full(keys[0].as_str()) {
+            None => None,
+            Some((idx, _, entry)) => {
+                if entry.value.as_zset().is_none() {
+                    return Err(WrongType);
+                }
+                Some(idx)
+            }
         };
-        let mut excluded: AHashMap<String, ()> = AHashMap::new();
+
+        let mut other_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len() - 1);
         for key in &keys[1..] {
-            match self.entries.get(key.as_str()) {
-                None => {}
-                Some(e) => match &e.value {
-                    Value::SortedSet(ss) => {
-                        for (member, _) in ss.iter() {
-                            excluded.insert(member.to_owned(), ());
-                        }
-                    }
-                    _ => return Err(WrongType),
-                },
+            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
+                if entry.value.as_zset().is_none() {
+                    return Err(WrongType);
+                }
+                other_indices.push(idx);
             }
         }
-        Ok(first
-            .into_iter()
-            .filter(|(m, _)| !excluded.contains_key(m))
+
+        let Some(first_idx) = first_idx else {
+            return Ok(Vec::new());
+        };
+        if self.track_access {
+            self.entries[first_idx].touch(true);
+            for &idx in &other_indices {
+                self.entries[idx].touch(true);
+            }
+        }
+
+        let Some(base) = self.entries[first_idx].value.as_zset() else {
+            return Ok(Vec::new());
+        };
+        let others: SmallVec<[&SortedSet; 8]> = other_indices
+            .iter()
+            .filter_map(|&idx| self.entries[idx].value.as_zset())
+            .collect();
+
+        Ok(base
+            .iter()
+            .filter(|(member, _)| !others.iter().any(|ss| ss.score(member).is_some()))
+            .map(|(member, score)| (member.to_owned(), score))
             .collect())
     }
 
     /// Returns members present in all of the given sorted sets, with scores summed.
     ///
-    /// If any key is missing the result is empty. Results are ordered by
-    /// score then member name.
+    /// If any key is missing the result is empty; all keys are still checked
+    /// for `WrongType`. Results are ordered by score then member name.
     pub fn zinter(&mut self, keys: &[String]) -> Result<Vec<(String, f64)>, WrongType> {
         if keys.is_empty() {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
         for key in keys {
             self.remove_if_expired(key);
         }
-        let mut candidates: Vec<(String, f64)> = match self.entries.get(keys[0].as_str()) {
-            None => return Ok(vec![]),
-            Some(e) => match &e.value {
-                Value::SortedSet(ss) => ss.iter().map(|(m, s)| (m.to_owned(), s)).collect(),
-                _ => return Err(WrongType),
-            },
-        };
-        for key in &keys[1..] {
-            match self.entries.get(key.as_str()) {
-                None => return Ok(vec![]),
-                Some(e) => match &e.value {
-                    Value::SortedSet(ss) => {
-                        let lookup: AHashMap<String, f64> =
-                            ss.iter().map(|(m, s)| (m.to_owned(), s)).collect();
-                        candidates = candidates
-                            .into_iter()
-                            .filter_map(|(m, score)| lookup.get(&m).map(|&s| (m, score + s)))
-                            .collect();
+
+        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
+        let mut any_missing = false;
+        for key in keys {
+            match self.entries.get_full(key.as_str()) {
+                None => any_missing = true,
+                Some((idx, _, entry)) => {
+                    if entry.value.as_zset().is_none() {
+                        return Err(WrongType);
                     }
-                    _ => return Err(WrongType),
-                },
+                    indices.push(idx);
+                }
             }
         }
-        candidates.sort_by(|(am, as_), (bm, bs)| as_.total_cmp(bs).then_with(|| am.cmp(bm)));
-        Ok(candidates)
+        if any_missing {
+            return Ok(Vec::new());
+        }
+        if self.track_access {
+            for &idx in &indices {
+                self.entries[idx].touch(true);
+            }
+        }
+
+        let sets: SmallVec<[&SortedSet; 8]> = indices
+            .iter()
+            .filter_map(|&idx| self.entries[idx].value.as_zset())
+            .collect();
+        let Some((min_pos, &smallest)) = sets.iter().enumerate().min_by_key(|(_, s)| s.len())
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut result = Vec::new();
+        'outer: for (member, base_score) in smallest.iter() {
+            let mut sum = base_score;
+            for (i, other) in sets.iter().enumerate() {
+                if i == min_pos {
+                    continue;
+                }
+                let Some(score) = other.score(member) else {
+                    continue 'outer;
+                };
+                sum += score;
+            }
+            result.push((member.to_owned(), normalize_score(sum)));
+        }
+        result.sort_by(|(am, as_), (bm, bs)| as_.total_cmp(bs).then_with(|| am.cmp(bm)));
+        Ok(result)
     }
 
     /// Returns the union of all given sorted sets, with scores summed across keys.
     ///
-    /// Missing keys contribute no members. Results are ordered by score then
-    /// member name.
+    /// Missing keys contribute no members. All keys are checked for `WrongType`.
+    /// Results are ordered by score then member name.
     pub fn zunion(&mut self, keys: &[String]) -> Result<Vec<(String, f64)>, WrongType> {
         if keys.is_empty() {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
         for key in keys {
             self.remove_if_expired(key);
         }
-        let mut totals: AHashMap<String, f64> = AHashMap::new();
+
+        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
         for key in keys {
-            match self.entries.get(key.as_str()) {
-                None => {}
-                Some(e) => match &e.value {
-                    Value::SortedSet(ss) => {
-                        for (member, score) in ss.iter() {
-                            *totals.entry(member.to_owned()).or_insert(0.0) += score;
-                        }
-                    }
-                    _ => return Err(WrongType),
-                },
+            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
+                if entry.value.as_zset().is_none() {
+                    return Err(WrongType);
+                }
+                indices.push(idx);
             }
         }
-        let mut result: Vec<(String, f64)> = totals.into_iter().collect();
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.track_access {
+            for &idx in &indices {
+                self.entries[idx].touch(true);
+            }
+        }
+
+        let mut totals: AHashMap<&str, f64> = AHashMap::new();
+        for &idx in &indices {
+            if let Some(ss) = self.entries[idx].value.as_zset() {
+                for (member, score) in ss.iter() {
+                    *totals.entry(member).or_insert(0.0) += score;
+                }
+            }
+        }
+
+        let mut result: Vec<(String, f64)> = totals
+            .into_iter()
+            .map(|(member, score)| (member.to_owned(), normalize_score(score)))
+            .collect();
         result.sort_by(|(am, as_), (bm, bs)| as_.total_cmp(bs).then_with(|| am.cmp(bm)));
         Ok(result)
     }
 
     /// Computes the diff of sorted sets and stores the result in `dest`.
-    ///
-    /// Equivalent to calling `zdiff` then writing the result to `dest`.
-    /// Replaces any existing value at `dest`. Returns the count of stored
-    /// members and the scored pairs (for AOF persistence).
     pub fn zdiffstore(
         &mut self,
         dest: &str,
@@ -428,10 +484,6 @@ impl Keyspace {
     }
 
     /// Computes the intersection of sorted sets and stores the result in `dest`.
-    ///
-    /// Equivalent to calling `zinter` then writing the result to `dest`.
-    /// Replaces any existing value at `dest`. Returns the count of stored
-    /// members and the scored pairs (for AOF persistence).
     pub fn zinterstore(
         &mut self,
         dest: &str,
@@ -442,10 +494,6 @@ impl Keyspace {
     }
 
     /// Computes the union of sorted sets and stores the result in `dest`.
-    ///
-    /// Equivalent to calling `zunion` then writing the result to `dest`.
-    /// Replaces any existing value at `dest`. Returns the count of stored
-    /// members and the scored pairs (for AOF persistence).
     pub fn zunionstore(
         &mut self,
         dest: &str,
@@ -457,7 +505,8 @@ impl Keyspace {
 
     /// Writes a computed sorted set result to `dest`, replacing any existing key.
     ///
-    /// Returns the cardinality and the stored members (score, member) pairs for AOF.
+    /// Normalizes any `NaN` scores to `0.0` (matching Redis) and returns the
+    /// cardinality and stored `(score, member)` pairs for AOF persistence.
     fn zstore_result(
         &mut self,
         dest: &str,
@@ -466,18 +515,19 @@ impl Keyspace {
         let count = members.len();
         if count == 0 {
             self.store_result(dest, None)?;
-            return Ok((0, vec![]));
+            return Ok((0, Vec::new()));
         }
 
         let mut ss = SortedSet::default();
         let flags = ZAddFlags::default();
-        for (member, score) in &members {
-            ss.add_with_flags(member, *score, &flags);
+        let mut stored = Vec::with_capacity(count);
+        for (member, score) in members {
+            let score = normalize_score(score);
+            ss.add_with_flags(&member, score, &flags);
+            stored.push((score, member));
         }
         self.store_result(dest, Some(Value::SortedSet(Box::new(ss))))?;
 
-        // return as (score, member) to match the ZAdd AOF record convention
-        let stored: Vec<(f64, String)> = members.into_iter().map(|(m, s)| (s, m)).collect();
         Ok((count, stored))
     }
 
@@ -485,7 +535,8 @@ impl Keyspace {
     ///
     /// - `count = None`: return one random member as a single string (no score)
     /// - `count > 0`: return up to count distinct members
-    /// - `count < 0`: return |count| members, allowing duplicates
+    /// - `count < 0`: return `|count|` members, allowing duplicates
+    /// - `count = Some(0)`: return empty (still type-checks the key)
     ///
     /// If `with_scores` is true and count is `Some`, returns `(member, Some(score))` pairs.
     /// When `count` is `None`, the score field is always `None`.
@@ -495,66 +546,50 @@ impl Keyspace {
         count: Option<i64>,
         with_scores: bool,
     ) -> Result<Vec<(String, Option<f64>)>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        let Value::SortedSet(ref zset) = entry.value else {
-            return Err(WrongType);
-        };
-        if zset.is_empty() {
-            return Ok(vec![]);
-        }
+        Ok(self
+            .read_typed(key, Value::as_zset, |zset| {
+                let len = zset.len();
+                if len == 0 || count == Some(0) {
+                    return Vec::new();
+                }
 
-        // collect into a vec for indexed random access
-        let members: Vec<(&str, f64)> = zset.iter().collect();
-        let mut rng = rand::rng();
-
-        let result = match count {
-            None => {
-                // single random member — no score even if with_scores is set
-                use rand::seq::IteratorRandom;
-                members
-                    .iter()
-                    .choose(&mut rng)
-                    .map(|(m, _)| ((*m).to_owned(), None))
-                    .into_iter()
-                    .collect()
-            }
-            Some(n) if n > 0 => {
-                use rand::seq::IteratorRandom;
-                let n = (n as usize).min(members.len());
-                members
-                    .iter()
-                    .choose_multiple(&mut rng, n)
-                    .into_iter()
-                    .map(|(m, s)| {
-                        let score = if with_scores { Some(*s) } else { None };
-                        ((*m).to_owned(), score)
-                    })
-                    .collect()
-            }
-            Some(n) => {
-                // negative count: allow duplicates, return |n| entries
-                use rand::Rng;
-                let n = n.unsigned_abs() as usize;
-                (0..n)
-                    .map(|_| {
-                        let idx = rng.random_range(0..members.len());
-                        let (m, s) = members[idx];
-                        let score = if with_scores { Some(s) } else { None };
-                        (m.to_owned(), score)
-                    })
-                    .collect()
-            }
-        };
-
-        Ok(result)
+                let mut rng = rand::rng();
+                match count {
+                    None => zset
+                        .get_by_rank(rng.random_range(0..len))
+                        .map(|(m, _)| (m.to_owned(), None))
+                        .into_iter()
+                        .collect(),
+                    Some(n) if n > 0 => {
+                        let take = (n as usize).min(len);
+                        rand::seq::index::sample(&mut rng, len, take)
+                            .into_iter()
+                            .filter_map(|idx| {
+                                zset.get_by_rank(idx)
+                                    .map(|(m, s)| (m.to_owned(), with_scores.then_some(s)))
+                            })
+                            .collect()
+                    }
+                    Some(n) => {
+                        let take = n.unsigned_abs() as usize;
+                        (0..take)
+                            .filter_map(|_| {
+                                zset.get_by_rank(rng.random_range(0..len))
+                                    .map(|(m, s)| (m.to_owned(), with_scores.then_some(s)))
+                            })
+                            .collect()
+                    }
+                }
+            })?
+            .unwrap_or_default())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyspace::{EvictionPolicy, SetCondition, SetResult, ShardConfig};
+    use bytes::Bytes;
 
     #[test]
     fn zadd_creates_sorted_set() {
@@ -771,7 +806,7 @@ mod tests {
     #[test]
     fn zadd_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks
             .zadd("s", &[(1.0, "m".into())], &ZAddFlags::default())
             .is_err());
@@ -780,7 +815,7 @@ mod tests {
     #[test]
     fn zrem_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.zrem("s", &["m".into()]).is_err());
     }
 
@@ -794,14 +829,14 @@ mod tests {
     #[test]
     fn zrank_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.zrank("s", "m").is_err());
     }
 
     #[test]
     fn zrange_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.zrange("s", 0, -1).is_err());
     }
 
@@ -859,7 +894,7 @@ mod tests {
     #[test]
     fn zcard_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.zcard("s").is_err());
     }
 
@@ -893,7 +928,12 @@ mod tests {
     #[test]
     fn scan_zset_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("z".into(), Bytes::from("string"), None, false, false);
+        ks.set(
+            "z".into(),
+            Bytes::from("string"),
+            None,
+            SetCondition::Always,
+        );
         assert!(ks.scan_sorted_set("z", 0, 10, None).is_err());
     }
 
@@ -944,7 +984,7 @@ mod tests {
         let mut ks = Keyspace::with_config(config);
 
         assert_eq!(
-            ks.set("a".into(), Bytes::from("val"), None, false, false),
+            ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
             SetResult::Ok
         );
 
@@ -1088,7 +1128,7 @@ mod tests {
     #[test]
     fn zdiff_wrong_type_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("v"), None, false, false);
+        ks.set("s".into(), Bytes::from("v"), None, SetCondition::Always);
         let keys = vec!["s".to_owned()];
         assert!(ks.zdiff(&keys).is_err());
     }
@@ -1181,7 +1221,7 @@ mod tests {
     #[test]
     fn zrandmember_wrong_type_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.zrandmember("s", None, false).is_err());
     }
 
@@ -1272,7 +1312,12 @@ mod tests {
         ks.zadd("a", &[(1.0, "x".into())], &ZAddFlags::default())
             .unwrap();
         // put something at dest first
-        ks.set("dest".into(), Bytes::from("old"), None, false, false);
+        ks.set(
+            "dest".into(),
+            Bytes::from("old"),
+            None,
+            SetCondition::Always,
+        );
 
         let keys = vec!["a".to_owned()];
         let (count, _) = ks.zunionstore("dest", &keys).unwrap();
@@ -1316,10 +1361,69 @@ mod tests {
     #[test]
     fn zstore_wrong_type_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         let keys = vec!["s".to_owned()];
         assert!(ks.zunionstore("dest", &keys).is_err());
         assert!(ks.zinterstore("dest", &keys).is_err());
         assert!(ks.zdiffstore("dest", &keys).is_err());
+    }
+
+    #[test]
+    fn zdiff_and_zinter_check_wrong_type_after_missing_key() {
+        let mut ks = Keyspace::new();
+        ks.set("str".into(), Bytes::from("v"), None, SetCondition::Always);
+        let keys = vec!["missing".to_owned(), "str".to_owned()];
+        assert!(ks.zdiff(&keys).is_err());
+        assert!(ks.zinter(&keys).is_err());
+    }
+
+    #[test]
+    fn zstore_normalizes_nan_sums_to_zero() {
+        let mut ks = Keyspace::new();
+        ks.zadd("a", &[(f64::INFINITY, "m".into())], &ZAddFlags::default())
+            .unwrap();
+        ks.zadd(
+            "b",
+            &[(f64::NEG_INFINITY, "m".into())],
+            &ZAddFlags::default(),
+        )
+        .unwrap();
+        let keys = vec!["a".to_owned(), "b".to_owned()];
+        let (count, stored) = ks.zinterstore("dest", &keys).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(stored, vec![(0.0, "m".to_owned())]);
+        assert_eq!(ks.zscore("dest", "m").unwrap(), Some(0.0));
+    }
+
+    #[test]
+    fn zadd_xx_missing_and_zincrby_nan_do_not_oom() {
+        let mut ks = Keyspace::new();
+        ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always);
+        let used = ks.stats().used_bytes;
+        ks.update_memory_config(Some(used * 100 / 90 + 1), EvictionPolicy::NoEviction);
+
+        let xx = ZAddFlags {
+            xx: true,
+            ..Default::default()
+        };
+        let res = ks.zadd("missing", &[(1.0, "m".into())], &xx).unwrap();
+        assert_eq!(res.count, 0);
+
+        assert_eq!(
+            ks.zincrby("missing", f64::NAN, "m"),
+            Err(IncrFloatError::NanOrInfinity)
+        );
+        assert_eq!(
+            ks.zincrby("missing", f64::INFINITY, "m"),
+            Err(IncrFloatError::NanOrInfinity)
+        );
+        assert!(ks.exists("a"));
+    }
+
+    #[test]
+    fn zrandmember_zero_count_checks_wrong_type() {
+        let mut ks = Keyspace::new();
+        ks.set("str".into(), Bytes::from("v"), None, SetCondition::Always);
+        assert!(ks.zrandmember("str", Some(0), false).is_err());
     }
 }

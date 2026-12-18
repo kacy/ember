@@ -1,59 +1,57 @@
 //! The engine: coordinator for the sharded keyspace.
 //!
-//! Routes single-key operations to the correct shard based on a hash
-//! of the key. Each shard is an independent tokio task — no locks on
+//! Routes single-key operations to the owning shard based on a deterministic
+//! hash of the key. Each shard is an independent tokio task with no locks on
 //! the hot path.
+
+use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
 use crate::dropper::DropHandle;
-use crate::error::ShardError;
+use crate::error::{BroadcastError, ShardError};
 use crate::keyspace::ShardConfig;
 use crate::shard::{
-    self, PreparedShard, ReplicationEvent, ShardHandle, ShardPersistenceConfig, ShardRequest,
-    ShardResponse,
+    self, PreparedShard, ReplicationEvent, ShardHandle, ShardInit, ShardPersistenceConfig,
+    ShardRequest, ShardResponse,
 };
 
-/// Default channel buffer size per shard.
+/// Default mpsc channel buffer size per shard.
 ///
-/// With batch dispatch, a single pipeline of 16 commands targeting 8 shards
-/// consumes ~8 channel slots (one batch per shard) instead of 16. 4096 gives
-/// generous headroom even under pathological key distribution, at ~400KB per
-/// shard on 64-bit.
-const DEFAULT_SHARD_BUFFER: usize = 4096;
+/// With batch dispatch, a pipeline of 16 commands targeting 8 shards consumes
+/// ~8 channel slots (one batch per shard) instead of 16. 4096 slots gives ample
+/// headroom under skewed key distributions at ~400 KB per shard on 64-bit.
+pub const DEFAULT_SHARD_BUFFER: usize = 4096;
 
 /// Configuration for the engine, passed down to each shard.
 #[derive(Debug, Clone, Default)]
 pub struct EngineConfig {
     /// Per-shard configuration (memory limits, eviction policy).
     pub shard: ShardConfig,
-    /// Optional persistence configuration. When set, each shard gets
-    /// its own AOF and snapshot files under this directory.
+    /// Optional persistence configuration. When set, each shard gets its own
+    /// AOF and snapshot files under this directory.
     pub persistence: Option<ShardPersistenceConfig>,
     /// Optional broadcast sender for replication events.
     ///
     /// When set, every successful mutation is published as a
-    /// [`ReplicationEvent`] so replication clients can stream it to
-    /// replicas.
+    /// [`ReplicationEvent`] so replication clients can stream it to replicas.
     pub replication_tx: Option<broadcast::Sender<ReplicationEvent>>,
-    /// Optional channel to receive expired key names. Used for keyspace notifications.
+    /// Optional channel to receive expired key names for keyspace notifications.
     pub expired_tx: Option<broadcast::Sender<String>>,
-    /// Optional schema registry for protobuf value validation.
-    /// When set, enables PROTO.* commands.
+    /// Optional schema registry for protobuf value validation (`PROTO.*` commands).
     #[cfg(feature = "protobuf")]
     pub schema_registry: Option<crate::schema::SharedSchemaRegistry>,
-    /// Channel buffer size per shard. 0 means use the default (256).
+    /// Channel buffer size per shard. `0` uses [`DEFAULT_SHARD_BUFFER`] (4096).
     pub shard_channel_buffer: usize,
 }
 
-/// The sharded engine. Owns handles to all shard tasks and routes
-/// requests by key hash.
+/// The sharded engine. Owns handles to all shard tasks and routes requests by
+/// key hash.
 ///
-/// `Clone` is cheap — it just clones the `Vec<ShardHandle>` (which are
-/// mpsc senders under the hood).
+/// `Clone` is O(1) — the shard handle table is shared behind an `Arc`.
 #[derive(Debug, Clone)]
 pub struct Engine {
-    shards: Vec<ShardHandle>,
+    shards: Arc<[ShardHandle]>,
     replication_tx: Option<broadcast::Sender<ReplicationEvent>>,
     expired_tx: Option<broadcast::Sender<String>>,
     #[cfg(feature = "protobuf")]
@@ -64,7 +62,10 @@ impl Engine {
     /// Creates an engine with `shard_count` shards using default config.
     ///
     /// Each shard is spawned as a tokio task immediately.
-    /// Panics if `shard_count` is zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shard_count` is `0` or exceeds `u16::MAX as usize`.
     pub fn new(shard_count: usize) -> Self {
         Self::with_config(shard_count, EngineConfig::default())
     }
@@ -72,57 +73,29 @@ impl Engine {
     /// Creates an engine with `shard_count` shards and the given config.
     ///
     /// Spawns a single background drop thread shared by all shards for
-    /// lazy-freeing large values.
+    /// lazy-freeing large values, then spawns every shard task on the current
+    /// tokio runtime.
     ///
-    /// Panics if `shard_count` is zero.
+    /// # Panics
+    ///
+    /// Panics if `shard_count` is `0` or exceeds `u16::MAX as usize`.
     pub fn with_config(shard_count: usize, config: EngineConfig) -> Self {
-        assert!(shard_count > 0, "shard count must be at least 1");
-        assert!(
-            shard_count <= u16::MAX as usize,
-            "shard count must fit in u16"
-        );
-
-        let drop_handle = DropHandle::spawn();
-        let buffer = if config.shard_channel_buffer == 0 {
-            DEFAULT_SHARD_BUFFER
-        } else {
-            config.shard_channel_buffer
-        };
-
-        let shards = (0..shard_count)
-            .map(|i| {
-                let mut shard_config = config.shard.clone();
-                shard_config.shard_id = i as u16;
-                shard::spawn_shard(
-                    buffer,
-                    shard_config,
-                    config.persistence.clone(),
-                    Some(drop_handle.clone()),
-                    config.replication_tx.clone(),
-                    config.expired_tx.clone(),
-                    #[cfg(feature = "protobuf")]
-                    config.schema_registry.clone(),
-                )
-            })
-            .collect();
-
-        Self {
-            shards,
-            replication_tx: config.replication_tx,
-            expired_tx: config.expired_tx,
-            #[cfg(feature = "protobuf")]
-            schema_registry: config.schema_registry,
+        let (engine, prepared) = Self::prepare(shard_count, config);
+        for shard in prepared {
+            tokio::spawn(shard::run_prepared(shard));
         }
+        engine
     }
 
     /// Creates the engine and prepared shards without spawning any tasks.
     ///
-    /// The caller is responsible for running each [`PreparedShard`] on the
-    /// desired runtime via [`shard::run_prepared`]. This is the entry
-    /// point for thread-per-core deployment where each OS thread runs its
-    /// own single-threaded tokio runtime and one shard.
+    /// The caller is responsible for driving each [`PreparedShard`] via
+    /// [`shard::run_prepared`] on the desired runtime (e.g. one single-threaded
+    /// runtime per OS thread in thread-per-core mode).
     ///
-    /// Panics if `shard_count` is zero.
+    /// # Panics
+    ///
+    /// Panics if `shard_count` is `0` or exceeds `u16::MAX as usize`.
     pub fn prepare(shard_count: usize, config: EngineConfig) -> (Self, Vec<PreparedShard>) {
         assert!(shard_count > 0, "shard count must be at least 1");
         assert!(
@@ -143,22 +116,22 @@ impl Engine {
         for i in 0..shard_count {
             let mut shard_config = config.shard.clone();
             shard_config.shard_id = i as u16;
-            let (handle, shard) = shard::prepare_shard(
+            let (handle, shard) = shard::prepare_shard(ShardInit {
                 buffer,
-                shard_config,
-                config.persistence.clone(),
-                Some(drop_handle.clone()),
-                config.replication_tx.clone(),
-                config.expired_tx.clone(),
+                config: shard_config,
+                persistence: config.persistence.clone(),
+                drop_handle: Some(drop_handle.clone()),
+                replication_tx: config.replication_tx.clone(),
+                expired_tx: config.expired_tx.clone(),
                 #[cfg(feature = "protobuf")]
-                config.schema_registry.clone(),
-            );
+                schema_registry: config.schema_registry.clone(),
+            });
             handles.push(handle);
             prepared.push(shard);
         }
 
         let engine = Self {
-            shards: handles,
+            shards: handles.into(),
             replication_tx: config.replication_tx,
             expired_tx: config.expired_tx,
             #[cfg(feature = "protobuf")]
@@ -175,8 +148,7 @@ impl Engine {
         Self::with_available_cores_config(EngineConfig::default())
     }
 
-    /// Creates an engine with one shard per available CPU core and the
-    /// given config.
+    /// Creates an engine with one shard per available CPU core and the given config.
     pub fn with_available_cores_config(config: EngineConfig) -> Self {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -191,6 +163,7 @@ impl Engine {
     }
 
     /// Returns the number of shards.
+    #[inline]
     pub fn shard_count(&self) -> usize {
         self.shards.len()
     }
@@ -203,45 +176,39 @@ impl Engine {
             .collect()
     }
 
-    /// Creates a new broadcast receiver for replication events.
-    ///
-    /// Returns `None` if no replication channel was configured. Each
-    /// caller gets an independent receiver starting from the current
-    /// broadcast position — not from the beginning of the stream.
+    /// Creates a new broadcast receiver for replication events, or `None` if
+    /// replication is not configured.
     pub fn subscribe_replication(&self) -> Option<broadcast::Receiver<ReplicationEvent>> {
-        self.replication_tx.as_ref().map(|tx| tx.subscribe())
+        self.replication_tx
+            .as_ref()
+            .map(broadcast::Sender::subscribe)
     }
 
-    /// Creates a new broadcast receiver for expired key names.
-    ///
-    /// Returns `None` if no expired-key channel was configured. Used by the
-    /// server to subscribe a background task that fires keyspace notifications.
+    /// Creates a new broadcast receiver for expired key names, or `None` if
+    /// keyspace expiration notifications are not configured.
     pub fn subscribe_expired(&self) -> Option<broadcast::Receiver<String>> {
-        self.expired_tx.as_ref().map(|tx| tx.subscribe())
+        self.expired_tx.as_ref().map(broadcast::Sender::subscribe)
     }
 
-    /// Waits until every shard has loaded its data and is serving requests.
+    /// Waits until every shard has finished recovery and is serving requests.
     ///
-    /// A shard recovers before it reads its first request, so a request
-    /// answered by every shard means all of them have finished. An error
-    /// means a shard stopped because it couldn't read its files. The shard
-    /// logs the reason.
+    /// Returns [`ShardError::Unavailable`] if any shard failed to start.
     pub async fn wait_ready(&self) -> Result<(), ShardError> {
         self.broadcast(|| ShardRequest::DbSize).await.map(drop)
     }
 
+    #[inline]
+    fn shard(&self, shard_idx: usize) -> Result<&ShardHandle, ShardError> {
+        self.shards.get(shard_idx).ok_or(ShardError::Unavailable)
+    }
+
     /// Sends a request to a specific shard by index.
-    ///
-    /// Used by SCAN to iterate through shards sequentially.
     pub async fn send_to_shard(
         &self,
         shard_idx: usize,
         request: ShardRequest,
     ) -> Result<ShardResponse, ShardError> {
-        if shard_idx >= self.shards.len() {
-            return Err(ShardError::Unavailable);
-        }
-        self.shards[shard_idx].send(request).await
+        self.shard(shard_idx)?.send(request).await
     }
 
     /// Routes a request to the shard that owns `key`.
@@ -254,39 +221,34 @@ impl Engine {
         self.shards[idx].send(request).await
     }
 
-    /// Sends a request to every shard, like [`broadcast`](Self::broadcast),
-    /// and returns the first error a shard replied with. For requests such
-    /// as snapshots, whose replies only report success or failure.
-    pub async fn broadcast_ok<F>(&self, make_req: F) -> Result<(), String>
+    /// Sends a request to every shard and returns the first transport or
+    /// command error encountered.
+    pub async fn broadcast_ok<F>(&self, make_req: F) -> Result<(), BroadcastError>
     where
-        F: Fn() -> ShardRequest,
+        F: FnMut() -> ShardRequest,
     {
-        let responses = self.broadcast(make_req).await.map_err(|e| e.to_string())?;
-        match responses.into_iter().find_map(|r| match r {
-            ShardResponse::Err(e) => Some(e),
-            _ => None,
-        }) {
-            Some(e) => Err(e),
-            None => Ok(()),
+        let responses = self.broadcast(make_req).await?;
+        for resp in responses {
+            match resp {
+                ShardResponse::Err(e) => return Err(BroadcastError::Command(e)),
+                ShardResponse::OutOfMemory => return Err(BroadcastError::OutOfMemory),
+                ShardResponse::WrongType => return Err(BroadcastError::WrongType),
+                _ => {}
+            }
         }
+        Ok(())
     }
 
-    /// Sends a request to every shard and collects all responses.
-    ///
-    /// Dispatches to all shards first (so they start processing in
-    /// parallel), then collects the replies. Used for commands like
-    /// DBSIZE and INFO that need data from all shards.
-    pub async fn broadcast<F>(&self, make_req: F) -> Result<Vec<ShardResponse>, ShardError>
+    /// Sends a request to every shard in parallel and collects all responses.
+    pub async fn broadcast<F>(&self, mut make_req: F) -> Result<Vec<ShardResponse>, ShardError>
     where
-        F: Fn() -> ShardRequest,
+        F: FnMut() -> ShardRequest,
     {
-        // dispatch to all shards without waiting for responses
         let mut receivers = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
+        for shard in self.shards.iter() {
             receivers.push(shard.dispatch(make_req()).await?);
         }
 
-        // now collect all responses
         let mut results = Vec::with_capacity(receivers.len());
         for rx in receivers {
             results.push(rx.await.map_err(|_| ShardError::Unavailable)?);
@@ -294,24 +256,20 @@ impl Engine {
         Ok(results)
     }
 
-    /// Routes requests for multiple keys concurrently.
-    ///
-    /// Dispatches all requests without waiting, then collects responses.
-    /// The response order matches the key order. Used for multi-key
-    /// commands like DEL and EXISTS.
+    /// Routes requests for multiple keys concurrently and collects responses
+    /// in key order.
     pub async fn route_multi<F>(
         &self,
         keys: &[String],
-        make_req: F,
+        mut make_req: F,
     ) -> Result<Vec<ShardResponse>, ShardError>
     where
-        F: Fn(String) -> ShardRequest,
+        F: FnMut(String) -> ShardRequest,
     {
         let mut receivers = Vec::with_capacity(keys.len());
         for key in keys {
             let idx = self.shard_for_key(key);
-            let rx = self.shards[idx].dispatch(make_req(key.clone())).await?;
-            receivers.push(rx);
+            receivers.push(self.shards[idx].dispatch(make_req(key.clone())).await?);
         }
 
         let mut results = Vec::with_capacity(receivers.len());
@@ -321,112 +279,93 @@ impl Engine {
         Ok(results)
     }
 
-    /// Returns true if both keys are owned by the same shard.
+    /// Returns `true` if both keys are owned by the same shard.
+    #[inline]
     pub fn same_shard(&self, key1: &str, key2: &str) -> bool {
         self.shard_for_key(key1) == self.shard_for_key(key2)
     }
 
-    /// Determines which shard owns a given key.
+    /// Determines which shard owns `key`.
+    #[inline]
     pub fn shard_for_key(&self, key: &str) -> usize {
         shard_index(key, self.shards.len())
     }
 
-    /// Sends a request to a shard and returns the reply channel without
-    /// waiting for the response. Used by the connection handler to
-    /// dispatch commands and collect responses separately.
+    /// Sends a request to a shard and returns the reply receiver without
+    /// awaiting the response.
     pub async fn dispatch_to_shard(
         &self,
         shard_idx: usize,
         request: ShardRequest,
     ) -> Result<tokio::sync::oneshot::Receiver<ShardResponse>, ShardError> {
-        if shard_idx >= self.shards.len() {
-            return Err(ShardError::Unavailable);
-        }
-        self.shards[shard_idx].dispatch(request).await
+        self.shard(shard_idx)?.dispatch(request).await
     }
 
-    /// Sends a request to a shard using a caller-owned mpsc reply channel.
-    ///
-    /// Avoids the per-command oneshot allocation on the P=1 path.
+    /// Sends a request to a shard using a caller-owned reusable `mpsc` reply
+    /// channel, avoiding per-command `oneshot` allocation on the P=1 path.
     pub async fn dispatch_reusable_to_shard(
         &self,
         shard_idx: usize,
         request: ShardRequest,
         reply: tokio::sync::mpsc::Sender<ShardResponse>,
     ) -> Result<(), ShardError> {
-        if shard_idx >= self.shards.len() {
-            return Err(ShardError::Unavailable);
-        }
-        self.shards[shard_idx]
+        self.shard(shard_idx)?
             .dispatch_reusable(request, reply)
             .await
     }
 
-    /// Sends a batch of requests to a single shard as one channel message.
-    ///
-    /// Returns one receiver per request, preserving order. This is the
-    /// pipeline batching optimization: N commands targeting the same shard
-    /// consume 1 channel slot instead of N, eliminating head-of-line
-    /// blocking under high pipeline depths.
+    /// Sends a batch of requests to a single shard as one channel message,
+    /// returning one receiver per request in order.
     pub async fn dispatch_batch_to_shard(
         &self,
         shard_idx: usize,
         requests: Vec<ShardRequest>,
     ) -> Result<Vec<tokio::sync::oneshot::Receiver<ShardResponse>>, ShardError> {
-        if shard_idx >= self.shards.len() {
-            return Err(ShardError::Unavailable);
-        }
-        self.shards[shard_idx].dispatch_batch(requests).await
+        self.shard(shard_idx)?.dispatch_batch(requests).await
     }
 }
 
-/// Pure function: maps a key to a shard index.
+/// Maps `key` deterministically to a shard index in `0..shard_count`.
 ///
-/// Uses FNV-1a hashing for deterministic shard routing across restarts.
-/// This is critical for AOF/snapshot recovery — keys must hash to the
-/// same shard on every startup, otherwise recovered data lands in the
-/// wrong shard.
-///
-/// FNV-1a is simple, fast for short keys, and completely deterministic
-/// (no per-process randomization). Shard routing is trusted internal
-/// logic so DoS-resistant hashing is unnecessary here.
-///
-/// Only a key's hash tag is hashed, as for cluster slots, so `{user:1}:a`
-/// and `{user:1}:b` share a shard and multi-key commands such as RENAME
-/// work on them.
+/// Uses 64-bit FNV-1a over the key's cluster hash tag so keys with matching
+/// `{tag}` land on the same shard and survive restarts identically for
+/// AOF/snapshot recovery. Uses a bitmask fast path for power-of-two shard
+/// counts and 64-bit modulo otherwise for cross-architecture portability.
+#[inline]
 fn shard_index(key: &str, shard_count: usize) -> usize {
-    // FNV-1a 64-bit
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
 
     let mut hash = FNV_OFFSET;
-    for byte in ember_protocol::slots::extract_hash_tag(key.as_bytes()) {
-        hash ^= *byte as u64;
+    for &byte in ember_protocol::slots::extract_hash_tag(key.as_bytes()) {
+        hash ^= byte as u64;
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    (hash as usize) % shard_count
+    if shard_count.is_power_of_two() {
+        (hash as usize) & (shard_count - 1)
+    } else {
+        (hash % shard_count as u64) as usize
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::types::Value;
     use bytes::Bytes;
+
+    use super::*;
+    use crate::keyspace::SetCondition;
+    use crate::types::Value;
 
     #[test]
     fn same_key_same_shard() {
-        let idx1 = shard_index("foo", 8);
-        let idx2 = shard_index("foo", 8);
-        assert_eq!(idx1, idx2);
+        assert_eq!(shard_index("foo", 8), shard_index("foo", 8));
     }
 
     #[test]
     fn keys_spread_across_shards() {
         let mut seen = std::collections::HashSet::new();
-        // with enough keys, we should hit more than one shard
         for i in 0..100 {
-            let key = format!("key:{i}");
-            seen.insert(shard_index(&key, 4));
+            seen.insert(shard_index(&format!("key:{i}"), 4));
         }
         assert!(seen.len() > 1, "expected keys to spread across shards");
     }
@@ -435,6 +374,24 @@ mod tests {
     fn single_shard_always_zero() {
         assert_eq!(shard_index("anything", 1), 0);
         assert_eq!(shard_index("other", 1), 0);
+    }
+
+    #[test]
+    fn shard_index_power_of_two_matches_modulo() {
+        for shard_count in [1, 2, 4, 8, 16, 64] {
+            for i in 0..200 {
+                let key = format!("k:{i}");
+                let mut hash: u64 = 0xcbf29ce484222325;
+                for &b in key.as_bytes() {
+                    hash ^= b as u64;
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                assert_eq!(
+                    shard_index(&key, shard_count),
+                    (hash % shard_count as u64) as usize
+                );
+            }
+        }
     }
 
     #[test]
@@ -457,8 +414,7 @@ mod tests {
                     key: "greeting".into(),
                     value: Bytes::from("hello"),
                     expire: None,
-                    nx: false,
-                    xx: false,
+                    condition: SetCondition::Always,
                 },
             )
             .await
@@ -486,31 +442,28 @@ mod tests {
     async fn multi_shard_del() {
         let engine = Engine::new(4);
 
-        // set several keys (likely landing on different shards)
         for key in &["a", "b", "c", "d"] {
             engine
                 .route(
                     key,
                     ShardRequest::Set {
-                        key: key.to_string(),
+                        key: (*key).to_owned(),
                         value: Bytes::from("v"),
                         expire: None,
-                        nx: false,
-                        xx: false,
+                        condition: SetCondition::Always,
                     },
                 )
                 .await
                 .unwrap();
         }
 
-        // delete them all and count successes
         let mut count = 0i64;
         for key in &["a", "b", "c", "d", "missing"] {
             let resp = engine
                 .route(
                     key,
                     ShardRequest::Del {
-                        key: key.to_string(),
+                        key: (*key).to_owned(),
                     },
                 )
                 .await
@@ -520,6 +473,49 @@ mod tests {
             }
         }
         assert_eq!(count, 4);
+    }
+
+    #[tokio::test]
+    async fn broadcast_ok_reports_command_wrongtype_and_shard_errors() {
+        let engine = Engine::new(2);
+
+        // Snapshot without persistence returns BroadcastError::Command.
+        let err = engine
+            .broadcast_ok(|| ShardRequest::Snapshot)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BroadcastError::Command(ref msg) if msg.starts_with("ERR ")));
+
+        // WrongType must not be silently ignored.
+        engine
+            .route(
+                "s",
+                ShardRequest::Set {
+                    key: "s".into(),
+                    value: Bytes::from("v"),
+                    expire: None,
+                    condition: SetCondition::Always,
+                },
+            )
+            .await
+            .unwrap();
+        let err = engine
+            .broadcast_ok(|| ShardRequest::LLen { key: "s".into() })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BroadcastError::WrongType));
+
+        // Stopped shard returns BroadcastError::Shard(ShardError::Unavailable).
+        let (dead_engine, prepared) = Engine::prepare(1, EngineConfig::default());
+        drop(prepared);
+        let err = dead_engine
+            .broadcast_ok(|| ShardRequest::FlushDb)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            BroadcastError::Shard(ShardError::Unavailable)
+        ));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Key expiry: EXPIRE and its variants, PERSIST, and the TTL queries.
 
-use super::*;
+use crate::time;
+
+use super::{Keyspace, TtlResult};
 
 impl Keyspace {
     /// Sets an expiration on an existing key. Returns `true` if the key
@@ -28,21 +30,17 @@ impl Keyspace {
     /// Returns `true` if the key existed and had a timeout that was removed.
     /// Returns `false` if the key doesn't exist or has no expiration.
     pub fn persist(&mut self, key: &str) -> bool {
-        if self.remove_if_expired(key) {
+        let Some(idx) = self.live_index(key) else {
             return false;
-        }
-        match self.entries.get_mut(key) {
-            Some(entry) => {
-                if entry.expires_at_ms != 0 {
-                    entry.expires_at_ms = 0;
-                    self.expiring.swap_remove(key);
-                    self.bump_version(key);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => false,
+        };
+        let entry = &mut self.entries[idx];
+        if entry.expires_at_ms != time::NO_EXPIRY {
+            entry.expires_at_ms = time::NO_EXPIRY;
+            self.expiring.swap_remove(key);
+            self.bump_version(key);
+            true
+        } else {
+            false
         }
     }
 
@@ -96,7 +94,7 @@ impl Keyspace {
     ///
     /// Returns `-2` if the key doesn't exist, `-1` if it has no expiry.
     pub fn pexpiretime(&mut self, key: &str) -> i64 {
-        // a time past i64::MAX ms would wrap to a negative reply
+        // A time past i64::MAX ms would wrap to a negative reply.
         self.expiry_unix_ms(key)
             .map_or_else(|code| code, |ms| ms.min(i64::MAX as u64) as i64)
     }
@@ -104,26 +102,22 @@ impl Keyspace {
     /// Sets the monotonic deadline of `key`. Returns `false` if the key
     /// doesn't exist.
     fn set_deadline(&mut self, key: &str, deadline_ms: u64) -> bool {
-        if self.remove_if_expired(key) {
-            return false;
-        }
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(idx) = self.live_index(key) else {
             return false;
         };
-        let had_expiry = entry.expires_at_ms != 0;
+        let entry = &mut self.entries[idx];
+        let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
         entry.expires_at_ms = deadline_ms;
-        self.track_expiry(key, had_expiry, true);
+        self.track_expiry(key, had_expiry, deadline_ms != time::NO_EXPIRY);
         self.bump_version(key);
         true
     }
 
-    /// Returns the monotonic deadline of `key` (0 for none), or `None` if
-    /// the key doesn't exist.
+    /// Returns the monotonic deadline of `key` (`NO_EXPIRY` for none), or
+    /// `None` if the key doesn't exist.
     fn deadline(&mut self, key: &str) -> Option<u64> {
-        if self.remove_if_expired(key) {
-            return None;
-        }
-        self.entries.get(key).map(|e| e.expires_at_ms)
+        let idx = self.live_index(key)?;
+        Some(self.entries[idx].expires_at_ms)
     }
 
     /// Returns when `key` expires as a Unix time in milliseconds, or the

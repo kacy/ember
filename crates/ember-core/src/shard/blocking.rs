@@ -1,13 +1,26 @@
-use std::sync::atomic::AtomicBool;
+//! Blocking list operations (`BLPOP` / `BRPOP`) and waiter management.
 
-use super::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-/// A client blocked in BLPOP or BRPOP, as each shard it waits on holds it.
+use bytes::Bytes;
+use ember_persistence::aof::AofRecord;
+use tokio::sync::mpsc;
+
+use crate::keyspace::{ListSide, PopIfOutcome, WrongType};
+
+use super::{ReplySender, ShardResponse, ShardState, AOF_WRITE_FAILED};
+
+/// Unified per-key FIFO waiter queue shared by `BLPOP` and `BRPOP`.
+pub(super) type WaiterMap = HashMap<String, VecDeque<(ListSide, PopWaiter)>>;
+
+/// A client blocked in `BLPOP` or `BRPOP`, shared across every shard it waits on.
 ///
-/// The client takes at most one element in total. A shard claims the
-/// client before popping, and the client claims itself when it stops
-/// waiting, on a timeout or an error. Whoever claims first wins, so an
-/// element is never popped for a client that has stopped waiting.
+/// The client takes at most one element in total. A shard claims the client
+/// before popping, and the client claims itself when it stops waiting (timeout
+/// or error). Whoever claims first wins, so an element is never popped for a
+/// client that has stopped waiting.
 #[derive(Clone, Debug)]
 pub struct PopWaiter {
     tx: mpsc::Sender<(String, Bytes)>,
@@ -25,155 +38,249 @@ impl PopWaiter {
         (waiter, rx)
     }
 
-    /// Claims the client. Returns true for the first caller only. After a
-    /// shard's successful claim, the element is on its way.
+    /// Claims the client. Returns `true` for the first caller only.
     pub fn claim(&self) -> bool {
         self.claimed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    /// Whether the client still waits for an element.
+    /// Releases a claim when an AOF failure prevents delivering the popped item,
+    /// so the client's timeout path can exit cleanly without hanging.
+    fn unclaim(&self) {
+        self.claimed.store(false, Ordering::Release);
+    }
+
+    /// Whether the client is still waiting for an element.
     fn waiting(&self) -> bool {
         !self.claimed.load(Ordering::Acquire) && !self.tx.is_closed()
     }
 }
 
-/// Handles a BLPOP or BRPOP request.
-///
-/// Pops at once if the list has an element, and replies `Ok`. If the list
-/// is empty or missing, registers the waiter for a later push to wake and
-/// drops `reply`. A key holding another type replies `WrongType`.
-pub(super) fn handle_blocking_pop(
-    key: &str,
+/// A blocking-pop delivery held until the burst's AOF flush reaches the OS.
+pub(super) struct HeldDelivery {
+    permit: mpsc::OwnedPermit<(String, Bytes)>,
     waiter: PopWaiter,
-    is_left: bool,
+    key: String,
+    data: Bytes,
+}
+
+impl HeldDelivery {
+    /// Sends the popped element to the waiting client.
+    pub(super) fn deliver(self) {
+        let _ = self.permit.send((self.key, self.data));
+    }
+
+    /// Cancels delivery when the AOF flush failed so the client never sees an
+    /// unpersisted pop.
+    pub(super) fn cancel(self) {
+        self.waiter.unclaim();
+        drop(self.permit);
+    }
+}
+
+struct PopLogOutcome {
+    logged: bool,
+    aof_ok: bool,
+}
+
+/// Handles a `BLPOP` or `BRPOP` request.
+///
+/// Pops immediately if the list has an element and replies `Ok` (or an AOF
+/// error if logging fails). If the list is empty or missing, registers the
+/// waiter for a later push to wake and drops `reply`. A key holding another
+/// type replies `WrongType`.
+pub(super) fn handle_blocking_pop(
+    key: String,
+    waiter: PopWaiter,
+    side: ListSide,
     reply: ReplySender,
-    ctx: &mut ProcessCtx<'_>,
+    state: &mut ShardState,
 ) {
-    match ctx.keyspace.llen(key) {
-        Err(_) => ctx.respond(reply, ShardResponse::WrongType),
-        Ok(0) => {
-            waiters(ctx, is_left)
-                .entry(key.to_owned())
+    let mut permit = None;
+    let outcome = state.keyspace.pop_list_if(&key, side, || {
+        let Ok(p) = waiter.tx.clone().try_reserve_owned() else {
+            return false;
+        };
+        if !waiter.claim() {
+            return false;
+        }
+        permit = Some(p);
+        true
+    });
+
+    match outcome {
+        Err(WrongType) => state.respond(reply, ShardResponse::WrongType),
+        Ok(PopIfOutcome::Empty) => {
+            state
+                .waiters
+                .entry(key)
                 .or_default()
-                .push_back(waiter);
+                .push_back((side, waiter));
             drop(reply);
         }
-        Ok(_) => {
-            // a client served through another key, or gone, leaves this
-            // list's element alone
-            pop_for(key, is_left, &waiter, ctx);
-            ctx.respond(reply, ShardResponse::Ok);
+        Ok(PopIfOutcome::Skipped) => {
+            // Another shard served the client, or it disconnected.
+            state.respond(reply, ShardResponse::Ok);
+        }
+        Ok(PopIfOutcome::Popped(data)) => {
+            let Some(permit) = permit else {
+                state.respond(reply, ShardResponse::Ok);
+                return;
+            };
+            let log = finish_pop(key, data, side, permit, waiter, state);
+            if log.aof_ok {
+                state.respond_logged(reply, ShardResponse::Ok, log.logged);
+            } else {
+                state.respond(reply, ShardResponse::Err(AOF_WRITE_FAILED.into()));
+            }
         }
     }
 }
 
-/// The BLPOP or BRPOP waiters of this shard.
-fn waiters<'a>(
-    ctx: &'a mut ProcessCtx<'_>,
-    is_left: bool,
-) -> &'a mut HashMap<String, VecDeque<PopWaiter>> {
-    if is_left {
-        ctx.lpop_waiters
-    } else {
-        ctx.rpop_waiters
-    }
-}
+/// Wakes blocked `BLPOP`/`BRPOP` waiters on `key` in strict FIFO order until
+/// either no live waiters remain, the list is empty, or the AOF fails.
+pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
+    let Some(mut queue) = state.waiters.remove(key) else {
+        return;
+    };
 
-/// Checks if any BLPOP/BRPOP waiters are blocked on a key after a push
-/// operation. Pops elements from the list and sends them to waiters until
-/// either no more waiters remain or the list is empty.
-pub(super) fn wake_blocked_waiters(key: &str, ctx: &mut ProcessCtx<'_>) {
-    // try BLPOP waiters first (left-pop), then BRPOP (right-pop)
-    for is_left in [true, false] {
-        let Some(mut queue) = waiters(ctx, is_left).remove(key) else {
+    while let Some((side, waiter)) = queue.pop_front() {
+        if !waiter.waiting() {
             continue;
-        };
-
-        while let Some(waiter) = queue.pop_front() {
-            if !waiter.waiting() {
-                continue;
+        }
+        let mut permit = None;
+        let outcome = state.keyspace.pop_list_if(key, side, || {
+            let Ok(p) = waiter.tx.clone().try_reserve_owned() else {
+                return false;
+            };
+            if !waiter.claim() {
+                return false;
             }
-            if !ctx.keyspace.llen(key).is_ok_and(|n| n > 0) {
-                // the list ran out: this client is still waiting
-                queue.push_front(waiter);
+            permit = Some(p);
+            true
+        });
+
+        match outcome {
+            Ok(PopIfOutcome::Popped(data)) => {
+                let Some(permit) = permit else {
+                    continue;
+                };
+                let log = finish_pop(key.to_owned(), data, side, permit, waiter, state);
+                if !log.aof_ok {
+                    break;
+                }
+            }
+            Ok(PopIfOutcome::Skipped) => continue,
+            Ok(PopIfOutcome::Empty) | Err(WrongType) => {
+                queue.push_front((side, waiter));
                 break;
             }
-            pop_for(key, is_left, &waiter, ctx);
         }
+    }
 
-        if !queue.is_empty() {
-            waiters(ctx, is_left).insert(key.to_owned(), queue);
-        }
+    if !queue.is_empty() {
+        state.waiters.insert(key.to_owned(), queue);
     }
 }
 
-/// Drops waiters whose clients stopped waiting, and the keys left with
-/// none. Waiters are otherwise only cleaned up when their key gets a push,
-/// so clients blocking on keys that never receive one would pile up.
-pub(super) fn prune_waiters(waiters: &mut HashMap<String, VecDeque<PopWaiter>>) {
+/// Logs a popped element to the AOF and replication stream (when configured)
+/// and either delivers it immediately or holds it until the burst's AOF flush.
+fn finish_pop(
+    key: String,
+    data: Bytes,
+    side: ListSide,
+    permit: mpsc::OwnedPermit<(String, Bytes)>,
+    waiter: PopWaiter,
+    state: &mut ShardState,
+) -> PopLogOutcome {
+    if state.aof.is_none() && state.replication.is_none() {
+        let _ = permit.send((key, data));
+        return PopLogOutcome {
+            logged: false,
+            aof_ok: true,
+        };
+    }
+
+    let record = match side {
+        ListSide::Left => AofRecord::LPop { key: key.clone() },
+        ListSide::Right => AofRecord::RPop { key: key.clone() },
+    };
+
+    let mut logged = false;
+    let mut aof_ok = true;
+    if let Some(ref mut aof) = state.aof {
+        logged = true;
+        aof_ok = aof.append(std::slice::from_ref(&record));
+    }
+    if let Some(ref mut replication) = state.replication {
+        replication.push([record]);
+    }
+
+    if !aof_ok {
+        waiter.unclaim();
+        drop(permit);
+        return PopLogOutcome {
+            logged,
+            aof_ok: false,
+        };
+    }
+
+    if state.hold_replies() {
+        state.hold_delivery(HeldDelivery {
+            permit,
+            waiter,
+            key,
+            data,
+        });
+    } else {
+        let _ = permit.send((key, data));
+    }
+    PopLogOutcome {
+        logged,
+        aof_ok: true,
+    }
+}
+
+/// Drops waiters whose clients stopped waiting, and removes keys left with none.
+pub(super) fn prune_waiters(waiters: &mut WaiterMap) {
     waiters.retain(|_, queue| {
-        queue.retain(PopWaiter::waiting);
+        queue.retain(|(_, waiter)| waiter.waiting());
         !queue.is_empty()
     });
 }
 
-/// Claims `waiter`, pops one element from the list at `key` for it, logs
-/// the pop to the AOF and replication stream, and then sends the element.
-/// Does nothing if the client stopped waiting or another shard served it.
-/// The caller checks that the list holds an element.
-fn pop_for(key: &str, is_left: bool, waiter: &PopWaiter, ctx: &mut ProcessCtx<'_>) {
-    // the client's channel holds one message, and only the claim's winner
-    // sends, so the reserve fails only for a client that disconnected
-    let Ok(permit) = waiter.tx.try_reserve() else {
-        return;
-    };
-    if !waiter.claim() {
-        return;
-    }
-    let popped = if is_left {
-        ctx.keyspace.lpop(key)
-    } else {
-        ctx.keyspace.rpop(key)
-    };
-    let Ok(Some(data)) = popped else {
-        return;
-    };
-
-    // log the pop before the client sees it. if the AOF fails, the element
-    // is still delivered, since it left the list in memory, and the shard
-    // rejects writes until the AOF works again
-    let key = key.to_owned();
-    let record = if is_left {
-        AofRecord::LPop { key: key.clone() }
-    } else {
-        AofRecord::RPop { key: key.clone() }
-    };
-    if let Some(ref mut aof) = *ctx.aof {
-        aof.append(std::slice::from_ref(&record));
-    }
-    if let Some(ref mut replication) = *ctx.replication {
-        replication.push([record]);
-    }
-    permit.send((key, data));
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use ember_persistence::aof::FsyncPolicy;
+
     use super::*;
+    use crate::keyspace::{SetCondition, ShardConfig};
+    use crate::shard::{
+        prepare_shard, run_prepared, spawn_shard, ShardHandle, ShardInit, ShardPersistenceConfig,
+        ShardRequest,
+    };
+
+    fn test_shard() -> ShardHandle {
+        spawn_shard(ShardInit::for_test(16, ShardConfig::default()))
+    }
 
     #[test]
     fn prune_waiters_drops_closed_clients_and_empty_keys() {
-        let mut waiters: HashMap<String, VecDeque<PopWaiter>> = HashMap::new();
+        let mut waiters = WaiterMap::new();
         let (live, _live_rx) = PopWaiter::new();
         let (gone, gone_rx) = PopWaiter::new();
         drop(gone_rx);
         waiters
             .entry("kept".into())
             .or_default()
-            .extend([live, gone.clone()]);
-        waiters.entry("dropped".into()).or_default().push_back(gone);
+            .extend([(ListSide::Left, live), (ListSide::Right, gone.clone())]);
+        waiters
+            .entry("dropped".into())
+            .or_default()
+            .push_back((ListSide::Left, gone));
 
         prune_waiters(&mut waiters);
         assert_eq!(waiters.len(), 1);
@@ -182,18 +289,8 @@ mod tests {
 
     #[tokio::test]
     async fn blpop_immediate_when_list_has_data() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
+        let handle = test_shard();
 
-        // push data first
         let resp = handle
             .send(ShardRequest::LPush {
                 key: "mylist".into(),
@@ -203,35 +300,27 @@ mod tests {
             .unwrap();
         assert!(matches!(resp, ShardResponse::Len(1)));
 
-        // BLPop should return immediately
-        let (tx, mut rx) = PopWaiter::new();
-        let _ = handle
+        let (waiter, mut rx) = PopWaiter::new();
+        let reply = handle
             .dispatch(ShardRequest::BLPop {
                 key: "mylist".into(),
-                waiter: tx,
+                waiter,
             })
-            .await;
+            .await
+            .unwrap();
+        assert!(matches!(reply.await.unwrap(), ShardResponse::Ok));
 
-        // recv with a generous timeout instead of a fixed sleep so a busy
-        // runner can't flake the test
-        let result = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
-        let (key, data) = result.expect("timed out waiting for BLPop").unwrap();
+        let (key, data) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for BLPop")
+            .unwrap();
         assert_eq!(key, "mylist");
         assert_eq!(data, Bytes::from("hello"));
     }
 
     #[tokio::test]
     async fn blpop_on_two_full_lists_takes_one_element() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
+        let handle = test_shard();
         for key in ["a", "b"] {
             handle
                 .send(ShardRequest::LPush {
@@ -242,14 +331,12 @@ mod tests {
                 .unwrap();
         }
 
-        // one client blocked on both keys shares one channel, as the
-        // connection handler sets it up
-        let (tx, mut rx) = PopWaiter::new();
+        let (waiter, mut rx) = PopWaiter::new();
         for key in ["a", "b"] {
             let _ = handle
                 .dispatch(ShardRequest::BLPop {
                     key: key.into(),
-                    waiter: tx.clone(),
+                    waiter: waiter.clone(),
                 })
                 .await;
         }
@@ -259,7 +346,6 @@ mod tests {
             .unwrap();
         assert_eq!(key, "a");
 
-        // the second list was not popped into a full channel and lost
         let resp = handle
             .send(ShardRequest::LLen { key: "b".into() })
             .await
@@ -269,23 +355,17 @@ mod tests {
 
     #[tokio::test]
     async fn lmove_into_a_waited_key_wakes_the_client() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
-        let (tx, mut rx) = PopWaiter::new();
-        let _ = handle
+        let handle = test_shard();
+        let (waiter, mut rx) = PopWaiter::new();
+        let reg = handle
             .dispatch(ShardRequest::BLPop {
                 key: "dst".into(),
-                waiter: tx,
+                waiter,
             })
-            .await;
+            .await
+            .unwrap();
+        assert!(reg.await.is_err());
+
         handle
             .send(ShardRequest::RPush {
                 key: "src".into(),
@@ -297,8 +377,8 @@ mod tests {
             .send(ShardRequest::LMove {
                 source: "src".into(),
                 destination: "dst".into(),
-                src_left: true,
-                dst_left: false,
+                src_side: ListSide::Left,
+                dst_side: ListSide::Right,
             })
             .await
             .unwrap();
@@ -308,19 +388,6 @@ mod tests {
             .expect("LMOVE did not wake the blocked client")
             .unwrap();
         assert_eq!((key.as_str(), data), ("dst", Bytes::from("job")));
-    }
-
-    fn test_shard() -> ShardHandle {
-        spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        )
     }
 
     #[tokio::test]
@@ -336,7 +403,6 @@ mod tests {
             .unwrap();
         assert!(reply.await.is_err(), "the waiter was registered");
 
-        // the client timed out, or another shard served it
         assert!(waiter.claim());
         handle
             .send(ShardRequest::LPush {
@@ -357,12 +423,15 @@ mod tests {
     async fn rename_into_a_waited_key_wakes_the_client() {
         let handle = test_shard();
         let (waiter, mut rx) = PopWaiter::new();
-        let _ = handle
+        let reg = handle
             .dispatch(ShardRequest::BLPop {
                 key: "q".into(),
                 waiter,
             })
-            .await;
+            .await
+            .unwrap();
+        assert!(reg.await.is_err());
+
         handle
             .send(ShardRequest::RPush {
                 key: "src".into(),
@@ -389,12 +458,15 @@ mod tests {
     async fn dropped_waiters_leave_pushes_in_the_list() {
         let handle = test_shard();
         let (waiter, rx) = PopWaiter::new();
-        let _ = handle
+        let reg = handle
             .dispatch(ShardRequest::BLPop {
                 key: "q".into(),
                 waiter,
             })
-            .await;
+            .await
+            .unwrap();
+        assert!(reg.await.is_err());
+
         handle.send(ShardRequest::DropBlockedWaiters).await.unwrap();
         handle
             .send(ShardRequest::LPush {
@@ -419,8 +491,7 @@ mod tests {
                 key: "s".into(),
                 value: Bytes::from("v"),
                 expire: None,
-                nx: false,
-                xx: false,
+                condition: SetCondition::Always,
             })
             .await
             .unwrap();
@@ -437,33 +508,19 @@ mod tests {
 
     #[tokio::test]
     async fn blpop_blocks_then_wakes_on_push() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
+        let handle = test_shard();
 
-        // BLPop on empty list — registers waiter
-        let (tx, mut rx) = PopWaiter::new();
-        let _ = handle
+        let (waiter, mut rx) = PopWaiter::new();
+        let reg = handle
             .dispatch(ShardRequest::BLPop {
                 key: "q".into(),
-                waiter: tx,
+                waiter,
             })
-            .await;
-
-        // give time for the shard to process
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // nothing yet
+            .await
+            .unwrap();
+        assert!(reg.await.is_err());
         assert!(rx.try_recv().is_err());
 
-        // push an element — should wake the waiter
         let resp = handle
             .send(ShardRequest::LPush {
                 key: "q".into(),
@@ -473,28 +530,18 @@ mod tests {
             .unwrap();
         assert!(matches!(resp, ShardResponse::Len(1)));
 
-        // waiter should have received the element
-        let result = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
-        assert!(result.is_ok());
-        let (key, data) = result.unwrap().unwrap();
+        let (key, data) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timed out waiting for BLPop")
+            .unwrap();
         assert_eq!(key, "q");
         assert_eq!(data, Bytes::from("task1"));
     }
 
     #[tokio::test]
     async fn brpop_immediate_when_list_has_data() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
+        let handle = test_shard();
 
-        // push data: list is [a, b]
         handle
             .send(ShardRequest::RPush {
                 key: "mylist".into(),
@@ -503,46 +550,39 @@ mod tests {
             .await
             .unwrap();
 
-        // BRPop should pop from the tail (returns "b")
-        let (tx, mut rx) = PopWaiter::new();
-        let _ = handle
+        let (waiter, mut rx) = PopWaiter::new();
+        let reply = handle
             .dispatch(ShardRequest::BRPop {
                 key: "mylist".into(),
-                waiter: tx,
+                waiter,
             })
-            .await;
+            .await
+            .unwrap();
+        assert!(matches!(reply.await.unwrap(), ShardResponse::Ok));
 
-        let result = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
-        let (key, data) = result.expect("timed out waiting for BRPop").unwrap();
+        let (key, data) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for BRPop")
+            .unwrap();
         assert_eq!(key, "mylist");
         assert_eq!(data, Bytes::from("b"));
     }
 
     #[tokio::test]
     async fn blpop_waiter_dropped_on_timeout() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
+        let handle = test_shard();
 
-        // BLPop on empty list, then drop the receiver (simulating timeout)
-        let (tx, rx) = PopWaiter::new();
-        let _ = handle
+        let (waiter, rx) = PopWaiter::new();
+        let reg = handle
             .dispatch(ShardRequest::BLPop {
                 key: "q".into(),
-                waiter: tx,
+                waiter,
             })
-            .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+            .await
+            .unwrap();
+        assert!(reg.await.is_err());
         drop(rx);
 
-        // push should succeed without error (dead waiter is skipped)
         let resp = handle
             .send(ShardRequest::LPush {
                 key: "q".into(),
@@ -550,43 +590,117 @@ mod tests {
             })
             .await
             .unwrap();
-        // the push adds 1 element. the waiter was dead so no pop happened.
         assert!(matches!(resp, ShardResponse::Len(1)));
     }
 
     #[tokio::test]
-    async fn blpop_dead_waiter_cleanup() {
-        // Alias: same test under a more descriptive name for the blocking module.
-        // Re-use the blpop_waiter_dropped_on_timeout body inline.
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
+    async fn blpop_and_brpop_share_fifo_order() {
+        let handle = test_shard();
 
-        let (tx, rx) = PopWaiter::new();
-        let _ = handle
-            .dispatch(ShardRequest::BLPop {
-                key: "cleanup".into(),
-                waiter: tx,
-            })
-            .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(rx);
-
-        // push should succeed; dead waiter is cleaned up silently
-        let resp = handle
-            .send(ShardRequest::LPush {
-                key: "cleanup".into(),
-                values: vec![Bytes::from("x")],
+        // Register BRPOP first, then BLPOP on the same key.
+        let (br_waiter, mut br_rx) = PopWaiter::new();
+        let br_reg = handle
+            .dispatch(ShardRequest::BRPop {
+                key: "q".into(),
+                waiter: br_waiter,
             })
             .await
             .unwrap();
-        assert!(matches!(resp, ShardResponse::Len(1)));
+        assert!(br_reg.await.is_err());
+
+        let (bl_waiter, mut bl_rx) = PopWaiter::new();
+        let bl_reg = handle
+            .dispatch(ShardRequest::BLPop {
+                key: "q".into(),
+                waiter: bl_waiter,
+            })
+            .await
+            .unwrap();
+        assert!(bl_reg.await.is_err());
+
+        // Push a single item: BRPOP arrived first so it must be woken first.
+        handle
+            .send(ShardRequest::RPush {
+                key: "q".into(),
+                values: vec![Bytes::from("first")],
+            })
+            .await
+            .unwrap();
+
+        let (_, data) = tokio::time::timeout(Duration::from_secs(5), br_rx.recv())
+            .await
+            .expect("BRPOP should wake first")
+            .unwrap();
+        assert_eq!(data, Bytes::from("first"));
+        assert!(bl_rx.try_recv().is_err(), "BLPOP should still be waiting");
+
+        // Push a second item: now BLPOP wakes.
+        handle
+            .send(ShardRequest::RPush {
+                key: "q".into(),
+                values: vec![Bytes::from("second")],
+            })
+            .await
+            .unwrap();
+
+        let (_, data) = tokio::time::timeout(Duration::from_secs(5), bl_rx.recv())
+            .await
+            .expect("BLPOP should wake second")
+            .unwrap();
+        assert_eq!(data, Bytes::from("second"));
+    }
+
+    #[tokio::test]
+    async fn held_delivery_under_everysec_delivers_before_ok_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::EverySec,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let mut init = ShardInit::for_test(16, ShardConfig::default());
+        init.persistence = Some(pcfg.clone());
+        let (handle, prepared) = prepare_shard(init);
+        let task = tokio::spawn(run_prepared(prepared));
+
+        handle
+            .send(ShardRequest::RPush {
+                key: "q".into(),
+                values: vec![Bytes::from("item")],
+            })
+            .await
+            .unwrap();
+
+        // Immediate BLPOP under EverySec holds delivery until flush, then delivers
+        // BEFORE sending ShardResponse::Ok so rx is already ready.
+        let (waiter, mut rx) = PopWaiter::new();
+        let reply = handle
+            .send(ShardRequest::BLPop {
+                key: "q".into(),
+                waiter,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(reply, ShardResponse::Ok));
+        assert!(!rx.is_empty(), "item must be delivered before Ok reply");
+        assert_eq!(rx.try_recv().unwrap(), ("q".into(), Bytes::from("item")));
+
+        drop(handle);
+        task.await.unwrap();
+
+        // Restart and verify the pop persisted to the AOF.
+        let mut init2 = ShardInit::for_test(16, ShardConfig::default());
+        init2.persistence = Some(pcfg);
+        let (handle2, prepared2) = prepare_shard(init2);
+        let task2 = tokio::spawn(run_prepared(prepared2));
+        let len = handle2
+            .send(ShardRequest::LLen { key: "q".into() })
+            .await
+            .unwrap();
+        assert!(matches!(len, ShardResponse::Len(0)));
+        drop(handle2);
+        task2.await.unwrap();
     }
 }

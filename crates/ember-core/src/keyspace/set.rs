@@ -1,4 +1,14 @@
-use super::*;
+//! Set operations on [`Keyspace`].
+
+use ahash::AHashSet;
+use rand::Rng;
+use smallvec::SmallVec;
+
+use crate::glob::glob_match;
+use crate::memory;
+use crate::types::{SetValue, Value};
+
+use super::{Keyspace, WriteError, WrongType};
 
 fn empty_set() -> Value {
     Value::Set(Box::default())
@@ -36,31 +46,24 @@ impl Keyspace {
 
     /// Returns all members of a set.
     pub fn smembers(&mut self, key: &str) -> Result<Vec<String>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::Set(set) => Ok(set.iter().cloned().collect()),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_set, |set| set.iter().cloned().collect())?
+            .unwrap_or_default())
     }
 
     /// Checks if a member exists in a set.
     pub fn sismember(&mut self, key: &str, member: &str) -> Result<bool, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(false);
-        };
-        match &entry.value {
-            Value::Set(set) => Ok(set.contains(member)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_set, |set| set.contains(member))?
+            .unwrap_or(false))
     }
 
     /// Incrementally iterates members of a set.
     ///
-    /// Returns the next cursor and a batch of members. A returned cursor
-    /// of `0` means the iteration is complete. Pattern matching (MATCH)
-    /// filters on member names.
+    /// Walks backward from the end of the `IndexSet` (matching `SCAN`) so
+    /// concurrent `SREM` (`swap_remove`) never skips an unvisited member.
+    /// A returned cursor of `0` means the iteration is complete. Pattern
+    /// matching (`MATCH`) filters on member names.
     pub fn scan_set(
         &mut self,
         key: &str,
@@ -68,164 +71,189 @@ impl Keyspace {
         count: usize,
         pattern: Option<&str>,
     ) -> Result<(u64, Vec<String>), WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok((0, vec![]));
-        };
-        let Value::Set(ref set) = entry.value else {
-            return Err(WrongType);
-        };
-
-        // the cursor is a position in the set, so a scan step costs
-        // O(count) instead of walking every earlier member again
-        let target = if count == 0 { 10 } else { count };
-        let mut result = Vec::with_capacity(target.min(set.len()));
-        let mut pos = usize::try_from(cursor).unwrap_or(usize::MAX);
-        while pos < set.len() && result.len() < target {
-            let member = &set[pos];
-            pos += 1;
-            if pattern.is_none_or(|pat| glob_match(pat, member)) {
-                result.push(member.clone());
-            }
-        }
-
-        Ok(if pos >= set.len() {
-            (0, result)
-        } else {
-            (pos as u64, result)
-        })
+        Ok(self
+            .read_typed(key, Value::as_set, |set| {
+                let target = if count == 0 { 10 } else { count };
+                let len = set.len();
+                let mut position = match cursor {
+                    0 => len,
+                    c => usize::try_from(c).map_or(len, |c| c.min(len)),
+                };
+                let mut result = Vec::with_capacity(target.min(position));
+                while position > 0 && result.len() < target {
+                    position -= 1;
+                    let Some(member) = set.get_index(position) else {
+                        break;
+                    };
+                    if pattern.is_none_or(|pat| glob_match(pat, member)) {
+                        result.push(member.clone());
+                    }
+                }
+                (position as u64, result)
+            })?
+            .unwrap_or_else(|| (0, Vec::new())))
     }
 
     /// Returns the union of all given sets.
     ///
     /// Keys that don't exist are treated as empty sets. Returns an error
-    /// only if any key holds a non-set type.
+    /// if any key holds a non-set type.
     pub fn sunion(&mut self, keys: &[String]) -> Result<Vec<String>, WrongType> {
-        let mut result = std::collections::HashSet::new();
         for key in keys {
             self.remove_if_expired(key);
-            match self.entries.get_mut(key.as_str()) {
-                None => {}
-                Some(entry) => match &entry.value {
-                    Value::Set(set) => {
-                        result.extend(set.iter().cloned());
-                        entry.touch(self.track_access);
-                    }
-                    _ => return Err(WrongType),
-                },
+        }
+
+        // type-check all keys and capture stable indices before reading
+        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
+        for key in keys {
+            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
+                if entry.value.as_set().is_none() {
+                    return Err(WrongType);
+                }
+                indices.push(idx);
             }
         }
-        Ok(result.into_iter().collect())
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.track_access {
+            for &idx in &indices {
+                self.entries[idx].touch(true);
+            }
+        }
+
+        let mut seen: AHashSet<&str> = AHashSet::new();
+        for &idx in &indices {
+            if let Some(set) = self.entries[idx].value.as_set() {
+                seen.extend(set.iter().map(String::as_str));
+            }
+        }
+        Ok(seen.into_iter().map(str::to_owned).collect())
     }
 
     /// Returns the intersection of all given sets.
     ///
-    /// If any key doesn't exist, the result is empty. Returns an error
-    /// only if any key holds a non-set type.
+    /// If any key doesn't exist, the result is empty. All keys are still
+    /// checked for `WrongType`.
     pub fn sinter(&mut self, keys: &[String]) -> Result<Vec<String>, WrongType> {
-        if keys.is_empty() {
-            return Ok(vec![]);
-        }
+        let Some(indices) = self.resolve_inter_set_indices(keys)? else {
+            return Ok(Vec::new());
+        };
+        let sets: SmallVec<[&SetValue; 8]> = indices
+            .iter()
+            .filter_map(|&idx| self.entries[idx].value.as_set())
+            .collect();
+        let Some((min_pos, &smallest)) = sets.iter().enumerate().min_by_key(|(_, s)| s.len())
+        else {
+            return Ok(Vec::new());
+        };
 
-        // check types and find missing keys first
+        Ok(smallest
+            .iter()
+            .filter(|member| {
+                sets.iter()
+                    .enumerate()
+                    .all(|(i, other)| i == min_pos || other.contains(member.as_str()))
+            })
+            .cloned()
+            .collect())
+    }
+
+    /// Expires and type-checks every key for set intersection commands.
+    ///
+    /// Returns `Ok(None)` if `keys` is empty or any key is missing (after
+    /// verifying all remaining keys are sets), or `Ok(Some(indices))` with
+    /// LRU timestamps touched when all keys exist.
+    fn resolve_inter_set_indices(
+        &mut self,
+        keys: &[String],
+    ) -> Result<Option<SmallVec<[usize; 8]>>, WrongType> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
         for key in keys {
             self.remove_if_expired(key);
-            match self.entries.get(key.as_str()) {
-                None => return Ok(vec![]), // any missing key → empty intersection
-                Some(entry) => {
-                    if !matches!(&entry.value, Value::Set(_)) {
+        }
+
+        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
+        let mut any_missing = false;
+        for key in keys {
+            match self.entries.get_full(key.as_str()) {
+                None => any_missing = true,
+                Some((idx, _, entry)) => {
+                    if entry.value.as_set().is_none() {
                         return Err(WrongType);
                     }
+                    indices.push(idx);
                 }
             }
         }
-
-        // start with the first set, intersect with the rest
-        let entry = self
-            .entries
-            .get_mut(keys[0].as_str())
-            .expect("checked above");
-        let Value::Set(ref base) = entry.value else {
-            unreachable!("type checked above");
-        };
-        let candidates: Vec<String> = base.iter().cloned().collect();
-        entry.touch(self.track_access);
-
-        let result: Vec<String> = candidates
-            .into_iter()
-            .filter(|member| {
-                keys[1..].iter().all(|key| {
-                    self.entries
-                        .get(key.as_str())
-                        .and_then(|e| match &e.value {
-                            Value::Set(s) => Some(s.contains(member)),
-                            _ => None,
-                        })
-                        .unwrap_or(false)
-                })
-            })
-            .collect();
-
-        // touch remaining keys
-        for key in &keys[1..] {
-            if let Some(entry) = self.entries.get_mut(key.as_str()) {
-                entry.touch(self.track_access);
+        if any_missing {
+            return Ok(None);
+        }
+        if self.track_access {
+            for &idx in &indices {
+                self.entries[idx].touch(true);
             }
         }
-
-        Ok(result)
+        Ok(Some(indices))
     }
 
     /// Returns members of the first set that are not in any of the other sets.
     ///
-    /// If the first key doesn't exist, the result is empty. Returns an error
-    /// only if any key holds a non-set type.
+    /// If the first key doesn't exist, the result is empty. All keys are
+    /// checked for `WrongType`.
     pub fn sdiff(&mut self, keys: &[String]) -> Result<Vec<String>, WrongType> {
         if keys.is_empty() {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         }
-
-        // type-check all keys
         for key in keys {
             self.remove_if_expired(key);
-            if let Some(entry) = self.entries.get(key.as_str()) {
-                if !matches!(&entry.value, Value::Set(_)) {
+        }
+
+        let first_idx = match self.entries.get_full(keys[0].as_str()) {
+            None => None,
+            Some((idx, _, entry)) => {
+                if entry.value.as_set().is_none() {
                     return Err(WrongType);
                 }
+                Some(idx)
+            }
+        };
+
+        let mut other_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len() - 1);
+        for key in &keys[1..] {
+            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
+                if entry.value.as_set().is_none() {
+                    return Err(WrongType);
+                }
+                other_indices.push(idx);
             }
         }
 
-        let Some(first_entry) = self.entries.get_mut(keys[0].as_str()) else {
-            return Ok(vec![]);
+        let Some(first_idx) = first_idx else {
+            return Ok(Vec::new());
         };
-        let Value::Set(ref base) = first_entry.value else {
-            unreachable!("type checked above");
-        };
-        let candidates: Vec<String> = base.iter().cloned().collect();
-        first_entry.touch(self.track_access);
+        if self.track_access {
+            self.entries[first_idx].touch(true);
+            for &idx in &other_indices {
+                self.entries[idx].touch(true);
+            }
+        }
 
-        let result: Vec<String> = candidates
-            .into_iter()
-            .filter(|member| {
-                !keys[1..].iter().any(|key| {
-                    self.entries
-                        .get(key.as_str())
-                        .and_then(|e| match &e.value {
-                            Value::Set(s) => Some(s.contains(member)),
-                            _ => None,
-                        })
-                        .unwrap_or(false)
-                })
-            })
+        let Some(base) = self.entries[first_idx].value.as_set() else {
+            return Ok(Vec::new());
+        };
+        let others: SmallVec<[&SetValue; 8]> = other_indices
+            .iter()
+            .filter_map(|&idx| self.entries[idx].value.as_set())
             .collect();
 
-        // touch remaining keys
-        for key in &keys[1..] {
-            if let Some(entry) = self.entries.get_mut(key.as_str()) {
-                entry.touch(self.track_access);
-            }
-        }
-
-        Ok(result)
+        Ok(base
+            .iter()
+            .filter(|member| !others.iter().any(|set| set.contains(member.as_str())))
+            .cloned()
+            .collect())
     }
 
     /// Stores the union of all source sets into `dest`.
@@ -237,7 +265,7 @@ impl Keyspace {
         dest: &str,
         keys: &[String],
     ) -> Result<(usize, Vec<String>), WriteError> {
-        let members = self.sunion(keys).map_err(|_| WriteError::WrongType)?;
+        let members = self.sunion(keys)?;
         self.store_set_result(dest, members)
     }
 
@@ -247,7 +275,7 @@ impl Keyspace {
         dest: &str,
         keys: &[String],
     ) -> Result<(usize, Vec<String>), WriteError> {
-        let members = self.sinter(keys).map_err(|_| WriteError::WrongType)?;
+        let members = self.sinter(keys)?;
         self.store_set_result(dest, members)
     }
 
@@ -257,7 +285,7 @@ impl Keyspace {
         dest: &str,
         keys: &[String],
     ) -> Result<(usize, Vec<String>), WriteError> {
-        let members = self.sdiff(keys).map_err(|_| WriteError::WrongType)?;
+        let members = self.sdiff(keys)?;
         self.store_set_result(dest, members)
     }
 
@@ -271,7 +299,7 @@ impl Keyspace {
         let count = members.len();
         if count == 0 {
             self.store_result(dest, None)?;
-            return Ok((0, vec![]));
+            return Ok((0, Vec::new()));
         }
         let stored = members.clone();
         let value = Value::Set(Box::new(members.into_iter().collect()));
@@ -284,46 +312,36 @@ impl Keyspace {
     ///
     /// - `count > 0`: return up to `count` distinct members
     /// - `count < 0`: return `|count|` members, allowing duplicates
-    /// - `count == 0`: return empty
+    /// - `count == 0`: return empty (still type-checks the key)
     pub fn srandmember(&mut self, key: &str, count: i64) -> Result<Vec<String>, WrongType> {
-        if count == 0 {
-            return Ok(vec![]);
-        }
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        let Value::Set(ref set) = entry.value else {
-            return Err(WrongType);
-        };
-        if set.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let mut rng = rand::rng();
-        let result = if count > 0 {
-            // distinct members, up to set size
-            let n = (count as usize).min(set.len());
-            rand::seq::index::sample(&mut rng, set.len(), n)
-                .into_iter()
-                .map(|i| set[i].clone())
-                .collect()
-        } else {
-            // allow duplicates, return exactly |count| elements
-            let n = count.unsigned_abs() as usize;
-            (0..n)
-                .map(|_| set[rng.random_range(0..set.len())].clone())
-                .collect()
-        };
-
-        Ok(result)
+        Ok(self
+            .read_typed(key, Value::as_set, |set| {
+                if count == 0 || set.is_empty() {
+                    return Vec::new();
+                }
+                let mut rng = rand::rng();
+                if count > 0 {
+                    let n = (count as usize).min(set.len());
+                    rand::seq::index::sample(&mut rng, set.len(), n)
+                        .into_iter()
+                        .filter_map(|i| set.get_index(i).cloned())
+                        .collect()
+                } else {
+                    let n = count.unsigned_abs() as usize;
+                    (0..n)
+                        .filter_map(|_| set.get_index(rng.random_range(0..set.len())).cloned())
+                        .collect()
+                }
+            })?
+            .unwrap_or_default())
     }
 
     /// Removes and returns up to `count` random members from a set.
     pub fn spop(&mut self, key: &str, count: usize) -> Result<Vec<String>, WrongType> {
-        if count == 0 {
-            return Ok(vec![]);
-        }
         let popped = self.edit(key, Value::as_set_mut, |set| {
+            if count == 0 || set.is_empty() {
+                return (Vec::new(), false);
+            }
             let mut rng = rand::rng();
             let n = count.min(set.len());
             let chosen: Vec<String> = (0..n)
@@ -339,13 +357,11 @@ impl Keyspace {
     ///
     /// Returns a boolean for each member in the same order.
     pub fn smismember(&mut self, key: &str, members: &[String]) -> Result<Vec<bool>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![false; members.len()]);
-        };
-        match &entry.value {
-            Value::Set(set) => Ok(members.iter().map(|m| set.contains(m)).collect()),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_set, |set| {
+                members.iter().map(|m| set.contains(m)).collect()
+            })?
+            .unwrap_or_else(|| vec![false; members.len()]))
     }
 
     /// Atomically moves `member` from `source` set to `destination` set.
@@ -364,34 +380,40 @@ impl Keyspace {
         self.remove_if_expired(source);
         self.remove_if_expired(destination);
 
-        // type-check source
-        match self.entries.get(source) {
-            None => return Ok(false),
-            Some(entry) => {
-                if !matches!(&entry.value, Value::Set(_)) {
-                    return Err(WriteError::WrongType);
-                }
-            }
-        }
+        // type-check source and check membership before enforcing memory limits
+        let Some(src_entry) = self.entries.get(source) else {
+            return Ok(false);
+        };
+        let Some(src_set) = src_entry.value.as_set() else {
+            return Err(WriteError::WrongType);
+        };
+        let has_member = src_set.contains(member);
 
         // type-check destination if it exists
-        if let Some(entry) = self.entries.get(destination) {
-            if !matches!(&entry.value, Value::Set(_)) {
-                return Err(WriteError::WrongType);
+        let dst_exists = match self.entries.get(destination) {
+            None => false,
+            Some(entry) => {
+                if entry.value.as_set().is_none() {
+                    return Err(WriteError::WrongType);
+                }
+                true
             }
-        }
+        };
 
+        if !has_member {
+            return Ok(false);
+        }
         if source == destination {
-            let present = self.edit(source, Value::as_set_mut, |set| {
-                (set.contains(member), false)
-            })?;
-            return Ok(present == Some(true));
+            if let Some(entry) = self.entries.get_mut(source) {
+                entry.touch(self.track_access);
+            }
+            return Ok(true);
         }
 
         // the member only moves, so the write can add at most a new
         // destination key. make room for it before removing, keeping both
         // keys from eviction, so the add below always fits
-        let increase = if self.entries.contains_key(destination) {
+        let increase = if dst_exists {
             0
         } else {
             memory::entry_size(destination, &empty_set())
@@ -413,37 +435,51 @@ impl Keyspace {
 
     /// Returns the cardinality of the intersection of all given sets.
     ///
-    /// If `limit` is nonzero, the count is capped at that value.
-    /// Returns 0 if any key is missing. Returns an error if any key
-    /// holds a non-set type.
+    /// If `limit` is nonzero, the count is capped at that value and stops
+    /// early. Returns 0 if any key is missing. All keys are checked for
+    /// `WrongType`.
     pub fn sintercard(&mut self, keys: &[String], limit: usize) -> Result<usize, WrongType> {
-        let members = self.sinter(keys)?;
-        let count = if limit > 0 {
-            members.len().min(limit)
-        } else {
-            members.len()
+        let Some(indices) = self.resolve_inter_set_indices(keys)? else {
+            return Ok(0);
         };
+        let sets: SmallVec<[&SetValue; 8]> = indices
+            .iter()
+            .filter_map(|&idx| self.entries[idx].value.as_set())
+            .collect();
+        let Some((min_pos, &smallest)) = sets.iter().enumerate().min_by_key(|(_, s)| s.len())
+        else {
+            return Ok(0);
+        };
+
+        let mut count = 0;
+        for member in smallest.iter() {
+            if sets
+                .iter()
+                .enumerate()
+                .all(|(i, other)| i == min_pos || other.contains(member.as_str()))
+            {
+                count += 1;
+                if limit > 0 && count >= limit {
+                    break;
+                }
+            }
+        }
         Ok(count)
     }
 
     /// Returns the cardinality (number of elements) of a set.
     pub fn scard(&mut self, key: &str) -> Result<usize, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(entry) => match &entry.value {
-                Value::Set(set) => Ok(set.len()),
-                _ => Err(WrongType),
-            },
-        }
+        Ok(self
+            .read_typed(key, Value::as_set, SetValue::len)?
+            .unwrap_or(0))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyspace::{EvictionPolicy, SetCondition};
+    use bytes::Bytes;
 
     #[test]
     fn sadd_creates_set() {
@@ -524,7 +560,12 @@ mod tests {
     #[test]
     fn set_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("string"), None, false, false);
+        ks.set(
+            "s".into(),
+            Bytes::from("string"),
+            None,
+            SetCondition::Always,
+        );
         assert!(ks.sadd("s", &["m".into()]).is_err());
         assert!(ks.srem("s", &["m".into()]).is_err());
         assert!(ks.smembers("s").is_err());
@@ -572,7 +613,12 @@ mod tests {
     #[test]
     fn scan_set_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("string"), None, false, false);
+        ks.set(
+            "s".into(),
+            Bytes::from("string"),
+            None,
+            SetCondition::Always,
+        );
         assert!(ks.scan_set("s", 0, 10, None).is_err());
     }
 
@@ -637,7 +683,7 @@ mod tests {
     fn sunion_wrong_type() {
         let mut ks = Keyspace::new();
         ks.sadd("s1", &["a".into()]).unwrap();
-        ks.set("str".into(), Bytes::from("val"), None, false, false);
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.sunion(&["s1".into(), "str".into()]).is_err());
     }
 
@@ -675,7 +721,7 @@ mod tests {
     #[test]
     fn sinter_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("str".into(), Bytes::from("val"), None, false, false);
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.sinter(&["str".into()]).is_err());
     }
 
@@ -816,7 +862,7 @@ mod tests {
     #[test]
     fn srandmember_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("str".into(), Bytes::from("val"), None, false, false);
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.srandmember("str", 1).is_err());
     }
 
@@ -849,7 +895,7 @@ mod tests {
     #[test]
     fn spop_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("str".into(), Bytes::from("val"), None, false, false);
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.spop("str", 1).is_err());
     }
 
@@ -883,7 +929,7 @@ mod tests {
     #[test]
     fn smismember_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("str".into(), Bytes::from("val"), None, false, false);
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.smismember("str", &["a".into()]).is_err());
     }
 
@@ -963,7 +1009,12 @@ mod tests {
     #[test]
     fn smove_wrong_type_source_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("src".into(), Bytes::from("string"), None, false, false);
+        ks.set(
+            "src".into(),
+            Bytes::from("string"),
+            None,
+            SetCondition::Always,
+        );
         assert!(ks.smove("src", "dst", "m").is_err());
     }
 
@@ -971,7 +1022,12 @@ mod tests {
     fn smove_wrong_type_destination_returns_error() {
         let mut ks = Keyspace::new();
         ks.sadd("src", &["m".into()]).unwrap();
-        ks.set("dst".into(), Bytes::from("string"), None, false, false);
+        ks.set(
+            "dst".into(),
+            Bytes::from("string"),
+            None,
+            SetCondition::Always,
+        );
         assert!(ks.smove("src", "dst", "m").is_err());
     }
 
@@ -1016,7 +1072,63 @@ mod tests {
     #[test]
     fn sintercard_wrong_type_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("str".into(), Bytes::from("val"), None, false, false);
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.sintercard(&["str".into()], 0).is_err());
+    }
+
+    #[test]
+    fn scan_set_concurrent_srem_does_not_skip() {
+        let mut ks = Keyspace::new();
+        let members: Vec<String> = (0..10).map(|i| format!("m{i}")).collect();
+        ks.sadd("s", &members).unwrap();
+
+        let mut seen = AHashSet::new();
+        let (mut cursor, batch) = ks.scan_set("s", 0, 3, None).unwrap();
+        seen.extend(batch);
+        assert_ne!(cursor, 0);
+
+        // remove an element at the beginning of the IndexSet, causing swap_remove
+        // to relocate the last element into slot 0
+        ks.srem("s", &["m0".into()]).unwrap();
+
+        while cursor != 0 {
+            let (next, batch) = ks.scan_set("s", cursor, 3, None).unwrap();
+            seen.extend(batch);
+            cursor = next;
+        }
+        for i in 1..10 {
+            assert!(
+                seen.contains(&format!("m{i}")),
+                "member m{i} was skipped during concurrent srem"
+            );
+        }
+    }
+
+    #[test]
+    fn sinter_and_sdiff_check_wrong_type_after_missing_key() {
+        let mut ks = Keyspace::new();
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
+        assert!(ks.sinter(&["missing".into(), "str".into()]).is_err());
+        assert!(ks.sintercard(&["missing".into(), "str".into()], 1).is_err());
+        assert!(ks.sdiff(&["missing".into(), "str".into()]).is_err());
+    }
+
+    #[test]
+    fn zero_count_randmember_and_spop_check_wrong_type() {
+        let mut ks = Keyspace::new();
+        ks.set("str".into(), Bytes::from("val"), None, SetCondition::Always);
+        assert!(ks.srandmember("str", 0).is_err());
+        assert!(ks.spop("str", 0).is_err());
+    }
+
+    #[test]
+    fn smove_missing_member_does_not_oom() {
+        let mut ks = Keyspace::new();
+        ks.sadd("src", &["a".into()]).unwrap();
+        let used = ks.stats().used_bytes;
+        ks.update_memory_config(Some(used * 100 / 90 + 1), EvictionPolicy::NoEviction);
+
+        assert_eq!(ks.smove("src", "dst", "nonexistent"), Ok(false));
+        assert!(!ks.exists("dst"));
     }
 }

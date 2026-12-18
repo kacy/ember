@@ -12,6 +12,14 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+/// Process-local monotonic clock epoch shared by [`now_ms`] and [`now_secs`].
+static START: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn start() -> &'static Instant {
+    START.get_or_init(Instant::now)
+}
+
 /// Returns current monotonic time in milliseconds since process start.
 ///
 /// The count starts at 1 rather than 0, so no deadline derived from it can
@@ -20,9 +28,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// expire.
 #[inline]
 pub fn now_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    start.elapsed().as_millis() as u64 + 1
+    start().elapsed().as_millis() as u64 + 1
 }
 
 /// Returns current monotonic time in seconds since process start, as u32.
@@ -32,9 +38,7 @@ pub fn now_ms() -> u64 {
 /// ~136 years — well beyond any realistic process lifetime.
 #[inline]
 pub fn now_secs() -> u32 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    start.elapsed().as_secs() as u32
+    start().elapsed().as_secs() as u32
 }
 
 /// How far the wall clock may move against the monotonic clock before the
@@ -114,7 +118,12 @@ pub const NO_EXPIRY: u64 = 0;
 /// as expired on a thread that holds [`hold_expiry`].
 #[inline]
 pub fn is_expired(expires_at_ms: u64) -> bool {
-    expires_at_ms != NO_EXPIRY && now_ms() >= expires_at_ms && !HOLD_EXPIRY.get()
+    expires_at_ms != NO_EXPIRY && is_past_deadline(expires_at_ms)
+}
+
+#[inline(never)]
+fn is_past_deadline(expires_at_ms: u64) -> bool {
+    now_ms() >= expires_at_ms && !HOLD_EXPIRY.get()
 }
 
 thread_local! {
@@ -123,21 +132,26 @@ thread_local! {
 
 /// Stops keys from expiring on this thread until the guard drops.
 ///
+/// Guards may be nested; dropping an inner guard restores the previous state
+/// rather than prematurely re-enabling expiration.
+///
 /// AOF replay holds it. Each record replays at the current time, not the
 /// time it was written, so a key whose first TTL has passed would be
 /// deleted before the later records that extended or removed that TTL
 /// could apply.
 pub(crate) fn hold_expiry() -> HoldExpiry {
-    HOLD_EXPIRY.set(true);
-    HoldExpiry
+    let prev = HOLD_EXPIRY.replace(true);
+    HoldExpiry { prev }
 }
 
 /// Guard returned by [`hold_expiry`].
-pub(crate) struct HoldExpiry;
+pub(crate) struct HoldExpiry {
+    prev: bool,
+}
 
 impl Drop for HoldExpiry {
     fn drop(&mut self) {
-        HOLD_EXPIRY.set(false);
+        HOLD_EXPIRY.set(self.prev);
     }
 }
 
@@ -193,5 +207,23 @@ mod tests {
         let unix_ms = 4_000_000_000_000;
         let mono = unix_ms_to_monotonic_ms(unix_ms);
         assert_eq!(monotonic_to_unix_ms(mono), Some(unix_ms));
+    }
+
+    #[test]
+    fn hold_expiry_is_nestable() {
+        let past = now_ms();
+        assert!(is_expired(past));
+
+        let outer = hold_expiry();
+        assert!(!is_expired(past));
+        {
+            let inner = hold_expiry();
+            assert!(!is_expired(past));
+            drop(inner);
+            // Outer guard still holds expiry suppressed.
+            assert!(!is_expired(past));
+        }
+        drop(outer);
+        assert!(is_expired(past));
     }
 }

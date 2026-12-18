@@ -4,16 +4,14 @@
 //! (SPOP, SRANDMEMBER) and SSCAN can resume from a position. The set keeps
 //! a running count of member bytes, so its memory estimate is O(1).
 
-use std::ops::Deref;
-
+use indexmap::set::Iter as IndexSetIter;
 use indexmap::IndexSet;
 
 use crate::memory::{HASHSET_BASE_OVERHEAD, HASHSET_MEMBER_OVERHEAD};
 
 type Members = IndexSet<String, ahash::RandomState>;
 
-/// A set of string members. Reads go through `Deref` to the `IndexSet`;
-/// writes go through the methods here so the byte count stays right.
+/// A set of unique string members with O(1) memory accounting.
 #[derive(Debug, Clone, Default)]
 pub struct SetValue {
     members: Members,
@@ -22,6 +20,31 @@ pub struct SetValue {
 }
 
 impl SetValue {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    #[inline]
+    pub fn contains(&self, member: &str) -> bool {
+        self.members.contains(member)
+    }
+
+    #[inline]
+    pub fn get_index(&self, index: usize) -> Option<&String> {
+        self.members.get_index(index)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> IndexSetIter<'_, String> {
+        self.members.iter()
+    }
+
     /// Adds `member`. Returns `true` if it was not already present.
     pub fn insert(&mut self, member: String) -> bool {
         let len = member.len();
@@ -51,16 +74,9 @@ impl SetValue {
     }
 
     /// Estimated memory used by the set, excluding the keyspace entry.
+    #[inline]
     pub fn memory_usage(&self) -> usize {
         HASHSET_BASE_OVERHEAD + self.members.len() * HASHSET_MEMBER_OVERHEAD + self.data_bytes
-    }
-}
-
-impl Deref for SetValue {
-    type Target = Members;
-
-    fn deref(&self) -> &Members {
-        &self.members
     }
 }
 

@@ -4,32 +4,37 @@
 //! Designed around a thread-per-core, shared-nothing architecture
 //! where each shard independently manages a partition of keys.
 
-pub mod dropper;
+pub(crate) mod dropper;
 pub mod engine;
 pub mod error;
-pub mod expiry;
+pub(crate) mod expiry;
 pub mod glob;
 pub mod keyspace;
 pub mod memory;
 pub mod shard;
-pub mod time;
+pub(crate) mod time;
 pub mod types;
 
 #[cfg(feature = "protobuf")]
 pub mod schema;
 
-pub use engine::{Engine, EngineConfig};
-pub use error::ShardError;
+pub use engine::{Engine, EngineConfig, DEFAULT_SHARD_BUFFER};
+pub use error::{BroadcastError, ShardError};
 pub use glob::{glob_match, glob_match_nocase};
 pub use keyspace::{
-    EvictionPolicy, IncrError, IncrFloatError, Keyspace, KeyspaceStats, RenameError, ShardConfig,
+    CopyError, EvictionPolicy, ExpiryUpdate, IncrError, IncrFloatError, InsertPosition, Keyspace,
+    KeyspaceStats, ListSide, LsetError, RenameError, SetCondition, ShardConfig, SortError,
     TtlResult, WriteError, WrongType, ZAddResult,
 };
 #[cfg(feature = "vector")]
-pub use keyspace::{VAddResult, VectorWriteError};
-pub use shard::{from_aof_record, run_prepared};
+pub use keyspace::{VAddResult, VectorSearchError, VectorWriteError};
 pub use shard::{
-    PopWaiter, PreparedShard, ReplicationEvent, ShardHandle, ShardPersistenceConfig, ShardRequest,
-    ShardResponse,
+    from_aof_record, run_prepared, LInsertRequest, PopWaiter, PreparedShard, ReplicationEvent,
+    ScoreSide, ShardHandle, ShardPersistenceConfig, ShardRequest, ShardResponse,
 };
-pub use types::Value;
+#[cfg(feature = "protobuf")]
+pub use shard::{ProtoFindRequest, ProtoSetRequest};
+#[cfg(feature = "vector")]
+pub use shard::{VAddBatchRequest, VAddRequest};
+pub use types::sorted_set::ZAddFlags;
+pub use types::{Value, ValueCloneError};

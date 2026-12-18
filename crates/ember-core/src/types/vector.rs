@@ -4,9 +4,10 @@
 //! distance metric. Elements are named strings mapped to dense float vectors,
 //! analogous to how sorted set members have scores.
 
-use ahash::AHashMap;
 use std::fmt;
+use std::sync::Arc;
 
+use ahash::{AHashMap, AHashSet};
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 /// Distance metric for vector comparison.
@@ -128,6 +129,29 @@ impl QuantizationType {
     }
 }
 
+/// Configuration parameters for creating a [`VectorSet`] HNSW index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorIndexConfig {
+    pub metric: DistanceMetric,
+    pub quantization: QuantizationType,
+    pub connectivity: usize,
+    pub expansion_add: usize,
+}
+
+impl VectorIndexConfig {
+    /// Bytes per graph edge stored by usearch HNSW.
+    const GRAPH_EDGE_BYTES: usize = 16;
+
+    /// Estimated per-element byte cost (vector storage + HNSW graph edges +
+    /// element/name map overhead), excluding the variable-length element name.
+    #[inline]
+    pub fn per_element_bytes(self, dim: usize) -> usize {
+        dim.saturating_mul(self.quantization.bytes_per_element())
+            .saturating_add(self.connectivity.saturating_mul(Self::GRAPH_EDGE_BYTES))
+            .saturating_add(VectorSet::PER_ELEMENT_MAP_OVERHEAD)
+    }
+}
+
 /// Metadata about a vector set, returned by VINFO.
 #[derive(Debug, Clone)]
 pub struct VectorSetInfo {
@@ -181,44 +205,32 @@ pub enum VectorError {
 /// have vectors.
 pub struct VectorSet {
     index: Index,
-    /// element name → usearch key
-    elements: AHashMap<String, u64>,
+    /// element name → usearch key (name shared with `names` via `Arc<str>`)
+    elements: AHashMap<Arc<str>, u64>,
     /// usearch key → element name (for translating search results)
-    names: AHashMap<u64, String>,
+    names: AHashMap<u64, Arc<str>>,
     /// monotonic key counter for usearch
     next_key: u64,
     /// vector dimensionality, locked after first insert
     dim: usize,
-    /// distance metric
-    metric: DistanceMetric,
-    /// quantization level
-    quantization: QuantizationType,
-    /// HNSW connectivity parameter (M)
-    connectivity: usize,
-    /// HNSW construction beam width (ef_construction)
-    expansion_add: usize,
+    /// index configuration (metric, quantization, connectivity, expansion_add)
+    config: VectorIndexConfig,
     /// Cached sum of element name string lengths for O(1) memory_usage().
     data_bytes: usize,
 }
 
 impl VectorSet {
-    /// Creates a new vector set with the given configuration.
+    /// Creates a new vector set with the given dimensionality and index config.
     ///
     /// `dim` is the fixed dimensionality for all vectors in this set.
     /// The usearch index is created eagerly with initial capacity.
-    pub fn new(
-        dim: usize,
-        metric: DistanceMetric,
-        quantization: QuantizationType,
-        connectivity: usize,
-        expansion_add: usize,
-    ) -> Result<Self, VectorError> {
+    pub fn new(dim: usize, config: VectorIndexConfig) -> Result<Self, VectorError> {
         let options = IndexOptions {
             dimensions: dim,
-            metric: metric.to_metric_kind(),
-            quantization: quantization.to_scalar_kind(),
-            connectivity,
-            expansion_add,
+            metric: config.metric.to_metric_kind(),
+            quantization: config.quantization.to_scalar_kind(),
+            connectivity: config.connectivity,
+            expansion_add: config.expansion_add,
             expansion_search: 0, // use default at search time
             multi: false,
         };
@@ -234,10 +246,7 @@ impl VectorSet {
             names: AHashMap::new(),
             next_key: 0,
             dim,
-            metric,
-            quantization,
-            connectivity,
-            expansion_add,
+            config,
             data_bytes: 0,
         })
     }
@@ -259,7 +268,7 @@ impl VectorSet {
     ///
     /// Returns `true` if a new element was added, `false` if an existing
     /// element was updated. Rejects vectors containing NaN or infinity.
-    pub fn add(&mut self, element: String, vector: &[f32]) -> Result<bool, VectorError> {
+    pub fn add(&mut self, element: &str, vector: &[f32]) -> Result<bool, VectorError> {
         if vector.len() != self.dim {
             return Err(VectorError::DimensionMismatch {
                 expected: self.dim,
@@ -271,7 +280,7 @@ impl VectorSet {
             return Err(VectorError::NonFinite);
         }
 
-        self.add_inner(&element, vector)
+        self.add_inner(element, vector)
     }
 
     /// Adds or replaces a vector that has already been validated (dim + finite check).
@@ -289,8 +298,7 @@ impl VectorSet {
 
     /// Core insert logic shared by `add()` and `add_pre_validated()`.
     ///
-    /// Takes `&str` to avoid forcing callers to clone — only allocates into
-    /// the hashmaps when the element is genuinely new.
+    /// Only allocates an `Arc<str>` when the element is genuinely new.
     fn add_inner(&mut self, element: &str, vector: &[f32]) -> Result<bool, VectorError> {
         // ensure capacity (double when full, amortized O(1))
         if self.index.size() >= self.index.capacity() {
@@ -316,9 +324,9 @@ impl VectorSet {
                 .add(key, vector)
                 .map_err(|e| VectorError::Index(e.to_string()))?;
             self.data_bytes += element.len();
-            let owned = element.to_owned();
-            self.elements.insert(owned.clone(), key);
-            self.names.insert(key, owned);
+            let name: Arc<str> = Arc::from(element);
+            self.elements.insert(Arc::clone(&name), key);
+            self.names.insert(key, name);
             true
         };
 
@@ -389,9 +397,9 @@ impl VectorSet {
                 let key = self.next_key;
                 self.next_key = self.next_key.wrapping_add(1);
                 self.data_bytes += element.len();
-                let owned = element.clone();
-                self.elements.insert(owned.clone(), key);
-                self.names.insert(key, owned);
+                let name: Arc<str> = Arc::from(element.as_str());
+                self.elements.insert(Arc::clone(&name), key);
+                self.names.insert(key, name);
                 index_jobs.push((key, vector.as_slice(), true));
             }
         }
@@ -433,7 +441,7 @@ impl VectorSet {
         });
 
         // --- phase 3: drop the elements whose vectors didn't make it in ---
-        let mut failed_keys = std::collections::HashSet::new();
+        let mut failed_keys = AHashSet::new();
         for (keys, error) in outcomes {
             failed_keys.extend(keys);
             if let Some(msg) = error {
@@ -445,7 +453,7 @@ impl VectorSet {
                 result.added_count += usize::from(is_new);
             } else if let Some(name) = self.names.get(&key).cloned() {
                 self.remove(&name);
-                result.failed.push(name);
+                result.failed.push(name.to_string());
             }
         }
         Ok(result)
@@ -516,7 +524,7 @@ impl VectorSet {
         for (key, distance) in matches.keys.iter().zip(matches.distances.iter()) {
             if let Some(name) = self.names.get(key) {
                 results.push(SearchResult {
-                    element: name.clone(),
+                    element: name.to_string(),
                     distance: *distance,
                 });
             }
@@ -538,33 +546,39 @@ impl VectorSet {
     }
 
     /// Whether `element` is in the set.
+    #[inline]
     pub fn contains(&self, element: &str) -> bool {
         self.elements.contains_key(element)
     }
 
     /// Returns the number of elements in the vector set.
+    #[inline]
     pub fn len(&self) -> usize {
         self.elements.len()
     }
 
     /// Returns `true` if the vector set has no elements.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.elements.is_empty()
     }
 
     /// Returns the dimensionality of vectors in this set.
+    #[inline]
     pub fn dim(&self) -> usize {
         self.dim
     }
 
     /// Returns the distance metric.
+    #[inline]
     pub fn metric(&self) -> DistanceMetric {
-        self.metric
+        self.config.metric
     }
 
     /// Returns the quantization type.
+    #[inline]
     pub fn quantization(&self) -> QuantizationType {
-        self.quantization
+        self.config.quantization
     }
 
     /// Returns metadata about this vector set.
@@ -572,10 +586,10 @@ impl VectorSet {
         VectorSetInfo {
             dim: self.dim,
             count: self.elements.len(),
-            metric: self.metric,
-            quantization: self.quantization,
-            connectivity: self.connectivity,
-            expansion_add: self.expansion_add,
+            metric: self.config.metric,
+            quantization: self.config.quantization,
+            connectivity: self.config.connectivity,
+            expansion_add: self.config.expansion_add,
         }
     }
 
@@ -584,17 +598,19 @@ impl VectorSet {
     /// Used for snapshot serialization — the caller retrieves each vector
     /// via `get()`.
     pub fn elements(&self) -> impl Iterator<Item = &str> {
-        self.elements.keys().map(String::as_str)
+        self.elements.keys().map(AsRef::as_ref)
     }
 
     /// Returns the HNSW connectivity parameter.
+    #[inline]
     pub fn connectivity(&self) -> usize {
-        self.connectivity
+        self.config.connectivity
     }
 
     /// Returns the HNSW construction beam width.
+    #[inline]
     pub fn expansion_add(&self) -> usize {
-        self.expansion_add
+        self.config.expansion_add
     }
 
     /// Estimates memory usage in bytes.
@@ -602,35 +618,26 @@ impl VectorSet {
     /// O(1) — uses cached `data_bytes` instead of iterating all element names.
     /// Accounts for: usearch index storage (vectors + HNSW graph),
     /// element↔key hashmaps, and string names.
+    #[inline]
     pub fn memory_usage(&self) -> usize {
         let count = self.elements.len();
-
-        // usearch internal: vector storage + HNSW graph edges
-        let vector_bytes = count
-            .saturating_mul(self.dim)
-            .saturating_mul(self.quantization.bytes_per_element());
-        let graph_bytes = count.saturating_mul(self.connectivity).saturating_mul(16);
-
-        // per-element hashmap overhead (80 bytes for both maps) + cached name lengths
-        let map_overhead = count.saturating_mul(Self::PER_ELEMENT_MAP_OVERHEAD);
-
-        Self::BASE_OVERHEAD + vector_bytes + graph_bytes + self.data_bytes + map_overhead
+        Self::BASE_OVERHEAD
+            .saturating_add(count.saturating_mul(self.per_element_bytes()))
+            .saturating_add(self.data_bytes)
     }
 
     /// Returns the estimated per-element byte cost (vector storage + graph
     /// edges + hashmap overhead). Does NOT include the variable-length element
     /// name — add that separately for incremental tracking.
+    #[inline]
     pub fn per_element_bytes(&self) -> usize {
-        self.dim
-            .saturating_mul(self.quantization.bytes_per_element())
-            .saturating_add(self.connectivity.saturating_mul(16))
-            .saturating_add(Self::PER_ELEMENT_MAP_OVERHEAD)
+        self.config.per_element_bytes(self.dim)
     }
 
     /// Base overhead of an empty VectorSet (usearch index shell + two HashMaps).
     pub const BASE_OVERHEAD: usize = 128;
 
-    /// Per-element overhead for both hashmaps (String + HashMap entry in each).
+    /// Per-element overhead for both hashmaps (`Arc<str>` + map entries).
     const PER_ELEMENT_MAP_OVERHEAD: usize = 80;
 }
 
@@ -639,8 +646,8 @@ impl fmt::Debug for VectorSet {
         f.debug_struct("VectorSet")
             .field("dim", &self.dim)
             .field("count", &self.elements.len())
-            .field("metric", &self.metric)
-            .field("quantization", &self.quantization)
+            .field("metric", &self.config.metric)
+            .field("quantization", &self.config.quantization)
             .finish()
     }
 }
@@ -648,22 +655,17 @@ impl fmt::Debug for VectorSet {
 impl VectorSet {
     /// Fallible clone — rebuilds the HNSW index from scratch.
     ///
-    /// Usearch's `Index` doesn't implement Clone, so we create a new index
-    /// with the same config and re-insert every vector. Returns an error
-    /// if the index can't be created or a vector fails to insert.
+    /// Usearch's `Index` does not implement `Clone`, so we create a new index
+    /// with the same configuration and re-insert every stored vector. Returns
+    /// an error if the index cannot be allocated or populated.
     pub fn try_clone(&self) -> Result<Self, VectorError> {
-        let mut new = Self::new(
-            self.dim,
-            self.metric,
-            self.quantization,
-            self.connectivity,
-            self.expansion_add,
-        )?;
+        let mut new = Self::new(self.dim, self.config)?;
+        new.reserve(self.elements.len())?;
 
+        let mut buffer = vec![0.0f32; self.dim];
         for (name, &key) in &self.elements {
-            let mut buffer = vec![0.0f32; self.dim];
-            if self.index.get(key, &mut buffer).is_ok() {
-                new.add(name.clone(), &buffer)?;
+            if matches!(self.index.get(key, &mut buffer), Ok(n) if n > 0) {
+                new.add_pre_validated(name, &buffer)?;
             }
         }
 
@@ -671,86 +673,26 @@ impl VectorSet {
     }
 }
 
-impl Clone for VectorSet {
-    fn clone(&self) -> Self {
-        // try_clone rebuilds the index from scratch. if it fails (e.g. OOM
-        // inside usearch), return an empty set with the same config rather
-        // than panicking. data loss is preferable to a server crash.
-        self.try_clone()
-            .or_else(|_| {
-                Self::new(
-                    self.dim,
-                    self.metric,
-                    self.quantization,
-                    self.connectivity,
-                    self.expansion_add,
-                )
-            })
-            .or_else(|_| Self::new(self.dim, self.metric, self.quantization, 2, 2))
-            .unwrap_or_else(|e| {
-                // absolute last resort — log the error and return a 1-dim
-                // empty set. this loses data but keeps the server alive.
-                tracing::error!("VectorSet clone failed under extreme memory pressure: {e}");
-                Self {
-                    index: Index::new(&IndexOptions {
-                        dimensions: self.dim,
-                        metric: self.metric.to_metric_kind(),
-                        quantization: self.quantization.to_scalar_kind(),
-                        connectivity: 2,
-                        expansion_add: 2,
-                        expansion_search: 0,
-                        multi: false,
-                    })
-                    .unwrap_or_else(|_| {
-                        // if even this fails, create the absolute minimum
-                        Index::new(&IndexOptions {
-                            dimensions: 1,
-                            metric: MetricKind::Cos,
-                            quantization: ScalarKind::F32,
-                            connectivity: 2,
-                            expansion_add: 2,
-                            expansion_search: 0,
-                            multi: false,
-                        })
-                        .expect("cannot allocate 1-dim index — system is critically out of memory")
-                    }),
-                    elements: AHashMap::new(),
-                    names: AHashMap::new(),
-                    next_key: 0,
-                    dim: self.dim,
-                    metric: self.metric,
-                    quantization: self.quantization,
-                    connectivity: 2,
-                    expansion_add: 2,
-                    data_bytes: 0,
-                }
-            })
-    }
-}
-
 impl PartialEq for VectorSet {
     fn eq(&self, other: &Self) -> bool {
         if self.dim != other.dim
-            || self.metric != other.metric
-            || self.quantization != other.quantization
+            || self.config.metric != other.config.metric
+            || self.config.quantization != other.config.quantization
             || self.elements.len() != other.elements.len()
         {
             return false;
         }
 
-        // compare all element names and their vectors
+        let mut buf_a = vec![0.0f32; self.dim];
+        let mut buf_b = vec![0.0f32; self.dim];
         for (name, &key) in &self.elements {
-            match other.elements.get(name) {
-                Some(&other_key) => {
-                    let mut buf_a = vec![0.0f32; self.dim];
-                    let mut buf_b = vec![0.0f32; self.dim];
-                    let ok_a = self.index.get(key, &mut buf_a).is_ok();
-                    let ok_b = other.index.get(other_key, &mut buf_b).is_ok();
-                    if ok_a != ok_b || buf_a != buf_b {
-                        return false;
-                    }
-                }
-                None => return false,
+            let Some(&other_key) = other.elements.get(name) else {
+                return false;
+            };
+            let found_a = matches!(self.index.get(key, &mut buf_a), Ok(n) if n > 0);
+            let found_b = matches!(other.index.get(other_key, &mut buf_b), Ok(n) if n > 0);
+            if found_a != found_b || (found_a && buf_a != buf_b) {
+                return false;
             }
         }
 
@@ -762,14 +704,23 @@ impl PartialEq for VectorSet {
 mod tests {
     use super::*;
 
+    fn default_config() -> VectorIndexConfig {
+        VectorIndexConfig {
+            metric: DistanceMetric::Cosine,
+            quantization: QuantizationType::F32,
+            connectivity: 16,
+            expansion_add: 64,
+        }
+    }
+
     fn make_set(dim: usize) -> VectorSet {
-        VectorSet::new(dim, DistanceMetric::Cosine, QuantizationType::F32, 16, 64).unwrap()
+        VectorSet::new(dim, default_config()).unwrap()
     }
 
     #[test]
     fn add_and_get() {
         let mut vs = make_set(3);
-        let added = vs.add("a".into(), &[1.0, 0.0, 0.0]).unwrap();
+        let added = vs.add("a", &[1.0, 0.0, 0.0]).unwrap();
         assert!(added);
         assert_eq!(vs.len(), 1);
 
@@ -780,9 +731,9 @@ mod tests {
     #[test]
     fn add_update_existing() {
         let mut vs = make_set(3);
-        vs.add("a".into(), &[1.0, 0.0, 0.0]).unwrap();
+        vs.add("a", &[1.0, 0.0, 0.0]).unwrap();
 
-        let added = vs.add("a".into(), &[0.0, 1.0, 0.0]).unwrap();
+        let added = vs.add("a", &[0.0, 1.0, 0.0]).unwrap();
         assert!(!added); // update, not new
         assert_eq!(vs.len(), 1);
 
@@ -793,7 +744,7 @@ mod tests {
     #[test]
     fn dimension_mismatch() {
         let mut vs = make_set(3);
-        let err = vs.add("a".into(), &[1.0, 0.0]).unwrap_err();
+        let err = vs.add("a", &[1.0, 0.0]).unwrap_err();
         assert!(matches!(
             err,
             VectorError::DimensionMismatch {
@@ -806,7 +757,7 @@ mod tests {
     #[test]
     fn remove_element() {
         let mut vs = make_set(3);
-        vs.add("a".into(), &[1.0, 0.0, 0.0]).unwrap();
+        vs.add("a", &[1.0, 0.0, 0.0]).unwrap();
 
         assert!(vs.remove("a"));
         assert_eq!(vs.len(), 0);
@@ -817,9 +768,9 @@ mod tests {
     #[test]
     fn search_basic() {
         let mut vs = make_set(3);
-        vs.add("x-axis".into(), &[1.0, 0.0, 0.0]).unwrap();
-        vs.add("y-axis".into(), &[0.0, 1.0, 0.0]).unwrap();
-        vs.add("z-axis".into(), &[0.0, 0.0, 1.0]).unwrap();
+        vs.add("x-axis", &[1.0, 0.0, 0.0]).unwrap();
+        vs.add("y-axis", &[0.0, 1.0, 0.0]).unwrap();
+        vs.add("z-axis", &[0.0, 0.0, 1.0]).unwrap();
 
         // searching near x-axis should return x-axis first
         let results = vs.search(&[0.9, 0.1, 0.0], 2, 0).unwrap();
@@ -864,42 +815,50 @@ mod tests {
         let mut vs = make_set(128);
         let base = vs.memory_usage();
 
-        vs.add("a".into(), &vec![0.0; 128]).unwrap();
+        vs.add("a", &vec![0.0; 128]).unwrap();
         let with_one = vs.memory_usage();
         assert!(with_one > base);
 
-        vs.add("b".into(), &vec![0.0; 128]).unwrap();
+        vs.add("b", &vec![0.0; 128]).unwrap();
         assert!(vs.memory_usage() > with_one);
     }
 
     #[test]
-    fn clone_preserves_data() {
+    fn try_clone_preserves_data() {
         let mut vs = make_set(3);
-        vs.add("a".into(), &[1.0, 2.0, 3.0]).unwrap();
-        vs.add("b".into(), &[4.0, 5.0, 6.0]).unwrap();
+        vs.add("a", &[1.0, 2.0, 3.0]).unwrap();
+        vs.add("b", &[4.0, 5.0, 6.0]).unwrap();
 
-        let cloned = vs.clone();
+        let cloned = vs.try_clone().unwrap();
         assert_eq!(cloned.len(), 2);
         assert_eq!(cloned.get("a").unwrap(), vec![1.0, 2.0, 3.0]);
         assert_eq!(cloned.get("b").unwrap(), vec![4.0, 5.0, 6.0]);
+        assert_eq!(vs, cloned);
     }
 
     #[test]
     fn partial_eq() {
         let mut a = make_set(3);
-        a.add("x".into(), &[1.0, 0.0, 0.0]).unwrap();
+        a.add("x", &[1.0, 0.0, 0.0]).unwrap();
 
         let mut b = make_set(3);
-        b.add("x".into(), &[1.0, 0.0, 0.0]).unwrap();
+        b.add("x", &[1.0, 0.0, 0.0]).unwrap();
 
         assert_eq!(a, b);
     }
 
     #[test]
     fn l2_metric() {
-        let mut vs = VectorSet::new(2, DistanceMetric::L2, QuantizationType::F32, 16, 64).unwrap();
-        vs.add("origin".into(), &[0.0, 0.0]).unwrap();
-        vs.add("far".into(), &[10.0, 10.0]).unwrap();
+        let mut vs = VectorSet::new(
+            2,
+            VectorIndexConfig {
+                metric: DistanceMetric::L2,
+                ..default_config()
+            },
+        )
+        .unwrap();
+        vs.add("origin", &[0.0, 0.0]).unwrap();
+        vs.add("far", &[10.0, 10.0]).unwrap();
 
         let results = vs.search(&[0.1, 0.1], 1, 0).unwrap();
         assert_eq!(results[0].element, "origin");
@@ -908,12 +867,17 @@ mod tests {
     #[test]
     fn different_quantization() {
         // F16 should work, though values may lose precision
-        let mut vs =
-            VectorSet::new(3, DistanceMetric::Cosine, QuantizationType::F16, 16, 64).unwrap();
-        vs.add("a".into(), &[1.0, 0.0, 0.0]).unwrap();
+        let mut vs = VectorSet::new(
+            3,
+            VectorIndexConfig {
+                quantization: QuantizationType::F16,
+                ..default_config()
+            },
+        )
+        .unwrap();
+        vs.add("a", &[1.0, 0.0, 0.0]).unwrap();
         assert_eq!(vs.len(), 1);
 
-        // we can still get the vector back (with possible precision loss)
         let vec = vs.get("a").unwrap();
         assert!((vec[0] - 1.0).abs() < 0.01);
     }
@@ -921,7 +885,7 @@ mod tests {
     #[test]
     fn reject_nan_in_add() {
         let mut vs = make_set(3);
-        let err = vs.add("bad".into(), &[1.0, f32::NAN, 0.0]).unwrap_err();
+        let err = vs.add("bad", &[1.0, f32::NAN, 0.0]).unwrap_err();
         assert!(matches!(err, VectorError::NonFinite));
         assert_eq!(vs.len(), 0);
     }
@@ -929,16 +893,14 @@ mod tests {
     #[test]
     fn reject_infinity_in_add() {
         let mut vs = make_set(3);
-        let err = vs
-            .add("bad".into(), &[f32::INFINITY, 0.0, 0.0])
-            .unwrap_err();
+        let err = vs.add("bad", &[f32::INFINITY, 0.0, 0.0]).unwrap_err();
         assert!(matches!(err, VectorError::NonFinite));
     }
 
     #[test]
     fn reject_nan_in_search() {
         let mut vs = make_set(3);
-        vs.add("a".into(), &[1.0, 0.0, 0.0]).unwrap();
+        vs.add("a", &[1.0, 0.0, 0.0]).unwrap();
         let err = vs.search(&[f32::NAN, 0.0, 0.0], 1, 0).unwrap_err();
         assert!(matches!(err, VectorError::NonFinite));
     }
@@ -946,27 +908,15 @@ mod tests {
     #[test]
     fn search_ef_does_not_leak_between_calls() {
         let mut vs = make_set(3);
-        vs.add("a".into(), &[1.0, 0.0, 0.0]).unwrap();
-        vs.add("b".into(), &[0.0, 1.0, 0.0]).unwrap();
+        vs.add("a", &[1.0, 0.0, 0.0]).unwrap();
+        vs.add("b", &[0.0, 1.0, 0.0]).unwrap();
 
-        // first search with high ef
         let r1 = vs.search(&[0.9, 0.1, 0.0], 1, 200).unwrap();
         assert_eq!(r1.len(), 1);
 
-        // second search with default ef should still work correctly
         let r2 = vs.search(&[0.9, 0.1, 0.0], 1, 0).unwrap();
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].element, r1[0].element);
-    }
-
-    #[test]
-    fn try_clone_returns_ok() {
-        let mut vs = make_set(3);
-        vs.add("a".into(), &[1.0, 2.0, 3.0]).unwrap();
-
-        let cloned = vs.try_clone().unwrap();
-        assert_eq!(cloned.len(), 1);
-        assert_eq!(cloned.get("a").unwrap(), vec![1.0, 2.0, 3.0]);
     }
 
     #[test]
@@ -998,14 +948,14 @@ mod tests {
         let mut vs = make_set(3);
         assert_eq!(vs.data_bytes, 0);
 
-        vs.add("abc".into(), &[1.0, 0.0, 0.0]).unwrap();
+        vs.add("abc", &[1.0, 0.0, 0.0]).unwrap();
         assert_eq!(vs.data_bytes, 3);
 
         // update same element — data_bytes unchanged
-        vs.add("abc".into(), &[0.0, 1.0, 0.0]).unwrap();
+        vs.add("abc", &[0.0, 1.0, 0.0]).unwrap();
         assert_eq!(vs.data_bytes, 3);
 
-        vs.add("xy".into(), &[0.0, 0.0, 1.0]).unwrap();
+        vs.add("xy", &[0.0, 0.0, 1.0]).unwrap();
         assert_eq!(vs.data_bytes, 5);
 
         vs.remove("abc");
@@ -1023,7 +973,6 @@ mod tests {
         assert_eq!(vs.len(), 1);
         assert_eq!(vs.get("a").unwrap(), vec![1.0, 0.0, 0.0]);
 
-        // update via pre_validated
         let added = vs.add_pre_validated("a", &[0.0, 1.0, 0.0]).unwrap();
         assert!(!added);
         assert_eq!(vs.get("a").unwrap(), vec![0.0, 1.0, 0.0]);
@@ -1049,14 +998,14 @@ mod tests {
     #[test]
     fn batch_parallel_with_updates() {
         let mut vs = make_set(3);
-        vs.add("a".into(), &[1.0, 0.0, 0.0]).unwrap();
+        vs.add("a", &[1.0, 0.0, 0.0]).unwrap();
 
         let entries: Vec<(String, Vec<f32>)> = vec![
             ("a".into(), vec![0.0, 1.0, 0.0]), // update
             ("b".into(), vec![0.0, 0.0, 1.0]), // new
         ];
         let result = vs.add_batch_parallel(&entries).unwrap();
-        assert_eq!(result.added_count, 1); // only "b" is new
+        assert_eq!(result.added_count, 1);
         assert!(result.error.is_none());
         assert_eq!(vs.len(), 2);
         assert_eq!(vs.get("a").unwrap(), vec![0.0, 1.0, 0.0]);
@@ -1074,7 +1023,6 @@ mod tests {
 
     #[test]
     fn batch_parallel_large_triggers_threading() {
-        // 512 elements should trigger parallel path (threshold is 256)
         let mut vs = make_set(16);
         let entries: Vec<(String, Vec<f32>)> = (0..512)
             .map(|i| (format!("elem_{i}"), vec![i as f32 / 512.0; 16]))
@@ -1084,7 +1032,6 @@ mod tests {
         assert!(result.error.is_none());
         assert_eq!(vs.len(), 512);
 
-        // verify all elements are retrievable
         for i in 0..512 {
             assert!(vs.get(&format!("elem_{i}")).is_some());
         }
@@ -1092,31 +1039,41 @@ mod tests {
 
     #[test]
     fn batch_parallel_search_quality() {
-        // verify parallel-inserted vectors produce correct search results
+        // Insert >= 256 vectors distributed over the sphere (with x <= 0.7) so
+        // add_batch_parallel exercises the parallel path and the HNSW graph
+        // stays well-connected up to "x-axis" at [1.0, 0.0, 0.0].
         let mut vs = make_set(3);
-        let entries: Vec<(String, Vec<f32>)> = vec![
-            ("x-axis".into(), vec![1.0, 0.0, 0.0]),
-            ("y-axis".into(), vec![0.0, 1.0, 0.0]),
-            ("z-axis".into(), vec![0.0, 0.0, 1.0]),
-        ];
-        vs.add_batch_parallel(&entries).unwrap();
+        let mut entries: Vec<(String, Vec<f32>)> = (0..260)
+            .map(|i| {
+                let x = -0.9 + 1.6 * (i as f32 / 260.0);
+                let r = (1.0 - x * x).sqrt();
+                let theta = (i as f32 + 1.0) * 2.399_963_2; // golden angle
+                (
+                    format!("other_{i}"),
+                    vec![x, r * theta.cos(), r * theta.sin()],
+                )
+            })
+            .collect();
+        entries.push(("x-axis".into(), vec![1.0, 0.0, 0.0]));
 
-        let results = vs.search(&[0.9, 0.1, 0.0], 1, 0).unwrap();
+        let result = vs.add_batch_parallel(&entries).unwrap();
+        assert_eq!(result.added_count, 261);
+
+        let results = vs.search(&[0.99, 0.05, 0.0], 1, 0).unwrap();
         assert_eq!(results[0].element, "x-axis");
     }
 
     #[test]
     fn memory_usage_consistent() {
-        // verify O(1) memory_usage matches what the old O(n) version would produce
         let mut vs = make_set(128);
         let base = vs.memory_usage();
         assert_eq!(base, VectorSet::BASE_OVERHEAD);
 
-        vs.add("hello".into(), &vec![0.0; 128]).unwrap();
+        vs.add("hello", &vec![0.0; 128]).unwrap();
         let expected = VectorSet::BASE_OVERHEAD
             + 128 * 4   // vector bytes (f32)
             + 16 * 16   // graph bytes (connectivity=16, 16 bytes per edge)
-            + 5          // "hello".len()
+            + 5         // "hello".len()
             + 80; // per-element map overhead
         assert_eq!(vs.memory_usage(), expected);
     }

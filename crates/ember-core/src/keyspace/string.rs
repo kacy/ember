@@ -1,149 +1,213 @@
-use super::*;
+//! String operations: GET, SET, INCR/DECR, APPEND, GETRANGE, SETRANGE,
+//! GETDEL, GETSET, GETEX, MSETNX, and type/encoding inspection.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use compact_str::CompactString;
+
+use crate::memory;
+use crate::time;
+use crate::types::{self, normalize_range, Value};
+
+use super::{
+    format_float, Entry, IncrError, IncrFloatError, Keyspace, SetResult, WriteError, WrongType,
+};
+
+/// Condition controlling whether `SET` creates or overwrites a key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SetCondition {
+    /// Set unconditionally.
+    #[default]
+    Always,
+    /// Only set if the key does not exist (`NX`).
+    Nx,
+    /// Only set if the key already exists (`XX`).
+    Xx,
+}
+
+/// How `GETEX` should update a key's expiration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExpiryUpdate {
+    /// Leave the existing TTL unchanged.
+    #[default]
+    Keep,
+    /// Remove any existing TTL (`PERSIST`).
+    Persist,
+    /// Set a new TTL from now (`EX`/`PX`/`EXAT`/`PXAT`). A zero duration
+    /// deletes the key immediately, matching Redis.
+    Set(Duration),
+}
 
 impl Keyspace {
     /// Retrieves the string value for `key`, or `None` if missing/expired.
     ///
     /// Returns `Err(WrongType)` if the key holds a non-string value.
     /// Expired keys are removed lazily on access. Successful reads update
-    /// the entry's last access time for LRU tracking.
-    ///
-    /// Uses a single hash probe on the common (non-expired) path.
-    /// The expired path (rare) does a second probe to remove.
+    /// the entry's last access time for LRU tracking and increment
+    /// `keyspace_hits` / `keyspace_misses`.
+    #[inline]
     pub fn get(&mut self, key: &str) -> Result<Option<Value>, WrongType> {
-        let expired = match self.entries.get_mut(key) {
-            Some(e) if e.is_expired() => true,
-            Some(e) => {
-                return match &e.value {
-                    Value::String(_) => {
-                        e.touch(self.track_access);
-                        self.keyspace_hits += 1;
-                        Ok(Some(e.value.clone()))
-                    }
+        let track_access = self.track_access;
+        match self.entries.get_mut(key) {
+            Some(e) if !e.is_expired() => {
+                if !matches!(e.value, Value::String(_)) {
+                    return Err(WrongType);
+                }
+                e.touch(track_access);
+                self.keyspace_hits = self.keyspace_hits.wrapping_add(1);
+                match &e.value {
+                    Value::String(b) => Ok(Some(Value::String(b.clone()))),
                     _ => Err(WrongType),
-                };
+                }
+            }
+            Some(_) => {
+                self.expire_and_miss(key);
+                Ok(None)
             }
             None => {
-                self.keyspace_misses += 1;
-                return Ok(None);
+                self.keyspace_misses = self.keyspace_misses.wrapping_add(1);
+                Ok(None)
             }
-        };
-        if expired {
-            self.remove_expired_entry(key);
         }
-        self.keyspace_misses += 1;
-        Ok(None)
     }
 
     /// Retrieves the raw `Bytes` for a string key, avoiding the `Value`
     /// enum wrapper. `Bytes::clone()` is a cheap refcount increment.
     ///
     /// Returns `Err(WrongType)` if the key holds a non-string value.
-    ///
-    /// Uses a single hash probe on the common (non-expired) path.
+    /// Uses a single hash probe on live keys and maintains `keyspace_hits` /
+    /// `keyspace_misses`.
+    #[inline]
     pub fn get_string(&mut self, key: &str) -> Result<Option<Bytes>, WrongType> {
-        let expired = match self.entries.get_mut(key) {
-            Some(e) if e.is_expired() => true,
-            Some(e) => {
-                return match &e.value {
-                    Value::String(b) => {
-                        let data = b.clone();
-                        e.touch(self.track_access);
-                        Ok(Some(data))
-                    }
+        let track_access = self.track_access;
+        match self.entries.get_mut(key) {
+            Some(e) if !e.is_expired() => {
+                if !matches!(e.value, Value::String(_)) {
+                    return Err(WrongType);
+                }
+                e.touch(track_access);
+                self.keyspace_hits = self.keyspace_hits.wrapping_add(1);
+                match &e.value {
+                    Value::String(b) => Ok(Some(b.clone())),
                     _ => Err(WrongType),
-                };
+                }
             }
-            None => return Ok(None),
-        };
-        if expired {
-            self.remove_expired_entry(key);
+            Some(_) => {
+                self.expire_and_miss(key);
+                Ok(None)
+            }
+            None => {
+                self.keyspace_misses = self.keyspace_misses.wrapping_add(1);
+                Ok(None)
+            }
         }
-        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expire_and_miss(&mut self, key: &str) {
+        if let Some(idx) = self.entries.get_index_of(key) {
+            self.remove_expired_index(idx);
+        }
+        self.keyspace_misses = self.keyspace_misses.wrapping_add(1);
     }
 
     /// Returns the internal encoding of the value at `key`, or `None` if missing.
     pub fn encoding(&mut self, key: &str) -> Option<&'static str> {
-        if self.remove_if_expired(key) {
-            return None;
-        }
-        self.entries
-            .get(key)
-            .map(|e| types::encoding_name(&e.value))
+        let idx = self.live_index(key)?;
+        Some(types::encoding_name(&self.entries[idx].value))
     }
 
-    /// Returns the type name of the value at `key`, or "none" if missing.
+    /// Returns the type name of the value at `key`, or `"none"` if missing.
     pub fn value_type(&mut self, key: &str) -> &'static str {
-        if self.remove_if_expired(key) {
-            return "none";
-        }
-        match self.entries.get(key) {
-            Some(e) => types::type_name(&e.value),
+        match self.live_index(key) {
+            Some(idx) => types::type_name(&self.entries[idx].value),
             None => "none",
         }
     }
 
-    /// Stores a key-value pair with optional NX/XX conditions.
+    /// Stores a key-value pair with optional expiry and NX/XX condition.
     ///
-    /// - `nx`: only set if the key does NOT already exist
-    /// - `xx`: only set if the key DOES already exist
-    ///
-    /// `expire` sets an optional TTL as a duration from now.
-    ///
-    /// Uses a single lookup for the old entry to handle NX/XX checks,
-    /// memory accounting, and expiry tracking together.
+    /// Uses a single hash probe on live overwrites (updating the entry in
+    /// place without cloning `key` or constructing a new `CompactString`),
+    /// and moves `key` directly on insert with zero extra heap allocation.
     pub fn set(
         &mut self,
         key: String,
         value: Bytes,
         expire: Option<Duration>,
-        nx: bool,
-        xx: bool,
+        condition: SetCondition,
     ) -> SetResult {
-        let has_expiry = expire.is_some();
-        let new_value = Value::String(value);
-        let new_size = memory::entry_size(&key, &new_value);
+        let new_size = key.len() + value.len() + memory::ENTRY_OVERHEAD;
+        let expires_at_ms = time::expiry_from_duration(expire);
+        let has_expiry = expires_at_ms != time::NO_EXPIRY;
 
-        // single lookup: check existence, gather old size and expiry state.
-        // treat expired entries as non-existent. every value type counts
-        // its own size, so the size lookup is O(1).
-        let old_info = self.entries.get(key.as_str()).and_then(|e| {
+        // Single probe: check existence, expiry, old size, and old expiry flag.
+        let existing = self.entries.get_full(key.as_str()).map(|(idx, _, e)| {
             if e.is_expired() {
-                None
+                (idx, None)
             } else {
-                Some((e.entry_size(&key), e.expires_at_ms != 0))
+                (
+                    idx,
+                    Some((e.entry_size(&key), e.expires_at_ms != time::NO_EXPIRY)),
+                )
             }
         });
 
-        // NX/XX condition checks
-        let key_exists = old_info.is_some();
-        if nx && key_exists {
-            return SetResult::Blocked;
-        }
-        if xx && !key_exists {
-            return SetResult::Blocked;
+        let live_info = existing.and_then(|(_, info)| info);
+        match condition {
+            SetCondition::Always => {}
+            SetCondition::Nx if live_info.is_some() => return SetResult::Blocked,
+            SetCondition::Xx if live_info.is_none() => return SetResult::Blocked,
+            SetCondition::Nx | SetCondition::Xx => {}
         }
 
-        // memory limit check — for overwrites, only the net increase matters
-        let old_size = old_info.map(|(size, _)| size).unwrap_or(0);
+        let old_size = live_info.map_or(0, |(size, _)| size);
         let net_increase = new_size.saturating_sub(old_size);
+        let evicted_before = self.evicted_total;
         if !self.enforce_memory_limit(&key, net_increase) {
             return SetResult::OutOfMemory;
         }
 
-        // update memory tracking and expiry count
-        if let Some((_, had_expiry)) = old_info {
-            self.memory.adjust(old_size, new_size);
-            self.track_expiry(&key, had_expiry, has_expiry);
+        let new_value = Value::String(value);
+        let last_access = if self.track_access {
+            time::now_secs()
         } else {
-            // clean up the expired entry if one exists
-            self.remove_if_expired(&key);
-            self.memory.add(&key, &new_value);
-            self.track_expiry(&key, false, has_expiry);
+            0
+        };
+
+        if let Some((idx, Some((_, had_expiry)))) = existing {
+            let entry_opt = if self.evicted_total == evicted_before {
+                self.entries.get_index_mut(idx).map(|(_, e)| e)
+            } else {
+                self.entries.get_mut(key.as_str())
+            };
+            if let Some(entry) = entry_opt {
+                let old_value = std::mem::replace(&mut entry.value, new_value);
+                entry.expires_at_ms = expires_at_ms;
+                entry.last_access_secs = last_access;
+                self.memory.adjust(old_size, new_size);
+                self.track_expiry(&key, had_expiry, has_expiry);
+                self.bump_version(&key);
+                self.defer_drop(old_value);
+                return SetResult::Ok;
+            }
         }
 
-        let entry = Entry::new(new_value, expire);
-        self.entries.insert(CompactString::from(key.clone()), entry);
+        if let Some((idx, None)) = existing {
+            if self.evicted_total == evicted_before {
+                self.remove_expired_index(idx);
+            } else {
+                self.remove_if_expired(&key);
+            }
+        }
+
+        self.memory.add(&key, &new_value);
+        self.track_expiry(&key, false, has_expiry);
         self.bump_version(&key);
+        let entry = Entry::with_parts(new_value, expires_at_ms, last_access);
+        self.entries.insert(CompactString::from(key), entry);
         SetResult::Ok
     }
 
@@ -164,74 +228,51 @@ impl Keyspace {
     }
 
     /// Adds `delta` to the current integer value of the key, creating it
-    /// if necessary. Used by INCR, DECR, INCRBY, and DECRBY.
-    ///
-    /// Preserves the existing TTL when updating an existing key.
+    /// if necessary. Preserves any existing TTL in place.
     pub fn incr_by(&mut self, key: &str, delta: i64) -> Result<i64, IncrError> {
-        self.remove_if_expired(key);
-
-        // read current value and TTL
-        let (current, existing_expire) = match self.entries.get(key) {
-            Some(entry) => {
-                let val = match &entry.value {
-                    Value::String(data) => {
-                        let s = std::str::from_utf8(data).map_err(|_| IncrError::NotAnInteger)?;
-                        s.parse::<i64>().map_err(|_| IncrError::NotAnInteger)?
-                    }
-                    _ => return Err(IncrError::WrongType),
-                };
-                let expire = time::remaining_ms(entry.expires_at_ms).map(Duration::from_millis);
-                (val, expire)
-            }
-            None => (0, None),
+        let existing_idx = self.live_index(key);
+        let current = match existing_idx {
+            Some(idx) => match &self.entries[idx].value {
+                Value::String(data) => std::str::from_utf8(data)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or(IncrError::NotAnInteger)?,
+                _ => return Err(IncrError::WrongType),
+            },
+            None => 0,
         };
 
         let new_val = current.checked_add(delta).ok_or(IncrError::Overflow)?;
         let new_bytes = Bytes::from(new_val.to_string());
-
-        match self.set(key.to_owned(), new_bytes, existing_expire, false, false) {
-            SetResult::Ok | SetResult::Blocked => Ok(new_val),
-            SetResult::OutOfMemory => Err(IncrError::OutOfMemory),
-        }
+        self.write_string_preserving_ttl(key, existing_idx, new_bytes)?;
+        Ok(new_val)
     }
 
     /// Adds a float `delta` to the current value of the key, creating it
-    /// if necessary. Used by INCRBYFLOAT.
-    ///
-    /// Preserves the existing TTL when updating an existing key.
-    /// Returns the new value as a string (matching Redis behavior).
+    /// if necessary. Preserves any existing TTL in place.
     pub fn incr_by_float(&mut self, key: &str, delta: f64) -> Result<String, IncrFloatError> {
-        self.remove_if_expired(key);
-
-        let (current, existing_expire) = match self.entries.get(key) {
-            Some(entry) => {
-                let val = match &entry.value {
-                    Value::String(data) => {
-                        let s = std::str::from_utf8(data).map_err(|_| IncrFloatError::NotAFloat)?;
-                        s.parse::<f64>().map_err(|_| IncrFloatError::NotAFloat)?
-                    }
-                    _ => return Err(IncrFloatError::WrongType),
-                };
-                let expire = time::remaining_ms(entry.expires_at_ms).map(Duration::from_millis);
-                (val, expire)
-            }
-            None => (0.0, None),
+        let existing_idx = self.live_index(key);
+        let current = match existing_idx {
+            Some(idx) => match &self.entries[idx].value {
+                Value::String(data) => std::str::from_utf8(data)
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .ok_or(IncrFloatError::NotAFloat)?,
+                _ => return Err(IncrFloatError::WrongType),
+            },
+            None => 0.0,
         };
 
         let new_val = current + delta;
-        if new_val.is_nan() || new_val.is_infinite() {
+        if !new_val.is_finite() {
             return Err(IncrFloatError::NanOrInfinity);
         }
 
-        // Redis strips trailing zeros: "10.5" not "10.50000..."
-        // but keeps at least one decimal if the result is a whole number
+        // Redis strips trailing zeros and formats whole numbers without decimals.
         let formatted = format_float(new_val);
         let new_bytes = Bytes::copy_from_slice(formatted.as_bytes());
-
-        match self.set(key.to_owned(), new_bytes, existing_expire, false, false) {
-            SetResult::Ok | SetResult::Blocked => Ok(formatted),
-            SetResult::OutOfMemory => Err(IncrFloatError::OutOfMemory),
-        }
+        self.write_string_preserving_ttl(key, existing_idx, new_bytes)?;
+        Ok(formatted)
     }
 
     /// Returns the value of a key and deletes it atomically.
@@ -239,196 +280,212 @@ impl Keyspace {
     /// Returns `Ok(None)` if the key does not exist or has expired.
     /// Returns `Err(WrongType)` if the key holds a non-string value.
     pub fn getdel(&mut self, key: &str) -> Result<Option<Bytes>, WrongType> {
-        if self.remove_if_expired(key) {
+        let Some(idx) = self.live_index(key) else {
             return Ok(None);
-        }
-        match self.entries.get(key) {
-            None => return Ok(None),
-            Some(e) if !matches!(e.value, Value::String(_)) => return Err(WrongType),
-            _ => {}
-        }
-        let entry = self.entries.swap_remove(key).expect("verified above");
-        let bytes = match entry.value {
-            Value::String(ref b) => b.clone(),
-            _ => unreachable!("type checked above"),
         };
-        self.memory
-            .remove_with_size(entry.value_size() + key.len() + memory::ENTRY_OVERHEAD);
+        if !matches!(self.entries[idx].value, Value::String(_)) {
+            return Err(WrongType);
+        }
+        let Some((_, entry)) = self.entries.swap_remove_index(idx) else {
+            return Ok(None);
+        };
+        self.memory.remove(key, &entry.value);
         self.untrack_expiry(key, &entry);
         self.remove_version(key);
-        Ok(Some(bytes))
+        match entry.value {
+            Value::String(b) => Ok(Some(b)),
+            _ => Err(WrongType),
+        }
     }
 
     /// Atomically sets a key to a new value and returns the old value.
     ///
-    /// Equivalent to `GET` followed by `SET` in a single operation. The new
-    /// value is always stored as a plain string with no expiry (any existing
-    /// TTL is cleared, matching Redis behaviour for GETSET).
-    ///
+    /// Clears any existing TTL (matching Redis `GETSET` semantics).
     /// Returns `Ok(None)` if the key did not exist or had expired.
     /// Returns `Err(WrongType)` if the key holds a non-string value.
     pub fn getset(&mut self, key: &str, value: Bytes) -> Result<Option<Bytes>, WriteError> {
-        if self.remove_if_expired(key) {
-            // key was expired — treat as missing, fall through to set below
-        } else {
-            match self.entries.get(key) {
-                None => {}
-                Some(e) if !matches!(e.value, Value::String(_)) => {
-                    return Err(WriteError::WrongType)
-                }
-                _ => {}
-            }
-        }
-
-        let old = match self.entries.get(key) {
-            Some(e) => match &e.value {
+        let existing_idx = self.live_index(key);
+        let old = match existing_idx {
+            Some(idx) => match &self.entries[idx].value {
                 Value::String(b) => Some(b.clone()),
                 _ => return Err(WriteError::WrongType),
             },
             None => None,
         };
 
-        // Always set with no TTL — GETSET clears any existing expiry.
-        match self.set(key.to_owned(), value, None, false, false) {
-            SetResult::OutOfMemory => Err(WriteError::OutOfMemory),
-            _ => Ok(old),
+        let new_size = key.len() + value.len() + memory::ENTRY_OVERHEAD;
+        let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(key));
+        let evicted_before = self.evicted_total;
+        if !self.enforce_memory_limit(key, new_size.saturating_sub(old_size)) {
+            return Err(WriteError::OutOfMemory);
         }
+
+        let new_value = Value::String(value);
+        if let Some(idx) = existing_idx {
+            let entry_opt = if self.evicted_total == evicted_before {
+                self.entries.get_index_mut(idx).map(|(_, e)| e)
+            } else {
+                self.entries.get_mut(key)
+            };
+            if let Some(entry) = entry_opt {
+                let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
+                entry.value = new_value;
+                entry.expires_at_ms = time::NO_EXPIRY;
+                entry.touch(self.track_access);
+                self.memory.adjust(old_size, new_size);
+                self.track_expiry(key, had_expiry, false);
+                self.bump_version(key);
+                return Ok(old);
+            }
+        }
+
+        self.memory.add(key, &new_value);
+        self.bump_version(key);
+        self.entries.insert(
+            CompactString::from(key),
+            Entry::new_tracked(new_value, time::NO_EXPIRY, self.track_access),
+        );
+        Ok(old)
     }
 
     /// Sets multiple keys only if none of them already exist.
     ///
-    /// Checks all keys atomically before writing any. Returns `true` and
-    /// writes all pairs if no key exists, `false` and writes nothing if any
-    /// key is already present (including keys with a TTL that hasn't expired
-    /// yet). Returns `OutOfMemory`, writing nothing, if the pairs don't fit
-    /// together.
+    /// Checks all keys atomically before writing any. Returns `Ok(true)` and
+    /// writes all pairs if no key exists, `Ok(false)` and writes nothing if
+    /// any key is already present. Returns `Err(WriteError::OutOfMemory)`
+    /// without writing anything if the pairs don't fit together.
     pub fn msetnx(&mut self, pairs: &[(String, Bytes)]) -> Result<bool, WriteError> {
-        // first pass: check that no key exists
+        if pairs.is_empty() {
+            return Ok(true);
+        }
         for (key, _) in pairs {
-            self.remove_if_expired(key);
-            if self.entries.contains_key(key.as_str()) {
+            if self.live_index(key).is_some() {
                 return Ok(false);
             }
         }
-        // make room for every pair up front, so no set below can fail and
-        // leave the others written
-        let total = pairs
-            .iter()
-            .map(|(key, value)| memory::entry_size(key, &Value::String(value.clone())))
-            .sum();
-        if !self.enforce_memory_limit("", total) {
+        let total: usize = pairs.iter().fold(0usize, |acc, (key, value)| {
+            acc.saturating_add(key.len())
+                .saturating_add(value.len())
+                .saturating_add(memory::ENTRY_OVERHEAD)
+        });
+        if !self.enforce_memory_limit_for(&[], total) {
             return Err(WriteError::OutOfMemory);
         }
-        // second pass: write all pairs
         for (key, value) in pairs {
-            self.set(key.clone(), value.clone(), None, false, false);
+            self.set(key.clone(), value.clone(), None, SetCondition::Always);
         }
         Ok(true)
     }
 
     /// Returns the value of a key and optionally updates its expiry.
     ///
-    /// `expire` controls what happens to the TTL:
-    /// - `None` — leave the TTL unchanged (plain GET semantics)
-    /// - `Some(None)` — remove the TTL (PERSIST semantics)
-    /// - `Some(Some(duration))` — set a new TTL from now. A zero duration,
-    ///   which a deadline in the past becomes, deletes the key, as in Redis.
-    ///
     /// Returns `Ok(None)` if the key does not exist or has expired.
     /// Returns `Err(WrongType)` if the key holds a non-string value.
-    pub fn getex(
-        &mut self,
-        key: &str,
-        expire: Option<Option<Duration>>,
-    ) -> Result<Option<Bytes>, WrongType> {
-        if self.remove_if_expired(key) {
+    pub fn getex(&mut self, key: &str, update: ExpiryUpdate) -> Result<Option<Bytes>, WrongType> {
+        let Some(idx) = self.live_index(key) else {
             return Ok(None);
-        }
-
-        let (bytes, had_expiry) = match self.entries.get(key) {
-            None => return Ok(None),
-            Some(e) => match &e.value {
-                Value::String(b) => (b.clone(), e.expires_at_ms != 0),
-                _ => return Err(WrongType),
-            },
+        };
+        let (bytes, had_expiry) = match &self.entries[idx].value {
+            Value::String(b) => (
+                b.clone(),
+                self.entries[idx].expires_at_ms != time::NO_EXPIRY,
+            ),
+            _ => return Err(WrongType),
         };
 
-        if expire == Some(Some(Duration::ZERO)) {
-            self.del(key);
-            return Ok(Some(bytes));
-        }
-        if let Some(new_expire) = expire {
-            let entry = self.entries.get_mut(key).expect("verified above");
-            match new_expire {
-                Some(duration) => {
-                    entry.expires_at_ms =
-                        time::now_ms().saturating_add(duration.as_millis() as u64);
-                    if !had_expiry {
-                        self.expiring.insert(key.into());
-                    }
-                }
-                None => {
-                    entry.expires_at_ms = 0;
-                    if had_expiry {
-                        self.expiring.swap_remove(key);
-                    }
+        match update {
+            ExpiryUpdate::Keep => {
+                self.entries[idx].touch(self.track_access);
+            }
+            ExpiryUpdate::Set(Duration::ZERO) => {
+                if let Some((_, entry)) = self.entries.swap_remove_index(idx) {
+                    self.memory.remove(key, &entry.value);
+                    self.untrack_expiry(key, &entry);
+                    self.remove_version(key);
                 }
             }
-            entry.touch(self.track_access);
-            self.bump_version(key);
+            ExpiryUpdate::Set(duration) => {
+                let entry = &mut self.entries[idx];
+                entry.expires_at_ms = time::expiry_from_duration(Some(duration));
+                entry.touch(self.track_access);
+                self.track_expiry(key, had_expiry, true);
+                self.bump_version(key);
+            }
+            ExpiryUpdate::Persist => {
+                let entry = &mut self.entries[idx];
+                entry.expires_at_ms = time::NO_EXPIRY;
+                entry.touch(self.track_access);
+                self.track_expiry(key, had_expiry, false);
+                if had_expiry {
+                    self.bump_version(key);
+                }
+            }
         }
 
         Ok(Some(bytes))
     }
 
     /// Appends a value to an existing string key, or creates a new key if
-    /// it doesn't exist. Returns the new string length.
+    /// it doesn't exist. Checks memory limits before allocating and preserves
+    /// any existing TTL in place. Returns the new string length.
     pub fn append(&mut self, key: &str, value: &[u8]) -> Result<usize, WriteError> {
-        self.remove_if_expired(key);
-
-        match self.entries.get(key) {
-            Some(entry) => match &entry.value {
-                Value::String(existing) => {
-                    let mut new_data = Vec::with_capacity(existing.len() + value.len());
-                    new_data.extend_from_slice(existing);
-                    new_data.extend_from_slice(value);
-                    let new_len = new_data.len();
-                    let expire = time::remaining_ms(entry.expires_at_ms).map(Duration::from_millis);
-                    match self.set(key.to_owned(), Bytes::from(new_data), expire, false, false) {
-                        SetResult::Ok | SetResult::Blocked => Ok(new_len),
-                        SetResult::OutOfMemory => Err(WriteError::OutOfMemory),
-                    }
-                }
-                _ => Err(WriteError::WrongType),
+        let existing_idx = self.live_index(key);
+        let old_len = match existing_idx {
+            Some(idx) => match &self.entries[idx].value {
+                Value::String(existing) => existing.len(),
+                _ => return Err(WriteError::WrongType),
             },
-            None => {
-                let new_len = value.len();
-                match self.set(
-                    key.to_owned(),
-                    Bytes::copy_from_slice(value),
-                    None,
-                    false,
-                    false,
-                ) {
-                    SetResult::Ok | SetResult::Blocked => Ok(new_len),
-                    SetResult::OutOfMemory => Err(WriteError::OutOfMemory),
-                }
-            }
+            None => 0,
+        };
+
+        let new_len = old_len
+            .checked_add(value.len())
+            .ok_or(WriteError::OutOfMemory)?;
+        let evicted_before = self.evicted_total;
+        if !self.reserve_string_growth(key, existing_idx.is_some(), old_len, new_len) {
+            return Err(WriteError::OutOfMemory);
         }
+
+        if let Some(idx) = existing_idx {
+            let idx = if self.evicted_total == evicted_before {
+                idx
+            } else {
+                self.entries
+                    .get_index_of(key)
+                    .ok_or(WriteError::WrongType)?
+            };
+            let entry = &mut self.entries[idx];
+            let old_size = entry.entry_size(key);
+            let Value::String(ref existing) = entry.value else {
+                return Err(WriteError::WrongType);
+            };
+            let mut new_data = Vec::with_capacity(new_len);
+            new_data.extend_from_slice(existing);
+            new_data.extend_from_slice(value);
+            entry.value = Value::String(Bytes::from(new_data));
+            entry.touch(self.track_access);
+            let new_size = entry.entry_size(key);
+            self.memory.adjust(old_size, new_size);
+            self.bump_version(key);
+            return Ok(new_len);
+        }
+
+        let new_value = Value::String(Bytes::copy_from_slice(value));
+        self.memory.add(key, &new_value);
+        self.bump_version(key);
+        self.entries.insert(
+            CompactString::from(key),
+            Entry::new_tracked(new_value, time::NO_EXPIRY, self.track_access),
+        );
+        Ok(new_len)
     }
 
     /// Returns the length of the string value stored at key.
     /// Returns 0 if the key does not exist.
     pub fn strlen(&mut self, key: &str) -> Result<usize, WrongType> {
-        self.remove_if_expired(key);
-
-        match self.entries.get(key) {
-            Some(entry) => match &entry.value {
-                Value::String(data) => Ok(data.len()),
-                _ => Err(WrongType),
-            },
-            None => Ok(0),
-        }
+        Ok(self
+            .read_typed(key, Value::as_string, Bytes::len)?
+            .unwrap_or(0))
     }
 
     /// Returns a substring of the string stored at key, determined by
@@ -438,31 +495,16 @@ impl Keyspace {
     /// Returns an empty string if the key does not exist, or if the
     /// computed range is empty after clamping.
     pub fn getrange(&mut self, key: &str, start: i64, end: i64) -> Result<Bytes, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(Bytes::new());
-        };
-        let data = match &entry.value {
-            Value::String(b) => b.clone(),
-            _ => return Err(WrongType),
-        };
-
-        let len = data.len() as i64;
-        // convert negative indices to positive
-        let s = if start < 0 {
-            (len + start).max(0)
-        } else {
-            start.min(len)
-        } as usize;
-        let e = if end < 0 {
-            (len + end).max(0)
-        } else {
-            end.min(len - 1)
-        } as usize;
-
-        if s > e || s >= data.len() {
-            return Ok(Bytes::new());
-        }
-        Ok(data.slice(s..=e))
+        Ok(self
+            .read_typed(key, Value::as_string, |data| {
+                let (s, e) = normalize_range(start, end, data.len() as i64);
+                if s > e {
+                    Bytes::new()
+                } else {
+                    data.slice(s as usize..=e as usize)
+                }
+            })?
+            .unwrap_or_default())
     }
 
     /// Overwrites part of the string stored at key, starting at the
@@ -470,61 +512,115 @@ impl Keyspace {
     /// length, the string is zero-padded. Creates the key if it doesn't
     /// exist. Returns the new string length.
     ///
-    /// Preserves the existing TTL.
+    /// Preserves any existing TTL in place.
     pub fn setrange(
         &mut self,
         key: &str,
         offset: usize,
         value: &[u8],
     ) -> Result<usize, WriteError> {
-        self.remove_if_expired(key);
-
-        let (existing, expire) = match self.entries.get(key) {
-            Some(entry) => match &entry.value {
-                Value::String(data) => {
-                    let expire = time::remaining_ms(entry.expires_at_ms).map(Duration::from_millis);
-                    (data.clone(), expire)
-                }
+        let existing_idx = self.live_index(key);
+        let old_len = match existing_idx {
+            Some(idx) => match &self.entries[idx].value {
+                Value::String(data) => data.len(),
                 _ => return Err(WriteError::WrongType),
             },
-            None => (Bytes::new(), None),
+            None => 0,
         };
 
-        // an empty value changes nothing and creates no key, as in Redis
+        // An empty value changes nothing and creates no key, as in Redis.
         if value.is_empty() {
-            return Ok(existing.len());
+            return Ok(old_len);
         }
 
-        // build the new string: existing prefix + zero-padding + overlay
-        let needed = offset.saturating_add(value.len());
-        let new_len = existing.len().max(needed);
-        if !self.reserve_string_growth(key, existing.len(), new_len) {
+        let needed = offset
+            .checked_add(value.len())
+            .ok_or(WriteError::OutOfMemory)?;
+        let new_len = old_len.max(needed);
+        let evicted_before = self.evicted_total;
+        if !self.reserve_string_growth(key, existing_idx.is_some(), old_len, new_len) {
             return Err(WriteError::OutOfMemory);
         }
+
+        let resolved_idx = match existing_idx {
+            Some(idx) if self.evicted_total == evicted_before => Some(idx),
+            Some(_) => self.entries.get_index_of(key),
+            None => None,
+        };
+
         let mut buf = Vec::with_capacity(new_len);
-
-        // copy existing data up to the offset (or all of it if offset is beyond)
-        let copy_len = existing.len().min(offset);
-        buf.extend_from_slice(&existing[..copy_len]);
-
-        // zero-pad if offset is beyond the existing length
-        if offset > existing.len() {
+        if let Some(idx) = resolved_idx {
+            let Value::String(ref existing) = self.entries[idx].value else {
+                return Err(WriteError::WrongType);
+            };
+            let copy_len = existing.len().min(offset);
+            buf.extend_from_slice(&existing[..copy_len]);
+            if offset > existing.len() {
+                buf.resize(offset, 0);
+            }
+            buf.extend_from_slice(value);
+            if needed < existing.len() {
+                buf.extend_from_slice(&existing[needed..]);
+            }
+        } else {
             buf.resize(offset, 0);
-        }
-
-        // overlay the new value
-        buf.extend_from_slice(value);
-
-        // append any remaining tail from the original string
-        if offset + value.len() < existing.len() {
-            buf.extend_from_slice(&existing[offset + value.len()..]);
+            buf.extend_from_slice(value);
         }
 
         let result_len = buf.len();
-        match self.set(key.to_owned(), Bytes::from(buf), expire, false, false) {
-            SetResult::Ok | SetResult::Blocked => Ok(result_len),
-            SetResult::OutOfMemory => Err(WriteError::OutOfMemory),
+        self.apply_string_in_place(key, resolved_idx, Bytes::from(buf));
+        Ok(result_len)
+    }
+
+    /// Writes `new_bytes` to a string key, enforcing memory limits and
+    /// preserving any existing TTL in place.
+    pub(super) fn write_string_preserving_ttl(
+        &mut self,
+        key: &str,
+        existing_idx: Option<usize>,
+        new_bytes: Bytes,
+    ) -> Result<(), WriteError> {
+        let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(key));
+        let new_size = key.len() + new_bytes.len() + memory::ENTRY_OVERHEAD;
+        let evicted_before = self.evicted_total;
+        if !self.enforce_memory_limit(key, new_size.saturating_sub(old_size)) {
+            return Err(WriteError::OutOfMemory);
         }
+        let resolved_idx = match existing_idx {
+            Some(idx) if self.evicted_total == evicted_before => Some(idx),
+            Some(_) => self.entries.get_index_of(key),
+            None => None,
+        };
+        self.apply_string_in_place(key, resolved_idx, new_bytes);
+        Ok(())
+    }
+
+    /// Commits `new_bytes` to `key` after memory limits have already been
+    /// checked, updating an existing entry in place (preserving its TTL) or
+    /// inserting a new entry without expiry.
+    pub(super) fn apply_string_in_place(
+        &mut self,
+        key: &str,
+        resolved_idx: Option<usize>,
+        new_bytes: Bytes,
+    ) {
+        let new_value = Value::String(new_bytes);
+        if let Some(idx) = resolved_idx {
+            let entry = &mut self.entries[idx];
+            let old_size = entry.entry_size(key);
+            entry.value = new_value;
+            entry.touch(self.track_access);
+            let new_size = entry.entry_size(key);
+            self.memory.adjust(old_size, new_size);
+            self.bump_version(key);
+            return;
+        }
+        self.memory.add(key, &new_value);
+        self.bump_version(key);
+        self.entries.insert(
+            CompactString::from(key),
+            Entry::new_tracked(new_value, time::NO_EXPIRY, self.track_access),
+        );
     }
 
     /// Makes room for the string at `key` to grow from `old_len` to
@@ -533,31 +629,74 @@ impl Keyspace {
     pub(super) fn reserve_string_growth(
         &mut self,
         key: &str,
+        exists: bool,
         old_len: usize,
         new_len: usize,
     ) -> bool {
-        let new_key = if self.entries.contains_key(key) {
+        let new_key_overhead = if exists {
             0
         } else {
-            memory::entry_size(key, &Value::String(Bytes::new()))
+            key.len() + memory::ENTRY_OVERHEAD
         };
-        self.enforce_memory_limit(key, new_len.saturating_sub(old_len) + new_key)
+        let increase = new_len
+            .saturating_sub(old_len)
+            .saturating_add(new_key_overhead);
+        self.enforce_memory_limit(key, increase)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::thread;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+
+    use crate::keyspace::{
+        format_float, ExpiryUpdate, IncrError, IncrFloatError, Keyspace, SetCondition, SetResult,
+        ShardConfig, TtlResult, WriteError, WrongType,
+    };
+    use crate::types::sorted_set::ZAddFlags;
+    use crate::types::Value;
 
     #[test]
     fn set_and_get() {
         let mut ks = Keyspace::new();
-        ks.set("hello".into(), Bytes::from("world"), None, false, false);
+        ks.set(
+            "hello".into(),
+            Bytes::from("world"),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(
             ks.get("hello").unwrap(),
             Some(Value::String(Bytes::from("world")))
         );
+    }
+
+    #[test]
+    fn get_string_tracks_hits_and_misses() {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "present".into(),
+            Bytes::from("v"),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "expired".into(),
+            Bytes::from("v"),
+            Some(Duration::ZERO),
+            SetCondition::Always,
+        );
+
+        assert_eq!(ks.get_string("present").unwrap(), Some(Bytes::from("v")));
+        assert_eq!(ks.get_string("absent").unwrap(), None);
+        assert_eq!(ks.get_string("expired").unwrap(), None);
+
+        let stats = ks.stats();
+        assert_eq!(stats.keyspace_hits, 1);
+        assert_eq!(stats.keyspace_misses, 2);
     }
 
     #[test]
@@ -569,8 +708,18 @@ mod tests {
     #[test]
     fn overwrite_replaces_value() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("first"), None, false, false);
-        ks.set("key".into(), Bytes::from("second"), None, false, false);
+        ks.set(
+            "key".into(),
+            Bytes::from("first"),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "key".into(),
+            Bytes::from("second"),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(
             ks.get("key").unwrap(),
             Some(Value::String(Bytes::from("second")))
@@ -584,11 +733,9 @@ mod tests {
             "key".into(),
             Bytes::from("v1"),
             Some(Duration::from_secs(100)),
-            false,
-            false,
+            SetCondition::Always,
         );
-        // overwrite without TTL — should clear the old one
-        ks.set("key".into(), Bytes::from("v2"), None, false, false);
+        ks.set("key".into(), Bytes::from("v2"), None, SetCondition::Always);
         assert_eq!(ks.ttl("key"), TtlResult::NoExpiry);
     }
 
@@ -599,13 +746,10 @@ mod tests {
             "temp".into(),
             Bytes::from("gone"),
             Some(Duration::from_millis(10)),
-            false,
-            false,
+            SetCondition::Always,
         );
-        // wait for expiration
         thread::sleep(Duration::from_millis(30));
         assert_eq!(ks.get("temp").unwrap(), None);
-        // should also be gone from exists
         assert!(!ks.exists("temp"));
     }
 
@@ -628,7 +772,7 @@ mod tests {
         let mut ks = Keyspace::new();
         assert_eq!(ks.value_type("missing"), "none");
 
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert_eq!(ks.value_type("s"), "string");
 
         let mut list = std::collections::VecDeque::new();
@@ -645,7 +789,6 @@ mod tests {
     fn incr_new_key_defaults_to_zero() {
         let mut ks = Keyspace::new();
         assert_eq!(ks.incr("counter").unwrap(), 1);
-        // verify the stored value
         match ks.get("counter").unwrap() {
             Some(Value::String(data)) => assert_eq!(data, Bytes::from("1")),
             other => panic!("expected String(\"1\"), got {other:?}"),
@@ -655,7 +798,7 @@ mod tests {
     #[test]
     fn incr_existing_value() {
         let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10"), None, false, false);
+        ks.set("n".into(), Bytes::from("10"), None, SetCondition::Always);
         assert_eq!(ks.incr("n").unwrap(), 11);
     }
 
@@ -668,14 +811,19 @@ mod tests {
     #[test]
     fn decr_existing_value() {
         let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10"), None, false, false);
+        ks.set("n".into(), Bytes::from("10"), None, SetCondition::Always);
         assert_eq!(ks.decr("n").unwrap(), 9);
     }
 
     #[test]
     fn incr_non_integer_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("notanum"), None, false, false);
+        ks.set(
+            "s".into(),
+            Bytes::from("notanum"),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(ks.incr("s").unwrap_err(), IncrError::NotAnInteger);
     }
 
@@ -693,8 +841,7 @@ mod tests {
             "max".into(),
             Bytes::from(i64::MAX.to_string()),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         assert_eq!(ks.incr("max").unwrap_err(), IncrError::Overflow);
     }
@@ -706,8 +853,7 @@ mod tests {
             "min".into(),
             Bytes::from(i64::MIN.to_string()),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         assert_eq!(ks.decr("min").unwrap_err(), IncrError::Overflow);
     }
@@ -719,8 +865,7 @@ mod tests {
             "n".into(),
             Bytes::from("5"),
             Some(Duration::from_secs(60)),
-            false,
-            false,
+            SetCondition::Always,
         );
         ks.incr("n").unwrap();
         match ks.ttl("n") {
@@ -736,8 +881,7 @@ mod tests {
             "counter".into(),
             Bytes::from(i64::MAX.to_string()),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
 
         let result = ks.incr("counter");
@@ -751,8 +895,7 @@ mod tests {
             "counter".into(),
             Bytes::from(i64::MIN.to_string()),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
 
         let result = ks.decr("counter");
@@ -762,7 +905,7 @@ mod tests {
     #[test]
     fn incr_by_float_basic() {
         let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10.5"), None, false, false);
+        ks.set("n".into(), Bytes::from("10.5"), None, SetCondition::Always);
         let result = ks.incr_by_float("n", 2.3).unwrap();
         let f: f64 = result.parse().unwrap();
         assert!((f - 12.8).abs() < 0.001);
@@ -779,7 +922,7 @@ mod tests {
     #[test]
     fn incr_by_float_negative() {
         let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10"), None, false, false);
+        ks.set("n".into(), Bytes::from("10"), None, SetCondition::Always);
         let result = ks.incr_by_float("n", -3.5).unwrap();
         let f: f64 = result.parse().unwrap();
         assert!((f - 6.5).abs() < 0.001);
@@ -796,7 +939,7 @@ mod tests {
     #[test]
     fn incr_by_float_not_a_float() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("hello"), None, false, false);
+        ks.set("s".into(), Bytes::from("hello"), None, SetCondition::Always);
         let err = ks.incr_by_float("s", 1.0).unwrap_err();
         assert_eq!(err, IncrFloatError::NotAFloat);
     }
@@ -804,7 +947,12 @@ mod tests {
     #[test]
     fn append_to_existing_key() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("hello"), None, false, false);
+        ks.set(
+            "key".into(),
+            Bytes::from("hello"),
+            None,
+            SetCondition::Always,
+        );
         let len = ks.append("key", b" world").unwrap();
         assert_eq!(len, 11);
         assert_eq!(
@@ -835,7 +983,12 @@ mod tests {
     #[test]
     fn strlen_existing_key() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("hello"), None, false, false);
+        ks.set(
+            "key".into(),
+            Bytes::from("hello"),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(ks.strlen("key").unwrap(), 5);
     }
 
@@ -856,7 +1009,7 @@ mod tests {
     #[test]
     fn empty_string_key_works() {
         let mut ks = Keyspace::new();
-        ks.set("".into(), Bytes::from("value"), None, false, false);
+        ks.set("".into(), Bytes::from("value"), None, SetCondition::Always);
         assert_eq!(
             ks.get("").unwrap(),
             Some(Value::String(Bytes::from("value")))
@@ -867,16 +1020,15 @@ mod tests {
     #[test]
     fn empty_value_works() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from(""), None, false, false);
+        ks.set("key".into(), Bytes::from(""), None, SetCondition::Always);
         assert_eq!(ks.get("key").unwrap(), Some(Value::String(Bytes::from(""))));
     }
 
     #[test]
     fn binary_data_in_value() {
         let mut ks = Keyspace::new();
-        // value with null bytes and other binary data
         let binary = Bytes::from(vec![0u8, 1, 2, 255, 0, 128]);
-        ks.set("binary".into(), binary.clone(), None, false, false);
+        ks.set("binary".into(), binary.clone(), None, SetCondition::Always);
         assert_eq!(ks.get("binary").unwrap(), Some(Value::String(binary)));
     }
 
@@ -889,8 +1041,7 @@ mod tests {
             "key".into(),
             Bytes::from("Hello, World!"),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         assert_eq!(ks.getrange("key", 0, 4).unwrap(), Bytes::from("Hello"));
         assert_eq!(ks.getrange("key", 7, 11).unwrap(), Bytes::from("World"));
@@ -899,20 +1050,26 @@ mod tests {
     #[test]
     fn getrange_negative_indices() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("Hello"), None, false, false);
-        // last 3 chars
+        ks.set(
+            "key".into(),
+            Bytes::from("Hello"),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(ks.getrange("key", -3, -1).unwrap(), Bytes::from("llo"));
-        // first to second-to-last
         assert_eq!(ks.getrange("key", 0, -2).unwrap(), Bytes::from("Hell"));
     }
 
     #[test]
     fn getrange_out_of_bounds() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("Hello"), None, false, false);
-        // end beyond string length → clamps
+        ks.set(
+            "key".into(),
+            Bytes::from("Hello"),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(ks.getrange("key", 0, 100).unwrap(), Bytes::from("Hello"));
-        // start beyond end → empty
         assert_eq!(ks.getrange("key", 3, 1).unwrap(), Bytes::new());
     }
 
@@ -932,7 +1089,7 @@ mod tests {
     #[test]
     fn getrange_empty_string() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from(""), None, false, false);
+        ks.set("key".into(), Bytes::from(""), None, SetCondition::Always);
         assert_eq!(ks.getrange("key", 0, 0).unwrap(), Bytes::new());
     }
 
@@ -941,7 +1098,12 @@ mod tests {
     #[test]
     fn setrange_basic() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("Hello World"), None, false, false);
+        ks.set(
+            "key".into(),
+            Bytes::from("Hello World"),
+            None,
+            SetCondition::Always,
+        );
         let len = ks.setrange("key", 6, b"Redis").unwrap();
         assert_eq!(len, 11);
         assert_eq!(
@@ -966,7 +1128,7 @@ mod tests {
     #[test]
     fn setrange_extends_string() {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("abc"), None, false, false);
+        ks.set("key".into(), Bytes::from("abc"), None, SetCondition::Always);
         let len = ks.setrange("key", 3, b"def").unwrap();
         assert_eq!(len, 6);
         assert_eq!(
@@ -982,14 +1144,28 @@ mod tests {
             "key".into(),
             Bytes::from("hello"),
             Some(Duration::from_secs(60)),
-            false,
-            false,
+            SetCondition::Always,
         );
         ks.setrange("key", 0, b"jello").unwrap();
         match ks.ttl("key") {
             TtlResult::Seconds(s) => assert!((58..=60).contains(&s)),
             other => panic!("expected TTL preserved, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn setrange_overflow_returns_oom_without_panicking() {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "key".into(),
+            Bytes::from("hello"),
+            None,
+            SetCondition::Always,
+        );
+        assert_eq!(
+            ks.setrange("key", usize::MAX, b"x"),
+            Err(WriteError::OutOfMemory)
+        );
     }
 
     #[test]
@@ -1005,14 +1181,14 @@ mod tests {
     #[test]
     fn encoding_int() {
         let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("42"), None, false, false);
+        ks.set("n".into(), Bytes::from("42"), None, SetCondition::Always);
         assert_eq!(ks.encoding("n"), Some("int"));
     }
 
     #[test]
     fn encoding_embstr() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("short"), None, false, false);
+        ks.set("s".into(), Bytes::from("short"), None, SetCondition::Always);
         assert_eq!(ks.encoding("s"), Some("embstr"));
     }
 
@@ -1020,7 +1196,7 @@ mod tests {
     fn encoding_raw() {
         let mut ks = Keyspace::new();
         let long = "a".repeat(30);
-        ks.set("s".into(), Bytes::from(long), None, false, false);
+        ks.set("s".into(), Bytes::from(long), None, SetCondition::Always);
         assert_eq!(ks.encoding("s"), Some("raw"));
     }
 
@@ -1062,33 +1238,28 @@ mod tests {
 
     #[test]
     fn format_float_integers() {
-        assert_eq!(super::format_float(10.0), "10");
-        assert_eq!(super::format_float(0.0), "0");
-        assert_eq!(super::format_float(-5.0), "-5");
+        assert_eq!(format_float(10.0), "10");
+        assert_eq!(format_float(0.0), "0");
+        assert_eq!(format_float(-0.0), "0");
+        assert_eq!(format_float(-5.0), "-5");
     }
 
     #[test]
     fn format_float_at_two_to_the_63() {
-        assert_eq!(
-            super::format_float(9223372036854775808.0),
-            "9223372036854775808"
-        );
-        assert_eq!(
-            super::format_float(-9223372036854775808.0),
-            "-9223372036854775808"
-        );
+        assert_eq!(format_float(9223372036854775808.0), "9223372036854775808");
+        assert_eq!(format_float(-9223372036854775808.0), "-9223372036854775808");
     }
 
     #[test]
     fn format_float_decimals() {
-        assert_eq!(super::format_float(2.72), "2.72");
-        assert_eq!(super::format_float(10.5), "10.5");
+        assert_eq!(format_float(2.72), "2.72");
+        assert_eq!(format_float(10.5), "10.5");
     }
 
     #[test]
     fn getdel_returns_value_and_removes_key() {
         let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("hello"), None, false, false);
+        ks.set("k".into(), Bytes::from("hello"), None, SetCondition::Always);
         let val = ks.getdel("k").unwrap();
         assert_eq!(val, Some(Bytes::from("hello")));
         assert!(!ks.exists("k"));
@@ -1116,14 +1287,12 @@ mod tests {
             "k".into(),
             Bytes::from("v"),
             Some(Duration::from_secs(60)),
-            false,
-            false,
+            SetCondition::Always,
         );
         let ttl_before = ks.ttl("k");
-        let val = ks.getex("k", None).unwrap();
+        let val = ks.getex("k", ExpiryUpdate::Keep).unwrap();
         assert_eq!(val, Some(Bytes::from("v")));
         let ttl_after = ks.ttl("k");
-        // ttl should still be set (both should be positive)
         assert!(matches!(ttl_before, TtlResult::Seconds(_)));
         assert!(matches!(ttl_after, TtlResult::Seconds(_)));
     }
@@ -1135,10 +1304,9 @@ mod tests {
             "k".into(),
             Bytes::from("v"),
             Some(Duration::from_secs(60)),
-            false,
-            false,
+            SetCondition::Always,
         );
-        let val = ks.getex("k", Some(None)).unwrap();
+        let val = ks.getex("k", ExpiryUpdate::Persist).unwrap();
         assert_eq!(val, Some(Bytes::from("v")));
         assert!(matches!(ks.ttl("k"), TtlResult::NoExpiry));
     }
@@ -1146,8 +1314,10 @@ mod tests {
     #[test]
     fn getex_set_new_ttl() {
         let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("v"), None, false, false);
-        let val = ks.getex("k", Some(Some(Duration::from_secs(30)))).unwrap();
+        ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
+        let val = ks
+            .getex("k", ExpiryUpdate::Set(Duration::from_secs(30)))
+            .unwrap();
         assert_eq!(val, Some(Bytes::from("v")));
         assert!(matches!(ks.ttl("k"), TtlResult::Seconds(_)));
     }
@@ -1155,8 +1325,8 @@ mod tests {
     #[test]
     fn getex_with_a_zero_ttl_deletes_the_key() {
         let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("v"), None, false, false);
-        let val = ks.getex("k", Some(Some(Duration::ZERO))).unwrap();
+        ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
+        let val = ks.getex("k", ExpiryUpdate::Set(Duration::ZERO)).unwrap();
         assert_eq!(val, Some(Bytes::from("v")));
         assert!(!ks.exists("k"));
     }
@@ -1164,7 +1334,7 @@ mod tests {
     #[test]
     fn getex_missing_key_returns_none() {
         let mut ks = Keyspace::new();
-        assert_eq!(ks.getex("nope", None).unwrap(), None);
+        assert_eq!(ks.getex("nope", ExpiryUpdate::Keep).unwrap(), None);
     }
 
     // --- getset ---
@@ -1172,7 +1342,7 @@ mod tests {
     #[test]
     fn getset_returns_old_value_and_sets_new() {
         let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("old"), None, false, false);
+        ks.set("k".into(), Bytes::from("old"), None, SetCondition::Always);
         let old = ks.getset("k", Bytes::from("new")).unwrap();
         assert_eq!(old, Some(Bytes::from("old")));
         assert_eq!(
@@ -1196,8 +1366,7 @@ mod tests {
             "k".into(),
             Bytes::from("old"),
             Some(Duration::from_secs(60)),
-            false,
-            false,
+            SetCondition::Always,
         );
         assert!(matches!(ks.ttl("k"), TtlResult::Seconds(_)));
         let _ = ks.getset("k", Bytes::from("new")).unwrap();
@@ -1257,13 +1426,17 @@ mod tests {
     #[test]
     fn msetnx_any_existing_returns_false_and_no_changes() {
         let mut ks = Keyspace::new();
-        ks.set("a".into(), Bytes::from("existing"), None, false, false);
+        ks.set(
+            "a".into(),
+            Bytes::from("existing"),
+            None,
+            SetCondition::Always,
+        );
         let pairs = vec![
             ("a".to_owned(), Bytes::from("new")),
             ("b".to_owned(), Bytes::from("2")),
         ];
         assert_eq!(ks.msetnx(&pairs), Ok(false));
-        // "a" unchanged, "b" not created
         assert_eq!(
             ks.get("a").unwrap(),
             Some(Value::String(Bytes::from("existing")))
@@ -1275,5 +1448,27 @@ mod tests {
     fn msetnx_empty_pairs_returns_true() {
         let mut ks = Keyspace::new();
         assert_eq!(ks.msetnx(&[]), Ok(true));
+    }
+
+    #[test]
+    fn set_nx_and_xx_conditions() {
+        let mut ks = Keyspace::new();
+        assert_eq!(
+            ks.set("k".into(), Bytes::from("1"), None, SetCondition::Xx),
+            SetResult::Blocked
+        );
+        assert_eq!(
+            ks.set("k".into(), Bytes::from("1"), None, SetCondition::Nx),
+            SetResult::Ok
+        );
+        assert_eq!(
+            ks.set("k".into(), Bytes::from("2"), None, SetCondition::Nx),
+            SetResult::Blocked
+        );
+        assert_eq!(
+            ks.set("k".into(), Bytes::from("2"), None, SetCondition::Xx),
+            SetResult::Ok
+        );
+        assert_eq!(ks.get_string("k").unwrap(), Some(Bytes::from("2")));
     }
 }

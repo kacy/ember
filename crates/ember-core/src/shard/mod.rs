@@ -3,88 +3,81 @@
 //! ## thread-per-core, shared-nothing model
 //!
 //! Each shard runs as a single tokio task that exclusively owns its [`Keyspace`]
-//! partition. All mutations execute serially inside one task — no mutex, no
-//! read-write lock, no cross-thread coordination on the hot path. This is the
-//! core design choice that enables predictable latency: a shard thread can never
-//! be stalled waiting for another thread to release a lock.
+//! partition. All reads and mutations execute serially inside one task — no
+//! mutexes, read-write locks, or cross-thread cache-line bouncing on the hot path.
 //!
-//! ## backpressure via bounded channel
+//! ## bounded channel backpressure & reply modes
 //!
-//! The mpsc buffer (4,096 items) is the system's flow-control valve. When a shard
-//! is fully loaded, `try_send` returns `Err(Full)` immediately, giving the caller a
-//! clear signal to shed load or return an error to the client rather than quietly
-//! growing an unbounded queue. This prevents memory blow-up under sustained overload.
-//!
-//! ## per-request oneshot channels
-//!
-//! Each [`ShardMessage`] carries a `oneshot::Sender<ShardResponse>`. The caller
-//! blocks on the receiver while the shard processes the request. This gives O(1)
-//! delivery with no shared response queue and no head-of-line blocking between
-//! concurrent callers — each caller waits only on its own future.
+//! Callers send requests over a bounded `mpsc` channel using `send().await`,
+//! which applies async backpressure when a shard falls behind rather than
+//! growing an unbounded queue. Three message shapes keep channel overhead low:
+//! - single requests with a one-shot reply channel,
+//! - single requests using a caller-owned reusable `mpsc(1)` reply channel on
+//!   the P=1 fast path (avoiding per-command `oneshot` allocation), and
+//! - batched vectors of pipelined requests sharing one channel slot.
 //!
 //! ## pipeline draining
 //!
-//! After waking from `select!`, the event loop drains the channel with `try_recv()`
-//! before re-entering `select!`. This amortizes scheduler wake-up overhead across
-//! burst traffic — essential for pipelined clients that send dozens of commands
-//! back-to-back without waiting for individual responses.
+//! After waking from `select!`, the loop drains queued messages with
+//! `try_recv()` (up to [`MAX_DRAIN`]) before flushing the AOF/replication burst
+//! and re-entering `select!`, amortizing scheduler wakeups and syscalls across
+//! pipelined bursts while keeping expiry and fsync ticks responsive.
 //!
 //! ## AOF linearizability
 //!
-//! Because all mutations execute serially in one task, the AOF record sequence is a
-//! perfect linearized history of the keyspace. The per-shard monotonically increasing
-//! offset is a consistent position marker that replicas use to detect gaps and
-//! trigger re-sync when they fall behind.
-//!
-//! ## mechanical sympathy
-//!
-//! The hot path (`recv → dispatch → respond`) touches only shard-local memory. No
-//! cross-thread cache-line contention. This is why sharded mode outperforms
-//! mutex-per-command designs by 3–5× on write-heavy workloads — the CPU's cache
-//! hierarchy can stay warm on data that belongs to this core.
+//! Because all mutations execute serially in one task, the AOF and replication
+//! stream form a linearized per-shard history indexed by a monotonically
+//! increasing offset.
 
 mod aof;
-pub use aof::from_aof_record;
 mod blocking;
-pub use blocking::PopWaiter;
 mod dispatch;
 mod persistence;
 mod request;
 
-use dispatch::dispatch;
-pub use request::{ShardMessage, ShardRequest, ShardResponse};
+pub use aof::from_aof_record;
+pub use blocking::PopWaiter;
+pub use request::{LInsertRequest, ScoreSide, ShardRequest, ShardResponse};
+#[cfg(feature = "protobuf")]
+pub use request::{ProtoFindRequest, ProtoSetRequest};
+#[cfg(feature = "vector")]
+pub use request::{VAddBatchRequest, VAddRequest};
 
-use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use ember_persistence::aof::{AofRecord, AofWriter, FsyncPolicy};
-use ember_persistence::recovery;
-use ember_persistence::snapshot::{self, SnapEntry, SnapValue, SnapshotWriter};
-use smallvec::{smallvec, SmallVec};
+use smallvec::SmallVec;
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use crate::dropper::DropHandle;
 use crate::error::ShardError;
 use crate::expiry;
-use crate::keyspace::{
-    EvictionPolicy, IncrError, IncrFloatError, Keyspace, KeyspaceStats, LsetError, SetResult,
-    ShardConfig, TtlResult, WriteError,
-};
-use crate::types::sorted_set::{ScoreBound, ZAddFlags};
+use crate::keyspace::{Keyspace, ListSide, ShardConfig};
 use crate::types::Value;
-use ember_protocol::command::{BitOpKind, BitRange};
+
+use dispatch::dispatch;
+use request::ShardMessage;
+
+/// Maximum queued messages drained per `select!` wakeup before returning to
+/// service expiry and fsync ticks.
+const MAX_DRAIN: usize = 256;
+
+/// Reply to a write that applied in memory but failed to persist to the AOF.
+const AOF_WRITE_FAILED: &str = "ERR write applied in memory but could not be persisted to the AOF";
+
+/// Reply when writes are blocked because the AOF is in a failing state.
+const AOF_REJECTING_WRITES: &str =
+    "ERR the aof can't be written (disk full?), so writes are rejected until it can";
 
 /// Mutations broadcast to replication subscribers, one event per burst of
 /// requests a shard handles.
 ///
 /// Each record has a per-shard offset that increases by one per record.
-/// The first record's offset is `offset`, the next one `offset + 1`, and
-/// so on.
+/// The first record's offset is `offset`, the next is `offset + 1`, and so on.
 #[derive(Debug, Clone)]
 pub struct ReplicationEvent {
     /// The shard that produced this event.
@@ -104,16 +97,40 @@ pub struct ShardPersistenceConfig {
     pub append_only: bool,
     /// When to fsync the AOF file.
     pub fsync_policy: FsyncPolicy,
-    /// Optional encryption key for encrypting data at rest.
-    /// When set, AOF and snapshot files use the v3 encrypted format.
+    /// Optional encryption key for data at rest (v3 encrypted format).
     #[cfg(feature = "encryption")]
     pub encryption_key: Option<ember_persistence::encryption::EncryptionKey>,
 }
 
+/// Parameters for constructing a shard via [`prepare_shard`] or [`spawn_shard`].
+pub(crate) struct ShardInit {
+    pub buffer: usize,
+    pub config: ShardConfig,
+    pub persistence: Option<ShardPersistenceConfig>,
+    pub drop_handle: Option<DropHandle>,
+    pub replication_tx: Option<broadcast::Sender<ReplicationEvent>>,
+    pub expired_tx: Option<broadcast::Sender<String>>,
+    #[cfg(feature = "protobuf")]
+    pub schema_registry: Option<crate::schema::SharedSchemaRegistry>,
+}
+
+#[cfg(test)]
+impl ShardInit {
+    pub(super) fn for_test(buffer: usize, config: ShardConfig) -> Self {
+        Self {
+            buffer,
+            config,
+            persistence: None,
+            drop_handle: None,
+            replication_tx: None,
+            expired_tx: None,
+            #[cfg(feature = "protobuf")]
+            schema_registry: None,
+        }
+    }
+}
+
 /// A cloneable handle for sending commands to a shard task.
-///
-/// Wraps the mpsc sender so callers don't need to manage oneshot
-/// channels directly.
 #[derive(Debug, Clone)]
 pub struct ShardHandle {
     tx: mpsc::Sender<ShardMessage>,
@@ -121,48 +138,40 @@ pub struct ShardHandle {
 }
 
 impl ShardHandle {
-    /// Returns the offset of the last replication event this shard sent.
+    /// Returns the offset of the last replication event this shard recorded.
     ///
-    /// The shard advances it before replying to a write, so once a client
-    /// has its reply the offset already covers that write. WAIT uses this
-    /// as the point replicas must reach.
+    /// The shard advances it before replying to a write, so once a client has
+    /// its reply the offset already covers that write (`WAIT` relies on this).
     pub fn replication_offset(&self) -> u64 {
         self.replication_offset.load(Ordering::Acquire)
     }
 
     /// Sends a request and waits for the response.
     ///
-    /// Returns `ShardError::Unavailable` if the shard task has stopped.
+    /// Returns [`ShardError::Unavailable`] if the shard task has stopped.
     pub async fn send(&self, request: ShardRequest) -> Result<ShardResponse, ShardError> {
         let rx = self.dispatch(request).await?;
         rx.await.map_err(|_| ShardError::Unavailable)
     }
 
-    /// Sends a request and returns the reply channel without waiting
-    /// for the response. Used by `Engine::broadcast` to fan out to
-    /// all shards before collecting results, and by
-    /// `Engine::dispatch_to_shard` for the dispatch-collect pipeline.
+    /// Sends a request and returns its reply receiver without awaiting the result.
     pub async fn dispatch(
         &self,
         request: ShardRequest,
     ) -> Result<oneshot::Receiver<ShardResponse>, ShardError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let msg = ShardMessage::Single {
-            request,
-            reply: reply_tx,
-        };
         self.tx
-            .send(msg)
+            .send(ShardMessage::Single {
+                request,
+                reply: reply_tx,
+            })
             .await
             .map_err(|_| ShardError::Unavailable)?;
         Ok(reply_rx)
     }
 
-    /// Sends a request using a caller-owned reply channel.
-    ///
-    /// Unlike `dispatch()`, this doesn't allocate a oneshot per call.
-    /// The caller reuses the same `mpsc::Sender` across commands, saving
-    /// a heap allocation per P=1 round-trip.
+    /// Sends a request using a caller-owned reusable `mpsc` reply channel,
+    /// avoiding a per-command `oneshot` heap allocation on the P=1 path.
     pub async fn dispatch_reusable(
         &self,
         request: ShardRequest,
@@ -174,22 +183,20 @@ impl ShardHandle {
             .map_err(|_| ShardError::Unavailable)
     }
 
-    /// Sends a batch of requests as a single channel message.
-    ///
-    /// Returns one receiver per request, in the same order. For a single
-    /// request, falls through to `dispatch()` to avoid the batch overhead.
-    ///
-    /// This is the key optimization for pipelining: N commands targeting
-    /// the same shard consume 1 channel slot instead of N.
+    /// Sends a batch of requests as a single channel message, returning one
+    /// receiver per request in order.
     pub async fn dispatch_batch(
         &self,
-        requests: Vec<ShardRequest>,
+        mut requests: Vec<ShardRequest>,
     ) -> Result<Vec<oneshot::Receiver<ShardResponse>>, ShardError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
         if requests.len() == 1 {
-            let rx = self
-                .dispatch(requests.into_iter().next().expect("len == 1"))
-                .await?;
-            return Ok(vec![rx]);
+            if let Some(req) = requests.pop() {
+                let rx = self.dispatch(req).await?;
+                return Ok(vec![rx]);
+            }
         }
         let mut receivers = Vec::with_capacity(requests.len());
         let mut entries = Vec::with_capacity(requests.len());
@@ -206,12 +213,10 @@ impl ShardHandle {
     }
 }
 
-/// Everything needed to run a shard on a specific runtime.
+/// Everything needed to drive a shard on a specific runtime.
 ///
-/// Created by [`prepare_shard`] without spawning any tasks. The caller
-/// is responsible for passing this to [`run_prepared`] on the desired
-/// tokio runtime — this is the hook that enables thread-per-core
-/// deployment where each worker thread runs its own shard.
+/// Created by [`Engine::prepare`](crate::Engine::prepare) without spawning any
+/// tasks. Pass this to [`run_prepared`] on the target tokio runtime.
 pub struct PreparedShard {
     rx: mpsc::Receiver<ShardMessage>,
     config: ShardConfig,
@@ -219,37 +224,25 @@ pub struct PreparedShard {
     drop_handle: Option<DropHandle>,
     replication_tx: Option<broadcast::Sender<ReplicationEvent>>,
     replication_offset: Arc<AtomicU64>,
-    /// Optional channel to broadcast expired key names for keyspace notifications.
     expired_tx: Option<broadcast::Sender<String>>,
     #[cfg(feature = "protobuf")]
     schema_registry: Option<crate::schema::SharedSchemaRegistry>,
 }
 
-/// Creates the channel and prepared shard without spawning any tasks.
-///
-/// Returns the `ShardHandle` for sending commands and the `PreparedShard`
-/// that must be driven on the target runtime via [`run_prepared`].
-pub fn prepare_shard(
-    buffer: usize,
-    config: ShardConfig,
-    persistence: Option<ShardPersistenceConfig>,
-    drop_handle: Option<DropHandle>,
-    replication_tx: Option<broadcast::Sender<ReplicationEvent>>,
-    expired_tx: Option<broadcast::Sender<String>>,
-    #[cfg(feature = "protobuf")] schema_registry: Option<crate::schema::SharedSchemaRegistry>,
-) -> (ShardHandle, PreparedShard) {
-    let (tx, rx) = mpsc::channel(buffer);
+/// Creates a channel and [`PreparedShard`] without spawning a task.
+pub(crate) fn prepare_shard(init: ShardInit) -> (ShardHandle, PreparedShard) {
+    let (tx, rx) = mpsc::channel(init.buffer);
     let replication_offset = Arc::new(AtomicU64::new(0));
     let prepared = PreparedShard {
         rx,
-        config,
-        persistence,
-        drop_handle,
-        replication_tx,
+        config: init.config,
+        persistence: init.persistence,
+        drop_handle: init.drop_handle,
+        replication_tx: init.replication_tx,
         replication_offset: Arc::clone(&replication_offset),
-        expired_tx,
+        expired_tx: init.expired_tx,
         #[cfg(feature = "protobuf")]
-        schema_registry,
+        schema_registry: init.schema_registry,
     };
     (
         ShardHandle {
@@ -260,176 +253,25 @@ pub fn prepare_shard(
     )
 }
 
-/// Runs the shard's main loop. Call this on the target runtime.
-///
-/// Consumes the `PreparedShard` and enters the infinite recv/expiry/fsync
-/// select loop. Returns when the channel is closed (all senders dropped).
-pub async fn run_prepared(prepared: PreparedShard) {
-    run_shard(prepared).await
-}
-
-/// Spawns a shard task and returns the handle for communicating with it.
-///
-/// `buffer` controls the mpsc channel capacity — higher values absorb
-/// burst traffic at the cost of memory. When `drop_handle` is provided,
-/// large value deallocations are deferred to the background drop thread.
-///
-/// This is a convenience wrapper around [`prepare_shard`] + [`run_prepared`]
-/// for the common case where you want to spawn on the current runtime.
-pub fn spawn_shard(
-    buffer: usize,
-    config: ShardConfig,
-    persistence: Option<ShardPersistenceConfig>,
-    drop_handle: Option<DropHandle>,
-    replication_tx: Option<broadcast::Sender<ReplicationEvent>>,
-    expired_tx: Option<broadcast::Sender<String>>,
-    #[cfg(feature = "protobuf")] schema_registry: Option<crate::schema::SharedSchemaRegistry>,
-) -> ShardHandle {
-    let (handle, prepared) = prepare_shard(
-        buffer,
-        config,
-        persistence,
-        drop_handle,
-        replication_tx,
-        expired_tx,
-        #[cfg(feature = "protobuf")]
-        schema_registry,
-    );
+/// Spawns a shard task on the current runtime and returns its [`ShardHandle`].
+#[cfg(test)]
+pub(crate) fn spawn_shard(init: ShardInit) -> ShardHandle {
+    let (handle, prepared) = prepare_shard(init);
     tokio::spawn(run_prepared(prepared));
     handle
 }
 
-/// The shard's main loop. Processes messages and runs periodic
-/// active expiration until the channel closes.
-async fn run_shard(prepared: PreparedShard) {
-    let PreparedShard {
-        mut rx,
-        config,
-        persistence,
-        drop_handle,
-        replication_tx,
-        replication_offset,
-        expired_tx,
-        #[cfg(feature = "protobuf")]
-        schema_registry,
-    } = prepared;
-    let shard_id = config.shard_id;
-    let mut replication =
-        replication_tx.map(|tx| aof::ReplicationLog::new(tx, replication_offset, shard_id));
-    // tokio's interval panics on zero, so hold both to at least 1ms
-    let expiry_interval = config.expiry_interval.max(Duration::from_millis(1));
-    let fsync_interval = config.fsync_interval.max(Duration::from_millis(1));
-    let mut keyspace = Keyspace::with_config(config);
-
-    if let Some(handle) = drop_handle.clone() {
-        keyspace.set_drop_handle(handle);
-    }
-
-    // -- recovery --
-    let (mut stale_aof, mut unanchored_aof) = (false, false);
-    if let Some(ref pcfg) = persistence {
-        match persistence::recover(
-            &mut keyspace,
-            pcfg,
-            shard_id,
-            #[cfg(feature = "protobuf")]
-            &schema_registry,
-        ) {
-            Ok(result) => {
-                stale_aof = result.stale_aof;
-                unanchored_aof = result.unanchored_aof;
-            }
-            // stop before the AOF writer opens or a save runs, so the
-            // files stay as they are. dropping `rx` makes every request
-            // to this shard fail, and `Engine::wait_ready` reports it.
-            Err(e) => {
-                error!(
-                    shard_id,
-                    "{e}; the shard is not starting and its files are untouched"
-                );
-                return;
-            }
-        }
-    }
-
-    // keys that expired while the data loaded aren't news to anyone
-    keyspace.take_expired();
-
-    // -- AOF writer --
-    let mut aof_writer: Option<AofWriter> = match &persistence {
-        Some(pcfg) if pcfg.append_only => {
-            let path = ember_persistence::aof::aof_path(&pcfg.data_dir, shard_id);
-            #[cfg(feature = "encryption")]
-            let result = if let Some(ref key) = pcfg.encryption_key {
-                AofWriter::open_encrypted(path, key.clone())
-            } else {
-                AofWriter::open(path)
-            };
-            #[cfg(not(feature = "encryption"))]
-            let result = AofWriter::open(path);
-            match result {
-                Ok(w) => Some(w),
-                // running on without the AOF would accept writes that a
-                // restart loses, so the shard stops as it does when
-                // recovery fails
-                Err(e) => {
-                    error!(
-                        shard_id,
-                        "failed to open the aof, so the shard is not starting: {e}"
-                    );
-                    return;
-                }
-            }
-        }
-        _ => None,
+/// Runs the shard's main event loop on the current runtime.
+///
+/// Recovers persisted state before reading the first request, then processes
+/// commands, active expiration ticks, and periodic AOF fsyncs until all
+/// [`ShardHandle`] senders are dropped.
+pub async fn run_prepared(prepared: PreparedShard) {
+    let Some((mut state, mut rx, expiry_interval, fsync_interval)) = ShardState::init(prepared)
+    else {
+        return;
     };
 
-    // the AOF is in another format, since encryption was turned on or off,
-    // recovery skipped it as older than the snapshot, or it doesn't start
-    // with a checkpoint (a new file, or one from an older version). in each
-    // case its contents are loaded, so save them as a snapshot and start
-    // the AOF over before anything is appended. a rewritten AOF starts with
-    // a checkpoint naming the snapshot, so a later save that stops before
-    // truncating it can't have it replayed on top of the newer snapshot.
-    if stale_aof
-        || aof_writer
-            .as_ref()
-            .is_some_and(|w| w.needs_rewrite() || unanchored_aof)
-    {
-        info!(shard_id, "rewriting the aof from a snapshot");
-        if let ShardResponse::Err(e) = persistence::handle_snapshot(
-            &keyspace,
-            &persistence,
-            aof_writer.as_mut(),
-            shard_id,
-            #[cfg(feature = "protobuf")]
-            &schema_registry,
-        ) {
-            error!(
-                shard_id,
-                "aof rewrite failed, so the shard is not starting: {e}"
-            );
-            return;
-        }
-    }
-
-    let fsync_policy = persistence
-        .as_ref()
-        .map(|p| p.fsync_policy)
-        .unwrap_or(FsyncPolicy::No);
-    let mut aof = aof_writer.map(|w| aof::AofLog::new(w, fsync_policy, shard_id));
-
-    // replies held until the burst's AOF records reach the OS, so a client
-    // never sees OK for a write a process crash could lose. with
-    // appendfsync always each write is already on disk before its reply.
-    let hold_replies = aof.is_some() && fsync_policy != FsyncPolicy::Always;
-    let mut held_replies: Vec<HeldReply> = Vec::new();
-
-    // waiter registries for blocking list operations (BLPOP/BRPOP)
-    let mut lpop_waiters: HashMap<String, VecDeque<PopWaiter>> = HashMap::new();
-    let mut rpop_waiters: HashMap<String, VecDeque<PopWaiter>> = HashMap::new();
-
-    // -- tickers --
     let mut expiry_tick = tokio::time::interval(expiry_interval);
     expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -439,90 +281,444 @@ async fn run_shard(prepared: PreparedShard) {
     loop {
         tokio::select! {
             msg = rx.recv() => {
-                match msg {
-                    Some(msg) => {
-                        let mut ctx = ProcessCtx {
-                            keyspace: &mut keyspace,
-                            aof: &mut aof,
-                            held_replies: hold_replies.then_some(&mut held_replies),
-                            persistence: &persistence,
-                            drop_handle: &drop_handle,
-                            shard_id,
-                            replication: &mut replication,
-                            lpop_waiters: &mut lpop_waiters,
-                            rpop_waiters: &mut rpop_waiters,
-                            #[cfg(feature = "protobuf")]
-                            schema_registry: &schema_registry,
-                        };
-                        process_message(msg, &mut ctx);
-                        drain_queued(&mut rx, |msg| process_message(msg, &mut ctx));
-                        let flushed = aof.as_mut().is_none_or(|aof| aof.flush());
-                        if let Some(ref mut replication) = replication {
-                            replication.flush();
-                        }
-                        // keys that expired as commands found them
-                        send_expired(&mut keyspace, expired_tx.as_ref());
-                        for held in held_replies.drain(..) {
-                            let response = if held.logged && !flushed {
-                                ShardResponse::Err(AOF_WRITE_FAILED.into())
-                            } else {
-                                held.response
-                            };
-                            held.reply.send(response);
-                        }
-                    }
-                    None => break, // channel closed, shard shutting down
-                }
+                let Some(msg) = msg else { break };
+                state.handle_burst(msg, &mut rx);
             }
             _ = expiry_tick.tick() => {
-                expiry::run_expiration_cycle(&mut keyspace);
-                send_expired(&mut keyspace, expired_tx.as_ref());
-                blocking::prune_waiters(&mut lpop_waiters);
-                blocking::prune_waiters(&mut rpop_waiters);
+                state.on_expiry_tick();
             }
-            _ = fsync_tick.tick(), if aof.is_some() => {
-                if let Some(ref mut aof) = aof {
-                    aof.tick();
+            _ = fsync_tick.tick(), if state.aof.is_some() => {
+                state.on_fsync_tick();
+            }
+        }
+    }
+
+    // Dropping `state.aof` drops the underlying `AofWriter`, which flushes and
+    // fsyncs any remaining records before the task exits.
+}
+
+/// Owns all shard-local runtime state for the event loop.
+struct ShardState {
+    keyspace: Keyspace,
+    aof: Option<aof::AofLog>,
+    hold_replies: bool,
+    held_replies: Vec<HeldReply>,
+    held_deliveries: Vec<blocking::HeldDelivery>,
+    persistence: Option<ShardPersistenceConfig>,
+    shard_id: u16,
+    replication: Option<aof::ReplicationLog>,
+    expired_tx: Option<broadcast::Sender<String>>,
+    waiters: blocking::WaiterMap,
+    #[cfg(feature = "protobuf")]
+    schema_registry: Option<crate::schema::SharedSchemaRegistry>,
+}
+
+impl ShardState {
+    /// Recovers persisted files, opens and anchors the AOF if configured, and
+    /// returns the initialized state alongside the receiver and tick intervals.
+    /// Returns `None` if recovery or AOF startup fails so the shard exits
+    /// cleanly without modifying files on disk.
+    fn init(
+        prepared: PreparedShard,
+    ) -> Option<(Self, mpsc::Receiver<ShardMessage>, Duration, Duration)> {
+        let PreparedShard {
+            rx,
+            config,
+            persistence,
+            drop_handle,
+            replication_tx,
+            replication_offset,
+            expired_tx,
+            #[cfg(feature = "protobuf")]
+            schema_registry,
+        } = prepared;
+
+        let shard_id = config.shard_id;
+        let replication =
+            replication_tx.map(|tx| aof::ReplicationLog::new(tx, replication_offset, shard_id));
+        // tokio::time::interval panics on zero durations.
+        let expiry_interval = config.expiry_interval.max(Duration::from_millis(1));
+        let fsync_interval = config.fsync_interval.max(Duration::from_millis(1));
+
+        let mut keyspace = Keyspace::with_config(config);
+        if let Some(handle) = drop_handle {
+            keyspace.set_drop_handle(handle);
+        }
+
+        // Recover snapshot + AOF before opening the AOF writer so a corrupt
+        // file leaves disk state untouched and makes `Engine::wait_ready` fail.
+        let (mut stale_aof, mut unanchored_aof) = (false, false);
+        if let Some(ref pcfg) = persistence {
+            match persistence::recover(
+                &mut keyspace,
+                pcfg,
+                shard_id,
+                #[cfg(feature = "protobuf")]
+                schema_registry.as_ref(),
+            ) {
+                Ok(result) => {
+                    stale_aof = result.stale_aof;
+                    unanchored_aof = result.unanchored_aof;
+                }
+                Err(e) => {
+                    error!(
+                        shard_id,
+                        "{e}; the shard is not starting and its files are untouched"
+                    );
+                    return None;
+                }
+            }
+        }
+        // Keys that expired during recovery are not live notifications.
+        keyspace.take_expired();
+
+        let fsync_policy = persistence
+            .as_ref()
+            .map_or(FsyncPolicy::No, |p| p.fsync_policy);
+        let mut aof = match persistence.as_ref().filter(|p| p.append_only) {
+            Some(pcfg) => {
+                let path = ember_persistence::aof::aof_path(&pcfg.data_dir, shard_id);
+                #[cfg(feature = "encryption")]
+                let writer = match pcfg.encryption_key {
+                    Some(ref key) => AofWriter::open_encrypted(path, key.clone()),
+                    None => AofWriter::open(path),
+                };
+                #[cfg(not(feature = "encryption"))]
+                let writer = AofWriter::open(path);
+
+                match writer {
+                    Ok(w) => Some(aof::AofLog::new(w, fsync_policy, shard_id)),
+                    Err(e) => {
+                        error!(
+                            shard_id,
+                            "failed to open the aof, so the shard is not starting: {e}"
+                        );
+                        return None;
+                    }
+                }
+            }
+            None => None,
+        };
+
+        // Only rewrite when an AOF writer is actually active and needs anchoring,
+        // format conversion, or replacement of a stale pre-snapshot log.
+        if aof
+            .as_ref()
+            .is_some_and(|a| stale_aof || unanchored_aof || a.needs_rewrite())
+        {
+            info!(shard_id, "rewriting the aof from a snapshot");
+            if let ShardResponse::Err(e) = persistence::handle_snapshot(
+                &keyspace,
+                persistence.as_ref(),
+                aof.as_mut(),
+                shard_id,
+                #[cfg(feature = "protobuf")]
+                schema_registry.as_ref(),
+            ) {
+                error!(
+                    shard_id,
+                    "aof rewrite failed, so the shard is not starting: {e}"
+                );
+                return None;
+            }
+        }
+
+        // Hold replies and blocking-pop deliveries until the burst's AOF write
+        // reaches the OS. Under `Always`, `append` already fsyncs before replying.
+        let hold_replies = aof.is_some() && fsync_policy != FsyncPolicy::Always;
+
+        let state = Self {
+            keyspace,
+            aof,
+            hold_replies,
+            held_replies: Vec::new(),
+            held_deliveries: Vec::new(),
+            persistence,
+            shard_id,
+            replication,
+            expired_tx,
+            waiters: blocking::WaiterMap::new(),
+            #[cfg(feature = "protobuf")]
+            schema_registry,
+        };
+        Some((state, rx, expiry_interval, fsync_interval))
+    }
+
+    #[inline]
+    fn hold_replies(&self) -> bool {
+        self.hold_replies
+    }
+
+    #[inline]
+    fn hold_delivery(&mut self, delivery: blocking::HeldDelivery) {
+        self.held_deliveries.push(delivery);
+    }
+
+    #[inline]
+    fn aof_failing(&self) -> bool {
+        self.aof.as_ref().is_some_and(aof::AofLog::failing)
+    }
+
+    /// Sends a reply for a request that logged nothing, or holds it until the
+    /// burst's AOF flush completes.
+    #[inline]
+    fn respond(&mut self, reply: ReplySender, response: ShardResponse) {
+        self.respond_logged(reply, response, false);
+    }
+
+    /// Sends or holds a reply, flagging whether AOF flush failure must turn it
+    /// into [`AOF_WRITE_FAILED`].
+    #[inline]
+    fn respond_logged(&mut self, reply: ReplySender, response: ShardResponse, logged: bool) {
+        if self.hold_replies {
+            self.held_replies.push(HeldReply {
+                reply,
+                response,
+                logged,
+            });
+        } else {
+            reply.send(response);
+        }
+    }
+
+    fn handle_burst(&mut self, first: ShardMessage, rx: &mut mpsc::Receiver<ShardMessage>) {
+        self.process_message(first);
+        drain_queued(rx, |msg| self.process_message(msg));
+
+        let flushed = self.aof.as_mut().is_none_or(aof::AofLog::flush);
+        if let Some(ref mut replication) = self.replication {
+            replication.flush();
+        }
+        self.send_expired();
+
+        // Deliver blocking-pop items before held replies so a client whose
+        // immediate BLPOP/BRPOP returned `Ok` already sees its item in `rx`.
+        for delivery in self.held_deliveries.drain(..) {
+            if flushed {
+                delivery.deliver();
+            } else {
+                delivery.cancel();
+            }
+        }
+        for held in self.held_replies.drain(..) {
+            let response = if held.logged && !flushed {
+                ShardResponse::Err(AOF_WRITE_FAILED.into())
+            } else {
+                held.response
+            };
+            held.reply.send(response);
+        }
+    }
+
+    fn on_expiry_tick(&mut self) {
+        expiry::run_expiration_cycle(&mut self.keyspace);
+        self.send_expired();
+        blocking::prune_waiters(&mut self.waiters);
+    }
+
+    fn on_fsync_tick(&mut self) {
+        if let Some(ref mut aof) = self.aof {
+            aof.tick();
+        }
+    }
+
+    fn send_expired(&mut self) {
+        let expired = self.keyspace.take_expired();
+        if let Some(tx) = self
+            .expired_tx
+            .as_ref()
+            .filter(|tx| tx.receiver_count() > 0)
+        {
+            for key in expired {
+                let _ = tx.send(key);
+            }
+        }
+    }
+
+    fn process_message(&mut self, msg: ShardMessage) {
+        match msg {
+            ShardMessage::Single { request, reply } => {
+                self.process_single(request, ReplySender::Oneshot(reply));
+            }
+            ShardMessage::SingleReusable { request, reply } => {
+                self.process_single(request, ReplySender::Reusable(reply));
+            }
+            ShardMessage::Batch(entries) => {
+                for (request, reply) in entries {
+                    self.process_single(request, ReplySender::Oneshot(reply));
                 }
             }
         }
     }
 
-    // dropping the AOF writer flushes and fsyncs it. that also happens when
-    // the runtime drops this task on shutdown without letting it finish.
+    fn process_single(&mut self, request: ShardRequest, reply: ReplySender) {
+        // Ultra-hot read fast path: GET never mutates, evicts, logs AOF, or wakes waiters.
+        if let ShardRequest::Get { key } = request {
+            let resp = match self.keyspace.get_string(&key) {
+                Ok(v) => ShardResponse::Value(v.map(Value::String)),
+                Err(_) => ShardResponse::WrongType,
+            };
+            self.respond(reply, resp);
+            return;
+        }
+
+        // Reject writes while the AOF is failing. Reads and admin commands
+        // still proceed so operators can inspect and compact.
+        if self.aof_failing() && request.is_write() {
+            self.respond(reply, ShardResponse::Err(AOF_REJECTING_WRITES.into()));
+            return;
+        }
+
+        // Intercept admin control commands and blocking list pops before dispatch.
+        match request {
+            ShardRequest::BLPop { key, waiter } => {
+                blocking::handle_blocking_pop(key, waiter, ListSide::Left, reply, self);
+                return;
+            }
+            ShardRequest::BRPop { key, waiter } => {
+                blocking::handle_blocking_pop(key, waiter, ListSide::Right, reply, self);
+                return;
+            }
+            ShardRequest::DropBlockedWaiters => {
+                self.waiters.clear();
+                self.respond(reply, ShardResponse::Ok);
+                return;
+            }
+            ShardRequest::SerializeSnapshot => {
+                let offset = self
+                    .replication
+                    .as_ref()
+                    .map_or(0, aof::ReplicationLog::offset);
+                let resp =
+                    persistence::handle_serialize_snapshot(&self.keyspace, self.shard_id, offset);
+                self.respond(reply, resp);
+                return;
+            }
+            ShardRequest::Snapshot | ShardRequest::RewriteAof => {
+                let resp = persistence::handle_snapshot(
+                    &self.keyspace,
+                    self.persistence.as_ref(),
+                    self.aof.as_mut(),
+                    self.shard_id,
+                    #[cfg(feature = "protobuf")]
+                    self.schema_registry.as_ref(),
+                );
+                self.respond(reply, resp);
+                return;
+            }
+            ShardRequest::UpdateMemoryConfig {
+                max_memory,
+                eviction_policy,
+            } => {
+                self.keyspace
+                    .update_memory_config(max_memory, eviction_policy);
+                self.respond(reply, ShardResponse::Ok);
+                return;
+            }
+            _ => {}
+        }
+
+        // Only check/clone a wake target when clients are actually blocked on that key.
+        let wake_key = (!self.waiters.is_empty())
+            .then(|| wake_target(&request))
+            .flatten()
+            .filter(|k| self.waiters.contains_key(*k))
+            .map(str::to_owned);
+
+        let (response, logged) = if self.aof.is_some() || self.replication.is_some() {
+            self.dispatch_logged(request)
+        } else {
+            let resp = dispatch(
+                &mut self.keyspace,
+                request,
+                None,
+                #[cfg(feature = "protobuf")]
+                self.schema_registry.as_ref(),
+            );
+            self.keyspace.clear_evicted();
+            (resp, false)
+        };
+
+        // Wake blocked list waiters AFTER the push is logged so their pop
+        // records always follow the push in the AOF and replication stream.
+        if let Some(key) = wake_key {
+            if is_wake_success(&response) && !self.aof_failing() {
+                blocking::wake_blocked_waiters(&key, self);
+            }
+        }
+
+        self.respond_logged(reply, response, logged);
+    }
+
+    /// Dispatches `request` with AOF/replication record collection enabled.
+    /// Out-of-line so `SmallVec<[AofRecord; 1]>` stays off the memory-only hot
+    /// path's stack frame.
+    #[inline(never)]
+    fn dispatch_logged(&mut self, request: ShardRequest) -> (ShardResponse, bool) {
+        let mut records: aof::AofBatch = SmallVec::new();
+        let mut response = dispatch(
+            &mut self.keyspace,
+            request,
+            Some(&mut records),
+            #[cfg(feature = "protobuf")]
+            self.schema_registry.as_ref(),
+        );
+
+        let evicted = self.keyspace.take_evicted();
+        if !evicted.is_empty() {
+            // Evictions ran before the write applied, so their DEL records
+            // precede the write's records even if the write itself failed.
+            let mut ordered = aof::AofBatch::with_capacity(evicted.len() + records.len());
+            ordered.extend(evicted.into_iter().map(|key| AofRecord::Del { key }));
+            ordered.extend(records);
+            records = ordered;
+        }
+
+        let mut logged = false;
+        if !records.is_empty() {
+            if let Some(ref mut aof) = self.aof {
+                logged = true;
+                if !aof.append(&records) {
+                    response = ShardResponse::Err(AOF_WRITE_FAILED.into());
+                }
+            }
+            if let Some(ref mut replication) = self.replication {
+                replication.push(records);
+            }
+        }
+        (response, logged)
+    }
 }
 
-/// Per-shard processing context passed into `process_message`.
-///
-/// Groups the mutable and configuration fields so the call site stays
-/// readable and the parameter count stays reasonable.
-struct ProcessCtx<'a> {
-    keyspace: &'a mut Keyspace,
-    aof: &'a mut Option<aof::AofLog>,
-    /// Where replies wait for the end of the burst, when they must.
-    held_replies: Option<&'a mut Vec<HeldReply>>,
-    persistence: &'a Option<ShardPersistenceConfig>,
-    drop_handle: &'a Option<DropHandle>,
-    shard_id: u16,
-    /// Where replication records wait for the end of the burst.
-    replication: &'a mut Option<aof::ReplicationLog>,
-    /// Waiters for BLPOP — keyed by list name, FIFO order.
-    lpop_waiters: &'a mut HashMap<String, VecDeque<PopWaiter>>,
-    /// Waiters for BRPOP — keyed by list name, FIFO order.
-    rpop_waiters: &'a mut HashMap<String, VecDeque<PopWaiter>>,
-    #[cfg(feature = "protobuf")]
-    schema_registry: &'a Option<crate::schema::SharedSchemaRegistry>,
+/// Returns the destination key that could supply elements to blocked list
+/// waiters if `request` succeeds.
+fn wake_target(request: &ShardRequest) -> Option<&str> {
+    match request {
+        ShardRequest::LPush { key, .. }
+        | ShardRequest::RPush { key, .. }
+        | ShardRequest::RestoreKey { key, .. } => Some(key),
+        ShardRequest::LMove { destination, .. } | ShardRequest::Copy { destination, .. } => {
+            Some(destination)
+        }
+        ShardRequest::Rename { newkey, .. } => Some(newkey),
+        _ => None,
+    }
 }
 
-/// Dispatches a single or batched message to the shard's keyspace.
-///
-/// Most queued messages the shard handles before it goes back to `select!`.
-const MAX_DRAIN: usize = 256;
+/// Returns `true` if `response` represents a successful mutation for any of
+/// the commands matched by [`wake_target`].
+fn is_wake_success(response: &ShardResponse) -> bool {
+    matches!(
+        response,
+        ShardResponse::Ok
+            | ShardResponse::Len(_)
+            | ShardResponse::Value(Some(_))
+            | ShardResponse::Bool(true)
+    )
+}
 
-/// Handles messages that are already queued, without going back through
-/// `select!` for each one. That spreads the `select!` cost over a burst of
-/// pipelined commands. It stops after [`MAX_DRAIN`] messages so that, under
-/// constant load, the expiry and fsync ticks still get to run.
+/// Drains up to [`MAX_DRAIN`] already-queued messages from `rx` without
+/// re-entering `select!`.
 fn drain_queued(rx: &mut mpsc::Receiver<ShardMessage>, mut handle: impl FnMut(ShardMessage)) {
     for _ in 0..MAX_DRAIN {
         match rx.try_recv() {
@@ -532,75 +728,10 @@ fn drain_queued(rx: &mut mpsc::Receiver<ShardMessage>, mut handle: impl FnMut(Sh
     }
 }
 
-/// Called both in the main `recv()` path and in the `try_recv()` drain loop
-/// to amortize tokio select overhead across pipelined commands.
-fn process_message(msg: ShardMessage, ctx: &mut ProcessCtx<'_>) {
-    match msg {
-        ShardMessage::Single { request, reply } => {
-            process_single(request, ReplySender::Oneshot(reply), ctx);
-        }
-        ShardMessage::SingleReusable { request, reply } => {
-            process_single(request, ReplySender::Reusable(reply), ctx);
-        }
-        ShardMessage::Batch(entries) => {
-            for (request, reply) in entries {
-                process_single(request, ReplySender::Oneshot(reply), ctx);
-            }
-        }
-    }
-}
-
-/// Wraps either a oneshot or reusable mpsc sender for reply delivery.
-///
-/// The oneshot path is used for pipelined and batch commands. The reusable
-/// path avoids per-command allocation for the P=1 fast path.
+/// Wraps either a one-shot or reusable `mpsc` sender for reply delivery.
 enum ReplySender {
     Oneshot(oneshot::Sender<ShardResponse>),
     Reusable(mpsc::Sender<ShardResponse>),
-}
-
-/// Sends the keys that expired since the last call to keyspace
-/// notifications, if anyone listens, and forgets them either way.
-fn send_expired(keyspace: &mut Keyspace, tx: Option<&broadcast::Sender<String>>) {
-    let expired = keyspace.take_expired();
-    if let Some(tx) = tx.filter(|tx| tx.receiver_count() > 0) {
-        for key in expired {
-            let _ = tx.send(key);
-        }
-    }
-}
-
-/// A reply held until the end of a burst, when the AOF is flushed.
-struct HeldReply {
-    reply: ReplySender,
-    response: ShardResponse,
-    /// Whether the request logged AOF records. If the flush fails, the
-    /// reply becomes an error.
-    logged: bool,
-}
-
-/// The reply to a write that applied in memory but didn't reach the AOF.
-const AOF_WRITE_FAILED: &str = "ERR write applied in memory but could not be persisted to the AOF";
-
-impl ProcessCtx<'_> {
-    /// Sends the reply to a request that logged nothing, or holds it until
-    /// the burst is flushed.
-    fn respond(&mut self, reply: ReplySender, response: ShardResponse) {
-        self.respond_logged(reply, response, false);
-    }
-
-    /// Like [`respond`](Self::respond), for a request that may have logged
-    /// AOF records.
-    fn respond_logged(&mut self, reply: ReplySender, response: ShardResponse, logged: bool) {
-        match self.held_replies {
-            Some(ref mut held) => held.push(HeldReply {
-                reply,
-                response,
-                logged,
-            }),
-            None => reply.send(response),
-        }
-    }
 }
 
 impl ReplySender {
@@ -610,9 +741,6 @@ impl ReplySender {
                 let _ = tx.send(response);
             }
             ReplySender::Reusable(tx) => {
-                // capacity is 1 and the receiver always drains before
-                // sending the next command, so try_send won't fail
-                // under normal operation.
                 if let Err(e) = tx.try_send(response) {
                     debug!("reusable reply channel full or closed: {e}");
                 }
@@ -621,931 +749,148 @@ impl ReplySender {
     }
 }
 
-/// Processes a single request: dispatch, write AOF, broadcast replication,
-/// and send the response on the reply channel.
-fn process_single(mut request: ShardRequest, reply: ReplySender, ctx: &mut ProcessCtx<'_>) {
-    let shard_id = ctx.shard_id;
-
-    // reject writes while the AOF can't be written, as when the disk is
-    // full. reads and admin commands still go through so operators can
-    // inspect and recover.
-    if ctx.aof.as_ref().is_some_and(|aof| aof.failing()) && request.is_write() {
-        ctx.respond(
-            reply,
-            ShardResponse::Err(
-                "ERR the aof can't be written (disk full?), so writes are rejected until it can"
-                    .into(),
-            ),
-        );
-        return;
-    }
-
-    // handle blocking pop requests before dispatch — they carry a waiter
-    // oneshot that must be consumed here rather than going through the
-    // normal dispatch → response path.
-    match request {
-        ShardRequest::BLPop { key, waiter } => {
-            blocking::handle_blocking_pop(&key, waiter, true, reply, ctx);
-            return;
-        }
-        ShardRequest::BRPop { key, waiter } => {
-            blocking::handle_blocking_pop(&key, waiter, false, reply, ctx);
-            return;
-        }
-        ShardRequest::DropBlockedWaiters => {
-            ctx.lpop_waiters.clear();
-            ctx.rpop_waiters.clear();
-            ctx.respond(reply, ShardResponse::Ok);
-            return;
-        }
-        _ => {}
-    }
-
-    let request_kind = describe_request(&request);
-    let mut response = dispatch(
-        ctx.keyspace,
-        &mut request,
-        #[cfg(feature = "protobuf")]
-        ctx.schema_registry,
-    );
-
-    // a successful push, or an LMOVE, COPY, RESTORE or RENAME into a key,
-    // may feed blocked clients. remember the key now, because the request
-    // is consumed below, but wake the waiters only after the push is
-    // logged: their pops must follow it in the AOF and in the replication
-    // stream.
-    let pushed_key = match (&request, &response) {
-        (
-            ShardRequest::LPush { key, .. } | ShardRequest::RPush { key, .. },
-            ShardResponse::Len(_),
-        )
-        | (
-            ShardRequest::LMove {
-                destination: key, ..
-            },
-            ShardResponse::Value(Some(_)),
-        )
-        | (
-            ShardRequest::Copy {
-                destination: key, ..
-            },
-            ShardResponse::Bool(true),
-        )
-        | (ShardRequest::RestoreKey { key, .. }, ShardResponse::Ok)
-        | (ShardRequest::Rename { newkey: key, .. }, ShardResponse::Ok) => Some(key.clone()),
-        _ => None,
-    };
-
-    // consume the request to move owned data into AOF records (avoids cloning).
-    // response is &mut so VAddBatch can steal applied entries instead of cloning
-    // vectors — the connection handler only uses added_count.
-    // keys evicted to make room come first, since they left before the
-    // write applied. a write that then failed still evicted them.
-    let kept_ttl = aof::incr_float_ttl(ctx.keyspace, &request, &response);
-    let mut records: SmallVec<[AofRecord; 1]> = ctx
-        .keyspace
-        .take_evicted()
-        .into_iter()
-        .map(|key| AofRecord::Del { key })
-        .collect();
-    records.extend(aof::to_aof_records(request, &mut response));
-    records.extend(kept_ttl);
-
-    // log successful mutations. with appendfsync always, OK promises the
-    // write is on disk
-    let logged = ctx.aof.is_some() && !records.is_empty();
-    if let Some(ref mut aof) = *ctx.aof {
-        if !aof.append(&records) {
-            response = ShardResponse::Err(AOF_WRITE_FAILED.into());
-        }
-    }
-
-    // broadcast mutation events to replication subscribers
-    if let Some(ref mut replication) = *ctx.replication {
-        replication.push(records);
-    }
-
-    if let Some(key) = pushed_key {
-        blocking::wake_blocked_waiters(&key, ctx);
-    }
-
-    // handle special requests that need access to persistence state
-    match request_kind {
-        RequestKind::SerializeSnapshot => {
-            // the snapshot covers every record up to the current offset,
-            // including those not yet sent: they go out later with offsets
-            // the replica knows to skip
-            let offset = ctx.replication.as_ref().map_or(0, |r| r.offset());
-            let resp = persistence::handle_serialize_snapshot(ctx.keyspace, shard_id, offset);
-            ctx.respond(reply, resp);
-            return;
-        }
-        RequestKind::Snapshot => {
-            let resp = persistence::handle_snapshot(
-                ctx.keyspace,
-                ctx.persistence,
-                ctx.aof.as_mut().map(aof::AofLog::writer_mut),
-                shard_id,
-                #[cfg(feature = "protobuf")]
-                ctx.schema_registry,
-            );
-            ctx.respond(reply, resp);
-            return;
-        }
-        RequestKind::FlushDbAsync => {
-            let old_entries = ctx.keyspace.flush_async();
-            if let Some(ref handle) = *ctx.drop_handle {
-                handle.defer_entries(old_entries);
-            }
-            // the response is a placeholder unless logging failed
-            if !matches!(response, ShardResponse::Err(_)) {
-                response = ShardResponse::Ok;
-            }
-            ctx.respond_logged(reply, response, logged);
-            return;
-        }
-        RequestKind::UpdateMemoryConfig {
-            max_memory,
-            eviction_policy,
-        } => {
-            ctx.keyspace
-                .update_memory_config(max_memory, eviction_policy);
-            ctx.respond(reply, ShardResponse::Ok);
-            return;
-        }
-        RequestKind::Other => {}
-    }
-
-    ctx.respond_logged(reply, response, logged);
-}
-
-/// Lightweight tag so we can identify requests that need special
-/// handling after dispatch without borrowing the request again.
-enum RequestKind {
-    /// BGSAVE and BGREWRITEAOF both write a snapshot and truncate the AOF.
-    Snapshot,
-    SerializeSnapshot,
-    FlushDbAsync,
-    UpdateMemoryConfig {
-        max_memory: Option<usize>,
-        eviction_policy: EvictionPolicy,
-    },
-    Other,
-}
-
-fn describe_request(req: &ShardRequest) -> RequestKind {
-    match req {
-        ShardRequest::Snapshot | ShardRequest::RewriteAof => RequestKind::Snapshot,
-        ShardRequest::SerializeSnapshot => RequestKind::SerializeSnapshot,
-        ShardRequest::FlushDbAsync => RequestKind::FlushDbAsync,
-        ShardRequest::UpdateMemoryConfig {
-            max_memory,
-            eviction_policy,
-        } => RequestKind::UpdateMemoryConfig {
-            max_memory: *max_memory,
-            eviction_policy: *eviction_policy,
-        },
-        _ => RequestKind::Other,
-    }
+/// A reply held until the burst's AOF flush finishes.
+struct HeldReply {
+    reply: ReplySender,
+    response: ShardResponse,
+    logged: bool,
 }
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
+    use crate::keyspace::{EvictionPolicy, SetCondition};
+    use crate::types::Value;
 
-    /// Test helper: dispatch without a schema registry.
-    fn test_dispatch(ks: &mut Keyspace, mut req: ShardRequest) -> ShardResponse {
-        dispatch(
-            ks,
-            &mut req,
-            #[cfg(feature = "protobuf")]
-            &None,
-        )
-    }
+    #[tokio::test]
+    async fn shard_round_trip() {
+        let handle = spawn_shard(ShardInit::for_test(16, ShardConfig::default()));
 
-    #[test]
-    fn dispatch_rejects_arguments_that_would_allocate_without_bound() {
-        let mut ks = Keyspace::new();
-        let requests = [
-            ShardRequest::SetRange {
-                key: "s".into(),
-                offset: usize::MAX,
-                value: Bytes::from("x"),
-            },
-            ShardRequest::SetBit {
-                key: "b".into(),
-                offset: u64::MAX,
-                value: 1,
-            },
-            ShardRequest::SRandMember {
-                key: "set".into(),
-                count: i64::MIN,
-            },
-            ShardRequest::ZRandMember {
-                key: "z".into(),
-                count: Some(i64::MIN),
-                with_scores: false,
-            },
-            ShardRequest::HRandField {
-                key: "h".into(),
-                count: Some(i64::MIN),
-                with_values: false,
-            },
-        ];
-        for req in requests {
-            assert!(matches!(test_dispatch(&mut ks, req), ShardResponse::Err(_)));
-        }
-        assert_eq!(ks.len(), 0);
-    }
-
-    #[test]
-    fn dispatch_set_and_get() {
-        let mut ks = Keyspace::new();
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Set {
-                key: "k".into(),
-                value: Bytes::from("v"),
+        let resp = handle
+            .send(ShardRequest::Set {
+                key: "hello".into(),
+                value: Bytes::from("world"),
                 expire: None,
-                nx: false,
-                xx: false,
-            },
-        );
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
         assert!(matches!(resp, ShardResponse::Ok));
 
-        let resp = test_dispatch(&mut ks, ShardRequest::Get { key: "k".into() });
+        let resp = handle
+            .send(ShardRequest::Get {
+                key: "hello".into(),
+            })
+            .await
+            .unwrap();
         match resp {
             ShardResponse::Value(Some(Value::String(data))) => {
-                assert_eq!(data, Bytes::from("v"));
+                assert_eq!(data, Bytes::from("world"));
             }
             other => panic!("expected Value(Some(String)), got {other:?}"),
         }
     }
 
-    #[test]
-    fn dispatch_get_missing() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(&mut ks, ShardRequest::Get { key: "nope".into() });
+    #[tokio::test]
+    async fn expired_key_through_shard() {
+        let handle = spawn_shard(ShardInit::for_test(16, ShardConfig::default()));
+
+        handle
+            .send(ShardRequest::Set {
+                key: "temp".into(),
+                value: Bytes::from("gone"),
+                expire: Some(Duration::from_millis(10)),
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let resp = handle
+            .send(ShardRequest::Get { key: "temp".into() })
+            .await
+            .unwrap();
         assert!(matches!(resp, ShardResponse::Value(None)));
     }
 
-    #[test]
-    fn dispatch_del() {
-        let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("val"), None, false, false);
+    #[tokio::test]
+    async fn active_expiration_cleans_up_without_access() {
+        let handle = spawn_shard(ShardInit::for_test(16, ShardConfig::default()));
 
-        let resp = test_dispatch(&mut ks, ShardRequest::Del { key: "key".into() });
-        assert!(matches!(resp, ShardResponse::Bool(true)));
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Del { key: "key".into() });
-        assert!(matches!(resp, ShardResponse::Bool(false)));
-    }
-
-    #[test]
-    fn dispatch_exists() {
-        let mut ks = Keyspace::new();
-        ks.set("yes".into(), Bytes::from("here"), None, false, false);
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Exists { key: "yes".into() });
-        assert!(matches!(resp, ShardResponse::Bool(true)));
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Exists { key: "no".into() });
-        assert!(matches!(resp, ShardResponse::Bool(false)));
-    }
-
-    #[test]
-    fn dispatch_expire_and_ttl() {
-        let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("val"), None, false, false);
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Expire {
-                key: "key".into(),
-                seconds: 60,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Bool(true)));
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Ttl { key: "key".into() });
-        match resp {
-            ShardResponse::Ttl(TtlResult::Seconds(s)) => assert!((58..=60).contains(&s)),
-            other => panic!("expected Ttl(Seconds), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_ttl_missing() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(&mut ks, ShardRequest::Ttl { key: "gone".into() });
-        assert!(matches!(resp, ShardResponse::Ttl(TtlResult::NotFound)));
-    }
-
-    #[test]
-    fn dispatch_incr_new_key() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(&mut ks, ShardRequest::Incr { key: "c".into() });
-        assert!(matches!(resp, ShardResponse::Integer(1)));
-    }
-
-    #[test]
-    fn dispatch_decr_existing() {
-        let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10"), None, false, false);
-        let resp = test_dispatch(&mut ks, ShardRequest::Decr { key: "n".into() });
-        assert!(matches!(resp, ShardResponse::Integer(9)));
-    }
-
-    #[test]
-    fn dispatch_incr_non_integer() {
-        let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("hello"), None, false, false);
-        let resp = test_dispatch(&mut ks, ShardRequest::Incr { key: "s".into() });
-        assert!(matches!(resp, ShardResponse::Err(_)));
-    }
-
-    #[test]
-    fn dispatch_incrby() {
-        let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10"), None, false, false);
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::IncrBy {
-                key: "n".into(),
-                delta: 5,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Integer(15)));
-    }
-
-    #[test]
-    fn dispatch_decrby() {
-        let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10"), None, false, false);
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::DecrBy {
-                key: "n".into(),
-                delta: 3,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Integer(7)));
-    }
-
-    #[test]
-    fn dispatch_incrby_new_key() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::IncrBy {
-                key: "new".into(),
-                delta: 42,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Integer(42)));
-    }
-
-    #[test]
-    fn dispatch_incrbyfloat() {
-        let mut ks = Keyspace::new();
-        ks.set("n".into(), Bytes::from("10.5"), None, false, false);
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::IncrByFloat {
-                key: "n".into(),
-                delta: 2.3,
-            },
-        );
-        match resp {
-            ShardResponse::BulkString(val) => {
-                let f: f64 = val.parse().unwrap();
-                assert!((f - 12.8).abs() < 0.001);
-            }
-            other => panic!("expected BulkString, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_append() {
-        let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("hello"), None, false, false);
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Append {
-                key: "k".into(),
-                value: Bytes::from(" world"),
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Len(11)));
-    }
-
-    #[test]
-    fn dispatch_strlen() {
-        let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("hello"), None, false, false);
-        let resp = test_dispatch(&mut ks, ShardRequest::Strlen { key: "k".into() });
-        assert!(matches!(resp, ShardResponse::Len(5)));
-    }
-
-    #[test]
-    fn dispatch_strlen_missing() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(&mut ks, ShardRequest::Strlen { key: "nope".into() });
-        assert!(matches!(resp, ShardResponse::Len(0)));
-    }
-
-    #[test]
-    fn dispatch_incrbyfloat_new_key() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::IncrByFloat {
-                key: "new".into(),
-                delta: 2.72,
-            },
-        );
-        match resp {
-            ShardResponse::BulkString(val) => {
-                let f: f64 = val.parse().unwrap();
-                assert!((f - 2.72).abs() < 0.001);
-            }
-            other => panic!("expected BulkString, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_persist_removes_ttl() {
-        let mut ks = Keyspace::new();
-        ks.set(
-            "key".into(),
-            Bytes::from("val"),
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        );
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Persist { key: "key".into() });
-        assert!(matches!(resp, ShardResponse::Bool(true)));
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Ttl { key: "key".into() });
-        assert!(matches!(resp, ShardResponse::Ttl(TtlResult::NoExpiry)));
-    }
-
-    #[test]
-    fn dispatch_persist_missing_key() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(&mut ks, ShardRequest::Persist { key: "nope".into() });
-        assert!(matches!(resp, ShardResponse::Bool(false)));
-    }
-
-    #[test]
-    fn dispatch_pttl() {
-        let mut ks = Keyspace::new();
-        ks.set(
-            "key".into(),
-            Bytes::from("val"),
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        );
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Pttl { key: "key".into() });
-        match resp {
-            ShardResponse::Ttl(TtlResult::Milliseconds(ms)) => {
-                assert!(ms > 59_000 && ms <= 60_000);
-            }
-            other => panic!("expected Ttl(Milliseconds), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_pttl_missing() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(&mut ks, ShardRequest::Pttl { key: "nope".into() });
-        assert!(matches!(resp, ShardResponse::Ttl(TtlResult::NotFound)));
-    }
-
-    #[test]
-    fn dispatch_pexpire() {
-        let mut ks = Keyspace::new();
-        ks.set("key".into(), Bytes::from("val"), None, false, false);
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Pexpire {
-                key: "key".into(),
-                milliseconds: 5000,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Bool(true)));
-
-        let resp = test_dispatch(&mut ks, ShardRequest::Pttl { key: "key".into() });
-        match resp {
-            ShardResponse::Ttl(TtlResult::Milliseconds(ms)) => {
-                assert!(ms > 4000 && ms <= 5000);
-            }
-            other => panic!("expected Ttl(Milliseconds), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_set_nx_when_key_missing() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Set {
-                key: "k".into(),
-                value: Bytes::from("v"),
+        handle
+            .send(ShardRequest::Set {
+                key: "ephemeral".into(),
+                value: Bytes::from("temp"),
+                expire: Some(Duration::from_millis(10)),
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
+        handle
+            .send(ShardRequest::Set {
+                key: "persistent".into(),
+                value: Bytes::from("stays"),
                 expire: None,
-                nx: true,
-                xx: false,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Ok));
-        assert!(ks.exists("k"));
-    }
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
 
-    #[test]
-    fn dispatch_set_nx_when_key_exists() {
-        let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("old"), None, false, false);
+        tokio::time::sleep(Duration::from_millis(250)).await;
 
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Set {
-                key: "k".into(),
-                value: Bytes::from("new"),
-                expire: None,
-                nx: true,
-                xx: false,
-            },
-        );
-        // NX should block — returns nil
-        assert!(matches!(resp, ShardResponse::Value(None)));
-        // original value should remain
-        match ks.get("k").unwrap() {
-            Some(Value::String(data)) => assert_eq!(data, Bytes::from("old")),
-            other => panic!("expected old value, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_set_xx_when_key_exists() {
-        let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("old"), None, false, false);
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Set {
-                key: "k".into(),
-                value: Bytes::from("new"),
-                expire: None,
-                nx: false,
-                xx: true,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Ok));
-        match ks.get("k").unwrap() {
-            Some(Value::String(data)) => assert_eq!(data, Bytes::from("new")),
-            other => panic!("expected new value, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_set_xx_when_key_missing() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Set {
-                key: "k".into(),
-                value: Bytes::from("v"),
-                expire: None,
-                nx: false,
-                xx: true,
-            },
-        );
-        // XX should block — returns nil
-        assert!(matches!(resp, ShardResponse::Value(None)));
-        assert!(!ks.exists("k"));
-    }
-
-    #[test]
-    fn dispatch_flushdb_clears_all_keys() {
-        let mut ks = Keyspace::new();
-        ks.set("a".into(), Bytes::from("1"), None, false, false);
-        ks.set("b".into(), Bytes::from("2"), None, false, false);
-
-        assert_eq!(ks.len(), 2);
-
-        let resp = test_dispatch(&mut ks, ShardRequest::FlushDb);
-        assert!(matches!(resp, ShardResponse::Ok));
-        assert_eq!(ks.len(), 0);
-    }
-
-    #[test]
-    fn dispatch_scan_returns_keys() {
-        let mut ks = Keyspace::new();
-        ks.set("user:1".into(), Bytes::from("a"), None, false, false);
-        ks.set("user:2".into(), Bytes::from("b"), None, false, false);
-        ks.set("item:1".into(), Bytes::from("c"), None, false, false);
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Scan {
-                cursor: 0,
-                count: 10,
-                pattern: None,
-            },
-        );
-
-        match resp {
-            ShardResponse::Scan { cursor, keys } => {
-                assert_eq!(cursor, 0); // complete in one pass
-                assert_eq!(keys.len(), 3);
-            }
-            _ => panic!("expected Scan response"),
-        }
-    }
-
-    #[test]
-    fn dispatch_scan_with_pattern() {
-        let mut ks = Keyspace::new();
-        ks.set("user:1".into(), Bytes::from("a"), None, false, false);
-        ks.set("user:2".into(), Bytes::from("b"), None, false, false);
-        ks.set("item:1".into(), Bytes::from("c"), None, false, false);
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Scan {
-                cursor: 0,
-                count: 10,
-                pattern: Some("user:*".into()),
-            },
-        );
-
-        match resp {
-            ShardResponse::Scan { cursor, keys } => {
-                assert_eq!(cursor, 0);
-                assert_eq!(keys.len(), 2);
-                for k in &keys {
-                    assert!(k.starts_with("user:"));
-                }
-            }
-            _ => panic!("expected Scan response"),
-        }
-    }
-
-    #[test]
-    fn dispatch_keys() {
-        let mut ks = Keyspace::new();
-        ks.set("user:1".into(), Bytes::from("a"), None, false, false);
-        ks.set("user:2".into(), Bytes::from("b"), None, false, false);
-        ks.set("item:1".into(), Bytes::from("c"), None, false, false);
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Keys {
-                pattern: "user:*".into(),
-            },
-        );
-        match resp {
-            ShardResponse::StringArray(mut keys) => {
-                keys.sort();
-                assert_eq!(keys, vec!["user:1", "user:2"]);
-            }
-            other => panic!("expected StringArray, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dispatch_rename() {
-        let mut ks = Keyspace::new();
-        ks.set("old".into(), Bytes::from("value"), None, false, false);
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Rename {
-                key: "old".into(),
-                newkey: "new".into(),
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Ok));
-        assert!(!ks.exists("old"));
-        assert!(ks.exists("new"));
-    }
-
-    #[test]
-    fn dispatch_rename_missing_key() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::Rename {
-                key: "missing".into(),
-                newkey: "new".into(),
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Err(_)));
-    }
-
-    #[test]
-    fn dump_key_returns_serialized_value() {
-        let mut ks = Keyspace::new();
-        ks.set(
-            "greeting".into(),
-            Bytes::from("hello"),
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        );
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::DumpKey {
-                key: "greeting".into(),
-            },
-        );
-        match resp {
-            ShardResponse::KeyDump { data, ttl_ms, .. } => {
-                assert!(!data.is_empty());
-                assert!(ttl_ms > 0);
-                // verify the data round-trips
-                let snap = snapshot::deserialize_snap_value(&data).unwrap();
-                assert!(matches!(snap, SnapValue::String(ref b) if b == &Bytes::from("hello")));
-            }
-            other => panic!("expected KeyDump, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn dump_key_missing_returns_none() {
-        let mut ks = Keyspace::new();
-        let resp = test_dispatch(&mut ks, ShardRequest::DumpKey { key: "nope".into() });
-        assert!(matches!(resp, ShardResponse::Value(None)));
-    }
-
-    #[test]
-    fn del_if_version_keeps_a_key_changed_since_its_dump() {
-        let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("v1"), None, false, false);
-        let ShardResponse::KeyDump { version, .. } =
-            test_dispatch(&mut ks, ShardRequest::DumpKey { key: "k".into() })
-        else {
-            panic!("expected KeyDump");
-        };
-        ks.set("k".into(), Bytes::from("v2"), None, false, false);
-        let del = |version| ShardRequest::DelIfVersion {
-            key: "k".into(),
-            version,
-        };
         assert!(matches!(
-            test_dispatch(&mut ks, del(version)),
+            handle
+                .send(ShardRequest::Exists {
+                    key: "ephemeral".into(),
+                })
+                .await
+                .unwrap(),
             ShardResponse::Bool(false)
         ));
-        assert!(ks.exists("k"));
-
-        let ShardResponse::KeyDump { version, .. } =
-            test_dispatch(&mut ks, ShardRequest::DumpKey { key: "k".into() })
-        else {
-            panic!("expected KeyDump");
-        };
         assert!(matches!(
-            test_dispatch(&mut ks, del(version)),
+            handle
+                .send(ShardRequest::Exists {
+                    key: "persistent".into(),
+                })
+                .await
+                .unwrap(),
             ShardResponse::Bool(true)
         ));
-        assert!(!ks.exists("k"));
     }
 
-    #[test]
-    fn restore_key_inserts_value() {
-        let mut ks = Keyspace::new();
-        let snap = SnapValue::String(Bytes::from("restored"));
-        let data = snapshot::serialize_snap_value(&snap).unwrap();
+    #[tokio::test]
+    async fn dispatch_batch_handles_empty_single_and_multi() {
+        let handle = spawn_shard(ShardInit::for_test(16, ShardConfig::default()));
 
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::RestoreKey {
-                key: "mykey".into(),
-                ttl_ms: 0,
-                data: Bytes::from(data),
-                replace: false,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Ok));
-        assert_eq!(
-            ks.get("mykey").unwrap(),
-            Some(Value::String(Bytes::from("restored")))
-        );
-    }
+        assert!(handle.dispatch_batch(Vec::new()).await.unwrap().is_empty());
 
-    #[test]
-    fn restore_key_with_ttl() {
-        let mut ks = Keyspace::new();
-        let snap = SnapValue::String(Bytes::from("temp"));
-        let data = snapshot::serialize_snap_value(&snap).unwrap();
+        let single = handle
+            .dispatch_batch(vec![ShardRequest::DbSize])
+            .await
+            .unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(matches!(
+            single.into_iter().next().unwrap().await.unwrap(),
+            ShardResponse::Len(0)
+        ));
 
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::RestoreKey {
-                key: "ttlkey".into(),
-                ttl_ms: 30_000,
-                data: Bytes::from(data),
-                replace: false,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Ok));
-        match ks.pttl("ttlkey") {
-            TtlResult::Milliseconds(ms) => assert!(ms > 29_000 && ms <= 30_000),
-            other => panic!("expected Milliseconds, got {other:?}"),
+        let multi = handle
+            .dispatch_batch(vec![
+                ShardRequest::Incr { key: "n".into() },
+                ShardRequest::Incr { key: "n".into() },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(multi.len(), 2);
+        let mut results = Vec::new();
+        for rx in multi {
+            results.push(rx.await.unwrap());
         }
-    }
-
-    #[test]
-    fn restore_key_rejects_duplicate_without_replace() {
-        let mut ks = Keyspace::new();
-        ks.set("existing".into(), Bytes::from("old"), None, false, false);
-
-        let snap = SnapValue::String(Bytes::from("new"));
-        let data = snapshot::serialize_snap_value(&snap).unwrap();
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::RestoreKey {
-                key: "existing".into(),
-                ttl_ms: 0,
-                data: Bytes::from(data),
-                replace: false,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Err(_)));
-        // original value unchanged
-        assert_eq!(
-            ks.get("existing").unwrap(),
-            Some(Value::String(Bytes::from("old")))
-        );
-    }
-
-    #[test]
-    fn restore_key_replace_overwrites() {
-        let mut ks = Keyspace::new();
-        ks.set("existing".into(), Bytes::from("old"), None, false, false);
-
-        let snap = SnapValue::String(Bytes::from("new"));
-        let data = snapshot::serialize_snap_value(&snap).unwrap();
-
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::RestoreKey {
-                key: "existing".into(),
-                ttl_ms: 0,
-                data: Bytes::from(data),
-                replace: true,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Ok));
-        assert_eq!(
-            ks.get("existing").unwrap(),
-            Some(Value::String(Bytes::from("new")))
-        );
-    }
-
-    #[test]
-    fn dump_and_restore_hash_roundtrip() {
-        let mut ks = Keyspace::new();
-        ks.hset(
-            "myhash",
-            &[
-                ("f1".into(), Bytes::from("v1")),
-                ("f2".into(), Bytes::from("v2")),
-            ],
-        )
-        .unwrap();
-
-        // dump
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::DumpKey {
-                key: "myhash".into(),
-            },
-        );
-        let (data, _ttl) = match resp {
-            ShardResponse::KeyDump { data, ttl_ms, .. } => (data, ttl_ms),
-            other => panic!("expected KeyDump, got {other:?}"),
-        };
-
-        // restore to a new key
-        let resp = test_dispatch(
-            &mut ks,
-            ShardRequest::RestoreKey {
-                key: "myhash2".into(),
-                ttl_ms: 0,
-                data: Bytes::from(data),
-                replace: false,
-            },
-        );
-        assert!(matches!(resp, ShardResponse::Ok));
-
-        // verify fields
-        assert_eq!(ks.hget("myhash2", "f1").unwrap(), Some(Bytes::from("v1")));
-        assert_eq!(ks.hget("myhash2", "f2").unwrap(), Some(Bytes::from("v2")));
+        assert!(matches!(results[0], ShardResponse::Integer(1)));
+        assert!(matches!(results[1], ShardResponse::Integer(2)));
     }
 
     #[test]
@@ -1561,14 +906,13 @@ mod tests {
     }
 
     #[test]
-    fn is_write_classifies_correctly() {
+    fn is_write_classifies_read_admin_and_write_correctly() {
         // write commands
         assert!(ShardRequest::Set {
             key: "k".into(),
             value: Bytes::from("v"),
             expire: None,
-            nx: false,
-            xx: false,
+            condition: SetCondition::Always,
         }
         .is_write());
         assert!(ShardRequest::Del { key: "k".into() }.is_write());
@@ -1589,6 +933,18 @@ mod tests {
         }
         .is_write());
         assert!(ShardRequest::FlushDb.is_write());
+        assert!(ShardRequest::FlushDbAsync.is_write());
+
+        // admin commands
+        assert!(!ShardRequest::Snapshot.is_write());
+        assert!(!ShardRequest::RewriteAof.is_write());
+        assert!(!ShardRequest::SerializeSnapshot.is_write());
+        assert!(!ShardRequest::DropBlockedWaiters.is_write());
+        assert!(!ShardRequest::UpdateMemoryConfig {
+            max_memory: None,
+            eviction_policy: EvictionPolicy::NoEviction,
+        }
+        .is_write());
 
         // read commands
         assert!(!ShardRequest::Get { key: "k".into() }.is_write());
@@ -1603,5 +959,15 @@ mod tests {
         }
         .is_write());
         assert!(!ShardRequest::SMembers { key: "k".into() }.is_write());
+    }
+
+    #[test]
+    fn shard_message_and_response_footprints_stay_bounded() {
+        let req_size = std::mem::size_of::<ShardRequest>();
+        let msg_size = std::mem::size_of::<ShardMessage>();
+        let resp_size = std::mem::size_of::<ShardResponse>();
+        assert!(req_size <= 88, "ShardRequest grew to {req_size} bytes");
+        assert!(msg_size <= 104, "ShardMessage grew to {msg_size} bytes");
+        assert!(resp_size <= 64, "ShardResponse grew to {resp_size} bytes");
     }
 }

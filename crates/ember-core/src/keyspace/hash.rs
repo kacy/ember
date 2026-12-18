@@ -1,6 +1,15 @@
+//! Hash operations: HSET, HGET, HDEL, HGETALL, HEXISTS, HLEN, HINCRBY,
+//! HINCRBYFLOAT, HKEYS, HVALS, HMGET, HSCAN, and HRANDFIELD.
+
+use bytes::Bytes;
 use compact_str::CompactString;
 
-use super::*;
+use crate::memory;
+use crate::time;
+use crate::types::hash::HashValue;
+use crate::types::Value;
+
+use super::{format_float, Entry, IncrError, IncrFloatError, Keyspace, WriteError, WrongType};
 
 fn empty_hash() -> Value {
     Value::Hash(Box::default())
@@ -15,16 +24,19 @@ impl Keyspace {
         if fields.is_empty() {
             return Ok(0);
         }
-        let increase = fields
-            .iter()
-            .map(|(f, v)| f.len() + v.len() + memory::PACKED_HASH_ENTRY_OVERHEAD)
-            .sum();
+        let existing_hash = match self.live_index(key) {
+            Some(idx) => match &self.entries[idx].value {
+                Value::Hash(h) => Some(h.as_ref()),
+                _ => return Err(WriteError::WrongType),
+            },
+            None => None,
+        };
+        let increase = HashValue::estimated_insert_increase(existing_hash, fields);
         self.edit_or_create(key, Value::as_hash_mut, empty_hash, increase, |hash| {
             let added = fields
                 .iter()
                 .filter(|(field, value)| {
                     hash.insert(CompactString::from(field.as_str()), value.clone())
-                        .is_none()
                 })
                 .count();
             (added, true)
@@ -35,29 +47,20 @@ impl Keyspace {
     ///
     /// Returns `None` if the key or field doesn't exist.
     pub fn hget(&mut self, key: &str, field: &str) -> Result<Option<Bytes>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(None);
-        };
-        match &entry.value {
-            Value::Hash(hash) => Ok(hash.get(field).map(Bytes::copy_from_slice)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| hash.get_bytes(field))?
+            .flatten())
     }
 
     /// Gets all field-value pairs from a hash.
     ///
     /// Returns an empty vec if the key doesn't exist.
     pub fn hgetall(&mut self, key: &str) -> Result<Vec<(String, Bytes)>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::Hash(hash) => Ok(hash
-                .iter()
-                .map(|(k, v)| (k.to_string(), Bytes::copy_from_slice(v)))
-                .collect()),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| {
+                hash.iter_bytes().map(|(k, v)| (k.to_owned(), v)).collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Deletes one or more fields from a hash.
@@ -67,7 +70,7 @@ impl Keyspace {
         let removed = self.edit(key, Value::as_hash_mut, |hash| {
             let removed: Vec<String> = fields
                 .iter()
-                .filter(|field| hash.remove(field).is_some())
+                .filter(|field| hash.remove(field))
                 .cloned()
                 .collect();
             let changed = !removed.is_empty();
@@ -78,35 +81,24 @@ impl Keyspace {
 
     /// Checks if a field exists in a hash.
     pub fn hexists(&mut self, key: &str, field: &str) -> Result<bool, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(false);
-        };
-        match &entry.value {
-            Value::Hash(hash) => Ok(hash.contains_key(field)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| hash.contains_key(field))?
+            .unwrap_or(false))
     }
 
     /// Returns the number of fields in a hash.
     pub fn hlen(&mut self, key: &str) -> Result<usize, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(entry) => match &entry.value {
-                Value::Hash(hash) => Ok(hash.len()),
-                _ => Err(WrongType),
-            },
-        }
+        Ok(self
+            .read_typed(key, Value::as_hash, HashValue::len)?
+            .unwrap_or(0))
     }
 
     /// Increments a field's integer value by the given amount.
     ///
     /// Creates the hash and field if they don't exist, starting from 0.
     pub fn hincrby(&mut self, key: &str, field: &str, delta: i64) -> Result<i64, IncrError> {
-        // 20 bytes holds any i64
-        let value = self.hash_update(key, field, 20, |current| {
+        // 20 bytes holds any i64.
+        self.hash_update(key, field, 20, |current| {
             let current = match current {
                 Some(data) => std::str::from_utf8(data)
                     .ok()
@@ -115,8 +107,7 @@ impl Keyspace {
                 None => 0,
             };
             current.checked_add(delta).ok_or(IncrError::Overflow)
-        })?;
-        Ok(value)
+        })
     }
 
     /// Increments a field's float value by the given amount.
@@ -130,7 +121,7 @@ impl Keyspace {
         field: &str,
         delta: f64,
     ) -> Result<String, IncrFloatError> {
-        let value = self.hash_update(key, field, 32, |current| {
+        self.hash_update(key, field, 32, |current| {
             let current = match current {
                 Some(data) => std::str::from_utf8(data)
                     .ok()
@@ -139,17 +130,17 @@ impl Keyspace {
                 None => 0.0,
             };
             let new_val = current + delta;
-            if new_val.is_nan() || new_val.is_infinite() {
+            if !new_val.is_finite() {
                 return Err(IncrFloatError::NanOrInfinity);
             }
             Ok(format_float(new_val))
-        })?;
-        Ok(value)
+        })
     }
 
     /// Replaces `field` with `update(current value)`, creating the hash and
-    /// field as needed. `max_len` bounds the new value's length for the
-    /// memory check. Nothing changes when `update` fails.
+    /// field as needed. Validates `update` BEFORE enforcing memory limits or
+    /// mutating the keyspace so parse/overflow errors never trigger eviction
+    /// or WATCH version bumps.
     fn hash_update<V: ToString, E: From<WriteError>>(
         &mut self,
         key: &str,
@@ -157,45 +148,80 @@ impl Keyspace {
         max_len: usize,
         update: impl FnOnce(Option<&[u8]>) -> Result<V, E>,
     ) -> Result<V, E> {
-        let increase = field.len() + max_len + memory::PACKED_HASH_ENTRY_OVERHEAD;
-        self.edit_or_create(
-            key,
-            Value::as_hash_mut,
-            empty_hash,
-            increase,
-            |hash| match update(hash.get(field)) {
-                Ok(value) => {
-                    hash.insert(field.into(), Bytes::from(value.to_string()));
-                    (Ok(value), true)
-                }
-                Err(e) => (Err(e), false),
-            },
-        )?
+        let existing_idx = self.live_index(key);
+        let (value, increase) = match existing_idx {
+            Some(idx) => {
+                let Value::Hash(ref hash) = self.entries[idx].value else {
+                    return Err(WriteError::WrongType.into());
+                };
+                let value = update(hash.get(field))?;
+                let increase = HashValue::estimated_single_increase(Some(hash), field, max_len);
+                (value, increase)
+            }
+            None => {
+                let value = update(None)?;
+                let base = memory::entry_size(key, &empty_hash());
+                let increase =
+                    base.saturating_add(HashValue::estimated_single_increase(None, field, max_len));
+                (value, increase)
+            }
+        };
+
+        let encoded = Bytes::from(value.to_string());
+        let evicted_before = self.evicted_total;
+        if !self.enforce_memory_limit(key, increase) {
+            return Err(WriteError::OutOfMemory.into());
+        }
+
+        if let Some(idx) = existing_idx {
+            let idx = if self.evicted_total == evicted_before {
+                idx
+            } else {
+                self.entries
+                    .get_index_of(key)
+                    .ok_or(WriteError::WrongType)?
+            };
+            let entry = &mut self.entries[idx];
+            let old_size = entry.entry_size(key);
+            let Value::Hash(ref mut hash) = entry.value else {
+                return Err(WriteError::WrongType.into());
+            };
+            hash.insert(CompactString::from(field), encoded);
+            entry.touch(self.track_access);
+            let new_size = entry.entry_size(key);
+            self.memory.adjust(old_size, new_size);
+            self.bump_version(key);
+            return Ok(value);
+        }
+
+        let mut hash = HashValue::default();
+        hash.insert(CompactString::from(field), encoded);
+        let new_value = Value::Hash(Box::new(hash));
+        self.memory.add(key, &new_value);
+        self.bump_version(key);
+        self.entries.insert(
+            CompactString::from(key),
+            Entry::new_tracked(new_value, time::NO_EXPIRY, self.track_access),
+        );
+        Ok(value)
     }
 
     /// Returns all field names in a hash.
     pub fn hkeys(&mut self, key: &str) -> Result<Vec<String>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::Hash(hash) => Ok(hash.iter().map(|(k, _)| k.to_string()).collect()),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| {
+                hash.iter().map(|(k, _)| k.to_owned()).collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Returns all values in a hash.
     pub fn hvals(&mut self, key: &str) -> Result<Vec<Bytes>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::Hash(hash) => Ok(hash
-                .iter()
-                .map(|(_, v)| Bytes::copy_from_slice(v))
-                .collect()),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| {
+                hash.iter_bytes().map(|(_, v)| v).collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Incrementally iterates fields of a hash.
@@ -210,54 +236,22 @@ impl Keyspace {
         count: usize,
         pattern: Option<&str>,
     ) -> Result<(u64, Vec<(String, Bytes)>), WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok((0, vec![]));
-        };
-        let Value::Hash(ref hash) = entry.value else {
-            return Err(WrongType);
-        };
-
-        let target = if count == 0 { 10 } else { count };
-        let mut result = Vec::with_capacity(target.min(hash.len()));
-        let mut pos = 0u64;
-        let mut done = true;
-
-        for (field, value) in hash.iter() {
-            if pos < cursor {
-                pos += 1;
-                continue;
-            }
-            if let Some(pat) = pattern {
-                if !glob_match(pat, field) {
-                    pos += 1;
-                    continue;
-                }
-            }
-            result.push((field.to_string(), Bytes::copy_from_slice(value)));
-            pos += 1;
-            if result.len() >= target {
-                done = false;
-                break;
-            }
-        }
-
-        Ok(if done { (0, result) } else { (pos, result) })
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| {
+                hash.scan(cursor, count, pattern)
+            })?
+            .unwrap_or_else(|| (0, Vec::new())))
     }
 
     /// Gets multiple field values from a hash.
     ///
     /// Returns `None` for fields that don't exist.
     pub fn hmget(&mut self, key: &str, fields: &[String]) -> Result<Vec<Option<Bytes>>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(fields.iter().map(|_| None).collect());
-        };
-        match &entry.value {
-            Value::Hash(hash) => Ok(fields
-                .iter()
-                .map(|f| hash.get(f.as_str()).map(Bytes::copy_from_slice))
-                .collect()),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| {
+                fields.iter().map(|f| hash.get_bytes(f.as_str())).collect()
+            })?
+            .unwrap_or_else(|| vec![None; fields.len()]))
     }
 
     /// Returns random field(s) from a hash.
@@ -265,83 +259,25 @@ impl Keyspace {
     /// - `count = None`: return one random field (no value, even if `with_values` is set)
     /// - `count > 0`: return up to count distinct fields
     /// - `count < 0`: return |count| fields, allowing duplicates
-    ///
-    /// If `with_values` is true and count is `Some`, returns interleaved `(field, Some(value))`
-    /// pairs. When `count` is `None`, only the field name is returned as `(field, None)`.
     pub fn hrandfield(
         &mut self,
         key: &str,
         count: Option<i64>,
         with_values: bool,
     ) -> Result<Vec<(String, Option<Bytes>)>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        let Value::Hash(ref hash) = entry.value else {
-            return Err(WrongType);
-        };
-        if hash.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // collect into a vec for indexed random access
-        let fields: Vec<(&str, &[u8])> = hash.iter().collect();
-        let mut rng = rand::rng();
-
-        let result = match count {
-            None => {
-                // single random field — no value even with with_values
-                use rand::seq::IteratorRandom;
-                fields
-                    .iter()
-                    .choose(&mut rng)
-                    .map(|(f, _)| ((*f).to_owned(), None))
-                    .into_iter()
-                    .collect()
-            }
-            Some(n) if n > 0 => {
-                use rand::seq::IteratorRandom;
-                let n = (n as usize).min(fields.len());
-                fields
-                    .iter()
-                    .choose_multiple(&mut rng, n)
-                    .into_iter()
-                    .map(|(f, v)| {
-                        let val = if with_values {
-                            Some(Bytes::copy_from_slice(v))
-                        } else {
-                            None
-                        };
-                        ((*f).to_owned(), val)
-                    })
-                    .collect()
-            }
-            Some(n) => {
-                // negative count: allow duplicates, return |n| entries
-                use rand::Rng;
-                let n = n.unsigned_abs() as usize;
-                (0..n)
-                    .map(|_| {
-                        let idx = rng.random_range(0..fields.len());
-                        let (f, v) = fields[idx];
-                        let val = if with_values {
-                            Some(Bytes::copy_from_slice(v))
-                        } else {
-                            None
-                        };
-                        (f.to_owned(), val)
-                    })
-                    .collect()
-            }
-        };
-
-        Ok(result)
+        Ok(self
+            .read_typed(key, Value::as_hash, |hash| {
+                hash.rand_fields(count, with_values)
+            })?
+            .unwrap_or_default())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use bytes::Bytes;
+
+    use crate::keyspace::{IncrError, Keyspace, SetCondition};
 
     #[test]
     fn hdel_on_a_large_hash_returns_all_its_memory() {
@@ -588,7 +524,12 @@ mod tests {
     #[test]
     fn hash_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("string"), None, false, false);
+        ks.set(
+            "s".into(),
+            Bytes::from("string"),
+            None,
+            SetCondition::Always,
+        );
         assert!(ks.hset("s", &[("f".into(), Bytes::from("v"))]).is_err());
         assert!(ks.hget("s", "f").is_err());
         assert!(ks.hgetall("s").is_err());
@@ -653,7 +594,12 @@ mod tests {
     #[test]
     fn scan_hash_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("h".into(), Bytes::from("string"), None, false, false);
+        ks.set(
+            "h".into(),
+            Bytes::from("string"),
+            None,
+            SetCondition::Always,
+        );
         assert!(ks.scan_hash("h", 0, 10, None).is_err());
     }
 
@@ -814,7 +760,40 @@ mod tests {
     #[test]
     fn hrandfield_wrong_type_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.hrandfield("s", None, false).is_err());
+        assert!(ks.hrandfield("s", Some(0), false).is_err());
+    }
+
+    #[test]
+    fn scan_full_hash_does_not_skip_during_concurrent_hdel() {
+        let mut ks = Keyspace::new();
+        let fields: Vec<(String, Bytes)> = (0..100)
+            .map(|i| (format!("f{i}"), Bytes::from("v")))
+            .collect();
+        ks.hset("h", &fields).unwrap();
+
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor = 0u64;
+        let mut next_odd = 1;
+        loop {
+            let (next, batch) = ks.scan_hash("h", cursor, 7, None).unwrap();
+            for (f, _) in batch {
+                seen.insert(f);
+            }
+            if next == 0 {
+                break;
+            }
+            cursor = next;
+            for _ in 0..3 {
+                if next_odd < 100 {
+                    ks.hdel("h", &[format!("f{next_odd}")]).unwrap();
+                    next_odd += 2;
+                }
+            }
+        }
+        for i in (0..100).step_by(2) {
+            assert!(seen.contains(&format!("f{i}")), "f{i} was skipped");
+        }
     }
 }

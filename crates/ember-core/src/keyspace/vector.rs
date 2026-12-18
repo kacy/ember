@@ -1,7 +1,19 @@
-#[cfg(feature = "vector")]
-use super::*;
+//! Vector set operations on [`Keyspace`].
 
-#[cfg(feature = "vector")]
+use ahash::AHashSet;
+use compact_str::CompactString;
+
+use crate::memory;
+use crate::time;
+use crate::types::vector::{
+    SearchResult, VectorError, VectorIndexConfig, VectorSet, VectorSetInfo,
+};
+use crate::types::Value;
+
+use super::{
+    Entry, Keyspace, VAddBatchResult, VAddResult, VectorSearchError, VectorWriteError, WrongType,
+};
+
 impl Keyspace {
     /// Adds a vector to a vector set, creating the set if it doesn't exist.
     ///
@@ -9,71 +21,124 @@ impl Keyspace {
     /// connectivity, expansion_add) is locked. Subsequent inserts must match
     /// the established dimensionality.
     ///
-    /// Returns a `VAddResult` with the element name, vector, and whether it
+    /// Returns a [`VAddResult`] with the element name, vector, and whether it
     /// was newly added (for AOF recording).
-    #[allow(clippy::too_many_arguments)]
     pub fn vadd(
         &mut self,
         key: &str,
         element: String,
         vector: Vec<f32>,
-        metric: crate::types::vector::DistanceMetric,
-        quantization: crate::types::vector::QuantizationType,
-        connectivity: usize,
-        expansion_add: usize,
+        config: VectorIndexConfig,
     ) -> Result<VAddResult, VectorWriteError> {
-        use crate::types::vector::VectorSet;
-
-        self.remove_if_expired(key);
-
-        let is_new = match self.entries.get(key) {
-            None => true,
-            Some(e) if matches!(e.value, Value::Vector(_)) => false,
-            Some(_) => return Err(VectorWriteError::WrongType),
+        let existing = match self.live_index(key) {
+            None => None,
+            Some(idx) => {
+                let Some(vs) = self.entries[idx].value.as_vector() else {
+                    return Err(VectorWriteError::WrongType);
+                };
+                Some((idx, vs.dim(), vs.per_element_bytes()))
+            }
         };
 
-        // estimate memory for the new vector (saturating to avoid overflow)
+        // validate dimensions and finiteness before enforcing memory limits
         let dim = vector.len();
-        let per_vector = dim
-            .saturating_mul(quantization.bytes_per_element())
-            .saturating_add(connectivity.saturating_mul(16))
-            .saturating_add(element.len())
-            .saturating_add(80);
-        let estimated_increase = if is_new {
-            memory::ENTRY_OVERHEAD + key.len() + VectorSet::BASE_OVERHEAD + per_vector
-        } else {
-            per_vector
-        };
+        if let Some((_, expected_dim, _)) = existing {
+            if dim != expected_dim {
+                return Err(VectorWriteError::IndexError(
+                    VectorError::DimensionMismatch {
+                        expected: expected_dim,
+                        got: dim,
+                    }
+                    .to_string(),
+                ));
+            }
+        } else if dim == 0 {
+            return Err(VectorWriteError::IndexError(
+                "vector dimension must be non-zero".into(),
+            ));
+        }
+        if vector.iter().any(|v| !v.is_finite()) {
+            return Err(VectorWriteError::IndexError(
+                VectorError::NonFinite.to_string(),
+            ));
+        }
+
+        if let Some((idx, _, per_elem)) = existing {
+            let estimated_increase = per_elem.saturating_add(element.len());
+            let evicted_before = self.evicted_total;
+            if !self.enforce_memory_limit(key, estimated_increase) {
+                return Err(VectorWriteError::OutOfMemory);
+            }
+            let idx = if self.evicted_total == evicted_before {
+                idx
+            } else {
+                self.entries
+                    .get_index_of(key)
+                    .ok_or_else(|| VectorWriteError::IndexError("entry missing".into()))?
+            };
+
+            let track_access = self.track_access;
+            let entry = &mut self.entries[idx];
+            let old_entry_size = entry.entry_size(key);
+            let vs = entry
+                .value
+                .as_vector_mut()
+                .ok_or(VectorWriteError::WrongType)?;
+
+            let added = match vs.add(&element, &vector) {
+                Ok(added) => added,
+                Err(e) => {
+                    // a failed update removes the old vector; reconcile memory/empty state
+                    if entry.value.is_empty_collection() {
+                        if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
+                            self.untrack_expiry(key, &removed);
+                        }
+                        self.memory.remove_with_size(old_entry_size);
+                        self.remove_version(key);
+                    } else {
+                        let new_entry_size = entry.entry_size(key);
+                        self.memory.adjust(old_entry_size, new_entry_size);
+                        self.bump_version(key);
+                    }
+                    return Err(VectorWriteError::IndexError(e.to_string()));
+                }
+            };
+            entry.touch(track_access);
+
+            let new_entry_size = entry.entry_size(key);
+            self.memory.adjust(old_entry_size, new_entry_size);
+            self.bump_version(key);
+
+            return Ok(VAddResult {
+                element,
+                vector,
+                added,
+            });
+        }
+
+        // new key: reserve memory, then build and populate before inserting
+        // so any index error leaves no orphaned empty VectorSet key
+        let per_vector = config.per_element_bytes(dim).saturating_add(element.len());
+        let estimated_increase = memory::ENTRY_OVERHEAD
+            .saturating_add(key.len())
+            .saturating_add(VectorSet::BASE_OVERHEAD)
+            .saturating_add(per_vector);
         if !self.enforce_memory_limit(key, estimated_increase) {
             return Err(VectorWriteError::OutOfMemory);
         }
 
-        if is_new {
-            let vs = VectorSet::new(dim, metric, quantization, connectivity, expansion_add)
-                .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
-            let value = Value::Vector(Box::new(vs));
-            self.memory.add(key, &value);
-            let entry = Entry::new(value, None);
-            self.entries.insert(CompactString::from(key), entry);
-            self.bump_version(key);
-        }
+        let mut vs =
+            VectorSet::new(dim, config).map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
+        let added = vs
+            .add(&element, &vector)
+            .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
 
-        let entry = match self.entries.get_mut(key) {
-            Some(e) => e,
-            None => return Err(VectorWriteError::IndexError("entry missing".into())),
-        };
-        let old_entry_size = entry.entry_size(key);
-
-        let added = match entry.value {
-            Value::Vector(ref mut vs) => vs
-                .add(element.clone(), &vector)
-                .map_err(|e| VectorWriteError::IndexError(e.to_string()))?,
-            _ => return Err(VectorWriteError::WrongType),
-        };
-        entry.touch(self.track_access);
-
-        let new_entry_size = entry.entry_size(key);
-        self.memory.adjust(old_entry_size, new_entry_size);
+        let value = Value::Vector(Box::new(vs));
+        self.memory.add(key, &value);
+        self.entries.insert(
+            CompactString::from(key),
+            Entry::new_tracked(value, time::NO_EXPIRY, self.track_access),
+        );
         self.bump_version(key);
 
         Ok(VAddResult {
@@ -90,38 +155,34 @@ impl Keyspace {
     /// last vector. If some vectors fail to go into the index, the others
     /// stay, and the result lists what was applied and which existing
     /// elements were lost, so the AOF and replicas can follow.
-    #[allow(clippy::too_many_arguments)]
     pub fn vadd_batch(
         &mut self,
         key: &str,
         entries: Vec<(String, Vec<f32>)>,
-        metric: crate::types::vector::DistanceMetric,
-        quantization: crate::types::vector::QuantizationType,
-        connectivity: usize,
-        expansion_add: usize,
+        config: VectorIndexConfig,
     ) -> Result<VAddBatchResult, VectorWriteError> {
-        use crate::types::vector::VectorSet;
-
         let entries = last_of_each(entries);
         if entries.is_empty() {
             return Ok(VAddBatchResult::default());
         }
 
-        self.remove_if_expired(key);
-
-        // type check, and the dimension an existing set requires
-        let existing_dim = match self.entries.get(key) {
+        let existing = match self.live_index(key) {
             None => None,
-            Some(Entry {
-                value: Value::Vector(vs),
-                ..
-            }) => Some(vs.dim()),
-            Some(_) => return Err(VectorWriteError::WrongType),
+            Some(idx) => {
+                let Some(vs) = self.entries[idx].value.as_vector() else {
+                    return Err(VectorWriteError::WrongType);
+                };
+                Some((idx, vs.dim(), vs.per_element_bytes()))
+            }
         };
-        let is_new = existing_dim.is_none();
 
-        // validate all vectors upfront — reject entire batch on NaN/inf
-        let dim = existing_dim.unwrap_or(entries[0].1.len());
+        // validate all vectors upfront — reject entire batch on dim mismatch or NaN/inf
+        let dim = existing.map_or(entries[0].1.len(), |(_, d, _)| d);
+        if dim == 0 {
+            return Err(VectorWriteError::IndexError(
+                "vector dimension must be non-zero".into(),
+            ));
+        }
         for (elem, vec) in &entries {
             if vec.len() != dim {
                 return Err(VectorWriteError::IndexError(format!(
@@ -129,66 +190,87 @@ impl Keyspace {
                     vec.len()
                 )));
             }
-            for &v in vec {
-                if !v.is_finite() {
-                    return Err(VectorWriteError::IndexError(format!(
-                        "element '{elem}' contains NaN or infinity"
-                    )));
-                }
+            if vec.iter().any(|v| !v.is_finite()) {
+                return Err(VectorWriteError::IndexError(format!(
+                    "element '{elem}' contains NaN or infinity"
+                )));
             }
         }
 
-        // estimate total memory for all vectors
-        let per_vector = dim
-            .saturating_mul(quantization.bytes_per_element())
-            .saturating_add(connectivity.saturating_mul(16))
-            .saturating_add(80);
+        let per_vector = existing.map_or_else(|| config.per_element_bytes(dim), |(_, _, c)| c);
         let total_elem_names: usize = entries.iter().map(|(e, _)| e.len()).sum();
         let vectors_cost = entries
             .len()
             .saturating_mul(per_vector)
             .saturating_add(total_elem_names);
-        let estimated_increase = if is_new {
-            memory::ENTRY_OVERHEAD + key.len() + VectorSet::BASE_OVERHEAD + vectors_cost
-        } else {
+        let estimated_increase = if existing.is_some() {
             vectors_cost
+        } else {
+            memory::ENTRY_OVERHEAD
+                .saturating_add(key.len())
+                .saturating_add(VectorSet::BASE_OVERHEAD)
+                .saturating_add(vectors_cost)
         };
+        let evicted_before = self.evicted_total;
         if !self.enforce_memory_limit(key, estimated_increase) {
             return Err(VectorWriteError::OutOfMemory);
         }
 
-        // create vector set if new
-        if is_new {
-            let vs = VectorSet::new(dim, metric, quantization, connectivity, expansion_add)
+        let (batch, existed) = if let Some((idx, _, _)) = existing {
+            let idx = if self.evicted_total == evicted_before {
+                idx
+            } else {
+                self.entries
+                    .get_index_of(key)
+                    .ok_or_else(|| VectorWriteError::IndexError("entry missing".into()))?
+            };
+
+            let track_access = self.track_access;
+            let entry = &mut self.entries[idx];
+            let old_entry_size = entry.entry_size(key);
+            let vs = entry
+                .value
+                .as_vector_mut()
+                .ok_or(VectorWriteError::WrongType)?;
+            // updates that fail lose their old vector, so note which elements existed before
+            let existed: Vec<bool> = entries.iter().map(|(e, _)| vs.contains(e)).collect();
+            let batch = vs
+                .add_batch_parallel(&entries)
                 .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
-            let value = Value::Vector(Box::new(vs));
-            self.memory.add(key, &value);
-            let new_entry = Entry::new(value, None);
-            self.entries.insert(CompactString::from(key), new_entry);
-            self.bump_version(key);
-        }
+            entry.touch(track_access);
 
-        let track_access = self.track_access;
-        let Some(entry) = self.entries.get_mut(key) else {
-            return Err(VectorWriteError::IndexError("entry missing".into()));
+            if entry.value.is_empty_collection() {
+                if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
+                    self.untrack_expiry(key, &removed);
+                }
+                self.memory.remove_with_size(old_entry_size);
+                self.remove_version(key);
+            } else {
+                let new_entry_size = entry.entry_size(key);
+                self.memory.adjust(old_entry_size, new_entry_size);
+                self.bump_version(key);
+            }
+            (batch, existed)
+        } else {
+            // construct and populate before inserting so failure leaves no empty key
+            let mut vs = VectorSet::new(dim, config)
+                .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
+            let batch = vs
+                .add_batch_parallel(&entries)
+                .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
+            if !vs.is_empty() {
+                let value = Value::Vector(Box::new(vs));
+                self.memory.add(key, &value);
+                self.entries.insert(
+                    CompactString::from(key),
+                    Entry::new_tracked(value, time::NO_EXPIRY, self.track_access),
+                );
+                self.bump_version(key);
+            }
+            (batch, vec![false; entries.len()])
         };
-        let old_entry_size = entry.entry_size(key);
-        let Value::Vector(ref mut vs) = entry.value else {
-            return Err(VectorWriteError::WrongType);
-        };
-        // updates that fail lose their old vector, so note which elements
-        // existed before
-        let existed: Vec<bool> = entries.iter().map(|(e, _)| vs.contains(e)).collect();
-        let batch = vs
-            .add_batch_parallel(&entries)
-            .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
-        entry.touch(track_access);
-        let new_entry_size = entry.entry_size(key);
-        self.memory.adjust(old_entry_size, new_entry_size);
-        self.bump_version(key);
 
-        let failed: std::collections::HashSet<&str> =
-            batch.failed.iter().map(String::as_str).collect();
+        let failed: AHashSet<&str> = batch.failed.iter().map(String::as_str).collect();
         let mut result = VAddBatchResult {
             added_count: batch.added_count,
             error: batch.error.map(|e| e.to_string()),
@@ -211,138 +293,57 @@ impl Keyspace {
         query: &[f32],
         count: usize,
         ef_search: usize,
-    ) -> Result<Vec<crate::types::vector::SearchResult>, WrongType> {
-        if self.remove_if_expired(key) {
+    ) -> Result<Vec<SearchResult>, VectorSearchError> {
+        let Some(res) = self.read_typed(key, Value::as_vector, |vs| {
+            vs.search(query, count, ef_search)
+        })?
+        else {
             return Ok(Vec::new());
-        }
-
-        let entry = match self.entries.get_mut(key) {
-            Some(e) => e,
-            None => return Ok(Vec::new()),
         };
-
-        entry.touch(self.track_access);
-
-        match entry.value {
-            Value::Vector(ref vs) => vs.search(query, count, ef_search).map_err(|_| WrongType),
-            _ => Err(WrongType),
-        }
+        res.map_err(|e| VectorSearchError::IndexError(e.to_string()))
     }
 
     /// Removes an element from a vector set. Returns `true` if the element
     /// existed. Deletes the key if the set becomes empty.
     pub fn vrem(&mut self, key: &str, element: &str) -> Result<bool, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(false);
-        }
-
-        let entry = match self.entries.get_mut(key) {
-            Some(e) => e,
-            None => return Ok(false),
-        };
-
-        if !matches!(entry.value, Value::Vector(_)) {
-            return Err(WrongType);
-        }
-
-        let old_size = entry.entry_size(key);
-
-        let removed = match entry.value {
-            Value::Vector(ref mut vs) => vs.remove(element),
-            _ => return Err(WrongType),
-        };
-
-        if removed {
-            entry.touch(self.track_access);
-            let is_empty = matches!(entry.value, Value::Vector(ref vs) if vs.is_empty());
-            let new_size = entry.entry_size(key);
-            self.memory.adjust(old_size, new_size);
-            self.bump_version(key);
-
-            if is_empty {
-                self.memory.remove_with_size(new_size);
-                if let Some(removed) = self.entries.swap_remove(key) {
-                    self.untrack_expiry(key, &removed);
-                }
-            }
-        }
-
-        Ok(removed)
+        let removed = self.edit(key, Value::as_vector_mut, |vs| {
+            let removed = vs.remove(element);
+            (removed, removed)
+        })?;
+        Ok(removed.unwrap_or(false))
     }
 
     /// Retrieves the stored vector for an element.
     pub fn vget(&mut self, key: &str, element: &str) -> Result<Option<Vec<f32>>, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(None);
-        }
-
-        let entry = match self.entries.get_mut(key) {
-            Some(e) => e,
-            None => return Ok(None),
-        };
-
-        entry.touch(self.track_access);
-
-        match entry.value {
-            Value::Vector(ref vs) => Ok(vs.get(element)),
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_vector, |vs| vs.get(element))?
+            .flatten())
     }
 
     /// Returns the number of elements in a vector set.
     pub fn vcard(&mut self, key: &str) -> Result<usize, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(e) => match e.value {
-                Value::Vector(ref vs) => Ok(vs.len()),
-                _ => Err(WrongType),
-            },
-        }
+        Ok(self
+            .read_typed(key, Value::as_vector, VectorSet::len)?
+            .unwrap_or(0))
     }
 
     /// Returns the dimensionality of a vector set, or 0 if the key doesn't exist.
     pub fn vdim(&mut self, key: &str) -> Result<usize, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(e) => match e.value {
-                Value::Vector(ref vs) => Ok(vs.dim()),
-                _ => Err(WrongType),
-            },
-        }
+        Ok(self
+            .read_typed(key, Value::as_vector, VectorSet::dim)?
+            .unwrap_or(0))
     }
 
     /// Returns metadata about a vector set.
-    pub fn vinfo(
-        &mut self,
-        key: &str,
-    ) -> Result<Option<crate::types::vector::VectorSetInfo>, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(None);
-        }
-
-        match self.entries.get(key) {
-            None => Ok(None),
-            Some(e) => match e.value {
-                Value::Vector(ref vs) => Ok(Some(vs.info())),
-                _ => Err(WrongType),
-            },
-        }
+    pub fn vinfo(&mut self, key: &str) -> Result<Option<VectorSetInfo>, WrongType> {
+        self.read_typed(key, Value::as_vector, VectorSet::info)
     }
 }
 
 /// Keeps the last vector given for each element, in the order the
 /// elements last appear.
-#[cfg(feature = "vector")]
 fn last_of_each(entries: Vec<(String, Vec<f32>)>) -> Vec<(String, Vec<f32>)> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: AHashSet<String> = AHashSet::with_capacity(entries.len());
     let mut kept: Vec<_> = entries
         .into_iter()
         .rev()
@@ -352,10 +353,21 @@ fn last_of_each(entries: Vec<(String, Vec<f32>)>) -> Vec<(String, Vec<f32>)> {
     kept
 }
 
-#[cfg(all(test, feature = "vector"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyspace::SetCondition;
     use crate::types::vector::{DistanceMetric, QuantizationType};
+    use bytes::Bytes;
+
+    fn default_config() -> VectorIndexConfig {
+        VectorIndexConfig {
+            metric: DistanceMetric::Cosine,
+            quantization: QuantizationType::F32,
+            connectivity: 16,
+            expansion_add: 64,
+        }
+    }
 
     fn add(
         ks: &mut Keyspace,
@@ -365,14 +377,7 @@ mod tests {
             .iter()
             .map(|(e, v)| (e.to_string(), v.to_vec()))
             .collect();
-        ks.vadd_batch(
-            "v",
-            entries,
-            DistanceMetric::from_u8(0),
-            QuantizationType::from_u8(0),
-            16,
-            64,
-        )
+        ks.vadd_batch("v", entries, default_config())
     }
 
     fn set_len(ks: &Keyspace) -> usize {
@@ -409,5 +414,50 @@ mod tests {
             ]
         );
         assert_eq!(set_len(&ks), 2);
+    }
+
+    #[test]
+    fn vsim_returns_index_error_not_wrongtype_on_dimension_mismatch() {
+        let mut ks = Keyspace::new();
+        ks.vadd("v", "a".into(), vec![1.0, 0.0, 0.0], default_config())
+            .unwrap();
+
+        // wrong dimension returns IndexError, not WrongType
+        let err = ks.vsim("v", &[1.0, 0.0], 5, 16).unwrap_err();
+        assert!(matches!(err, VectorSearchError::IndexError(_)));
+
+        // non-finite query also returns IndexError
+        let err = ks.vsim("v", &[f32::NAN, 0.0, 0.0], 5, 16).unwrap_err();
+        assert!(matches!(err, VectorSearchError::IndexError(_)));
+
+        // actual wrong type returns WrongType
+        ks.set("s".into(), Bytes::from("str"), None, SetCondition::Always);
+        assert_eq!(
+            ks.vsim("s", &[1.0, 0.0, 0.0], 5, 16).unwrap_err(),
+            VectorSearchError::WrongType
+        );
+    }
+
+    #[test]
+    fn failed_vadd_leaves_no_orphan_key() {
+        let mut ks = Keyspace::new();
+        let err = ks
+            .vadd("v", "bad".into(), vec![f32::NAN, 1.0], default_config())
+            .unwrap_err();
+        assert!(matches!(err, VectorWriteError::IndexError(_)));
+        assert!(!ks.exists("v"));
+        assert_eq!(ks.len(), 0);
+        assert_eq!(ks.stats().used_bytes, 0);
+    }
+
+    #[test]
+    fn vrem_auto_deletes_empty_vector_set() {
+        let mut ks = Keyspace::new();
+        ks.vadd("v", "only".into(), vec![1.0, 0.0], default_config())
+            .unwrap();
+        assert_eq!(ks.vrem("v", "only"), Ok(true));
+        assert!(!ks.exists("v"));
+        assert_eq!(ks.len(), 0);
+        assert_eq!(ks.stats().used_bytes, 0);
     }
 }

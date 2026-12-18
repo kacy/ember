@@ -1,8 +1,9 @@
 //! Dual-representation hash value for memory-efficient storage.
 //!
 //! Small hashes (≤32 fields) use a packed byte buffer for minimal per-field
-//! overhead (6 bytes vs 48 bytes for the old Vec<(CompactString, Bytes)>
-//! approach). Larger hashes auto-promote to a HashMap for O(1) field access.
+//! overhead (6 bytes framing, contiguous memory). Larger hashes auto-promote
+//! to an `IndexMap` for O(1) field access, O(count) `HSCAN`, and O(1)
+//! `HRANDFIELD`.
 //!
 //! ## Packed format
 //!
@@ -10,18 +11,22 @@
 //! [num_fields: u16][{name_len: u16, name: bytes, val_len: u32, val: bytes}...]
 //! ```
 //!
-//! Per-field overhead is just 6 bytes (2B name_len + 4B value_len). The buffer
-//! is a contiguous `Vec<u8>` with excellent cache locality for small hashes.
 //! All reads use checked accessors — a truncated or corrupt buffer causes
 //! iteration to stop gracefully rather than panic.
 
-use bytes::Bytes;
-use compact_str::CompactString;
 use std::collections::HashMap;
 
-/// Hashes with more fields than this are stored as a HashMap.
-/// 32 is chosen to balance linear-scan cost against HashMap overhead
-/// (48 bytes base + 16 bytes/bucket).
+use bytes::Bytes;
+use compact_str::CompactString;
+use indexmap::IndexMap;
+use rand::Rng;
+use smallvec::SmallVec;
+
+use crate::glob::glob_match;
+use crate::memory::{HASHMAP_BASE_OVERHEAD, HASHMAP_ENTRY_OVERHEAD, PACKED_HASH_ENTRY_OVERHEAD};
+
+/// Hashes with more fields than this are stored as an `IndexMap`.
+/// 32 balances linear-scan cost against hash-table overhead.
 const COMPACT_THRESHOLD: usize = 32;
 
 /// Size of the field count header in the packed buffer.
@@ -34,59 +39,74 @@ fn fits_packed(name: &str, value: &[u8]) -> bool {
     name.len() <= usize::from(u16::MAX) && u32::try_from(value.len()).is_ok()
 }
 
-/// A hash value stored as either a packed byte buffer or a full hashmap.
+/// A hash value stored as either a packed byte buffer or a full index map.
 ///
-/// Most Redis-style hashes have fewer than 32 fields (user profiles,
-/// session data, config objects). For these, a packed buffer is both smaller
-/// and faster than a HashMap due to cache locality.
+/// The internal representation is encapsulated so callers cannot construct
+/// malformed packed buffers.
 #[derive(Debug, Clone)]
-pub enum HashValue {
-    /// Packed byte buffer for small hashes. Each lookup is O(n) but
-    /// n ≤ 32 and the entries are contiguous in memory with only 6 bytes
-    /// of framing per field.
+pub struct HashValue(HashRepr);
+
+#[derive(Debug, Clone)]
+enum HashRepr {
+    /// Packed byte buffer for small hashes (≤32 fields).
     Packed(Vec<u8>),
     /// Hash-indexed storage for large hashes. Promoted automatically
-    /// when field count exceeds the threshold.
+    /// when field count exceeds [`COMPACT_THRESHOLD`] or a field exceeds
+    /// packed length limits.
     Full(FullHash),
 }
 
-/// The map form of a hash. It keeps a running count of field and value
-/// bytes, so its memory estimate is O(1).
+type FieldMap = IndexMap<CompactString, Bytes, ahash::RandomState>;
+
+/// The map form of a hash. Keeps a running count of field and value bytes
+/// so its memory estimate is O(1).
 #[derive(Debug, Clone, Default)]
-pub struct FullHash {
-    map: HashMap<CompactString, Bytes>,
+struct FullHash {
+    map: FieldMap,
     /// Total length of all field names and values.
     data_bytes: usize,
 }
 
 impl FullHash {
-    fn insert(&mut self, field: CompactString, value: Bytes) -> Option<Bytes> {
+    /// Inserts or updates a field. Returns `true` if the field was newly added.
+    fn insert(&mut self, field: CompactString, value: Bytes) -> bool {
         let field_len = field.len();
         let value_len = value.len();
-        let old = self.map.insert(field, value);
-        match &old {
-            Some(old) => self.data_bytes = self.data_bytes - old.len() + value_len,
-            None => self.data_bytes += field_len + value_len,
+        match self.map.insert(field, value) {
+            Some(old) => {
+                self.data_bytes = self.data_bytes - old.len() + value_len;
+                false
+            }
+            None => {
+                self.data_bytes += field_len + value_len;
+                true
+            }
         }
-        old
     }
 
-    fn remove(&mut self, field: &str) -> Option<Bytes> {
-        let old = self.map.remove(field)?;
+    /// Removes a field using O(1) `swap_remove`. Returns `true` if it existed.
+    fn remove(&mut self, field: &str) -> bool {
+        let Some(old) = self.map.swap_remove(field) else {
+            return false;
+        };
         self.data_bytes -= field.len() + old.len();
-        Some(old)
+        true
     }
 
+    #[inline]
     fn memory_usage(&self) -> usize {
-        crate::memory::HASHMAP_BASE_OVERHEAD
-            + self.map.len() * crate::memory::HASHMAP_ENTRY_OVERHEAD
-            + self.data_bytes
+        HASHMAP_BASE_OVERHEAD + self.map.len() * HASHMAP_ENTRY_OVERHEAD + self.data_bytes
     }
 }
 
 impl FromIterator<(CompactString, Bytes)> for FullHash {
     fn from_iter<I: IntoIterator<Item = (CompactString, Bytes)>>(iter: I) -> Self {
-        let mut full = FullHash::default();
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut full = FullHash {
+            map: IndexMap::with_capacity_and_hasher(lower, ahash::RandomState::default()),
+            data_bytes: 0,
+        };
         for (field, value) in iter {
             full.insert(field, value);
         }
@@ -96,28 +116,28 @@ impl FromIterator<(CompactString, Bytes)> for FullHash {
 
 impl Default for HashValue {
     fn default() -> Self {
-        HashValue::Packed(vec![0, 0])
+        Self(HashRepr::Packed(vec![0, 0]))
     }
 }
 
-/// Reads a u16 from the buffer at the given offset, returning None if
-/// there aren't enough bytes.
+/// Reads a little-endian u16 at `offset`, returning `None` if out of bounds.
+#[inline]
 fn read_u16(buf: &[u8], offset: usize) -> Option<u16> {
     let end = offset.checked_add(2)?;
     let slice = buf.get(offset..end)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-/// Reads a u32 from the buffer at the given offset, returning None if
-/// there aren't enough bytes.
+/// Reads a little-endian u32 at `offset`, returning `None` if out of bounds.
+#[inline]
 fn read_u32(buf: &[u8], offset: usize) -> Option<u32> {
     let end = offset.checked_add(4)?;
     let slice = buf.get(offset..end)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Writes a u16 in little-endian at the given offset. Caller must ensure
-/// the buffer is large enough.
+/// Writes a little-endian u16 at `offset`. Caller must ensure `offset + 2 <= buf.len()`.
+#[inline]
 fn write_u16(buf: &mut [u8], offset: usize, val: u16) {
     let bytes = val.to_le_bytes();
     buf[offset] = bytes[0];
@@ -125,31 +145,45 @@ fn write_u16(buf: &mut [u8], offset: usize, val: u16) {
 }
 
 impl HashValue {
-    /// Inserts a field-value pair. Returns the old value if the field existed.
+    /// Returns the Redis `OBJECT ENCODING` name for this hash.
+    #[inline]
+    pub fn encoding_name(&self) -> &'static str {
+        match self.0 {
+            HashRepr::Packed(_) => "listpack",
+            HashRepr::Full(_) => "hashtable",
+        }
+    }
+
+    /// Returns `true` if this hash uses the packed byte-buffer representation.
+    #[inline]
+    pub fn is_packed(&self) -> bool {
+        matches!(self.0, HashRepr::Packed(_))
+    }
+
+    /// Inserts or updates a field-value pair.
     ///
-    /// Auto-promotes from Packed to Full when the field count exceeds
-    /// the threshold after insertion.
-    pub fn insert(&mut self, field: CompactString, value: Bytes) -> Option<Bytes> {
-        // a field too long for the packed length prefixes goes in a map
-        if let HashValue::Packed(buf) = self {
+    /// Returns `true` if the field was newly added, `false` if an existing
+    /// field's value was updated. Auto-promotes from packed to full storage
+    /// when the field count exceeds [`COMPACT_THRESHOLD`].
+    pub fn insert(&mut self, field: CompactString, value: Bytes) -> bool {
+        // A field too long for the packed length prefixes goes in a map.
+        if let HashRepr::Packed(buf) = &self.0 {
             if !fits_packed(&field, &value) {
-                *self = HashValue::Full(drain_packed_to_map(buf));
+                self.0 = HashRepr::Full(drain_packed_to_map(buf));
             }
         }
-        let result = match self {
-            HashValue::Packed(buf) => {
-                // scan for existing field
+        let is_new = match &mut self.0 {
+            HashRepr::Packed(buf) => {
                 let field_str = field.as_str();
                 let mut iter = PackedIter::new(buf);
-                while let Some((offset, name, val)) = iter.next_with_offset() {
+                while let Some((offset, name, _)) = iter.next_with_offset() {
                     if name == field_str {
-                        // found — rebuild buffer with the updated value
-                        let old = Bytes::copy_from_slice(val);
-                        rebuild_with_update(buf, offset, iter.offset, field_str, &value);
-                        return Some(old);
+                        let next_offset = iter.offset;
+                        rebuild_with_update(buf, offset, next_offset, field_str, &value);
+                        return false;
                     }
                 }
-                // new field — append in place
+                // New field — append in place.
                 let name_bytes = field_str.as_bytes();
                 let name_len = name_bytes.len() as u16;
                 let val_len = value.len() as u32;
@@ -157,103 +191,319 @@ impl HashValue {
                 buf.extend_from_slice(name_bytes);
                 buf.extend_from_slice(&val_len.to_le_bytes());
                 buf.extend_from_slice(&value);
-                // increment field count in header
                 if let Some(count) = read_u16(buf, 0) {
                     if let Some(new_count) = count.checked_add(1) {
                         write_u16(buf, 0, new_count);
                     }
                 }
-                None
+                true
             }
-            HashValue::Full(map) => return map.insert(field, value),
+            HashRepr::Full(map) => return map.insert(field, value),
         };
-        // check if packed representation exceeded threshold
-        if let HashValue::Packed(buf) = self {
+        if let HashRepr::Packed(buf) = &self.0 {
             if let Some(count) = read_u16(buf, 0) {
                 if count as usize > COMPACT_THRESHOLD {
-                    let map = drain_packed_to_map(buf);
-                    *self = HashValue::Full(map);
+                    self.0 = HashRepr::Full(drain_packed_to_map(buf));
                 }
             }
         }
-        result
+        is_new
     }
 
-    /// Gets a field's value by name. Returns a slice into the packed buffer
-    /// (zero-copy for Packed variant) or a slice of the Bytes (for Full).
+    /// Gets a field's value as a borrowed byte slice.
     pub fn get(&self, field: &str) -> Option<&[u8]> {
-        match self {
-            HashValue::Packed(buf) => {
-                for (name, val) in PackedIter::new(buf) {
-                    if name == field {
-                        return Some(val);
-                    }
-                }
-                None
-            }
-            HashValue::Full(full) => full.map.get(field).map(|b| b.as_ref()),
+        match &self.0 {
+            HashRepr::Packed(buf) => PackedIter::new(buf)
+                .find(|&(name, _)| name == field)
+                .map(|(_, val)| val),
+            HashRepr::Full(full) => full.map.get(field).map(Bytes::as_ref),
         }
     }
 
-    /// Removes a field, returning its value if it existed.
-    pub fn remove(&mut self, field: &str) -> Option<Bytes> {
-        match self {
-            HashValue::Packed(buf) => {
+    /// Gets a field's value as owned [`Bytes`].
+    ///
+    /// O(1) refcount bump for full hashes; copies only for packed hashes.
+    pub fn get_bytes(&self, field: &str) -> Option<Bytes> {
+        match &self.0 {
+            HashRepr::Packed(buf) => PackedIter::new(buf)
+                .find(|&(name, _)| name == field)
+                .map(|(_, val)| Bytes::copy_from_slice(val)),
+            HashRepr::Full(full) => full.map.get(field).cloned(),
+        }
+    }
+
+    /// Removes a field. Returns `true` if it existed.
+    pub fn remove(&mut self, field: &str) -> bool {
+        match &mut self.0 {
+            HashRepr::Packed(buf) => {
                 let mut iter = PackedIter::new(buf);
-                while let Some((offset, name, val)) = iter.next_with_offset() {
+                while let Some((offset, name, _)) = iter.next_with_offset() {
                     if name == field {
-                        let removed = Bytes::copy_from_slice(val);
                         let next_offset = iter.offset;
-                        rebuild_without(buf, offset, next_offset);
-                        // decrement field count
+                        buf.drain(offset..next_offset);
                         if let Some(count) = read_u16(buf, 0) {
                             write_u16(buf, 0, count.saturating_sub(1));
                         }
-                        return Some(removed);
+                        return true;
                     }
                 }
-                None
+                false
             }
-            HashValue::Full(map) => map.remove(field),
+            HashRepr::Full(map) => map.remove(field),
         }
     }
 
     /// Checks if a field exists.
     pub fn contains_key(&self, field: &str) -> bool {
-        match self {
-            HashValue::Packed(buf) => PackedIter::new(buf).any(|(name, _)| name == field),
-            HashValue::Full(full) => full.map.contains_key(field),
+        match &self.0 {
+            HashRepr::Packed(buf) => PackedIter::new(buf).any(|(name, _)| name == field),
+            HashRepr::Full(full) => full.map.contains_key(field),
         }
     }
 
     /// Returns the number of fields.
+    #[inline]
     pub fn len(&self) -> usize {
-        match self {
-            HashValue::Packed(buf) => read_u16(buf, 0).unwrap_or(0) as usize,
-            HashValue::Full(full) => full.map.len(),
+        match &self.0 {
+            HashRepr::Packed(buf) => read_u16(buf, 0).unwrap_or(0) as usize,
+            HashRepr::Full(full) => full.map.len(),
         }
     }
 
     /// Estimated memory used by the hash, excluding the keyspace entry.
+    #[inline]
     pub fn memory_usage(&self) -> usize {
-        match self {
-            // Vec struct (24 bytes) plus the buffer
-            HashValue::Packed(buf) => 24 + buf.len(),
-            HashValue::Full(full) => full.memory_usage(),
+        match &self.0 {
+            // Vec struct (24 bytes) plus the buffer.
+            HashRepr::Packed(buf) => 24 + buf.len(),
+            HashRepr::Full(full) => full.memory_usage(),
         }
     }
 
-    /// Returns true if the hash has no fields.
+    /// Estimates worst-case memory increase for inserting `fields` into a hash
+    /// (or into a new empty hash when `current` is `None`). Accounts for full
+    /// map overhead and packed-to-full promotion.
+    pub(crate) fn estimated_insert_increase(
+        current: Option<&Self>,
+        fields: &[(String, Bytes)],
+    ) -> usize {
+        let (cur_len, is_packed) = match current {
+            Some(h) => (h.len(), h.is_packed()),
+            None => (0, true),
+        };
+        let will_be_full = !is_packed
+            || cur_len.saturating_add(fields.len()) > COMPACT_THRESHOLD
+            || fields.iter().any(|(f, v)| !fits_packed(f, v));
+
+        let per_field_overhead = if will_be_full {
+            HASHMAP_ENTRY_OVERHEAD
+        } else {
+            PACKED_HASH_ENTRY_OVERHEAD
+        };
+        let promotion_cost = if is_packed && will_be_full {
+            HASHMAP_BASE_OVERHEAD
+                + cur_len.saturating_mul(HASHMAP_ENTRY_OVERHEAD - PACKED_HASH_ENTRY_OVERHEAD)
+        } else {
+            0
+        };
+        let fields_cost: usize = fields.iter().fold(0usize, |acc, (f, v)| {
+            acc.saturating_add(f.len())
+                .saturating_add(v.len())
+                .saturating_add(per_field_overhead)
+        });
+        promotion_cost.saturating_add(fields_cost)
+    }
+
+    /// Estimates worst-case memory increase for inserting or updating a single
+    /// field whose new value is at most `max_val_len` bytes.
+    pub(crate) fn estimated_single_increase(
+        current: Option<&Self>,
+        field: &str,
+        max_val_len: usize,
+    ) -> usize {
+        let (cur_len, is_packed) = match current {
+            Some(h) => (h.len(), h.is_packed()),
+            None => (0, true),
+        };
+        let will_be_full = !is_packed
+            || cur_len.saturating_add(1) > COMPACT_THRESHOLD
+            || field.len() > usize::from(u16::MAX);
+        let per_field_overhead = if will_be_full {
+            HASHMAP_ENTRY_OVERHEAD
+        } else {
+            PACKED_HASH_ENTRY_OVERHEAD
+        };
+        let promotion_cost = if is_packed && will_be_full {
+            HASHMAP_BASE_OVERHEAD
+                + cur_len.saturating_mul(HASHMAP_ENTRY_OVERHEAD - PACKED_HASH_ENTRY_OVERHEAD)
+        } else {
+            0
+        };
+        promotion_cost
+            .saturating_add(field.len())
+            .saturating_add(max_val_len)
+            .saturating_add(per_field_overhead)
+    }
+
+    /// Returns `true` if the hash has no fields.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Iterates over all field-value pairs.
+    /// Iterates over all field-value pairs as borrowed slices.
     pub fn iter(&self) -> HashIter<'_> {
-        match self {
-            HashValue::Packed(buf) => HashIter::Packed(PackedIter::new(buf)),
-            HashValue::Full(full) => HashIter::Full(full.map.iter()),
+        match &self.0 {
+            HashRepr::Packed(buf) => HashIter::Packed(PackedIter::new(buf)),
+            HashRepr::Full(full) => HashIter::Full(full.map.iter()),
         }
+    }
+
+    /// Iterates over all field-value pairs yielding zero-copy [`Bytes`] for
+    /// full hashes (and copying only for packed hashes).
+    pub fn iter_bytes(&self) -> HashBytesIter<'_> {
+        match &self.0 {
+            HashRepr::Packed(buf) => HashBytesIter::Packed(PackedIter::new(buf)),
+            HashRepr::Full(full) => HashBytesIter::Full(full.map.iter()),
+        }
+    }
+
+    /// Incrementally scans fields walking backward from `len` down to `0` so
+    /// concurrent `HDEL` (`swap_remove`) on `Full` hashes never skips live
+    /// fields. O(count) on `Full`, bounded by [`COMPACT_THRESHOLD`] on `Packed`.
+    pub(crate) fn scan(
+        &self,
+        cursor: u64,
+        count: usize,
+        pattern: Option<&str>,
+    ) -> (u64, Vec<(String, Bytes)>) {
+        let target = if count == 0 { 10 } else { count };
+        match &self.0 {
+            HashRepr::Full(full) => {
+                let len = full.map.len();
+                let mut position = match cursor {
+                    0 => len,
+                    c => usize::try_from(c).map_or(len, |c| c.min(len)),
+                };
+                let mut result = Vec::with_capacity(target.min(position));
+                while position > 0 && result.len() < target {
+                    position -= 1;
+                    let Some((field, value)) = full.map.get_index(position) else {
+                        break;
+                    };
+                    if pattern.is_none_or(|pat| glob_match(pat, field)) {
+                        result.push((field.to_string(), value.clone()));
+                    }
+                }
+                (position as u64, result)
+            }
+            HashRepr::Packed(buf) => {
+                let entries: SmallVec<[(&str, &[u8]); COMPACT_THRESHOLD]> =
+                    PackedIter::new(buf).collect();
+                let len = entries.len();
+                let mut position = match cursor {
+                    0 => len,
+                    c => usize::try_from(c).map_or(len, |c| c.min(len)),
+                };
+                let mut result = Vec::with_capacity(target.min(position));
+                while position > 0 && result.len() < target {
+                    position -= 1;
+                    let (field, value) = entries[position];
+                    if pattern.is_none_or(|pat| glob_match(pat, field)) {
+                        result.push((field.to_owned(), Bytes::copy_from_slice(value)));
+                    }
+                }
+                (position as u64, result)
+            }
+        }
+    }
+
+    /// Samples random fields from the hash without allocating an intermediate
+    /// full copy of the hash.
+    pub(crate) fn rand_fields(
+        &self,
+        count: Option<i64>,
+        with_values: bool,
+    ) -> Vec<(String, Option<Bytes>)> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let mut rng = rand::rng();
+        match &self.0 {
+            HashRepr::Full(full) => {
+                let len = full.map.len();
+                let pick = |idx: usize, include_val: bool| {
+                    full.map.get_index(idx).map(|(f, v)| {
+                        (
+                            f.to_string(),
+                            if include_val { Some(v.clone()) } else { None },
+                        )
+                    })
+                };
+                match count {
+                    None => pick(rng.random_range(0..len), false).into_iter().collect(),
+                    Some(0) => Vec::new(),
+                    Some(n) if n > 0 => {
+                        let n = (n as usize).min(len);
+                        rand::seq::index::sample(&mut rng, len, n)
+                            .into_iter()
+                            .filter_map(|i| pick(i, with_values))
+                            .collect()
+                    }
+                    Some(n) => {
+                        let n = n.unsigned_abs() as usize;
+                        (0..n)
+                            .filter_map(|_| pick(rng.random_range(0..len), with_values))
+                            .collect()
+                    }
+                }
+            }
+            HashRepr::Packed(buf) => {
+                let entries: SmallVec<[(&str, &[u8]); COMPACT_THRESHOLD]> =
+                    PackedIter::new(buf).collect();
+                let len = entries.len();
+                if len == 0 {
+                    return Vec::new();
+                }
+                let make = |(f, v): (&str, &[u8]), include_val: bool| {
+                    (
+                        f.to_owned(),
+                        if include_val {
+                            Some(Bytes::copy_from_slice(v))
+                        } else {
+                            None
+                        },
+                    )
+                };
+                match count {
+                    None => vec![make(entries[rng.random_range(0..len)], false)],
+                    Some(0) => Vec::new(),
+                    Some(n) if n > 0 => {
+                        let n = (n as usize).min(len);
+                        rand::seq::index::sample(&mut rng, len, n)
+                            .into_iter()
+                            .map(|i| make(entries[i], with_values))
+                            .collect()
+                    }
+                    Some(n) => {
+                        let n = n.unsigned_abs() as usize;
+                        (0..n)
+                            .map(|_| make(entries[rng.random_range(0..len)], with_values))
+                            .collect()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Converts to a standard `HashMap` for snapshot serialization.
+    /// Zero-copy `Bytes::clone` for full hashes.
+    pub fn to_hash_map(&self) -> HashMap<String, Bytes> {
+        let mut out = HashMap::with_capacity(self.len());
+        for (k, v) in self.iter_bytes() {
+            out.insert(k.to_owned(), v);
+        }
+        out
     }
 }
 
@@ -262,23 +512,22 @@ impl PartialEq for HashValue {
         if self.len() != other.len() {
             return false;
         }
-        // every field in self must exist in other with the same value
-        for (k, v) in self.iter() {
-            match other.get(k) {
-                Some(ov) if ov == v => {}
-                _ => return false,
-            }
-        }
-        true
+        self.iter()
+            .all(|(k, v)| other.get(k).is_some_and(|ov| ov == v))
     }
 }
 
-/// Constructs a HashValue from a HashMap, choosing packed or full
-/// representation based on field count.
+/// Constructs a `HashValue` from a `HashMap`, choosing packed or full
+/// representation based on field count and field sizes.
 impl From<HashMap<String, Bytes>> for HashValue {
     fn from(map: HashMap<String, Bytes>) -> Self {
         if map.len() <= COMPACT_THRESHOLD && map.iter().all(|(k, v)| fits_packed(k, v)) {
-            let mut buf = Vec::with_capacity(HEADER_SIZE + map.len() * 16);
+            let cap = HEADER_SIZE
+                + map
+                    .iter()
+                    .map(|(k, v)| PACKED_HASH_ENTRY_OVERHEAD + k.len() + v.len())
+                    .sum::<usize>();
+            let mut buf = Vec::with_capacity(cap);
             buf.extend_from_slice(&(map.len() as u16).to_le_bytes());
             for (k, v) in &map {
                 let name_bytes = k.as_bytes();
@@ -287,31 +536,21 @@ impl From<HashMap<String, Bytes>> for HashValue {
                 buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
                 buf.extend_from_slice(v);
             }
-            HashValue::Packed(buf)
+            Self(HashRepr::Packed(buf))
         } else {
-            HashValue::Full(
+            Self(HashRepr::Full(
                 map.into_iter()
                     .map(|(k, v)| (CompactString::from(k), v))
                     .collect(),
-            )
+            ))
         }
     }
 }
 
-impl HashValue {
-    /// Converts to a standard HashMap for serialization.
-    pub fn to_hash_map(&self) -> HashMap<String, Bytes> {
-        self.iter()
-            .map(|(k, v)| (k.to_string(), Bytes::copy_from_slice(v)))
-            .collect()
-    }
-}
-
-/// Iterator over hash fields. For packed buffers this walks the contiguous
-/// byte buffer; for full maps it wraps the HashMap iterator.
+/// Iterator over hash fields as borrowed slices.
 pub enum HashIter<'a> {
     Packed(PackedIter<'a>),
-    Full(std::collections::hash_map::Iter<'a, CompactString, Bytes>),
+    Full(indexmap::map::Iter<'a, CompactString, Bytes>),
 }
 
 impl<'a> Iterator for HashIter<'a> {
@@ -332,12 +571,36 @@ impl<'a> Iterator for HashIter<'a> {
     }
 }
 
-impl<'a> ExactSizeIterator for HashIter<'a> {}
+/// Iterator over hash fields yielding zero-copy [`Bytes`] for full hashes.
+pub enum HashBytesIter<'a> {
+    Packed(PackedIter<'a>),
+    Full(indexmap::map::Iter<'a, CompactString, Bytes>),
+}
+
+impl<'a> Iterator for HashBytesIter<'a> {
+    type Item = (&'a str, Bytes);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            HashBytesIter::Packed(iter) => iter.next().map(|(k, v)| (k, Bytes::copy_from_slice(v))),
+            HashBytesIter::Full(iter) => iter.next().map(|(k, v)| (k.as_str(), v.clone())),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            HashBytesIter::Packed(iter) => iter.size_hint(),
+            HashBytesIter::Full(iter) => iter.size_hint(),
+        }
+    }
+}
 
 /// Zero-copy iterator over the packed byte buffer.
 ///
-/// All reads use checked accessors — if the buffer is truncated or corrupt,
-/// iteration simply stops (returns `None`) rather than panicking.
+/// All reads use checked accessors — if a buffer is truncated or corrupt,
+/// iteration stops gracefully rather than panicking. Because iteration may
+/// terminate early on malformed data, this iterator intentionally does NOT
+/// implement `ExactSizeIterator`.
 pub struct PackedIter<'a> {
     buf: &'a [u8],
     offset: usize,
@@ -354,29 +617,24 @@ impl<'a> PackedIter<'a> {
         }
     }
 
-    /// Advances to the next field, returning (entry_start_offset, name, value).
-    /// The entry_start_offset is the position where this field's framing begins.
+    /// Advances to the next field, returning `(entry_start_offset, name, value)`.
     fn next_with_offset(&mut self) -> Option<(usize, &'a str, &'a [u8])> {
         if self.remaining == 0 {
             return None;
         }
         let entry_start = self.offset;
 
-        // read name_len (u16)
         let name_len = read_u16(self.buf, self.offset)? as usize;
         self.offset = self.offset.checked_add(2)?;
 
-        // read name bytes
         let name_end = self.offset.checked_add(name_len)?;
         let name_bytes = self.buf.get(self.offset..name_end)?;
         let name = std::str::from_utf8(name_bytes).ok()?;
         self.offset = name_end;
 
-        // read val_len (u32)
         let val_len = read_u32(self.buf, self.offset)? as usize;
         self.offset = self.offset.checked_add(4)?;
 
-        // read value bytes
         let val_end = self.offset.checked_add(val_len)?;
         let val = self.buf.get(self.offset..val_end)?;
         self.offset = val_end;
@@ -394,43 +652,34 @@ impl<'a> Iterator for PackedIter<'a> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+        // Lower bound is 0 because checked accessors stop early on truncation.
+        (0, Some(self.remaining))
     }
 }
 
-impl<'a> ExactSizeIterator for PackedIter<'a> {}
-
-/// Rebuilds the packed buffer with a single field updated in-place.
-/// `field_start` is where the old field entry begins, `field_end` is
-/// where the next field starts (or buf.len() if it was the last field).
+/// Replaces a single field entry in the packed buffer.
 fn rebuild_with_update(
     buf: &mut Vec<u8>,
     field_start: usize,
     field_end: usize,
     name: &str,
-    new_val: &Bytes,
+    new_val: &[u8],
 ) {
     let name_bytes = name.as_bytes();
     let name_len = name_bytes.len() as u16;
     let val_len = new_val.len() as u32;
 
-    // build the replacement entry
-    let mut entry = Vec::with_capacity(2 + name_bytes.len() + 4 + new_val.len());
+    let mut entry =
+        Vec::with_capacity(PACKED_HASH_ENTRY_OVERHEAD + name_bytes.len() + new_val.len());
     entry.extend_from_slice(&name_len.to_le_bytes());
     entry.extend_from_slice(name_bytes);
     entry.extend_from_slice(&val_len.to_le_bytes());
     entry.extend_from_slice(new_val);
 
-    // splice it in
     buf.splice(field_start..field_end, entry);
 }
 
-/// Rebuilds the packed buffer with a single field removed.
-fn rebuild_without(buf: &mut Vec<u8>, field_start: usize, field_end: usize) {
-    buf.drain(field_start..field_end);
-}
-
-/// Drains a packed buffer into a HashMap for promotion.
+/// Drains a packed buffer into a `FullHash` on promotion.
 fn drain_packed_to_map(buf: &[u8]) -> FullHash {
     PackedIter::new(buf)
         .map(|(name, val)| (CompactString::from(name), Bytes::copy_from_slice(val)))
@@ -456,17 +705,17 @@ mod tests {
     #[test]
     fn packed_insert_and_get() {
         let mut h = HashValue::default();
-        h.insert("name".into(), Bytes::from("alice"));
+        assert!(h.insert("name".into(), Bytes::from("alice")));
         assert_eq!(h.get("name"), Some(b"alice".as_slice()));
-        assert!(matches!(h, HashValue::Packed(_)));
+        assert_eq!(h.get_bytes("name"), Some(Bytes::from("alice")));
+        assert!(h.is_packed());
     }
 
     #[test]
-    fn insert_returns_old_value() {
+    fn insert_reports_whether_field_is_new() {
         let mut h = HashValue::default();
-        assert!(h.insert("k".into(), Bytes::from("v1")).is_none());
-        let old = h.insert("k".into(), Bytes::from("v2"));
-        assert_eq!(old, Some(Bytes::from("v1")));
+        assert!(h.insert("k".into(), Bytes::from("v1")));
+        assert!(!h.insert("k".into(), Bytes::from("v2")));
         assert_eq!(h.get("k"), Some(b"v2".as_slice()));
     }
 
@@ -476,19 +725,20 @@ mod tests {
         for i in 0..=COMPACT_THRESHOLD {
             h.insert(format!("f{i}").into(), Bytes::from("v"));
         }
-        assert!(matches!(h, HashValue::Full(_)));
-        // all fields still accessible
+        assert!(!h.is_packed());
+        assert_eq!(h.encoding_name(), "hashtable");
         for i in 0..=COMPACT_THRESHOLD {
             assert!(h.contains_key(&format!("f{i}")));
+            assert_eq!(h.get_bytes(&format!("f{i}")), Some(Bytes::from("v")));
         }
     }
 
     #[test]
-    fn remove_returns_value() {
+    fn remove_reports_existence() {
         let mut h = HashValue::default();
         h.insert("x".into(), Bytes::from("1"));
-        let removed = h.remove("x");
-        assert_eq!(removed, Some(Bytes::from("1")));
+        assert!(h.remove("x"));
+        assert!(!h.remove("x"));
         assert!(h.is_empty());
     }
 
@@ -510,7 +760,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("a".into(), Bytes::from("1"));
         let h = HashValue::from(map);
-        assert!(matches!(h, HashValue::Packed(_)));
+        assert!(h.is_packed());
         assert_eq!(h.get("a"), Some(b"1".as_slice()));
     }
 
@@ -521,7 +771,7 @@ mod tests {
             map.insert(format!("f{i}"), Bytes::from("v"));
         }
         let h = HashValue::from(map);
-        assert!(matches!(h, HashValue::Full(_)));
+        assert!(!h.is_packed());
     }
 
     #[test]
@@ -540,7 +790,7 @@ mod tests {
         h.insert("a".into(), Bytes::from("1"));
         h.insert("b".into(), Bytes::from("2"));
         h.insert("c".into(), Bytes::from("3"));
-        h.remove("b");
+        assert!(h.remove("b"));
         assert_eq!(h.len(), 2);
         assert_eq!(h.get("a"), Some(b"1".as_slice()));
         assert_eq!(h.get("b"), None);
@@ -577,9 +827,9 @@ mod tests {
 
     #[test]
     fn truncated_buffer_does_not_panic() {
-        // a buffer with count=5 but no actual field data
-        let h = HashValue::Packed(vec![5, 0]);
+        let h = HashValue(HashRepr::Packed(vec![5, 0]));
         assert_eq!(h.get("anything"), None);
         assert_eq!(h.iter().count(), 0);
+        assert_eq!(h.iter().size_hint(), (0, Some(5)));
     }
 }

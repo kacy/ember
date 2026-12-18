@@ -2,13 +2,13 @@
 //!
 //! Measures the full async path: mpsc send to shard, keyspace operation,
 //! oneshot reply. Isolates channel overhead from TCP/protocol costs.
-//! Run with `cargo bench -p emberkv-core -- engine`.
+//! Run with `cargo bench -p emberkv-core --bench engine`.
 
 use std::hint::black_box;
 
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, Criterion};
-use ember_core::{Engine, ShardRequest};
+use ember_core::{Engine, SetCondition, ShardRequest};
 
 const SHARD_COUNT: usize = 4;
 const KEY_COUNT: usize = 10_000;
@@ -36,8 +36,7 @@ fn bench_engine(c: &mut Criterion) {
                         key: key.clone(),
                         value: value.clone(),
                         expire: None,
-                        nx: false,
-                        xx: false,
+                        condition: SetCondition::Always,
                     },
                 )
                 .await
@@ -77,8 +76,7 @@ fn bench_engine(c: &mut Criterion) {
                                 key: "key:0".into(),
                                 value: v,
                                 expire: None,
-                                nx: false,
-                                xx: false,
+                                condition: SetCondition::Always,
                             },
                         )
                         .await

@@ -8,7 +8,7 @@
 //! because dropping data structures is CPU-bound work that would starve
 //! the async executor.
 
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender};
 
 use crate::keyspace::EntryMap;
 use crate::memory::is_large_value;
@@ -52,7 +52,7 @@ impl DropHandle {
         if let Err(e) = std::thread::Builder::new()
             .name("ember-drop".into())
             .spawn(move || {
-                // just drain the channel — dropping each item frees the memory
+                // Drain the channel — dropping each item frees its memory.
                 while rx.recv().is_ok() {}
             })
         {
@@ -65,22 +65,20 @@ impl DropHandle {
     /// Defers dropping a value to the background thread if it's large enough
     /// to be worth the channel overhead. Small values are dropped inline.
     ///
-    /// If the channel is full, falls back to inline drop — never blocks.
+    /// If the channel is full or disconnected, the returned `Err` drops the
+    /// value inline — never blocks.
     pub fn defer_value(&self, value: Value) {
         if !is_large_value(&value) {
-            return; // small value — inline drop is fine
+            return;
         }
-        // try_send: never block the shard even if the drop thread is behind
-        match self.tx.try_send(Droppable::Value(value)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(item)) => {
-                // channel full — drop inline as fallback
-                drop(item);
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                // drop thread gone — nothing we can do, value drops here
-            }
-        }
+        let _ = self.tx.try_send(Droppable::Value(value));
+    }
+
+    /// Defers dropping a value to the background thread regardless of size
+    /// (used by `UNLINK`). Falls back to inline drop if the channel is full
+    /// or disconnected.
+    pub(crate) fn defer_value_always(&self, value: Value) {
+        let _ = self.tx.try_send(Droppable::Value(value));
     }
 
     /// Defers dropping all entries from a flush operation. Always deferred
@@ -89,13 +87,7 @@ impl DropHandle {
         if entries.is_empty() {
             return;
         }
-        match self.tx.try_send(Droppable::Entries(entries)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(item)) => {
-                drop(item);
-            }
-            Err(TrySendError::Disconnected(_)) => {}
-        }
+        let _ = self.tx.try_send(Droppable::Entries(entries));
     }
 }
 
@@ -103,39 +95,122 @@ impl DropHandle {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    /// Byte owner that records when and on which thread it was dropped.
+    struct TrackedPayload {
+        bytes: Vec<u8>,
+        dropped_count: Arc<AtomicUsize>,
+        dropped_thread: Arc<Mutex<Option<ThreadId>>>,
+    }
+
+    impl AsRef<[u8]> for TrackedPayload {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl Drop for TrackedPayload {
+        fn drop(&mut self) {
+            *self.dropped_thread.lock().unwrap() = Some(std::thread::current().id());
+            self.dropped_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn tracked_bytes(
+        data: &[u8],
+        dropped_count: &Arc<AtomicUsize>,
+        dropped_thread: &Arc<Mutex<Option<ThreadId>>>,
+    ) -> Bytes {
+        Bytes::from_owner(TrackedPayload {
+            bytes: data.to_vec(),
+            dropped_count: Arc::clone(dropped_count),
+            dropped_thread: Arc::clone(dropped_thread),
+        })
+    }
+
+    fn wait_for_drops(count: &AtomicUsize, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while count.load(Ordering::Acquire) < expected {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} drops (got {})",
+                count.load(Ordering::Acquire)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn defer_small_value_drops_inline() {
         let handle = DropHandle::spawn();
-        // small string — should not be sent to channel
-        handle.defer_value(Value::String(Bytes::from("hello")));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let thread_id = Arc::new(Mutex::new(None));
+        let val = Value::String(tracked_bytes(b"hello", &drops, &thread_id));
+
+        handle.defer_value(val);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert_eq!(
+            *thread_id.lock().unwrap(),
+            Some(std::thread::current().id())
+        );
     }
 
     #[test]
-    fn defer_large_list() {
+    fn defer_value_always_runs_on_background_thread() {
         let handle = DropHandle::spawn();
-        let mut list = VecDeque::new();
-        for i in 0..100 {
-            list.push_back(Bytes::from(format!("item-{i}")));
-        }
-        handle.defer_value(Value::List(list.into_iter().collect()));
-        // give the drop thread a moment to process
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let thread_id = Arc::new(Mutex::new(None));
+        let val = Value::String(tracked_bytes(b"small", &drops, &thread_id));
+
+        handle.defer_value_always(val);
+        wait_for_drops(&drops, 1);
+        assert_ne!(
+            *thread_id.lock().unwrap(),
+            Some(std::thread::current().id())
+        );
     }
 
     #[test]
-    fn defer_entries_from_flush() {
+    fn defer_large_list_drops_on_background_thread() {
         let handle = DropHandle::spawn();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let thread_id = Arc::new(Mutex::new(None));
+        let items: Vec<Bytes> = (0..100)
+            .map(|i| tracked_bytes(format!("item-{i}").as_bytes(), &drops, &thread_id))
+            .collect();
+
+        handle.defer_value(Value::List(items.into_iter().collect()));
+        wait_for_drops(&drops, 100);
+        assert_ne!(
+            *thread_id.lock().unwrap(),
+            Some(std::thread::current().id())
+        );
+    }
+
+    #[test]
+    fn defer_entries_from_flush_drops_on_background_thread() {
+        let handle = DropHandle::spawn();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let thread_id = Arc::new(Mutex::new(None));
         let mut entries = EntryMap::default();
         for i in 0..10 {
+            let bytes = tracked_bytes(format!("val-{i}").as_bytes(), &drops, &thread_id);
             entries.insert(
                 compact_str::CompactString::from(format!("key-{i}").as_str()),
-                crate::keyspace::Entry::new(Value::String(Bytes::from(format!("val-{i}"))), None),
+                crate::keyspace::Entry::with_parts(Value::String(bytes), crate::time::NO_EXPIRY, 0),
             );
         }
+
         handle.defer_entries(entries);
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        wait_for_drops(&drops, 10);
+        assert_ne!(
+            *thread_id.lock().unwrap(),
+            Some(std::thread::current().id())
+        );
     }
 
     #[test]

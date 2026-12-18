@@ -37,37 +37,20 @@ pub const MEMORY_SAFETY_MARGIN_PERCENT: usize = 90;
 ///
 /// Returns the number of bytes at which writes should be rejected or
 /// eviction should begin — always less than the raw configured limit.
+#[inline]
 pub fn effective_limit(max_bytes: usize) -> usize {
     // use u128 intermediate to avoid overflow on large max_bytes values
     // while preserving precision for small values
     ((max_bytes as u128) * (MEMORY_SAFETY_MARGIN_PERCENT as u128) / 100) as usize
 }
 
-/// Estimated overhead per entry in the HashMap.
+/// Estimated per-entry overhead in the `IndexMap` keyspace on 64-bit platforms.
 ///
-/// Accounts for: the CompactString key (24 bytes inline on 64-bit),
-/// Entry struct fields (Value enum tag + Bytes/collection inline storage,
-/// expires_at_ms, last_access_secs), plus hashbrown
-/// per-entry bookkeeping (1 control byte + empty slot waste at ~87.5%
-/// load factor).
-///
-/// Reduced from 128 to 104 after structural optimizations:
-/// - moved 8-byte `version` field to a lazy side table
-/// - packed a cached value size as u32 (was usize); the field is gone
-///   now that every value type counts its own size
-/// - bumped from 100 to 104 for CI platforms where Entry is 72 bytes
-/// - bumped to 120 for the `IndexMap` keyspace, which stores each entry's
-///   hash (8 bytes) next to it and keeps an index table (8 bytes plus a
-///   control byte per slot)
-///
-/// This is calibrated from `std::mem::size_of` on 64-bit platforms. The
-/// exact value varies by compiler version, but precision isn't critical —
-/// we use this for eviction triggers and memory reporting, not correctness.
-/// Overestimating is fine (triggers eviction earlier); underestimating could
-/// let memory grow slightly beyond the configured limit.
-///
-/// The `entry_overhead_not_too_small` test validates this constant against
-/// the actual struct sizes on each platform.
+/// Covers the inline `CompactString` key (24 bytes), `Entry` struct (`Value`
+/// enum + `expires_at_ms` + `last_access_secs`), and `IndexMap` bookkeeping
+/// (8-byte stored hash + 8-byte index slot + 1 control byte, plus load-factor
+/// headroom). Validated against `std::mem::size_of` by
+/// `entry_overhead_not_too_small`.
 pub(crate) const ENTRY_OVERHEAD: usize = 120;
 
 /// Tracks memory usage for a single keyspace.
@@ -75,13 +58,14 @@ pub(crate) const ENTRY_OVERHEAD: usize = 120;
 /// All updates are explicit — callers must call `add` / `remove` on every
 /// mutation. This avoids any hidden scanning cost.
 #[derive(Debug)]
-pub struct MemoryTracker {
+pub(crate) struct MemoryTracker {
     used_bytes: usize,
     key_count: usize,
 }
 
 impl MemoryTracker {
     /// Creates a tracker with zero usage.
+    #[inline]
     pub fn new() -> Self {
         Self {
             used_bytes: 0,
@@ -90,45 +74,37 @@ impl MemoryTracker {
     }
 
     /// Resets tracking to zero. Used by FLUSHDB.
+    #[inline]
     pub fn reset(&mut self) {
         self.used_bytes = 0;
         self.key_count = 0;
     }
 
     /// Returns the current estimated memory usage in bytes.
+    #[inline]
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
     }
 
     /// Returns the number of tracked keys.
+    #[inline]
     pub fn key_count(&self) -> usize {
         self.key_count
     }
 
     /// Records the addition of a new entry.
+    #[inline]
     pub fn add(&mut self, key: &str, value: &Value) {
-        self.used_bytes += entry_size(key, value);
+        self.used_bytes = self.used_bytes.saturating_add(entry_size(key, value));
         self.key_count += 1;
     }
 
     /// Records the removal of an entry.
+    #[inline]
     pub fn remove(&mut self, key: &str, value: &Value) {
         let size = entry_size(key, value);
         self.used_bytes = self.used_bytes.saturating_sub(size);
         self.key_count = self.key_count.saturating_sub(1);
-    }
-
-    /// Adjusts tracking when a key's value is overwritten.
-    ///
-    /// Removes the old value's contribution and adds the new one.
-    /// Key count stays the same.
-    pub fn replace(&mut self, key: &str, old_value: &Value, new_value: &Value) {
-        let old_size = entry_size(key, old_value);
-        let new_size = entry_size(key, new_value);
-        self.used_bytes = self
-            .used_bytes
-            .saturating_sub(old_size)
-            .saturating_add(new_size);
     }
 
     /// Adjusts used bytes for an in-place mutation (e.g. list push/pop)
@@ -136,6 +112,7 @@ impl MemoryTracker {
     ///
     /// `old_entry_size` and `new_entry_size` are the full entry sizes
     /// (as returned by `entry_size`) before and after the mutation.
+    #[inline]
     pub fn adjust(&mut self, old_entry_size: usize, new_entry_size: usize) {
         self.used_bytes = self
             .used_bytes
@@ -143,26 +120,9 @@ impl MemoryTracker {
             .saturating_add(new_entry_size);
     }
 
-    /// Increases used bytes by `delta` without scanning the entry.
-    ///
-    /// Use this when the caller already knows the exact number of bytes
-    /// being added (e.g. list push where element sizes are precomputed).
-    /// Does not change the key count.
-    pub fn grow_by(&mut self, delta: usize) {
-        self.used_bytes = self.used_bytes.saturating_add(delta);
-    }
-
-    /// Decreases used bytes by `delta` without scanning the entry.
-    ///
-    /// Use this when the caller already knows the exact number of bytes
-    /// being removed (e.g. list pop where the popped element length is known).
-    /// Does not change the key count.
-    pub fn shrink_by(&mut self, delta: usize) {
-        self.used_bytes = self.used_bytes.saturating_sub(delta);
-    }
-
     /// Removes an entry with an explicit size, useful when the value has
     /// already been mutated and the original size was captured beforehand.
+    #[inline]
     pub fn remove_with_size(&mut self, size: usize) {
         self.used_bytes = self.used_bytes.saturating_sub(size);
         self.key_count = self.key_count.saturating_sub(1);
@@ -208,6 +168,7 @@ pub fn is_large_value(value: &Value) -> bool {
 /// Estimates the total memory footprint of a single entry.
 ///
 /// key heap allocation + value bytes + fixed per-entry overhead.
+#[inline]
 pub fn entry_size(key: &str, value: &Value) -> usize {
     key.len() + value_size(value) + ENTRY_OVERHEAD
 }
@@ -245,6 +206,7 @@ pub(crate) const HASHSET_MEMBER_OVERHEAD: usize = 40;
 pub(crate) const HASHSET_BASE_OVERHEAD: usize = 48;
 
 /// Returns the byte size of a value's payload.
+#[inline]
 pub fn value_size(value: &Value) -> usize {
     match value {
         Value::String(data) => data.len(),
@@ -297,19 +259,18 @@ mod tests {
     }
 
     #[test]
-    fn replace_adjusts_usage() {
+    fn adjust_updates_usage() {
         let mut t = MemoryTracker::new();
         let old = string_val("short");
         let new = string_val("a much longer value here");
         t.add("k", &old);
 
         let before = t.used_bytes();
-        t.replace("k", &old, &new);
+        t.adjust(entry_size("k", &old), entry_size("k", &new));
 
         assert_eq!(t.key_count(), 1);
-        // new value is longer, so usage should increase
         assert!(t.used_bytes() > before);
-        assert_eq!(t.used_bytes(), entry_size("k", &new),);
+        assert_eq!(t.used_bytes(), entry_size("k", &new));
     }
 
     #[test]

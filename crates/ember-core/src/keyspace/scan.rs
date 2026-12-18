@@ -1,6 +1,10 @@
 //! SCAN over the keyspace.
 
-use super::*;
+use crate::glob::glob_match;
+#[cfg(feature = "protobuf")]
+use crate::types::Value;
+
+use super::{Entry, Keyspace};
 
 impl Keyspace {
     /// Scans proto keys starting from a cursor position.
@@ -50,7 +54,7 @@ impl Keyspace {
     /// `swap_remove` only moves the last entry, which the walk has already
     /// passed, into a lower slot. It may be returned twice. Keys added
     /// during the scan go at the end and may be missed, as Redis allows.
-    fn scan_entries(
+    pub(super) fn scan_entries(
         &self,
         cursor: u64,
         count: usize,
@@ -65,10 +69,9 @@ impl Keyspace {
         let mut keys = Vec::with_capacity(target.min(position));
         while position > 0 && keys.len() < target {
             position -= 1;
-            let (key, entry) = &self
-                .entries
-                .get_index(position)
-                .expect("position is below len");
+            let Some((key, entry)) = self.entries.get_index(position) else {
+                break;
+            };
             if !entry.is_expired() && keep(key, entry) {
                 keys.push(key.to_string());
             }

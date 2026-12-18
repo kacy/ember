@@ -35,8 +35,14 @@ impl<T> BlockList<T> {
         self.len
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+    /// Returns a reference to the element at position `index`, or `None` if
+    /// out of bounds. O(n / MAX_BLOCK).
+    pub fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.len {
+            return None;
+        }
+        let (b, i) = self.locate(index);
+        self.blocks.get(b)?.get(i)
     }
 
     /// Returns the block and offset of position `index`. Positions at or
@@ -204,6 +210,10 @@ mod tests {
         assert!(list.blocks.iter().all(|b| !b.is_empty()));
         assert!(list.iter().eq(model.iter()));
         assert!(list.iter().rev().eq(model.iter().rev()));
+        assert_eq!(list.get(model.len()), None);
+        for i in [0, 1, model.len() / 2, model.len().saturating_sub(1)] {
+            assert_eq!(list.get(i), model.get(i));
+        }
     }
 
     #[test]
@@ -281,7 +291,7 @@ mod tests {
         assert_eq!(list.drain_back(700), tail);
         assert_same(&list, &model);
         assert_eq!(list.drain_back(10_000).len(), model.len());
-        assert!(list.is_empty());
+        assert_eq!(list.len(), 0);
         assert!(list.drain_front(5).is_empty());
     }
 }

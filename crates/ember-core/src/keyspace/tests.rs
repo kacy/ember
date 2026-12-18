@@ -1,10 +1,17 @@
-use super::*;
 use std::thread;
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use crate::types::sorted_set::ZAddFlags;
+use crate::types::{InsertPosition, ListSide};
+
+use super::*;
 
 #[test]
 fn del_existing() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("val"), None, false, false);
+    ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
     assert!(ks.del("key"));
     assert_eq!(ks.get("key").unwrap(), None);
 }
@@ -18,7 +25,12 @@ fn del_missing() {
 #[test]
 fn exists_present_and_absent() {
     let mut ks = Keyspace::new();
-    ks.set("yes".into(), Bytes::from("here"), None, false, false);
+    ks.set(
+        "yes".into(),
+        Bytes::from("here"),
+        None,
+        SetCondition::Always,
+    );
     assert!(ks.exists("yes"));
     assert!(!ks.exists("no"));
 }
@@ -26,7 +38,7 @@ fn exists_present_and_absent() {
 #[test]
 fn ttl_no_expiry() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("val"), None, false, false);
+    ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
     assert_eq!(ks.ttl("key"), TtlResult::NoExpiry);
 }
 
@@ -43,8 +55,7 @@ fn ttl_with_expiry() {
         "key".into(),
         Bytes::from("val"),
         Some(Duration::from_secs(100)),
-        false,
-        false,
+        SetCondition::Always,
     );
     match ks.ttl("key") {
         TtlResult::Seconds(s) => assert!((98..=100).contains(&s)),
@@ -59,8 +70,7 @@ fn ttl_expired_key() {
         "temp".into(),
         Bytes::from("val"),
         Some(Duration::from_millis(10)),
-        false,
-        false,
+        SetCondition::Always,
     );
     thread::sleep(Duration::from_millis(30));
     assert_eq!(ks.ttl("temp"), TtlResult::NotFound);
@@ -69,7 +79,7 @@ fn ttl_expired_key() {
 #[test]
 fn expire_existing_key() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("val"), None, false, false);
+    ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
     assert!(ks.expire("key", 60));
     match ks.ttl("key") {
         TtlResult::Seconds(s) => assert!((58..=60).contains(&s)),
@@ -90,8 +100,7 @@ fn del_expired_key_returns_false() {
         "temp".into(),
         Bytes::from("val"),
         Some(Duration::from_millis(10)),
-        false,
-        false,
+        SetCondition::Always,
     );
     thread::sleep(Duration::from_millis(30));
     // key is expired, del should return false (not found)
@@ -104,7 +113,12 @@ fn del_expired_key_returns_false() {
 fn memory_increases_on_set() {
     let mut ks = Keyspace::new();
     assert_eq!(ks.stats().used_bytes, 0);
-    ks.set("key".into(), Bytes::from("value"), None, false, false);
+    ks.set(
+        "key".into(),
+        Bytes::from("value"),
+        None,
+        SetCondition::Always,
+    );
     assert!(ks.stats().used_bytes > 0);
     assert_eq!(ks.stats().key_count, 1);
 }
@@ -112,7 +126,12 @@ fn memory_increases_on_set() {
 #[test]
 fn memory_decreases_on_del() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("value"), None, false, false);
+    ks.set(
+        "key".into(),
+        Bytes::from("value"),
+        None,
+        SetCondition::Always,
+    );
     let after_set = ks.stats().used_bytes;
     ks.del("key");
     assert_eq!(ks.stats().used_bytes, 0);
@@ -122,15 +141,19 @@ fn memory_decreases_on_del() {
 #[test]
 fn memory_adjusts_on_overwrite() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("short"), None, false, false);
+    ks.set(
+        "key".into(),
+        Bytes::from("short"),
+        None,
+        SetCondition::Always,
+    );
     let small = ks.stats().used_bytes;
 
     ks.set(
         "key".into(),
         Bytes::from("a much longer value"),
         None,
-        false,
-        false,
+        SetCondition::Always,
     );
     let large = ks.stats().used_bytes;
 
@@ -145,8 +168,7 @@ fn memory_decreases_on_expired_removal() {
         "temp".into(),
         Bytes::from("data"),
         Some(Duration::from_millis(10)),
-        false,
-        false,
+        SetCondition::Always,
     );
     assert!(ks.stats().used_bytes > 0);
     thread::sleep(Duration::from_millis(30));
@@ -159,20 +181,18 @@ fn memory_decreases_on_expired_removal() {
 #[test]
 fn stats_tracks_expiry_count() {
     let mut ks = Keyspace::new();
-    ks.set("a".into(), Bytes::from("1"), None, false, false);
+    ks.set("a".into(), Bytes::from("1"), None, SetCondition::Always);
     ks.set(
         "b".into(),
         Bytes::from("2"),
         Some(Duration::from_secs(100)),
-        false,
-        false,
+        SetCondition::Always,
     );
     ks.set(
         "c".into(),
         Bytes::from("3"),
         Some(Duration::from_secs(200)),
-        false,
-        false,
+        SetCondition::Always,
     );
 
     let stats = ks.stats();
@@ -186,7 +206,12 @@ fn stats_tracks_expiry_count() {
 fn scan_finishes_in_len_over_count_calls() {
     let mut ks = Keyspace::new();
     for i in 0..100 {
-        ks.set(format!("k{i}"), Bytes::from("v"), None, false, false);
+        ks.set(
+            format!("k{i}"),
+            Bytes::from("v"),
+            None,
+            SetCondition::Always,
+        );
     }
     let (mut cursor, mut calls, mut seen) = (0, 0, 0);
     loop {
@@ -205,7 +230,12 @@ fn scan_finishes_in_len_over_count_calls() {
 fn scan_returns_every_key_present_for_the_whole_scan() {
     let mut ks = Keyspace::new();
     for i in 0..200 {
-        ks.set(format!("k{i}"), Bytes::from("v"), None, false, false);
+        ks.set(
+            format!("k{i}"),
+            Bytes::from("v"),
+            None,
+            SetCondition::Always,
+        );
     }
     // even-numbered keys stay; odd ones are deleted while scanning
     let mut found = std::collections::HashSet::new();
@@ -264,12 +294,12 @@ fn noeviction_returns_oom_when_full() {
 
     // first key should fit
     assert_eq!(
-        ks.set("a".into(), Bytes::from("val"), None, false, false),
+        ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
         SetResult::Ok
     );
 
     // second key should push us over the limit
-    let result = ks.set("b".into(), Bytes::from("val"), None, false, false);
+    let result = ks.set("b".into(), Bytes::from("val"), None, SetCondition::Always);
     assert_eq!(result, SetResult::OutOfMemory);
 
     // original key should still be there
@@ -293,7 +323,8 @@ fn memory_matches_the_entries_after_collection_writes() {
         .unwrap();
     ks.lpush("l", &[b("dddd")]).unwrap();
     ks.lset("l", 1, b("eeeeee")).unwrap();
-    ks.linsert("l", true, b"cc", b("f")).unwrap();
+    ks.linsert("l", InsertPosition::Before, b"cc", b("f"))
+        .unwrap();
     ks.lrem("l", 0, b"bbb").unwrap();
     ks.ltrim("l", 1, -1).unwrap();
     ks.lpop("l").unwrap();
@@ -352,8 +383,7 @@ fn a_key_expired_on_access_is_reported() {
         "k".into(),
         Bytes::from("v"),
         Some(std::time::Duration::from_millis(5)),
-        false,
-        false,
+        SetCondition::Always,
     );
     thread::sleep(std::time::Duration::from_millis(20));
     assert!(ks.get("k").unwrap().is_none());
@@ -371,13 +401,13 @@ fn lru_eviction_makes_room() {
     let mut ks = Keyspace::with_config(config);
 
     assert_eq!(
-        ks.set("a".into(), Bytes::from("val"), None, false, false),
+        ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
         SetResult::Ok
     );
 
     // this should trigger eviction of "a" to make room
     assert_eq!(
-        ks.set("b".into(), Bytes::from("val"), None, false, false),
+        ks.set("b".into(), Bytes::from("val"), None, SetCondition::Always),
         SetResult::Ok
     );
 
@@ -396,14 +426,14 @@ fn a_write_too_large_for_the_limit_evicts_nothing() {
     let mut ks = Keyspace::with_config(config);
     for key in ["a", "b"] {
         assert_eq!(
-            ks.set(key.into(), Bytes::from("val"), None, false, false),
+            ks.set(key.into(), Bytes::from("val"), None, SetCondition::Always),
             SetResult::Ok
         );
     }
 
     let huge = Bytes::from(vec![0u8; one_entry_limit() * 8]);
     assert_eq!(
-        ks.set("c".into(), huge, None, false, false),
+        ks.set("c".into(), huge, None, SetCondition::Always),
         SetResult::OutOfMemory
     );
     assert!(
@@ -426,12 +456,12 @@ fn lmove_and_copy_never_evict_their_source() {
     let mut ks = Keyspace::new();
     ks.rpush("list", &[Bytes::from("a"), Bytes::from("b")])
         .unwrap();
-    ks.set("str".into(), Bytes::from("v"), None, false, false);
+    ks.set("str".into(), Bytes::from("v"), None, SetCondition::Always);
     lru_capped(&mut ks, 0);
 
     // a new destination needs room, and only the source could make it
     assert_eq!(
-        ks.lmove("list", "dest", true, true),
+        ks.lmove("list", "dest", ListSide::Left, ListSide::Left),
         Err(WriteError::OutOfMemory)
     );
     assert_eq!(ks.llen("list"), Ok(2));
@@ -464,7 +494,7 @@ fn setrange_with_an_empty_value_changes_nothing() {
     let mut ks = Keyspace::new();
     assert_eq!(ks.setrange("missing", 1_000_000, b""), Ok(0));
     assert!(!ks.exists("missing"));
-    ks.set("k".into(), Bytes::from("abc"), None, false, false);
+    ks.set("k".into(), Bytes::from("abc"), None, SetCondition::Always);
     assert_eq!(ks.setrange("k", 10, b""), Ok(3));
     assert_eq!(
         ks.get("k").unwrap(),
@@ -478,7 +508,7 @@ fn lmove_rotating_a_one_element_list_keeps_its_ttl() {
     ks.rpush("list", &[Bytes::from("only")]).unwrap();
     assert!(ks.expire("list", 100));
     assert_eq!(
-        ks.lmove("list", "list", true, false),
+        ks.lmove("list", "list", ListSide::Left, ListSide::Right),
         Ok(Some(Bytes::from("only")))
     );
     assert!(matches!(ks.ttl("list"), TtlResult::Seconds(_)));
@@ -528,11 +558,11 @@ fn safety_margin_rejects_near_raw_limit() {
     let mut ks = Keyspace::with_config(config);
 
     assert_eq!(
-        ks.set("a".into(), Bytes::from("val"), None, false, false),
+        ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
         SetResult::Ok
     );
 
-    let result = ks.set("b".into(), Bytes::from("val"), None, false, false);
+    let result = ks.set("b".into(), Bytes::from("val"), None, SetCondition::Always);
     assert_eq!(result, SetResult::OutOfMemory);
 }
 
@@ -546,13 +576,13 @@ fn overwrite_same_size_succeeds_at_limit() {
     let mut ks = Keyspace::with_config(config);
 
     assert_eq!(
-        ks.set("a".into(), Bytes::from("val"), None, false, false),
+        ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
         SetResult::Ok
     );
 
     // overwriting with same-size value should succeed — no net increase
     assert_eq!(
-        ks.set("a".into(), Bytes::from("new"), None, false, false),
+        ks.set("a".into(), Bytes::from("new"), None, SetCondition::Always),
         SetResult::Ok
     );
     assert_eq!(
@@ -571,13 +601,18 @@ fn overwrite_larger_value_respects_limit() {
     let mut ks = Keyspace::with_config(config);
 
     assert_eq!(
-        ks.set("a".into(), Bytes::from("val"), None, false, false),
+        ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
         SetResult::Ok
     );
 
     // overwriting with a much larger value should fail if it exceeds limit
     let big_value = "x".repeat(200);
-    let result = ks.set("a".into(), Bytes::from(big_value), None, false, false);
+    let result = ks.set(
+        "a".into(),
+        Bytes::from(big_value),
+        None,
+        SetCondition::Always,
+    );
     assert_eq!(result, SetResult::OutOfMemory);
 
     // original value should still be intact
@@ -592,13 +627,12 @@ fn overwrite_larger_value_respects_limit() {
 #[test]
 fn iter_entries_returns_live_entries() {
     let mut ks = Keyspace::new();
-    ks.set("a".into(), Bytes::from("1"), None, false, false);
+    ks.set("a".into(), Bytes::from("1"), None, SetCondition::Always);
     ks.set(
         "b".into(),
         Bytes::from("2"),
         Some(Duration::from_secs(100)),
-        false,
-        false,
+        SetCondition::Always,
     );
 
     let entries: Vec<_> = ks.iter_entries().collect();
@@ -612,10 +646,14 @@ fn iter_entries_skips_expired() {
         "dead".into(),
         Bytes::from("gone"),
         Some(Duration::from_millis(1)),
-        false,
-        false,
+        SetCondition::Always,
     );
-    ks.set("alive".into(), Bytes::from("here"), None, false, false);
+    ks.set(
+        "alive".into(),
+        Bytes::from("here"),
+        None,
+        SetCondition::Always,
+    );
     thread::sleep(Duration::from_millis(10));
 
     let entries: Vec<_> = ks.iter_entries().collect();
@@ -626,7 +664,12 @@ fn iter_entries_skips_expired() {
 #[test]
 fn iter_entries_ttl_for_no_expiry() {
     let mut ks = Keyspace::new();
-    ks.set("permanent".into(), Bytes::from("val"), None, false, false);
+    ks.set(
+        "permanent".into(),
+        Bytes::from("val"),
+        None,
+        SetCondition::Always,
+    );
 
     let entries: Vec<_> = ks.iter_entries().collect();
     assert_eq!(entries[0].2, -1);
@@ -648,21 +691,18 @@ fn restore_adds_entry() {
 #[test]
 fn restore_with_zero_ttl_expires_immediately() {
     let mut ks = Keyspace::new();
-    // TTL of 0 should create entry that expires immediately
     ks.restore(
         "short-lived".into(),
         Value::String(Bytes::from("data")),
-        Some(Duration::from_millis(1)),
+        Some(Duration::ZERO),
     );
-    // Entry exists but will be expired on access
-    std::thread::sleep(Duration::from_millis(5));
-    assert!(ks.get("short-lived").is_err() || ks.get("short-lived").unwrap().is_none());
+    assert_eq!(ks.get("short-lived"), Ok(None));
 }
 
 #[test]
 fn restore_overwrites_existing() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("old"), None, false, false);
+    ks.set("key".into(), Bytes::from("old"), None, SetCondition::Always);
     ks.restore("key".into(), Value::String(Bytes::from("new")), None);
     assert_eq!(
         ks.get("key").unwrap(),
@@ -695,7 +735,12 @@ fn no_limit_never_rejects() {
     let mut ks = Keyspace::new();
     for i in 0..100 {
         assert_eq!(
-            ks.set(format!("key:{i}"), Bytes::from("value"), None, false, false),
+            ks.set(
+                format!("key:{i}"),
+                Bytes::from("value"),
+                None,
+                SetCondition::Always
+            ),
             SetResult::Ok
         );
     }
@@ -705,13 +750,12 @@ fn no_limit_never_rejects() {
 #[test]
 fn clear_removes_all_keys() {
     let mut ks = Keyspace::new();
-    ks.set("a".into(), Bytes::from("1"), None, false, false);
+    ks.set("a".into(), Bytes::from("1"), None, SetCondition::Always);
     ks.set(
         "b".into(),
         Bytes::from("2"),
         Some(Duration::from_secs(60)),
-        false,
-        false,
+        SetCondition::Always,
     );
     ks.lpush("list", &[Bytes::from("x")]).unwrap();
 
@@ -732,9 +776,9 @@ fn clear_removes_all_keys() {
 #[test]
 fn scan_returns_keys() {
     let mut ks = Keyspace::new();
-    ks.set("key1".into(), Bytes::from("a"), None, false, false);
-    ks.set("key2".into(), Bytes::from("b"), None, false, false);
-    ks.set("key3".into(), Bytes::from("c"), None, false, false);
+    ks.set("key1".into(), Bytes::from("a"), None, SetCondition::Always);
+    ks.set("key2".into(), Bytes::from("b"), None, SetCondition::Always);
+    ks.set("key3".into(), Bytes::from("c"), None, SetCondition::Always);
 
     let (cursor, keys) = ks.scan_keys(0, 10, None);
     assert_eq!(cursor, 0); // complete in one pass
@@ -752,9 +796,24 @@ fn scan_empty_keyspace() {
 #[test]
 fn scan_with_pattern() {
     let mut ks = Keyspace::new();
-    ks.set("user:1".into(), Bytes::from("a"), None, false, false);
-    ks.set("user:2".into(), Bytes::from("b"), None, false, false);
-    ks.set("item:1".into(), Bytes::from("c"), None, false, false);
+    ks.set(
+        "user:1".into(),
+        Bytes::from("a"),
+        None,
+        SetCondition::Always,
+    );
+    ks.set(
+        "user:2".into(),
+        Bytes::from("b"),
+        None,
+        SetCondition::Always,
+    );
+    ks.set(
+        "item:1".into(),
+        Bytes::from("c"),
+        None,
+        SetCondition::Always,
+    );
 
     let (cursor, keys) = ks.scan_keys(0, 10, Some("user:*"));
     assert_eq!(cursor, 0);
@@ -768,7 +827,12 @@ fn scan_with_pattern() {
 fn scan_with_count_limit() {
     let mut ks = Keyspace::new();
     for i in 0..10 {
-        ks.set(format!("k{i}"), Bytes::from("v"), None, false, false);
+        ks.set(
+            format!("k{i}"),
+            Bytes::from("v"),
+            None,
+            SetCondition::Always,
+        );
     }
 
     // first batch
@@ -788,13 +852,12 @@ fn scan_with_count_limit() {
 #[test]
 fn scan_skips_expired_keys() {
     let mut ks = Keyspace::new();
-    ks.set("live".into(), Bytes::from("a"), None, false, false);
+    ks.set("live".into(), Bytes::from("a"), None, SetCondition::Always);
     ks.set(
         "expired".into(),
         Bytes::from("b"),
         Some(Duration::from_millis(1)),
-        false,
-        false,
+        SetCondition::Always,
     );
 
     std::thread::sleep(Duration::from_millis(5));
@@ -813,8 +876,7 @@ fn persist_removes_expiry() {
         "key".into(),
         Bytes::from("val"),
         Some(Duration::from_secs(60)),
-        false,
-        false,
+        SetCondition::Always,
     );
     assert!(matches!(ks.ttl("key"), TtlResult::Seconds(_)));
 
@@ -826,7 +888,7 @@ fn persist_removes_expiry() {
 #[test]
 fn persist_returns_false_without_expiry() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("val"), None, false, false);
+    ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
     assert!(!ks.persist("key"));
 }
 
@@ -843,8 +905,7 @@ fn pttl_returns_milliseconds() {
         "key".into(),
         Bytes::from("val"),
         Some(Duration::from_secs(60)),
-        false,
-        false,
+        SetCondition::Always,
     );
     match ks.pttl("key") {
         TtlResult::Milliseconds(ms) => assert!(ms > 59_000 && ms <= 60_000),
@@ -855,7 +916,7 @@ fn pttl_returns_milliseconds() {
 #[test]
 fn pttl_no_expiry() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("val"), None, false, false);
+    ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
     assert_eq!(ks.pttl("key"), TtlResult::NoExpiry);
 }
 
@@ -868,7 +929,7 @@ fn pttl_not_found() {
 #[test]
 fn pexpire_sets_ttl_in_millis() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("val"), None, false, false);
+    ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
     assert!(ks.pexpire("key", 5000));
     match ks.pttl("key") {
         TtlResult::Milliseconds(ms) => assert!(ms > 4000 && ms <= 5000),
@@ -890,8 +951,7 @@ fn pexpire_overwrites_existing_ttl() {
         "key".into(),
         Bytes::from("val"),
         Some(Duration::from_secs(60)),
-        false,
-        false,
+        SetCondition::Always,
     );
     assert!(ks.pexpire("key", 500));
     match ks.pttl("key") {
@@ -908,7 +968,7 @@ fn pexpire_overwrites_existing_ttl() {
 fn expireat_sets_expiry_on_existing_key() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     let future_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -937,8 +997,7 @@ fn expireat_does_not_double_count_expiry() {
         "k".into(),
         Bytes::from("v"),
         Some(Duration::from_secs(30)),
-        false,
-        false,
+        SetCondition::Always,
     );
     assert_eq!(ks.stats().keys_with_expiry, 1);
     assert!(ks.expireat("k", base + 120));
@@ -949,7 +1008,7 @@ fn expireat_does_not_double_count_expiry() {
 fn pexpireat_sets_expiry_in_ms() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     let future_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -971,9 +1030,9 @@ fn pexpireat_missing_key_returns_false() {
 #[test]
 fn keys_match_all() {
     let mut ks = Keyspace::new();
-    ks.set("a".into(), Bytes::from("1"), None, false, false);
-    ks.set("b".into(), Bytes::from("2"), None, false, false);
-    ks.set("c".into(), Bytes::from("3"), None, false, false);
+    ks.set("a".into(), Bytes::from("1"), None, SetCondition::Always);
+    ks.set("b".into(), Bytes::from("2"), None, SetCondition::Always);
+    ks.set("c".into(), Bytes::from("3"), None, SetCondition::Always);
     let mut result = ks.keys("*");
     result.sort();
     assert_eq!(result, vec!["a", "b", "c"]);
@@ -982,9 +1041,24 @@ fn keys_match_all() {
 #[test]
 fn keys_with_pattern() {
     let mut ks = Keyspace::new();
-    ks.set("user:1".into(), Bytes::from("a"), None, false, false);
-    ks.set("user:2".into(), Bytes::from("b"), None, false, false);
-    ks.set("item:1".into(), Bytes::from("c"), None, false, false);
+    ks.set(
+        "user:1".into(),
+        Bytes::from("a"),
+        None,
+        SetCondition::Always,
+    );
+    ks.set(
+        "user:2".into(),
+        Bytes::from("b"),
+        None,
+        SetCondition::Always,
+    );
+    ks.set(
+        "item:1".into(),
+        Bytes::from("c"),
+        None,
+        SetCondition::Always,
+    );
     let mut result = ks.keys("user:*");
     result.sort();
     assert_eq!(result, vec!["user:1", "user:2"]);
@@ -993,13 +1067,12 @@ fn keys_with_pattern() {
 #[test]
 fn keys_skips_expired() {
     let mut ks = Keyspace::new();
-    ks.set("live".into(), Bytes::from("a"), None, false, false);
+    ks.set("live".into(), Bytes::from("a"), None, SetCondition::Always);
     ks.set(
         "dead".into(),
         Bytes::from("b"),
         Some(Duration::from_millis(1)),
-        false,
-        false,
+        SetCondition::Always,
     );
     thread::sleep(Duration::from_millis(5));
     let result = ks.keys("*");
@@ -1017,7 +1090,12 @@ fn keys_empty_keyspace() {
 #[test]
 fn rename_basic() {
     let mut ks = Keyspace::new();
-    ks.set("old".into(), Bytes::from("value"), None, false, false);
+    ks.set(
+        "old".into(),
+        Bytes::from("value"),
+        None,
+        SetCondition::Always,
+    );
     ks.rename("old", "new").unwrap();
     assert!(!ks.exists("old"));
     assert_eq!(
@@ -1033,8 +1111,7 @@ fn rename_preserves_expiry() {
         "old".into(),
         Bytes::from("val"),
         Some(Duration::from_secs(60)),
-        false,
-        false,
+        SetCondition::Always,
     );
     ks.rename("old", "new").unwrap();
     match ks.ttl("new") {
@@ -1046,8 +1123,18 @@ fn rename_preserves_expiry() {
 #[test]
 fn rename_overwrites_destination() {
     let mut ks = Keyspace::new();
-    ks.set("src".into(), Bytes::from("new_val"), None, false, false);
-    ks.set("dst".into(), Bytes::from("old_val"), None, false, false);
+    ks.set(
+        "src".into(),
+        Bytes::from("new_val"),
+        None,
+        SetCondition::Always,
+    );
+    ks.set(
+        "dst".into(),
+        Bytes::from("old_val"),
+        None,
+        SetCondition::Always,
+    );
     ks.rename("src", "dst").unwrap();
     assert!(!ks.exists("src"));
     assert_eq!(
@@ -1067,7 +1154,7 @@ fn rename_missing_key_returns_error() {
 #[test]
 fn rename_same_key() {
     let mut ks = Keyspace::new();
-    ks.set("key".into(), Bytes::from("val"), None, false, false);
+    ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
     // renaming to itself should succeed (Redis behavior)
     ks.rename("key", "key").unwrap();
     assert_eq!(
@@ -1079,7 +1166,12 @@ fn rename_same_key() {
 #[test]
 fn rename_tracks_memory() {
     let mut ks = Keyspace::new();
-    ks.set("old".into(), Bytes::from("value"), None, false, false);
+    ks.set(
+        "old".into(),
+        Bytes::from("value"),
+        None,
+        SetCondition::Always,
+    );
     let before = ks.stats().used_bytes;
     ks.rename("old", "new").unwrap();
     let after = ks.stats().used_bytes;
@@ -1095,8 +1187,7 @@ fn zero_ttl_expires_immediately() {
         "key".into(),
         Bytes::from("val"),
         Some(Duration::ZERO),
-        false,
-        false,
+        SetCondition::Always,
     );
 
     // key should be expired immediately
@@ -1111,8 +1202,7 @@ fn very_small_ttl_expires_quickly() {
         "key".into(),
         Bytes::from("val"),
         Some(Duration::from_millis(1)),
-        false,
-        false,
+        SetCondition::Always,
     );
 
     std::thread::sleep(Duration::from_millis(5));
@@ -1129,9 +1219,9 @@ fn count_keys_in_slot_empty() {
 fn count_keys_in_slot_matches() {
     let mut ks = Keyspace::new();
     // insert a few keys and count those in a specific slot
-    ks.set("a".into(), Bytes::from("1"), None, false, false);
-    ks.set("b".into(), Bytes::from("2"), None, false, false);
-    ks.set("c".into(), Bytes::from("3"), None, false, false);
+    ks.set("a".into(), Bytes::from("1"), None, SetCondition::Always);
+    ks.set("b".into(), Bytes::from("2"), None, SetCondition::Always);
+    ks.set("c".into(), Bytes::from("3"), None, SetCondition::Always);
 
     let slot_a = ember_protocol::slots::key_slot(b"a");
     let count = ks.count_keys_in_slot(slot_a);
@@ -1147,8 +1237,7 @@ fn count_keys_in_slot_skips_expired() {
         "temp".into(),
         Bytes::from("gone"),
         Some(Duration::from_millis(0)),
-        false,
-        false,
+        SetCondition::Always,
     );
     // key is expired — should not be counted
     thread::sleep(Duration::from_millis(5));
@@ -1158,8 +1247,8 @@ fn count_keys_in_slot_skips_expired() {
 #[test]
 fn get_keys_in_slot_returns_matching() {
     let mut ks = Keyspace::new();
-    ks.set("x".into(), Bytes::from("1"), None, false, false);
-    ks.set("y".into(), Bytes::from("2"), None, false, false);
+    ks.set("x".into(), Bytes::from("1"), None, SetCondition::Always);
+    ks.set("y".into(), Bytes::from("2"), None, SetCondition::Always);
 
     let slot_x = ember_protocol::slots::key_slot(b"x");
     let keys = ks.get_keys_in_slot(slot_x, 100);
@@ -1171,7 +1260,12 @@ fn get_keys_in_slot_respects_count_limit() {
     let mut ks = Keyspace::new();
     // insert several keys — some might share a slot
     for i in 0..100 {
-        ks.set(format!("key:{i}"), Bytes::from("v"), None, false, false);
+        ks.set(
+            format!("key:{i}"),
+            Bytes::from("v"),
+            None,
+            SetCondition::Always,
+        );
     }
     // ask for at most 3 keys from slot 0
     let keys = ks.get_keys_in_slot(0, 3);
@@ -1188,7 +1282,7 @@ fn get_keys_in_slot_respects_count_limit() {
 fn key_version_changes_when_a_watched_missing_key_is_created() {
     let mut ks = Keyspace::new();
     let v1 = ks.key_version("k");
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     ks.del("k");
     assert_ne!(ks.key_version("k"), v1);
 }
@@ -1196,10 +1290,10 @@ fn key_version_changes_when_a_watched_missing_key_is_created() {
 #[test]
 fn key_version_changes_on_set() {
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v1"), None, false, false);
+    ks.set("k".into(), Bytes::from("v1"), None, SetCondition::Always);
     // first call registers the key in the version table (like WATCH)
     let v1 = ks.key_version("k");
-    ks.set("k".into(), Bytes::from("v2"), None, false, false);
+    ks.set("k".into(), Bytes::from("v2"), None, SetCondition::Always);
     let v2 = ks.key_version("k");
     assert!(v2 > v1, "version should increase on overwrite");
 }
@@ -1207,27 +1301,27 @@ fn key_version_changes_on_set() {
 #[test]
 fn key_version_changes_when_a_key_is_deleted_and_recreated() {
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     let v1 = ks.key_version("k");
     ks.del("k");
-    ks.set("k".into(), Bytes::from("new"), None, false, false);
+    ks.set("k".into(), Bytes::from("new"), None, SetCondition::Always);
     assert_ne!(ks.key_version("k"), v1);
 }
 
 #[test]
 fn key_version_changes_when_the_keyspace_is_flushed_and_refilled() {
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     let v1 = ks.key_version("k");
     ks.clear();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     assert_ne!(ks.key_version("k"), v1);
 }
 
 #[test]
 fn key_version_changes_when_a_key_expires() {
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     ks.pexpire("k", 1);
     let v1 = ks.key_version("k");
     std::thread::sleep(Duration::from_millis(5));
@@ -1257,7 +1351,7 @@ fn key_version_changes_on_hash_set() {
 #[test]
 fn key_version_changes_on_expire() {
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     let v1 = ks.key_version("k");
     ks.expire("k", 100);
     let v2 = ks.key_version("k");
@@ -1269,8 +1363,8 @@ fn key_version_stable_without_watch() {
     // if key_version is never called, mutations don't create
     // version entries — the side table stays empty
     let mut ks = Keyspace::new();
-    ks.set("a".into(), Bytes::from("1"), None, false, false);
-    ks.set("a".into(), Bytes::from("2"), None, false, false);
+    ks.set("a".into(), Bytes::from("1"), None, SetCondition::Always);
+    ks.set("a".into(), Bytes::from("2"), None, SetCondition::Always);
     // first call to key_version returns a snapshot
     let v1 = ks.key_version("a");
     // no mutation between calls — version is stable
@@ -1283,7 +1377,12 @@ fn key_version_stable_without_watch() {
 #[test]
 fn copy_basic() {
     let mut ks = Keyspace::new();
-    ks.set("src".into(), Bytes::from("hello"), None, false, false);
+    ks.set(
+        "src".into(),
+        Bytes::from("hello"),
+        None,
+        SetCondition::Always,
+    );
     assert_eq!(ks.copy("src", "dst", false), Ok(true));
     assert_eq!(
         ks.get("dst").unwrap(),
@@ -1300,8 +1399,7 @@ fn copy_preserves_expiry() {
         "src".into(),
         Bytes::from("val"),
         Some(Duration::from_secs(60)),
-        false,
-        false,
+        SetCondition::Always,
     );
     assert_eq!(ks.copy("src", "dst", false), Ok(true));
     match ks.ttl("dst") {
@@ -1313,8 +1411,8 @@ fn copy_preserves_expiry() {
 #[test]
 fn copy_no_replace_returns_false() {
     let mut ks = Keyspace::new();
-    ks.set("src".into(), Bytes::from("a"), None, false, false);
-    ks.set("dst".into(), Bytes::from("b"), None, false, false);
+    ks.set("src".into(), Bytes::from("a"), None, SetCondition::Always);
+    ks.set("dst".into(), Bytes::from("b"), None, SetCondition::Always);
     assert_eq!(ks.copy("src", "dst", false), Ok(false));
     // destination should be unchanged
     assert_eq!(
@@ -1326,8 +1424,8 @@ fn copy_no_replace_returns_false() {
 #[test]
 fn copy_replace_overwrites() {
     let mut ks = Keyspace::new();
-    ks.set("src".into(), Bytes::from("new"), None, false, false);
-    ks.set("dst".into(), Bytes::from("old"), None, false, false);
+    ks.set("src".into(), Bytes::from("new"), None, SetCondition::Always);
+    ks.set("dst".into(), Bytes::from("old"), None, SetCondition::Always);
     assert_eq!(ks.copy("src", "dst", true), Ok(true));
     assert_eq!(
         ks.get("dst").unwrap(),
@@ -1344,7 +1442,12 @@ fn copy_missing_source() {
 #[test]
 fn copy_tracks_memory() {
     let mut ks = Keyspace::new();
-    ks.set("src".into(), Bytes::from("value"), None, false, false);
+    ks.set(
+        "src".into(),
+        Bytes::from("value"),
+        None,
+        SetCondition::Always,
+    );
     let before = ks.stats().used_bytes;
     ks.copy("src", "dst", false).unwrap();
     let after = ks.stats().used_bytes;
@@ -1364,7 +1467,12 @@ fn random_key_empty() {
 #[test]
 fn random_key_returns_existing() {
     let mut ks = Keyspace::new();
-    ks.set("only".into(), Bytes::from("val"), None, false, false);
+    ks.set(
+        "only".into(),
+        Bytes::from("val"),
+        None,
+        SetCondition::Always,
+    );
     assert_eq!(ks.random_key(), Some("only".into()));
 }
 
@@ -1373,7 +1481,7 @@ fn random_key_returns_existing() {
 #[test]
 fn touch_existing_key() {
     let mut ks = Keyspace::new();
-    ks.set("k".into(), Bytes::from("v"), None, false, false);
+    ks.set("k".into(), Bytes::from("v"), None, SetCondition::Always);
     assert!(ks.touch("k"));
 }
 
@@ -1459,9 +1567,16 @@ fn sort_missing_key() {
 #[test]
 fn sort_wrong_type() {
     let mut ks = Keyspace::new();
-    ks.set("str".into(), Bytes::from("hello"), None, false, false);
-    let result = ks.sort("str", false, false, None);
-    assert!(result.is_err());
+    ks.set(
+        "str".into(),
+        Bytes::from("hello"),
+        None,
+        SetCondition::Always,
+    );
+    assert_eq!(
+        ks.sort("str", false, false, None),
+        Err(SortError::WrongType)
+    );
 }
 
 #[test]
@@ -1470,7 +1585,10 @@ fn sort_refuses_nan() {
     let mut items: Vec<Bytes> = (0..40).map(|i| Bytes::from(i.to_string())).collect();
     items.push(Bytes::from("NaN"));
     let _ = ks.rpush("nums", &items);
-    assert!(ks.sort("nums", false, false, None).is_err());
+    assert_eq!(
+        ks.sort("nums", false, false, None),
+        Err(SortError::NotANumber)
+    );
 }
 
 #[test]

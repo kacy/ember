@@ -3,6 +3,7 @@ name = "emberkv-core"
 description = "Core engine for ember: keyspace, data types, sharding"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -11,8 +12,8 @@ readme = "README.md"
 
 [features]
 encryption = ["ember-persistence/encryption"]
-protobuf = ["prost-reflect", "ember-persistence/protobuf"]
-vector = ["usearch", "ember-persistence/vector"]
+protobuf = ["dep:prost-reflect", "ember-persistence/protobuf"]
+vector = ["dep:usearch", "ember-persistence/vector"]
 
 [lib]
 name = "ember_core"
@@ -24,7 +25,7 @@ ember-persistence = { workspace = true }
 thiserror = { workspace = true }
 bytes = { workspace = true }
 metrics = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing = { workspace = true }
 rand = { workspace = true }
 ordered-float = { workspace = true }
@@ -35,7 +36,7 @@ compact_str = { workspace = true }
 smallvec = "1"
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
@@ -46,3 +47,6 @@ harness = false
 [[bench]]
 name = "engine"
 harness = false
+
+[lints]
+workspace = true

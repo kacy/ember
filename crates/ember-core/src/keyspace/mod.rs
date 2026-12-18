@@ -8,19 +8,15 @@
 use std::time::Duration;
 
 use ahash::AHashMap;
-use bytes::Bytes;
 use compact_str::CompactString;
 use rand::Rng;
-
+use thiserror::Error;
 use tracing::warn;
 
 use crate::dropper::DropHandle;
-use crate::glob::glob_match;
 use crate::memory::{self, MemoryTracker};
 use crate::time;
-use crate::types::list::ListValue;
-use crate::types::sorted_set::{ScoreBound, SortedSet, ZAddFlags};
-use crate::types::{self, normalize_range, Value};
+use crate::types::Value;
 
 mod bitmap;
 mod hash;
@@ -28,8 +24,6 @@ mod keys;
 mod list;
 #[cfg(feature = "protobuf")]
 mod proto;
-#[cfg(feature = "protobuf")]
-pub use proto::ProtoFindOpts;
 mod scan;
 mod set;
 mod string;
@@ -38,28 +32,29 @@ mod ttl;
 mod vector;
 mod zset;
 
+pub use crate::types::list::{InsertPosition, ListSide};
+pub(crate) use list::PopIfOutcome;
+#[cfg(feature = "protobuf")]
+pub use proto::ProtoFindOpts;
+pub use string::{ExpiryUpdate, SetCondition};
+
 const WRONGTYPE_MSG: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 const OOM_MSG: &str = "OOM command not allowed when used memory > 'maxmemory'";
 
 /// Error returned when a command is used against a key holding the wrong type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{WRONGTYPE_MSG}")]
 pub struct WrongType;
-
-impl std::fmt::Display for WrongType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{WRONGTYPE_MSG}")
-    }
-}
-
-impl std::error::Error for WrongType {}
 
 /// Error returned by write operations that may fail due to type mismatch
 /// or memory limits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WriteError {
     /// The key holds a different type than expected.
+    #[error("{WRONGTYPE_MSG}")]
     WrongType,
     /// Memory limit reached and eviction couldn't free enough space.
+    #[error("{OOM_MSG}")]
     OutOfMemory,
 }
 
@@ -70,30 +65,27 @@ impl From<WrongType> for WriteError {
 }
 
 /// Errors that can occur during INCR/DECR operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum IncrError {
     /// Key holds a non-string type.
+    #[error("{WRONGTYPE_MSG}")]
     WrongType,
     /// Value is not a valid integer.
+    #[error("ERR value is not an integer or out of range")]
     NotAnInteger,
     /// Increment or decrement would overflow i64.
+    #[error("ERR increment or decrement would overflow")]
     Overflow,
     /// Memory limit reached.
+    #[error("{OOM_MSG}")]
     OutOfMemory,
 }
 
-impl std::fmt::Display for IncrError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IncrError::WrongType => write!(f, "{WRONGTYPE_MSG}"),
-            IncrError::NotAnInteger => write!(f, "ERR value is not an integer or out of range"),
-            IncrError::Overflow => write!(f, "ERR increment or decrement would overflow"),
-            IncrError::OutOfMemory => write!(f, "{OOM_MSG}"),
-        }
+impl From<WrongType> for IncrError {
+    fn from(_: WrongType) -> Self {
+        IncrError::WrongType
     }
 }
-
-impl std::error::Error for IncrError {}
 
 impl From<WriteError> for IncrError {
     fn from(e: WriteError) -> Self {
@@ -104,33 +96,28 @@ impl From<WriteError> for IncrError {
     }
 }
 
-/// Errors that can occur during INCRBYFLOAT operations.
-#[derive(Debug, Clone, PartialEq)]
+/// Errors that can occur during INCRBYFLOAT / HINCRBYFLOAT / ZINCRBY operations.
+#[derive(Debug, Clone, PartialEq, Error)]
 pub enum IncrFloatError {
     /// Key holds a non-string type.
+    #[error("{WRONGTYPE_MSG}")]
     WrongType,
     /// Value is not a valid float.
+    #[error("ERR value is not a valid float")]
     NotAFloat,
     /// Result would be NaN or Infinity.
+    #[error("ERR increment would produce NaN or Infinity")]
     NanOrInfinity,
     /// Memory limit reached.
+    #[error("{OOM_MSG}")]
     OutOfMemory,
 }
 
-impl std::fmt::Display for IncrFloatError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IncrFloatError::WrongType => write!(f, "{WRONGTYPE_MSG}"),
-            IncrFloatError::NotAFloat => write!(f, "ERR value is not a valid float"),
-            IncrFloatError::NanOrInfinity => {
-                write!(f, "ERR increment would produce NaN or Infinity")
-            }
-            IncrFloatError::OutOfMemory => write!(f, "{OOM_MSG}"),
-        }
+impl From<WrongType> for IncrFloatError {
+    fn from(_: WrongType) -> Self {
+        IncrFloatError::WrongType
     }
 }
-
-impl std::error::Error for IncrFloatError {}
 
 impl From<WriteError> for IncrFloatError {
     fn from(e: WriteError) -> Self {
@@ -142,56 +129,51 @@ impl From<WriteError> for IncrFloatError {
 }
 
 /// Error returned when RENAME fails because the source key doesn't exist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RenameError {
     /// The source key does not exist.
+    #[error("ERR no such key")]
     NoSuchKey,
 }
 
 /// Error returned by COPY.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CopyError {
     /// The source key does not exist.
+    #[error("ERR no such key")]
     NoSuchKey,
     /// Memory limit reached and eviction couldn't free enough space.
+    #[error("{OOM_MSG}")]
     OutOfMemory,
 }
 
 /// Error returned by LSET.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LsetError {
     /// Key holds a different type.
+    #[error("{WRONGTYPE_MSG}")]
     WrongType,
     /// Key does not exist.
+    #[error("ERR no such key")]
     NoSuchKey,
     /// Index is beyond list bounds.
+    #[error("ERR index out of range")]
     IndexOutOfRange,
     /// Memory limit reached and eviction couldn't free enough space.
+    #[error("{OOM_MSG}")]
     OutOfMemory,
 }
 
-impl std::fmt::Display for LsetError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LsetError::WrongType => write!(f, "{WRONGTYPE_MSG}"),
-            LsetError::NoSuchKey => write!(f, "ERR no such key"),
-            LsetError::IndexOutOfRange => write!(f, "ERR index out of range"),
-            LsetError::OutOfMemory => write!(f, "{OOM_MSG}"),
-        }
-    }
+/// Error returned by SORT.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SortError {
+    /// Key holds a type that cannot be sorted.
+    #[error("{WRONGTYPE_MSG}")]
+    WrongType,
+    /// A numeric sort encountered an element that is not a valid finite float.
+    #[error("ERR One or more scores can't be converted into double")]
+    NotANumber,
 }
-
-impl std::error::Error for LsetError {}
-
-impl std::fmt::Display for RenameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RenameError::NoSuchKey => write!(f, "ERR no such key"),
-        }
-    }
-}
-
-impl std::error::Error for RenameError {}
 
 /// Result of a ZADD operation, containing both the client-facing count
 /// and the list of members that were actually applied (for AOF correctness).
@@ -234,14 +216,36 @@ pub struct VAddBatchResult {
 
 /// Errors from vector write operations.
 #[cfg(feature = "vector")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VectorWriteError {
     /// The key holds a different type than expected.
+    #[error("{WRONGTYPE_MSG}")]
     WrongType,
     /// Memory limit reached.
+    #[error("{OOM_MSG}")]
     OutOfMemory,
-    /// usearch index error (dimension mismatch, capacity, etc).
+    /// usearch index error (dimension mismatch, non-finite value, capacity, etc).
+    #[error("ERR vector index: {0}")]
     IndexError(String),
+}
+
+/// Errors from vector similarity search (`VSIM`).
+#[cfg(feature = "vector")]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum VectorSearchError {
+    /// The key holds a different type than expected.
+    #[error("{WRONGTYPE_MSG}")]
+    WrongType,
+    /// Vector search failed (dimension mismatch, non-finite query, index failure).
+    #[error("ERR vector index: {0}")]
+    IndexError(String),
+}
+
+#[cfg(feature = "vector")]
+impl From<WrongType> for VectorSearchError {
+    fn from(_: WrongType) -> Self {
+        VectorSearchError::WrongType
+    }
 }
 
 /// How the keyspace should handle writes when the memory limit is reached.
@@ -297,7 +301,8 @@ pub enum SetResult {
 ///
 /// An `IndexMap` stores entries in a dense vector, so a random key or a
 /// cursor position is an O(1) index. SCAN, eviction and active expiry rely
-/// on that. Remove entries only with `swap_remove`: `shift_remove` is O(n).
+/// on that. Remove entries only with `swap_remove` / `swap_remove_index`:
+/// `shift_remove` is O(n).
 pub(crate) type EntryMap = indexmap::IndexMap<CompactString, Entry, ahash::RandomState>;
 
 /// The keys that have a TTL. Active expiry samples from this set, so it
@@ -310,16 +315,16 @@ type ExpirySet = indexmap::IndexSet<CompactString, ahash::RandomState>;
 ///
 /// Field order is chosen for cache-line packing: `value` and
 /// `expires_at_ms` (the hot-path read fields) sit at the front so
-/// they share the first L1 cache line with the HashMap key pointer.
+/// they share the first L1 cache line with the map key.
 /// `last_access_secs` is cold (only used during eviction sampling).
 ///
 /// Version tracking for WATCH/EXEC lives in a separate side table on
 /// Keyspace (`versions` map), not on every entry. This saves 8 bytes
 /// per entry since <1% of keys are ever WATCHed.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Entry {
     pub(crate) value: Value,
-    /// Monotonic expiry timestamp in ms. 0 = no expiry.
+    /// Monotonic expiry timestamp in ms. [`time::NO_EXPIRY`] = no expiry.
     pub(crate) expires_at_ms: u64,
     /// Monotonic last access time in seconds since process start (for LRU).
     /// Using u32 saves 4 bytes per entry; wraps at ~136 years.
@@ -327,36 +332,51 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn new(value: Value, ttl: Option<Duration>) -> Self {
+    #[inline]
+    pub(crate) fn with_parts(value: Value, expires_at_ms: u64, last_access_secs: u32) -> Self {
         Self {
             value,
-            expires_at_ms: time::expiry_from_duration(ttl),
-            last_access_secs: time::now_secs(),
+            expires_at_ms,
+            last_access_secs,
         }
     }
 
+    #[inline]
+    pub(crate) fn new_tracked(value: Value, expires_at_ms: u64, track_access: bool) -> Self {
+        let last_access_secs = if track_access { time::now_secs() } else { 0 };
+        Self::with_parts(value, expires_at_ms, last_access_secs)
+    }
+
     /// Returns `true` if this entry has passed its expiration time.
-    fn is_expired(&self) -> bool {
+    #[inline]
+    pub(super) fn is_expired(&self) -> bool {
         time::is_expired(self.expires_at_ms)
     }
 
     /// Marks this entry as accessed right now. When `track` is false
-    /// (NoEviction policy), this is a no-op — skipping the `now_secs()`
+    /// (`NoEviction` policy), this is a no-op — skipping the `now_secs()`
     /// call on every access.
     #[inline(always)]
-    fn touch(&mut self, track: bool) {
+    pub(super) fn touch(&mut self, track: bool) {
         if track {
-            self.last_access_secs = time::now_secs();
+            self.touch_now();
         }
     }
 
-    /// Returns the estimated memory footprint of this entry: key, value
+    #[inline(never)]
+    fn touch_now(&mut self) {
+        self.last_access_secs = time::now_secs();
+    }
+
+    /// Returns the estimated memory footprint of this entry: key, value,
     /// and overhead. Every value type counts its own size, so this is O(1).
-    fn entry_size(&self, key: &str) -> usize {
+    #[inline]
+    pub(super) fn entry_size(&self, key: &str) -> usize {
         key.len() + self.value_size() + memory::ENTRY_OVERHEAD
     }
 
     /// Returns the estimated size of the value.
+    #[inline]
     pub(crate) fn value_size(&self) -> usize {
         memory::value_size(&self.value)
     }
@@ -397,15 +417,6 @@ pub struct KeyspaceStats {
 }
 
 /// Number of random keys to sample when looking for an eviction candidate.
-///
-/// Eviction uses sampling-based approximate LRU — we randomly select this many
-/// keys and evict the least-recently-accessed among them. This trades perfect
-/// LRU accuracy for O(1) eviction (no sorted structure to maintain).
-///
-/// Larger sample sizes give better LRU approximation but cost more per eviction.
-/// 16 is a reasonable balance — similar to Redis's default sample size. With
-/// 16 samples, we statistically find a good eviction candidate while keeping
-/// eviction overhead low even at millions of keys.
 const EVICTION_SAMPLE_SIZE: usize = 16;
 
 /// Most keys whose WATCH versions a shard tracks. Watching missing keys
@@ -446,14 +457,9 @@ pub struct Keyspace {
     /// value, giving WATCH a cheap way to detect concurrent writes.
     next_version: u64,
     /// Side table for WATCH/EXEC version tracking. Only populated for
-    /// keys that have been WATCHed. On mutation, we bump the version
-    /// only if the key exists in this map — which is almost never,
-    /// so the hot path pays only a fast hash-miss lookup.
+    /// keys that have been WATCHed.
     versions: AHashMap<CompactString, u64>,
-    /// Whether to update `last_access_secs` on every access. Only useful
-    /// when the eviction policy needs LRU timestamps (AllKeysLru).
-    /// When false (NoEviction), we skip the `now_secs()` call on every
-    /// read/write — saving a syscall per operation on the hot path.
+    /// Whether to update `last_access_secs` on every access (`AllKeysLru`).
     track_access: bool,
 }
 
@@ -486,16 +492,20 @@ impl Keyspace {
     }
 
     /// Attaches a background drop handle for lazy free. When set, large
-    /// values removed by del/eviction/expiration are dropped on a
+    /// values removed by del/eviction/expiration/overwrite are dropped on a
     /// background thread instead of blocking the shard.
     pub fn set_drop_handle(&mut self, handle: DropHandle) {
         self.drop_handle = Some(handle);
     }
 
     /// Bumps the version for a key in the side table, but only if the
-    /// key is being tracked (i.e. someone WATCHed it). When no keys
-    /// are watched, the versions map is empty and this is a fast miss.
-    fn bump_version(&mut self, key: &str) {
+    /// key is being tracked (i.e. someone WATCHed it). When no keys are
+    /// watched, returns immediately without hashing `key`.
+    #[inline]
+    pub(super) fn bump_version(&mut self, key: &str) {
+        if self.versions.is_empty() {
+            return;
+        }
         if let Some(ver) = self.versions.get_mut(key) {
             self.next_version += 1;
             *ver = self.next_version;
@@ -511,8 +521,8 @@ impl Keyspace {
     pub fn key_version(&mut self, key: &str) -> u64 {
         self.remove_if_expired(key);
         if self.versions.len() >= MAX_TRACKED_VERSIONS && !self.versions.contains_key(key) {
-            // forgetting every version changes them all, so open WATCHes
-            // abort instead of missing a write
+            // Forgetting every version changes them all, so open WATCHes
+            // abort instead of missing a write.
             self.forget_versions();
         }
         *self
@@ -521,10 +531,22 @@ impl Keyspace {
             .or_insert(self.next_version)
     }
 
+    /// Returns the tracked WATCH version of `key` without starting to track
+    /// it. Lazily expires `key` first so an expired key is not reported as
+    /// matching a prior version.
+    pub fn peek_version(&mut self, key: &str) -> Option<u64> {
+        self.remove_if_expired(key);
+        self.versions.get(key).copied()
+    }
+
     /// Stops tracking the version of a key that was removed. If the key
     /// was tracked, a recreated key must not get its old version back, so
     /// the counter moves on.
-    fn remove_version(&mut self, key: &str) {
+    #[inline]
+    pub(super) fn remove_version(&mut self, key: &str) {
+        if self.versions.is_empty() {
+            return;
+        }
         if self.versions.remove(key).is_some() {
             self.next_version += 1;
         }
@@ -540,8 +562,32 @@ impl Keyspace {
     }
 
     /// Stops tracking the TTL of `key`, whose `entry` was just removed.
-    fn untrack_expiry(&mut self, key: &str, entry: &Entry) {
-        self.track_expiry(key, entry.expires_at_ms != 0, false);
+    #[inline]
+    pub(super) fn untrack_expiry(&mut self, key: &str, entry: &Entry) {
+        self.track_expiry(key, entry.expires_at_ms != time::NO_EXPIRY, false);
+    }
+
+    /// Looks up a live entry at `key` in a single hash probe, checks its type
+    /// via `pick`, runs `f`, and updates LRU access time only if the type
+    /// matches. Returns `Ok(None)` if missing or expired, `Err(WrongType)` on
+    /// type mismatch.
+    #[inline]
+    pub(super) fn read_typed<C: ?Sized, T>(
+        &mut self,
+        key: &str,
+        pick: fn(&Value) -> Option<&C>,
+        f: impl FnOnce(&C) -> T,
+    ) -> Result<Option<T>, WrongType> {
+        let Some(idx) = self.live_index(key) else {
+            return Ok(None);
+        };
+        let entry = &mut self.entries[idx];
+        let Some(collection) = pick(&entry.value) else {
+            return Err(WrongType);
+        };
+        let result = f(collection);
+        entry.touch(self.track_access);
+        Ok(Some(result))
     }
 
     /// Runs `f` on the collection at `key` and keeps the bookkeeping
@@ -549,36 +595,33 @@ impl Keyspace {
     /// the key once the collection is empty. `pick` selects the collection
     /// type. `f` returns its result and whether it changed the collection.
     ///
-    /// Returns `Ok(None)` when the key doesn't exist and `Err(WrongType)`
-    /// when it holds another type.
+    /// Uses a single hash probe on live keys. Returns `Ok(None)` when the key
+    /// doesn't exist and `Err(WrongType)` when it holds another type.
     pub(crate) fn edit<C: ?Sized, T>(
         &mut self,
         key: &str,
         pick: fn(&mut Value) -> Option<&mut C>,
         f: impl FnOnce(&mut C) -> (T, bool),
     ) -> Result<Option<T>, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(None);
-        }
-        let track_access = self.track_access;
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(idx) = self.live_index(key) else {
             return Ok(None);
         };
+        let track_access = self.track_access;
+        let entry = &mut self.entries[idx];
         let old_size = entry.entry_size(key);
         let collection = pick(&mut entry.value).ok_or(WrongType)?;
         let (result, changed) = f(collection);
         entry.touch(track_access);
 
         if entry.value.is_empty_collection() {
-            if let Some(removed) = self.entries.swap_remove(key) {
+            if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
                 self.untrack_expiry(key, &removed);
             }
             self.memory.remove_with_size(old_size);
+            self.remove_version(key);
         } else if changed {
             let new_size = entry.entry_size(key);
             self.memory.adjust(old_size, new_size);
-        }
-        if changed {
             self.bump_version(key);
         }
         Ok(Some(result))
@@ -588,6 +631,10 @@ impl Keyspace {
     /// it doesn't exist. `increase` is the most the write can add to memory
     /// use; the write fails with `OutOfMemory` when the limit leaves no
     /// room for it, even after eviction.
+    ///
+    /// For new keys, populates the value before inserting into the map so
+    /// no-op or failed edits never touch `entries`, `memory`, or `versions`,
+    /// and successful creations bump the WATCH version at most once.
     pub(crate) fn edit_or_create<C: ?Sized, T>(
         &mut self,
         key: &str,
@@ -596,37 +643,73 @@ impl Keyspace {
         increase: usize,
         f: impl FnOnce(&mut C) -> (T, bool),
     ) -> Result<T, WriteError> {
-        self.remove_if_expired(key);
-        let is_new = match self.entries.get_mut(key) {
-            None => true,
-            Some(entry) => {
-                pick(&mut entry.value).ok_or(WriteError::WrongType)?;
-                false
+        if let Some(idx) = self.live_index(key) {
+            if pick(&mut self.entries[idx].value).is_none() {
+                return Err(WriteError::WrongType);
             }
-        };
-        let new_value = is_new.then(empty);
-        let increase = increase + new_value.as_ref().map_or(0, |v| memory::entry_size(key, v));
-        if !self.enforce_memory_limit(key, increase) {
+            let evicted_before = self.evicted_total;
+            if !self.enforce_memory_limit(key, increase) {
+                return Err(WriteError::OutOfMemory);
+            }
+            let idx = if self.evicted_total == evicted_before {
+                idx
+            } else {
+                self.entries
+                    .get_index_of(key)
+                    .ok_or(WriteError::WrongType)?
+            };
+            let track_access = self.track_access;
+            let entry = &mut self.entries[idx];
+            let old_size = entry.entry_size(key);
+            let collection = pick(&mut entry.value).ok_or(WriteError::WrongType)?;
+            let (result, changed) = f(collection);
+            entry.touch(track_access);
+
+            if entry.value.is_empty_collection() {
+                if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
+                    self.untrack_expiry(key, &removed);
+                }
+                self.memory.remove_with_size(old_size);
+                self.remove_version(key);
+            } else if changed {
+                let new_size = entry.entry_size(key);
+                self.memory.adjust(old_size, new_size);
+                self.bump_version(key);
+            }
+            return Ok(result);
+        }
+
+        let mut value = empty();
+        let total_increase = increase.saturating_add(memory::entry_size(key, &value));
+        if !self.enforce_memory_limit(key, total_increase) {
             return Err(WriteError::OutOfMemory);
         }
-        if let Some(value) = new_value {
-            self.insert_empty(key, value);
+        let collection = pick(&mut value).ok_or(WriteError::WrongType)?;
+        let (result, changed) = f(collection);
+        if !value.is_empty_collection() {
+            self.memory.add(key, &value);
+            self.entries.insert(
+                CompactString::from(key),
+                Entry::new_tracked(value, time::NO_EXPIRY, self.track_access),
+            );
+            if changed {
+                self.bump_version(key);
+            }
         }
-        // the key was checked or created above, and eviction skips it, so
-        // the edit always finds it
-        match self.edit(key, pick, f) {
-            Ok(Some(result)) => Ok(result),
-            Ok(None) | Err(WrongType) => Err(WriteError::WrongType),
-        }
+        Ok(result)
     }
 
     /// Replaces `key` with the result of a STORE command, or deletes it for
     /// an empty result. Checks the memory limit before touching the old
     /// value, so on `OutOfMemory` the key keeps it.
-    fn store_result(&mut self, key: &str, value: Option<Value>) -> Result<(), WriteError> {
-        self.remove_if_expired(key);
+    pub(super) fn store_result(
+        &mut self,
+        key: &str,
+        value: Option<Value>,
+    ) -> Result<(), WriteError> {
+        let existing_idx = self.live_index(key);
         if let Some(ref value) = value {
-            let old_size = self.entries.get(key).map_or(0, |e| e.entry_size(key));
+            let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(key));
             let new_size = memory::entry_size(key, value);
             if !self.enforce_memory_limit(key, new_size.saturating_sub(old_size)) {
                 return Err(WriteError::OutOfMemory);
@@ -640,8 +723,10 @@ impl Keyspace {
         match value {
             Some(value) => {
                 self.memory.add(key, &value);
-                self.entries
-                    .insert(CompactString::from(key), Entry::new(value, None));
+                self.entries.insert(
+                    CompactString::from(key),
+                    Entry::new_tracked(value, time::NO_EXPIRY, self.track_access),
+                );
                 self.bump_version(key);
             }
             None => self.remove_version(key),
@@ -649,18 +734,10 @@ impl Keyspace {
         Ok(())
     }
 
-    /// Inserts a new key with an empty collection value. Used by
-    /// collection-write methods after type-checking and memory reservation.
-    fn insert_empty(&mut self, key: &str, value: Value) {
-        self.memory.add(key, &value);
-        let entry = Entry::new(value, None);
-        self.entries.insert(CompactString::from(key), entry);
-        self.bump_version(key);
-    }
-
     /// Updates the set of keys with a TTL when `key` goes from having one
     /// or not (`had_expiry`) to having one or not (`has_expiry`).
-    fn track_expiry(&mut self, key: &str, had_expiry: bool, has_expiry: bool) {
+    #[inline]
+    pub(super) fn track_expiry(&mut self, key: &str, had_expiry: bool, has_expiry: bool) {
         match (had_expiry, has_expiry) {
             (false, true) => {
                 self.expiring.insert(key.into());
@@ -711,6 +788,13 @@ impl Keyspace {
         std::mem::take(&mut self.evicted)
     }
 
+    /// Discards accumulated evicted key names without allocating. Used when
+    /// neither AOF nor replication is active.
+    #[inline]
+    pub(crate) fn clear_evicted(&mut self) {
+        self.evicted.clear();
+    }
+
     /// Returns the position, among `positions`, of the entry accessed least
     /// recently, skipping `protect`.
     fn least_recently_used(
@@ -733,49 +817,51 @@ impl Keyspace {
     ///
     /// `protect` is the key being written. Eviction skips it, so the caller
     /// can rely on the entry it already checked still being there.
-    ///
-    /// The comparison uses [`memory::effective_limit`] rather than the raw
-    /// configured maximum. This reserves headroom for allocator overhead
-    /// and fragmentation that our per-entry estimates can't account for,
-    /// preventing the OS from OOM-killing us before eviction triggers.
-    fn enforce_memory_limit(&mut self, protect: &str, estimated_increase: usize) -> bool {
+    #[inline]
+    pub(super) fn enforce_memory_limit(
+        &mut self,
+        protect: &str,
+        estimated_increase: usize,
+    ) -> bool {
         self.enforce_memory_limit_for(&[protect], estimated_increase)
     }
 
     /// Like [`enforce_memory_limit`](Self::enforce_memory_limit), but
     /// eviction skips every key in `protect`. For writes that read or
     /// change more than one key.
-    fn enforce_memory_limit_for(&mut self, protect: &[&str], estimated_increase: usize) -> bool {
+    pub(super) fn enforce_memory_limit_for(
+        &mut self,
+        protect: &[&str],
+        estimated_increase: usize,
+    ) -> bool {
         let Some(max) = self.config.max_memory else {
             return true;
         };
         let limit = memory::effective_limit(max);
-        if self.memory.used_bytes() + estimated_increase <= limit {
+        if self.memory.used_bytes().saturating_add(estimated_increase) <= limit {
             return true;
         }
         let evict = self.config.eviction_policy == EvictionPolicy::AllKeysLru;
-        // eviction can free everything but the protected keys, so check
-        // first that the write fits beside them. otherwise a write too
-        // large for the limit would evict every other key and fail anyway
+        // Eviction can free everything except the protected keys, so verify
+        // the write fits beside them before evicting anything.
         let protected: usize = protect
             .iter()
             .enumerate()
             .filter(|&(i, key)| !protect[..i].contains(key))
             .filter_map(|(_, &key)| self.entries.get(key).map(|e| e.entry_size(key)))
-            .sum();
-        if evict && protected + estimated_increase <= limit {
-            while self.memory.used_bytes() + estimated_increase > limit {
+            .fold(0usize, usize::saturating_add);
+        if evict && protected.saturating_add(estimated_increase) <= limit {
+            while self.memory.used_bytes().saturating_add(estimated_increase) > limit {
                 if !self.try_evict(protect) {
                     break;
                 }
             }
-            if self.memory.used_bytes() + estimated_increase <= limit {
+            if self.memory.used_bytes().saturating_add(estimated_increase) <= limit {
                 return true;
             }
         }
 
         self.oom_rejections += 1;
-        // log the first rejection, then every 1000th to avoid flooding
         if self.oom_rejections == 1 || self.oom_rejections.is_multiple_of(1000) {
             warn!(
                 used_bytes = self.memory.used_bytes(),
@@ -790,14 +876,16 @@ impl Keyspace {
     }
 
     /// Replaces the entries map with an empty one and resets memory
-    /// tracking. Returns the old entries so the caller can send them
-    /// to the background drop thread.
-    pub(crate) fn flush_async(&mut self) -> EntryMap {
+    /// tracking, deferring deallocation to the background drop thread when
+    /// a drop handle is configured.
+    pub(crate) fn flush_async(&mut self) {
         let old = std::mem::take(&mut self.entries);
         self.memory.reset();
         self.expiring.clear();
         self.forget_versions();
-        old
+        if let Some(ref handle) = self.drop_handle {
+            handle.defer_entries(old);
+        }
     }
 
     /// Returns the memory limit and eviction policy.
@@ -837,6 +925,7 @@ impl Keyspace {
     }
 
     /// Returns the number of live keys.
+    #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -850,12 +939,13 @@ impl Keyspace {
     }
 
     /// Returns `true` if the keyspace has no entries.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Iterates over all live (non-expired) entries, yielding the key, a
-    /// clone of the value, and the remaining TTL in milliseconds (-1 for
+    /// reference to the value, and the remaining TTL in milliseconds (`-1` for
     /// entries with no expiration). Used by snapshot and AOF rewrite.
     pub fn iter_entries(&self) -> impl Iterator<Item = (&str, &Value, i64)> {
         self.entries.iter().filter_map(move |(key, entry)| {
@@ -880,14 +970,14 @@ impl Keyspace {
         if len == 0 {
             return 0;
         }
-        // distinct positions, so a pass over a small set sees every key
+        // Distinct positions, so a pass over a small set sees every key.
         let positions = rand::seq::index::sample(&mut rand::rng(), len, count.min(len));
-        let expired: Vec<String> = positions
+        let expired: Vec<CompactString> = positions
             .into_iter()
             .filter_map(|i| {
                 let key = self.expiring.get_index(i)?;
                 let entry = self.entries.get(key)?;
-                entry.is_expired().then(|| key.to_string())
+                entry.is_expired().then(|| key.clone())
             })
             .collect();
 
@@ -914,60 +1004,65 @@ impl Keyspace {
             .cloned()
             .collect();
         for key in expired {
-            self.remove_expired_entry(&key);
+            if let Some(idx) = self.entries.get_index_of(key.as_str()) {
+                self.remove_expired_index(idx);
+            }
         }
     }
 
-    /// Removes a key that is already known to be expired. Used by
-    /// fused lookup paths that check expiry inline via `get_mut()` and
-    /// need a second probe only on the rare expired path.
-    fn remove_expired_entry(&mut self, key: &str) {
-        if let Some(entry) = self.entries.swap_remove(key) {
-            self.expired.push(key.to_owned());
-            self.memory.remove(key, &entry.value);
-            self.untrack_expiry(key, &entry);
+    /// Removes the entry at `idx` as expired in O(1) without another hash probe.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn remove_expired_index(&mut self, idx: usize) {
+        if let Some((key, entry)) = self.entries.swap_remove_index(idx) {
+            self.expired.push(key.to_string());
+            self.memory.remove(&key, &entry.value);
+            self.untrack_expiry(&key, &entry);
             self.expired_total += 1;
-            self.remove_version(key);
+            self.remove_version(&key);
             self.defer_drop(entry.value);
         }
     }
 
-    /// Checks if a key is expired and removes it if so. Returns `true`
-    /// if the key was removed (or didn't exist).
-    fn remove_if_expired(&mut self, key: &str) -> bool {
-        let expired = self
-            .entries
-            .get(key)
-            .map(|e| e.is_expired())
-            .unwrap_or(false);
-
-        if expired {
-            self.remove_expired_entry(key);
+    /// Looks up `key` in a single hash probe, lazily expiring it if its
+    /// deadline has passed, and returns its dense index in `entries`.
+    #[inline]
+    pub(super) fn live_index(&mut self, key: &str) -> Option<usize> {
+        let (idx, _, entry) = self.entries.get_full(key)?;
+        if entry.is_expired() {
+            self.remove_expired_index(idx);
+            return None;
         }
-        expired
+        Some(idx)
     }
 
-    /// Returns a mutable reference to the entry for `key`, or `None` if the
-    /// key doesn't exist or has expired.
-    ///
-    /// Combines the three steps that almost every read operation repeats:
-    /// 1. Remove the key if it has expired (lazy expiration).
-    /// 2. Look up the entry in the map.
-    /// 3. Touch the entry to update its last-access timestamp for LRU.
-    ///
-    /// Callers still need to match on the entry's value type and handle
-    /// `WrongType` themselves — this helper just eliminates the common
-    /// expiry + lookup + touch boilerplate.
-    fn get_live_entry(&mut self, key: &str) -> Option<&mut Entry> {
-        self.remove_if_expired(key);
-        let entry = self.entries.get_mut(key)?;
+    /// Checks if `key` exists and has expired, removing it if so.
+    /// Returns `true` only if an expired entry was removed.
+    #[inline]
+    pub(super) fn remove_if_expired(&mut self, key: &str) -> bool {
+        if let Some((idx, _, entry)) = self.entries.get_full(key) {
+            if entry.is_expired() {
+                self.remove_expired_index(idx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns a mutable reference to a live entry for `key`, lazily expiring
+    /// it if past its deadline, and touches its LRU timestamp. Single hash probe.
+    #[inline]
+    pub(super) fn get_live_entry(&mut self, key: &str) -> Option<&mut Entry> {
+        let idx = self.live_index(key)?;
+        let entry = &mut self.entries[idx];
         entry.touch(self.track_access);
         Some(entry)
     }
 
     /// Sends a value to the background drop thread if one is configured
     /// and the value is large enough to justify the overhead.
-    fn defer_drop(&self, value: Value) {
+    #[inline]
+    pub(super) fn defer_drop(&self, value: Value) {
         if let Some(ref handle) = self.drop_handle {
             handle.defer_value(value);
         }
@@ -980,26 +1075,14 @@ impl Default for Keyspace {
     }
 }
 
-/// Formats a float value matching Redis behavior.
-///
-/// Uses up to 17 significant digits and strips unnecessary trailing zeros,
-/// but always keeps at least one decimal place for non-integer results.
+/// Formats a finite float without a `-0` sign or unnecessary trailing zeros.
 pub(crate) fn format_float(val: f64) -> String {
     if val == 0.0 {
-        return "0".into();
-    }
-    // Use enough precision to round-trip
-    let s = format!("{:.17e}", val);
-    // Parse back to get the clean representation
-    let reparsed: f64 = s.parse().unwrap_or(val);
-    // a whole number prints without decimals, with its exact digits. going
-    // through i64 instead saturated at 2^63, printing 2^63 as i64::MAX
-    if reparsed == reparsed.trunc() && reparsed.abs() < 1e21 {
-        format!("{reparsed:.0}")
+        "0".into()
+    } else if val.fract() == 0.0 {
+        format!("{val:.0}")
     } else {
-        // Use ryu-like formatting via Display which strips trailing zeros
-        let formatted = format!("{}", reparsed);
-        formatted
+        val.to_string()
     }
 }
 

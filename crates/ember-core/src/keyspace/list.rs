@@ -1,6 +1,15 @@
-use super::*;
+//! List operations: LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, LINDEX, LSET,
+//! LTRIM, LINSERT, LREM, LPOS, and LMOVE.
 
-/// Resolves a signed index into a VecDeque position.
+use bytes::Bytes;
+
+use crate::memory;
+use crate::types::list::{InsertPosition, ListSide, ListValue};
+use crate::types::{normalize_range, Value};
+
+use super::{Keyspace, LsetError, WriteError, WrongType};
+
+/// Resolves a signed index into a list position.
 /// Negative indices count from the end (-1 = last element).
 /// Returns `None` if the resolved index is out of bounds.
 fn resolve_index(index: i64, len: usize) -> Option<usize> {
@@ -16,166 +25,191 @@ fn resolve_index(index: i64, len: usize) -> Option<usize> {
     }
 }
 
+/// Outcome of [`Keyspace::pop_list_if`].
+pub(crate) enum PopIfOutcome {
+    /// Key is missing, expired, or holds an empty list.
+    Empty,
+    /// List has elements, but the caller declined to pop.
+    Skipped,
+    /// One element was popped from the list.
+    Popped(Bytes),
+}
+
 fn empty_list() -> Value {
     Value::List(ListValue::default())
 }
 
 impl Keyspace {
     /// Pushes one or more values to the head (left) of a list.
-    ///
-    /// Creates the list if the key doesn't exist. Returns `Err(WriteError::WrongType)`
-    /// if the key exists but holds a non-list value, or
-    /// `Err(WriteError::OutOfMemory)` if the memory limit is reached.
-    /// Returns the new length on success.
     pub fn lpush(&mut self, key: &str, values: &[Bytes]) -> Result<usize, WriteError> {
-        self.list_push(key, values, true)
+        self.list_push(key, values, ListSide::Left)
     }
 
     /// Pushes one or more values to the tail (right) of a list.
-    ///
-    /// Creates the list if the key doesn't exist. Returns `Err(WriteError::WrongType)`
-    /// if the key exists but holds a non-list value, or
-    /// `Err(WriteError::OutOfMemory)` if the memory limit is reached.
-    /// Returns the new length on success.
     pub fn rpush(&mut self, key: &str, values: &[Bytes]) -> Result<usize, WriteError> {
-        self.list_push(key, values, false)
+        self.list_push(key, values, ListSide::Right)
     }
 
     /// Pops a value from the head (left) of a list.
-    ///
-    /// Returns `Ok(None)` if the key doesn't exist. Removes the key if
-    /// the list becomes empty. Returns `Err(WrongType)` on type mismatch.
     pub fn lpop(&mut self, key: &str) -> Result<Option<Bytes>, WrongType> {
-        self.list_pop(key, true)
+        self.list_pop(key, ListSide::Left)
     }
 
     /// Pops a value from the tail (right) of a list.
-    ///
-    /// Returns `Ok(None)` if the key doesn't exist. Removes the key if
-    /// the list becomes empty. Returns `Err(WrongType)` on type mismatch.
     pub fn rpop(&mut self, key: &str) -> Result<Option<Bytes>, WrongType> {
-        self.list_pop(key, false)
+        self.list_pop(key, ListSide::Right)
+    }
+
+    /// Pops one element from `side` of the list at `key` only if `can_pop`
+    /// returns `true`.
+    ///
+    /// Checks existence, expiry, type, and non-emptiness once before calling
+    /// `can_pop`. Once `can_pop` returns `true`, the pop runs against the
+    /// already-validated entry without re-checking expiry, eliminating any
+    /// TOCTOU window between claiming a blocking waiter and popping.
+    pub(crate) fn pop_list_if(
+        &mut self,
+        key: &str,
+        side: ListSide,
+        can_pop: impl FnOnce() -> bool,
+    ) -> Result<PopIfOutcome, WrongType> {
+        let Some(idx) = self.live_index(key) else {
+            return Ok(PopIfOutcome::Empty);
+        };
+        let Some(list) = self.entries[idx].value.as_list_mut() else {
+            return Err(WrongType);
+        };
+        if list.is_empty() {
+            return Ok(PopIfOutcome::Empty);
+        }
+        if !can_pop() {
+            return Ok(PopIfOutcome::Skipped);
+        }
+        let track_access = self.track_access;
+        let entry = &mut self.entries[idx];
+        let old_size = entry.entry_size(key);
+        let list = entry.value.as_list_mut().ok_or(WrongType)?;
+        let Some(data) = list.pop(side) else {
+            return Ok(PopIfOutcome::Empty);
+        };
+        entry.touch(track_access);
+        if entry.value.is_empty_collection() {
+            if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
+                self.untrack_expiry(key, &removed);
+            }
+            self.memory.remove_with_size(old_size);
+            self.remove_version(key);
+        } else {
+            let new_size = entry.entry_size(key);
+            self.memory.adjust(old_size, new_size);
+            self.bump_version(key);
+        }
+        Ok(PopIfOutcome::Popped(data))
     }
 
     /// Pops up to `count` values from the head of a list.
-    ///
-    /// Returns `Ok(None)` if the key doesn't exist or is empty. Returns
-    /// `Ok(Some(items))` with 1–count elements otherwise. Removes the key
-    /// when the list becomes empty. Returns `Err(WrongType)` on type mismatch.
     pub fn lpop_count(&mut self, key: &str, count: usize) -> Result<Option<Vec<Bytes>>, WrongType> {
-        self.pop_count(key, count, true)
+        self.pop_count(key, count, ListSide::Left)
     }
 
-    /// Pops up to `count` values from the tail of a list. Same contract as
-    /// [`lpop_count`](Self::lpop_count).
+    /// Pops up to `count` values from the tail of a list.
     pub fn rpop_count(&mut self, key: &str, count: usize) -> Result<Option<Vec<Bytes>>, WrongType> {
-        self.pop_count(key, count, false)
+        self.pop_count(key, count, ListSide::Right)
     }
 
-    /// Pops from one end until the list is empty or `count` values are
-    /// collected. The vec grows as values arrive because `count` comes from
-    /// the client and can be far larger than the list.
+    /// Pops up to `count` elements from `side` in a single `edit` pass.
+    /// Validates `WrongType` even when `count == 0`.
     fn pop_count(
         &mut self,
         key: &str,
         count: usize,
-        left: bool,
+        side: ListSide,
     ) -> Result<Option<Vec<Bytes>>, WrongType> {
-        let mut items = Vec::new();
-        while items.len() < count {
-            match self.list_pop(key, left)? {
-                Some(v) => items.push(v),
-                None => break,
+        let popped = self.edit(key, Value::as_list_mut, |list| {
+            let n = count.min(list.len());
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                if let Some(v) = list.pop(side) {
+                    items.push(v);
+                }
             }
-        }
-        Ok((!items.is_empty()).then_some(items))
+            let changed = !items.is_empty();
+            (items, changed)
+        })?;
+        Ok(popped.filter(|items| !items.is_empty()))
     }
 
     /// Returns a range of elements from a list by index.
-    ///
-    /// Supports negative indices (e.g. -1 = last element). Out-of-bounds
-    /// indices are clamped to the list boundaries. Returns `Err(WrongType)`
-    /// on type mismatch. Missing keys return an empty vec.
     pub fn lrange(&mut self, key: &str, start: i64, stop: i64) -> Result<Vec<Bytes>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
-        match &entry.value {
-            Value::List(deque) => {
-                let len = deque.len() as i64;
-                let (s, e) = normalize_range(start, stop, len);
-                // empty range: inverted indices or both out of bounds
+        Ok(self
+            .read_typed(key, Value::as_list, |list| {
+                let (s, e) = normalize_range(start, stop, list.len() as i64);
                 if s > e {
-                    return Ok(vec![]);
+                    return Vec::new();
                 }
-                Ok(deque
-                    .iter()
+                list.iter()
                     .skip(s as usize)
                     .take((e - s + 1) as usize)
                     .cloned()
-                    .collect())
-            }
-            _ => Err(WrongType),
-        }
+                    .collect()
+            })?
+            .unwrap_or_default())
     }
 
     /// Returns the length of a list, or 0 if the key doesn't exist.
-    ///
-    /// Returns `Err(WrongType)` on type mismatch.
     pub fn llen(&mut self, key: &str) -> Result<usize, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(entry) => match &entry.value {
-                Value::List(deque) => Ok(deque.len()),
-                _ => Err(WrongType),
-            },
-        }
+        Ok(self
+            .read_typed(key, Value::as_list, ListValue::len)?
+            .unwrap_or(0))
     }
 
     /// Returns the element at `index` in the list, or `None` if out of bounds.
-    ///
-    /// Negative indices count from the tail (-1 = last element).
-    /// Returns `Err(WrongType)` if the key holds a non-list value.
     pub fn lindex(&mut self, key: &str, index: i64) -> Result<Option<Bytes>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(None);
-        };
-        match &entry.value {
-            Value::List(deque) => {
-                Ok(resolve_index(index, deque.len()).and_then(|i| deque.get(i).cloned()))
-            }
-            _ => Err(WrongType),
-        }
+        Ok(self
+            .read_typed(key, Value::as_list, |list| {
+                resolve_index(index, list.len()).and_then(|i| list.get(i).cloned())
+            })?
+            .flatten())
     }
 
     /// Sets the element at `index` to `value`.
     ///
-    /// Negative indices count from the tail. Returns an error if the key
-    /// doesn't exist, the index is out of range, or the key holds the
-    /// wrong type.
+    /// Checks existence, type, and index bounds before enforcing memory
+    /// limits so invalid requests never trigger eviction.
     pub fn lset(&mut self, key: &str, index: i64, value: Bytes) -> Result<(), LsetError> {
-        // a longer element needs room for the difference
-        let old_len = self
-            .lindex(key, index)
-            .map_err(|_| LsetError::WrongType)?
-            .map_or(0, |old| old.len());
+        let Some(idx) = self.live_index(key) else {
+            return Err(LsetError::NoSuchKey);
+        };
+        let Value::List(ref list) = self.entries[idx].value else {
+            return Err(LsetError::WrongType);
+        };
+        let Some(pos) = resolve_index(index, list.len()) else {
+            return Err(LsetError::IndexOutOfRange);
+        };
+        let old_len = list.get(pos).map_or(0, Bytes::len);
+
+        let evicted_before = self.evicted_total;
         if !self.enforce_memory_limit(key, value.len().saturating_sub(old_len)) {
             return Err(LsetError::OutOfMemory);
         }
-        let set = self
-            .edit(key, Value::as_list_mut, |list| {
-                let done = resolve_index(index, list.len()).is_some_and(|i| list.set(i, value));
-                (done, done)
-            })
-            .map_err(|_| LsetError::WrongType)?;
-        match set {
-            None => Err(LsetError::NoSuchKey),
-            Some(false) => Err(LsetError::IndexOutOfRange),
-            Some(true) => Ok(()),
-        }
+
+        let idx = if self.evicted_total == evicted_before {
+            idx
+        } else {
+            self.entries.get_index_of(key).ok_or(LsetError::NoSuchKey)?
+        };
+        let track_access = self.track_access;
+        let entry = &mut self.entries[idx];
+        let old_entry_size = entry.entry_size(key);
+        let Value::List(ref mut list) = entry.value else {
+            return Err(LsetError::WrongType);
+        };
+        list.set(pos, value);
+        entry.touch(track_access);
+        let new_entry_size = entry.entry_size(key);
+        self.memory.adjust(old_entry_size, new_entry_size);
+        self.bump_version(key);
+        Ok(())
     }
 
     /// Trims a list to keep only elements in the range [start, stop].
@@ -199,73 +233,67 @@ impl Keyspace {
 
     /// Inserts `value` before or after the first occurrence of `pivot`.
     ///
-    /// Returns the new list length on success, -1 if the pivot was not
-    /// found, or 0 if the key doesn't exist.
+    /// Returns the new list length on success, `-1` if the pivot was not
+    /// found, or `0` if the key doesn't exist.
     pub fn linsert(
         &mut self,
         key: &str,
-        before: bool,
+        position: InsertPosition,
         pivot: &[u8],
         value: Bytes,
     ) -> Result<i64, WriteError> {
-        // check for the pivot first, so a list that lacks it costs no
-        // memory reservation
-        let found = self.edit(key, Value::as_list_mut, |list| {
-            (list.iter().any(|e| e.as_ref() == pivot), false)
-        })?;
-        match found {
-            None => return Ok(0),
-            Some(false) => return Ok(-1),
-            Some(true) => {}
+        let Some(idx) = self.live_index(key) else {
+            return Ok(0);
+        };
+        let Value::List(ref list) = self.entries[idx].value else {
+            return Err(WriteError::WrongType);
+        };
+        let Some(pos) = list.iter().position(|e| e.as_ref() == pivot) else {
+            self.entries[idx].touch(self.track_access);
+            return Ok(-1);
+        };
+
+        let increase = memory::VECDEQUE_ELEMENT_OVERHEAD.saturating_add(value.len());
+        let evicted_before = self.evicted_total;
+        if !self.enforce_memory_limit(key, increase) {
+            return Err(WriteError::OutOfMemory);
         }
-        let increase = memory::VECDEQUE_ELEMENT_OVERHEAD + value.len();
-        self.edit_or_create(
-            key,
-            Value::as_list_mut,
-            empty_list,
-            increase,
-            |list| match list.iter().position(|e| e.as_ref() == pivot) {
-                Some(pos) => {
-                    list.insert(if before { pos } else { pos + 1 }, value);
-                    (list.len() as i64, true)
-                }
-                None => (-1, false),
-            },
-        )
+
+        let idx = if self.evicted_total == evicted_before {
+            idx
+        } else {
+            self.entries
+                .get_index_of(key)
+                .ok_or(WriteError::WrongType)?
+        };
+        let track_access = self.track_access;
+        let entry = &mut self.entries[idx];
+        let old_size = entry.entry_size(key);
+        let Value::List(ref mut list) = entry.value else {
+            return Err(WriteError::WrongType);
+        };
+        let insert_idx = match position {
+            InsertPosition::Before => pos,
+            InsertPosition::After => pos + 1,
+        };
+        list.insert(insert_idx, value);
+        let new_len = list.len() as i64;
+        entry.touch(track_access);
+        let new_size = entry.entry_size(key);
+        self.memory.adjust(old_size, new_size);
+        self.bump_version(key);
+        Ok(new_len)
     }
 
-    /// Removes elements equal to `value` from the list.
+    /// Removes elements equal to `value` from the list in O(N) time.
     ///
     /// - `count > 0`: remove first `count` matches from head
     /// - `count < 0`: remove last `|count|` matches from tail
     /// - `count == 0`: remove all matches
-    ///
-    /// Returns the number of elements removed.
     pub fn lrem(&mut self, key: &str, count: i64, value: &[u8]) -> Result<usize, WrongType> {
         let removed = self.edit(key, Value::as_list_mut, |list| {
-            let limit = if count == 0 {
-                usize::MAX
-            } else {
-                count.unsigned_abs() as usize
-            };
-            let matches = |(_, e): &(usize, &Bytes)| e.as_ref() == value;
-            let mut indices: Vec<usize> = if count >= 0 {
-                list.iter()
-                    .enumerate()
-                    .filter(matches)
-                    .map(|(i, _)| i)
-                    .take(limit)
-                    .collect()
-            } else {
-                let found = list.iter().enumerate().rev().filter(matches);
-                found.map(|(i, _)| i).take(limit).collect()
-            };
-            // remove from the highest index down so lower indices stay valid
-            indices.sort_unstable_by(|a, b| b.cmp(a));
-            for &i in &indices {
-                list.remove(i);
-            }
-            (indices.len(), !indices.is_empty())
+            let n = list.remove_matching(count, value);
+            (n, n > 0)
         })?;
         Ok(removed.unwrap_or(0))
     }
@@ -273,7 +301,6 @@ impl Keyspace {
     /// Finds the positions of elements matching `element` in the list.
     ///
     /// - `rank`: 1-based. Positive scans from head, negative from tail.
-    ///   Rank 2 means "start from the 2nd match".
     /// - `count`: 0 returns all matches, N returns at most N.
     /// - `maxlen`: limits the scan to the first (or last) N entries.
     pub fn lpos(
@@ -284,77 +311,67 @@ impl Keyspace {
         count: usize,
         maxlen: usize,
     ) -> Result<Vec<i64>, WrongType> {
-        let Some(entry) = self.get_live_entry(key) else {
-            return Ok(vec![]);
-        };
+        Ok(self
+            .read_typed(key, Value::as_list, |list| {
+                let len = list.len();
+                let rank = if rank == 0 { 1 } else { rank };
+                let skip = (rank.unsigned_abs() as usize).saturating_sub(1);
 
-        let Value::List(ref deque) = entry.value else {
-            return Err(WrongType);
-        };
+                let mut skipped = 0usize;
+                let mut results = Vec::new();
+                let mut visit = |i: usize| -> bool {
+                    if list.get(i).is_some_and(|e| e.as_ref() == element) {
+                        if skipped < skip {
+                            skipped += 1;
+                        } else {
+                            results.push(i as i64);
+                            if count > 0 && results.len() >= count {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
 
-        let len = deque.len();
-        let limit = if maxlen == 0 { len } else { maxlen.min(len) };
-        let rank = if rank == 0 { 1 } else { rank };
-        let forward = rank > 0;
-        let skip = (rank.unsigned_abs() as usize).saturating_sub(1);
-
-        let mut skipped = 0usize;
-        let mut results = Vec::new();
-
-        if forward {
-            for i in 0..limit {
-                if deque.get(i).map(|e| e.as_ref() == element).unwrap_or(false) {
-                    if skipped < skip {
-                        skipped += 1;
+                if rank > 0 {
+                    let limit = if maxlen == 0 { len } else { maxlen.min(len) };
+                    for i in 0..limit {
+                        if visit(i) {
+                            break;
+                        }
+                    }
+                } else {
+                    let start = if maxlen == 0 {
+                        0
                     } else {
-                        results.push(i as i64);
-                        if count > 0 && results.len() >= count {
+                        len.saturating_sub(maxlen)
+                    };
+                    for i in (start..len).rev() {
+                        if visit(i) {
                             break;
                         }
                     }
                 }
-            }
-        } else {
-            let start = if maxlen == 0 {
-                0
-            } else {
-                len.saturating_sub(maxlen)
-            };
-            for i in (start..len).rev() {
-                if deque.get(i).map(|e| e.as_ref() == element).unwrap_or(false) {
-                    if skipped < skip {
-                        skipped += 1;
-                    } else {
-                        results.push(i as i64);
-                        if count > 0 && results.len() >= count {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
 
-        Ok(results)
+                results
+            })?
+            .unwrap_or_default())
     }
 
     /// Internal push implementation shared by lpush/rpush.
-    pub(super) fn list_push(
+    fn list_push(
         &mut self,
         key: &str,
         values: &[Bytes],
-        left: bool,
+        side: ListSide,
     ) -> Result<usize, WriteError> {
-        let increase = values
-            .iter()
-            .map(|v| memory::VECDEQUE_ELEMENT_OVERHEAD + v.len())
-            .sum();
+        let increase: usize = values.iter().fold(0usize, |acc, v| {
+            acc.saturating_add(memory::VECDEQUE_ELEMENT_OVERHEAD)
+                .saturating_add(v.len())
+        });
         self.edit_or_create(key, Value::as_list_mut, empty_list, increase, |list| {
             for value in values {
-                if left {
-                    list.push_front(value.clone());
-                } else {
-                    list.push_back(value.clone());
-                }
+                list.push(side, value.clone());
             }
             (list.len(), !values.is_empty())
         })
@@ -362,41 +379,29 @@ impl Keyspace {
 
     /// Atomically pops a value from `source` and pushes it to `destination`.
     ///
-    /// `src_left` controls whether to pop from the head (true) or tail (false)
-    /// of the source. `dst_left` controls whether to push to the head (true)
-    /// or tail (false) of the destination. Source and destination may be the
-    /// same key (rotate). Returns `Ok(None)` if the source list is missing.
+    /// Source and destination may be the same key (rotate). Returns `Ok(None)`
+    /// if the source list is missing.
     pub fn lmove(
         &mut self,
         source: &str,
         destination: &str,
-        src_left: bool,
-        dst_left: bool,
+        src_side: ListSide,
+        dst_side: ListSide,
     ) -> Result<Option<Bytes>, WriteError> {
-        if self.remove_if_expired(source) {
+        let Some(src_idx) = self.live_index(source) else {
             return Ok(None);
-        }
-        match self.entries.get(source) {
-            None => return Ok(None),
-            Some(e) if !matches!(e.value, Value::List(_)) => return Err(WriteError::WrongType),
-            _ => {}
+        };
+        if !matches!(self.entries[src_idx].value, Value::List(_)) {
+            return Err(WriteError::WrongType);
         }
 
-        // a rotation within one list moves the element in place, so the
-        // key and its TTL stay even when the list holds one element
+        // A rotation within one list moves the element in place, preserving
+        // the key and its TTL even for a single-element list.
         if source == destination {
             let moved = self.edit(source, Value::as_list_mut, |list| {
-                let value = if src_left {
-                    list.pop_front()
-                } else {
-                    list.pop_back()
-                };
+                let value = list.pop(src_side);
                 if let Some(ref value) = value {
-                    if dst_left {
-                        list.push_front(value.clone());
-                    } else {
-                        list.push_back(value.clone());
-                    }
+                    list.push(dst_side, value.clone());
                 }
                 let moved = value.is_some();
                 (value, moved)
@@ -404,16 +409,14 @@ impl Keyspace {
             return Ok(moved.flatten());
         }
 
-        self.remove_if_expired(destination);
-        let dest_is_new = match self.entries.get(destination) {
+        let dest_is_new = match self.live_index(destination) {
             None => true,
-            Some(e) if matches!(e.value, Value::List(_)) => false,
+            Some(idx) if matches!(self.entries[idx].value, Value::List(_)) => false,
             Some(_) => return Err(WriteError::WrongType),
         };
 
-        // the element only moves, so the write can add at most a new
-        // destination key. make room for it before popping, keeping both
-        // keys from eviction, so the push below always fits
+        // The element only moves, so the write adds at most a new destination
+        // key. Reserve room before popping while protecting both keys.
         let increase = if dest_is_new {
             memory::entry_size(destination, &empty_list())
         } else {
@@ -423,22 +426,18 @@ impl Keyspace {
             return Err(WriteError::OutOfMemory);
         }
 
-        let popped = self.list_pop(source, src_left).map_err(WriteError::from)?;
+        let popped = self.list_pop(source, src_side).map_err(WriteError::from)?;
         let Some(value) = popped else {
             return Ok(None);
         };
-        self.list_push(destination, std::slice::from_ref(&value), dst_left)?;
+        self.list_push(destination, std::slice::from_ref(&value), dst_side)?;
         Ok(Some(value))
     }
 
     /// Internal pop implementation shared by lpop/rpop.
-    pub(super) fn list_pop(&mut self, key: &str, left: bool) -> Result<Option<Bytes>, WrongType> {
+    fn list_pop(&mut self, key: &str, side: ListSide) -> Result<Option<Bytes>, WrongType> {
         let popped = self.edit(key, Value::as_list_mut, |list| {
-            let popped = if left {
-                list.pop_front()
-            } else {
-                list.pop_back()
-            };
+            let popped = list.pop(side);
             let changed = popped.is_some();
             (popped, changed)
         })?;
@@ -448,7 +447,12 @@ impl Keyspace {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use bytes::Bytes;
+
+    use crate::keyspace::{
+        EvictionPolicy, InsertPosition, Keyspace, ListSide, LsetError, SetCondition, SetResult,
+        ShardConfig, WriteError,
+    };
 
     #[test]
     fn lpush_creates_list() {
@@ -572,21 +576,21 @@ mod tests {
     #[test]
     fn lpush_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.lpush("s", &[Bytes::from("nope")]).is_err());
     }
 
     #[test]
     fn lrange_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.lrange("s", 0, -1).is_err());
     }
 
     #[test]
     fn llen_on_string_key_returns_wrongtype() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.llen("s").is_err());
     }
 
@@ -601,7 +605,7 @@ mod tests {
 
         // first key eats up most of the budget
         assert_eq!(
-            ks.set("a".into(), Bytes::from("val"), None, false, false),
+            ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
             SetResult::Ok
         );
 
@@ -623,7 +627,7 @@ mod tests {
         let mut ks = Keyspace::with_config(config);
 
         assert_eq!(
-            ks.set("a".into(), Bytes::from("val"), None, false, false),
+            ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
             SetResult::Ok
         );
 
@@ -645,7 +649,7 @@ mod tests {
         let mut ks = Keyspace::with_config(config);
 
         assert_eq!(
-            ks.set("a".into(), Bytes::from("val"), None, false, false),
+            ks.set("a".into(), Bytes::from("val"), None, SetCondition::Always),
             SetResult::Ok
         );
 
@@ -739,7 +743,7 @@ mod tests {
     #[test]
     fn lindex_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.lindex("s", 0).is_err());
     }
 
@@ -792,7 +796,7 @@ mod tests {
     #[test]
     fn lset_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert_eq!(ks.lset("s", 0, Bytes::from("x")), Err(LsetError::WrongType));
     }
 
@@ -868,7 +872,7 @@ mod tests {
     #[test]
     fn ltrim_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.ltrim("s", 0, 1).is_err());
     }
 
@@ -898,7 +902,9 @@ mod tests {
         let mut ks = Keyspace::new();
         ks.rpush("list", &[Bytes::from("a"), Bytes::from("c")])
             .unwrap();
-        let len = ks.linsert("list", true, b"c", Bytes::from("b")).unwrap();
+        let len = ks
+            .linsert("list", InsertPosition::Before, b"c", Bytes::from("b"))
+            .unwrap();
         assert_eq!(len, 3);
         let items = ks.lrange("list", 0, -1).unwrap();
         assert_eq!(
@@ -912,7 +918,9 @@ mod tests {
         let mut ks = Keyspace::new();
         ks.rpush("list", &[Bytes::from("a"), Bytes::from("c")])
             .unwrap();
-        let len = ks.linsert("list", false, b"a", Bytes::from("b")).unwrap();
+        let len = ks
+            .linsert("list", InsertPosition::After, b"a", Bytes::from("b"))
+            .unwrap();
         assert_eq!(len, 3);
         let items = ks.lrange("list", 0, -1).unwrap();
         assert_eq!(
@@ -926,7 +934,7 @@ mod tests {
         let mut ks = Keyspace::new();
         ks.rpush("list", &[Bytes::from("a")]).unwrap();
         assert_eq!(
-            ks.linsert("list", true, b"missing", Bytes::from("x"))
+            ks.linsert("list", InsertPosition::Before, b"missing", Bytes::from("x"))
                 .unwrap(),
             -1
         );
@@ -935,14 +943,20 @@ mod tests {
     #[test]
     fn linsert_missing_key() {
         let mut ks = Keyspace::new();
-        assert_eq!(ks.linsert("nope", true, b"a", Bytes::from("x")).unwrap(), 0);
+        assert_eq!(
+            ks.linsert("nope", InsertPosition::Before, b"a", Bytes::from("x"))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
     fn linsert_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
-        assert!(ks.linsert("s", true, b"a", Bytes::from("x")).is_err());
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
+        assert!(ks
+            .linsert("s", InsertPosition::Before, b"a", Bytes::from("x"))
+            .is_err());
     }
 
     // --- lrem ---
@@ -1024,7 +1038,7 @@ mod tests {
     #[test]
     fn lrem_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.lrem("s", 0, b"x").is_err());
     }
 
@@ -1133,7 +1147,7 @@ mod tests {
     #[test]
     fn lpos_wrong_type() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("val"), None, false, false);
+        ks.set("s".into(), Bytes::from("val"), None, SetCondition::Always);
         assert!(ks.lpos("s", b"a", 1, 1, 0).is_err());
     }
 
@@ -1145,7 +1159,9 @@ mod tests {
             &[Bytes::from("a"), Bytes::from("b"), Bytes::from("c")],
         )
         .unwrap();
-        let moved = ks.lmove("src", "dst", true, false).unwrap();
+        let moved = ks
+            .lmove("src", "dst", ListSide::Left, ListSide::Right)
+            .unwrap();
         assert_eq!(moved, Some(Bytes::from("a")));
         // src should now be [b, c]
         assert_eq!(
@@ -1162,7 +1178,7 @@ mod tests {
         ks.rpush("q", &[Bytes::from("1"), Bytes::from("2"), Bytes::from("3")])
             .unwrap();
         // rotate: pop from left, push to right
-        let moved = ks.lmove("q", "q", true, false).unwrap();
+        let moved = ks.lmove("q", "q", ListSide::Left, ListSide::Right).unwrap();
         assert_eq!(moved, Some(Bytes::from("1")));
         let items = ks.lrange("q", 0, -1).unwrap();
         assert_eq!(
@@ -1174,7 +1190,9 @@ mod tests {
     #[test]
     fn lmove_missing_source() {
         let mut ks = Keyspace::new();
-        let moved = ks.lmove("missing", "dst", true, true).unwrap();
+        let moved = ks
+            .lmove("missing", "dst", ListSide::Left, ListSide::Left)
+            .unwrap();
         assert_eq!(moved, None);
         assert!(!ks.exists("dst"));
     }
@@ -1182,8 +1200,10 @@ mod tests {
     #[test]
     fn lmove_wrong_type_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("hello"), None, false, false);
-        assert!(ks.lmove("s", "dst", true, true).is_err());
+        ks.set("s".into(), Bytes::from("hello"), None, SetCondition::Always);
+        assert!(ks
+            .lmove("s", "dst", ListSide::Left, ListSide::Left)
+            .is_err());
     }
 
     #[test]
@@ -1280,7 +1300,7 @@ mod tests {
         let used = ks.stats().used_bytes;
         ks.update_memory_config(Some(used * 100 / 90 + 1), EvictionPolicy::NoEviction);
 
-        let result = ks.lmove("src", "dst", true, false);
+        let result = ks.lmove("src", "dst", ListSide::Left, ListSide::Right);
         assert!(matches!(result, Err(WriteError::OutOfMemory)));
         assert_eq!(
             ks.lrange("src", 0, -1).unwrap(),
@@ -1292,7 +1312,8 @@ mod tests {
     #[test]
     fn lpop_count_wrong_type_returns_error() {
         let mut ks = Keyspace::new();
-        ks.set("s".into(), Bytes::from("hello"), None, false, false);
+        ks.set("s".into(), Bytes::from("hello"), None, SetCondition::Always);
         assert!(ks.lpop_count("s", 1).is_err());
+        assert!(ks.lpop_count("s", 0).is_err());
     }
 }
