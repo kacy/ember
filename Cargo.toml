@@ -28,8 +28,8 @@ strip = "symbols"
 panic = "abort"
 
 [workspace.dependencies]
-# async runtime
-tokio = { version = "1", features = ["full"] }
+# async runtime (crates opt into only the features they need)
+tokio = { version = "1" }
 
 # zero-copy buffers
 bytes = "1"
@@ -71,9 +71,13 @@ criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
 
 # tls
 tokio-rustls = "0.26"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 rustls-native-certs = "0.8"
+
+# http / testing
+hyper-util = { version = "0.1", features = ["tokio"] }
+tempfile = "3"
 
 # dynamic protobuf messages
 prost-reflect = "0.16"
@@ -96,3 +100,12 @@ ember-protocol = { version = "0.4.10", path = "crates/ember-protocol" }
 ember-persistence = { version = "0.4.10", path = "crates/ember-persistence" }
 ember-cluster = { version = "0.4.10", path = "crates/ember-cluster" }
 ember-client = { version = "0.4.10", path = "crates/ember-client" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+wildcard_imports = "warn"
