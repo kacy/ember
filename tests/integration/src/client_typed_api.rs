@@ -322,7 +322,7 @@ async fn keys_glob_returns_matching_keys() {
 #[tokio::test]
 async fn rename_then_old_key_gone() {
     let (_server, mut client) = connect().await;
-    // Keys must hash to the same shard; "rename_src" and "old_key" both land on shard 2.
+    // Keys must hash to the same shard; "rename_src" and "old_key" both land on shard 0.
     client.set("rename_src", "value").await.unwrap();
     client.rename("rename_src", "old_key").await.unwrap();
     assert!(client.get("rename_src").await.unwrap().is_none());
@@ -597,6 +597,6 @@ async fn a_message_during_subscribe_is_kept_and_unsubscribe_all_returns_the_clie
         .unwrap();
     assert_eq!(&msg.data[..], b"first");
 
-    let mut client = sub.unsubscribe(&[]).await.unwrap();
+    let mut client = sub.into_client().await.unwrap();
     client.ping().await.unwrap();
 }

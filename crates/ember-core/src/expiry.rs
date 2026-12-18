@@ -10,9 +10,6 @@ use crate::keyspace::Keyspace;
 /// Maximum keys to sample per round.
 const SAMPLE_SIZE: usize = 20;
 
-/// If more than this fraction of the sample was expired, go again.
-const EXPIRED_THRESHOLD: f64 = 0.25;
-
 /// Maximum rounds per tick to avoid starving the command loop.
 const MAX_ROUNDS: usize = 3;
 
@@ -24,9 +21,9 @@ pub fn run_expiration_cycle(ks: &mut Keyspace) {
     for _ in 0..MAX_ROUNDS {
         let removed = ks.expire_sample(SAMPLE_SIZE);
 
-        // if we removed fewer than 25% of the sample, the keyspace
-        // is reasonably clean — stop early
-        if (removed as f64) < (SAMPLE_SIZE as f64) * EXPIRED_THRESHOLD {
+        // If fewer than 25% of the sample was expired, the keyspace is
+        // reasonably clean — stop early.
+        if removed * 4 < SAMPLE_SIZE {
             break;
         }
     }
@@ -35,6 +32,7 @@ pub fn run_expiration_cycle(ks: &mut Keyspace) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyspace::SetCondition;
     use bytes::Bytes;
     use std::thread;
     use std::time::Duration;
@@ -43,11 +41,21 @@ mod tests {
     fn finds_expired_keys_among_many_without_ttl() {
         let mut ks = Keyspace::new();
         for i in 0..10_000 {
-            ks.set(format!("plain:{i}"), Bytes::from("v"), None, false, false);
+            ks.set(
+                format!("plain:{i}"),
+                Bytes::from("v"),
+                None,
+                SetCondition::Always,
+            );
         }
         for i in 0..10 {
             let ttl = Some(Duration::from_millis(10));
-            ks.set(format!("temp:{i}"), Bytes::from("v"), ttl, false, false);
+            ks.set(
+                format!("temp:{i}"),
+                Bytes::from("v"),
+                ttl,
+                SetCondition::Always,
+            );
         }
         thread::sleep(Duration::from_millis(30));
 
@@ -62,7 +70,12 @@ mod tests {
     fn no_expired_keys_removes_nothing() {
         let mut ks = Keyspace::new();
         for i in 0..10 {
-            ks.set(format!("key:{i}"), Bytes::from("val"), None, false, false);
+            ks.set(
+                format!("key:{i}"),
+                Bytes::from("val"),
+                None,
+                SetCondition::Always,
+            );
         }
         run_expiration_cycle(&mut ks);
         let removed = ks.take_expired();
@@ -79,13 +92,17 @@ mod tests {
                 format!("temp:{i}"),
                 Bytes::from("gone"),
                 Some(Duration::from_millis(5)),
-                false,
-                false,
+                SetCondition::Always,
             );
         }
         // and some persistent keys
         for i in 0..5 {
-            ks.set(format!("keep:{i}"), Bytes::from("stay"), None, false, false);
+            ks.set(
+                format!("keep:{i}"),
+                Bytes::from("stay"),
+                None,
+                SetCondition::Always,
+            );
         }
 
         thread::sleep(Duration::from_millis(20));
@@ -104,8 +121,7 @@ mod tests {
                 format!("key:{i}"),
                 Bytes::from("val"),
                 Some(Duration::from_secs(3600)),
-                false,
-                false,
+                SetCondition::Always,
             );
         }
         run_expiration_cycle(&mut ks);

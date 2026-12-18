@@ -1,4 +1,4 @@
-//! Conversions from the RESP reply of a command to gRPC response fields.
+//! Conversions from the RESP reply of a command to gRPC response types.
 //!
 //! Handlers run each request as a [`Frame`]-producing command (see
 //! [`EmberService::run`](super::EmberService::run)), so these helpers are
@@ -6,12 +6,28 @@
 //! shape is an internal error.
 
 use ember_protocol::Frame;
-use tonic::Status;
+use tonic::{Response, Status};
 
-use super::proto::{FieldValue, ScoreMember};
+use super::proto;
 
 fn unexpected(frame: &Frame) -> Status {
     Status::internal(format!("unexpected reply: {frame:?}"))
+}
+
+pub(super) fn to_usize<T>(value: T, field: &str) -> Result<usize, Status>
+where
+    usize: TryFrom<T>,
+{
+    usize::try_from(value).map_err(|_| Status::invalid_argument(format!("{field} out of range")))
+}
+
+/// The COUNT for a scan request, where 0 means the server default.
+pub(super) fn scan_count(count: u32) -> Result<Option<usize>, Status> {
+    if count == 0 {
+        Ok(None)
+    } else {
+        to_usize(count, "count").map(Some)
+    }
 }
 
 pub(super) fn int(frame: Frame) -> Result<i64, Status> {
@@ -115,11 +131,11 @@ pub(super) fn pairs(frame: Frame) -> Result<Vec<(Frame, Frame)>, Status> {
     Ok(out)
 }
 
-pub(super) fn field_values(frame: Frame) -> Result<Vec<FieldValue>, Status> {
+pub(super) fn field_values(frame: Frame) -> Result<Vec<proto::FieldValue>, Status> {
     pairs(frame)?
         .into_iter()
         .map(|(field, value)| {
-            Ok(FieldValue {
+            Ok(proto::FieldValue {
                 field: string(field)?,
                 value: bytes(value)?,
             })
@@ -129,17 +145,20 @@ pub(super) fn field_values(frame: Frame) -> Result<Vec<FieldValue>, Status> {
 
 /// Members of a sorted-set reply. With scores the reply alternates member
 /// and score; without them the scores are left at 0.
-pub(super) fn score_members(frame: Frame, with_scores: bool) -> Result<Vec<ScoreMember>, Status> {
+pub(super) fn score_members(
+    frame: Frame,
+    with_scores: bool,
+) -> Result<Vec<proto::ScoreMember>, Status> {
     if !with_scores {
         return Ok(string_list(frame)?
             .into_iter()
-            .map(|member| ScoreMember { member, score: 0.0 })
+            .map(|member| proto::ScoreMember { member, score: 0.0 })
             .collect());
     }
     pairs(frame)?
         .into_iter()
         .map(|(member, score)| {
-            Ok(ScoreMember {
+            Ok(proto::ScoreMember {
                 member: string(member)?,
                 score: float(score)?,
             })
@@ -171,4 +190,50 @@ pub(super) fn keyed(frame: Frame) -> Result<Option<(String, Frame)>, Status> {
         return Err(Status::internal("malformed pop reply"));
     };
     Ok(Some((string(key)?, elements)))
+}
+
+// ---------------------------------------------------------------------------
+// Common tonic Response wrappers
+// ---------------------------------------------------------------------------
+
+pub(super) fn int_response(frame: Frame) -> Result<Response<proto::IntResponse>, Status> {
+    Ok(Response::new(proto::IntResponse { value: int(frame)? }))
+}
+
+pub(super) fn opt_int_response(
+    frame: Frame,
+) -> Result<Response<proto::OptionalIntResponse>, Status> {
+    Ok(Response::new(proto::OptionalIntResponse {
+        value: opt_int(frame)?,
+    }))
+}
+
+pub(super) fn get_response(frame: Frame) -> Result<Response<proto::GetResponse>, Status> {
+    Ok(Response::new(proto::GetResponse {
+        value: opt_bytes(frame)?,
+    }))
+}
+
+pub(super) fn bool_response(frame: Frame) -> Result<Response<proto::BoolResponse>, Status> {
+    Ok(Response::new(proto::BoolResponse {
+        value: flag(frame)?,
+    }))
+}
+
+pub(super) fn array_response(frame: Frame) -> Result<Response<proto::ArrayResponse>, Status> {
+    Ok(Response::new(proto::ArrayResponse {
+        values: byte_list(frame)?,
+    }))
+}
+
+pub(super) fn status_response(frame: Frame) -> Result<Response<proto::StatusResponse>, Status> {
+    Ok(Response::new(proto::StatusResponse {
+        status: string(frame)?,
+    }))
+}
+
+pub(super) fn keys_response(frame: Frame) -> Result<Response<proto::KeysResponse>, Status> {
+    Ok(Response::new(proto::KeysResponse {
+        keys: string_list(frame)?,
+    }))
 }

@@ -1,12 +1,11 @@
 //! Automatic failover election state machine.
 //!
 //! When gossip confirms a primary has failed, its replicas compete to replace
-//! it. Each replica starts a timed election: it broadcasts a `VoteRequest`
-//! via gossip and waits for primary nodes to respond with `VoteGranted`.
+//! it. Each replica starts a timed election: it sends a `VoteRequest` via
+//! gossip and waits for primary nodes to respond with `VoteGranted`.
 //!
 //! The first replica to collect votes from a majority of all primaries, the
-//! failed one included, wins the election and promotes itself via
-//! `CLUSTER FAILOVER FORCE`.
+//! failed one included, wins the election and promotes itself.
 //!
 //! # Fairness
 //!
@@ -21,8 +20,9 @@ use crate::NodeId;
 
 /// State for an in-progress automatic failover election.
 ///
-/// Created when a replica detects its primary has failed.  Discarded when
+/// Created when a replica detects its primary has failed. Discarded when
 /// the election succeeds (promotion triggered) or times out.
+#[derive(Debug)]
 pub struct Election {
     /// Config epoch this election is contesting.
     pub epoch: u64,
@@ -59,7 +59,7 @@ impl Election {
         self.promoted
     }
 
-    /// Minimum votes required for a majority.
+    /// Returns the minimum votes required for a majority.
     pub fn quorum(total_primaries: usize) -> usize {
         total_primaries / 2 + 1
     }
@@ -75,18 +75,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quorum_single_primary() {
-        assert_eq!(Election::quorum(1), 1);
-    }
-
-    #[test]
-    fn quorum_three_primaries() {
-        assert_eq!(Election::quorum(3), 2);
-    }
-
-    #[test]
-    fn quorum_five_primaries() {
-        assert_eq!(Election::quorum(5), 3);
+    fn quorum_majority() {
+        for (primaries, expected) in [(1, 1), (2, 2), (3, 2), (4, 3), (5, 3)] {
+            assert_eq!(Election::quorum(primaries), expected);
+        }
     }
 
     #[test]
@@ -94,7 +86,6 @@ mod tests {
         let mut e = Election::new(1);
         let n1 = NodeId::new();
         let n2 = NodeId::new();
-        // 3 primaries → need 2 votes
         assert!(!e.record_vote(n1, 3), "first vote should not reach quorum");
         assert!(e.record_vote(n2, 3), "second vote should reach quorum");
         assert!(e.is_promoted());
@@ -104,7 +95,6 @@ mod tests {
     fn record_vote_deduplicates() {
         let mut e = Election::new(1);
         let n1 = NodeId::new();
-        // 3 primaries need 2 votes; same voter counted only once
         assert!(!e.record_vote(n1, 3));
         assert!(!e.record_vote(n1, 3), "duplicate vote must not count");
         assert!(!e.is_promoted());
@@ -114,9 +104,7 @@ mod tests {
     fn no_votes_after_promotion() {
         let mut e = Election::new(1);
         let n1 = NodeId::new();
-        // single primary — one vote is enough
         assert!(e.record_vote(n1, 1));
-        // further votes return false
         assert!(!e.record_vote(NodeId::new(), 1));
     }
 

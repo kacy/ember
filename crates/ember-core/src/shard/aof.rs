@@ -1,223 +1,182 @@
-use super::*;
+//! AOF record translation, buffered AOF writer state, and replication log batching.
 
-/// Returns the unix time in ms at which a TTL starting now runs out.
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use ember_persistence::aof::{AofRecord, AofWriter, FsyncPolicy};
+use ember_persistence::format::FormatError;
+use ember_protocol::command::BitOpKind;
+use smallvec::SmallVec;
+use tokio::sync::broadcast;
+use tracing::{error, info, warn};
+
+use crate::keyspace::{InsertPosition, SetCondition};
+use crate::types::sorted_set::ZAddFlags;
+
+use super::request::LInsertRequest;
+#[cfg(feature = "protobuf")]
+use super::request::ProtoSetRequest;
+#[cfg(feature = "vector")]
+use super::request::VAddRequest;
+use super::{ReplicationEvent, ShardRequest};
+
+/// Inline buffer for AOF records produced by a single command.
+/// Nearly all commands emit 0 or 1 record, avoiding heap allocation.
+pub(super) type AofBatch = SmallVec<[AofRecord; 1]>;
+
+/// Returns the unix time in milliseconds at which a TTL starting now expires.
 ///
-/// The AOF stores expiries this way, as absolute deadlines. A TTL stored as
-/// time left would be counted again from each restart, and expired keys
-/// are not logged as deleted, so replay would bring them back.
-fn deadline_after(ttl: Duration) -> u64 {
+/// The AOF stores expiries as absolute deadlines rather than relative
+/// durations so replay after a restart never extends a key's lifetime.
+pub(super) fn deadline_after(ttl: Duration) -> u64 {
     let ttl_ms = ttl.as_millis().min(u64::MAX as u128) as u64;
     ember_persistence::aof::unix_now_ms().saturating_add(ttl_ms)
 }
 
-/// Records that `key` expires `ttl` from now.
-fn expire_at(key: String, ttl: Duration) -> AofRecord {
+/// Builds a `Pexpireat` record expiring `ttl` from now.
+pub(super) fn expire_at(key: String, ttl: Duration) -> AofRecord {
     AofRecord::Pexpireat {
         key,
         timestamp_ms: deadline_after(ttl),
     }
 }
 
-/// INCRBYFLOAT is logged as a SET of the result, and a SET replays without
-/// a TTL. Returns the record that puts back the TTL the key still has.
-pub(super) fn incr_float_ttl(
-    ks: &mut Keyspace,
-    req: &ShardRequest,
-    resp: &ShardResponse,
-) -> Option<AofRecord> {
-    let (ShardRequest::IncrByFloat { key, .. }, ShardResponse::BulkString(_)) = (req, resp) else {
-        return None;
-    };
-    match ks.pttl(key) {
-        TtlResult::Milliseconds(ms) => Some(expire_at(key.clone(), Duration::from_millis(ms))),
-        _ => None,
+/// Builds the `Set` or `SetExpireAt` AOF record for a successful `SET`.
+pub(super) fn set_record(key: String, value: Bytes, expire: Option<Duration>) -> AofRecord {
+    match expire {
+        Some(ttl) => AofRecord::SetExpireAt {
+            key,
+            value,
+            timestamp_ms: deadline_after(ttl),
+        },
+        None => AofRecord::Set {
+            key,
+            value,
+            expire_ms: -1,
+        },
     }
 }
 
-/// Converts a millisecond expiry field to an `Option<Duration>`.
-///
-/// AOF records store `-1` (or any non-positive value) to indicate "no
-/// expiry". A positive `ms` becomes `Some(Duration)`.
+/// Converts a millisecond expiry field to `Option<Duration>`.
+/// Non-positive values (such as `-1`) mean no expiry.
 fn expire_from_ms(ms: i64) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms as u64))
 }
 
-/// Converts an `AofRecord` into the `ShardRequest` that repeats its write,
-/// the reverse of [`to_aof_records`]. Replicas apply the primary's records
-/// this way.
+/// Converts an [`AofRecord`] by value into the [`ShardRequest`] that repeats
+/// its write, moving owned keys and payloads without cloning.
 ///
-/// Returns `None` for record types that have no meaningful replay action
-/// (e.g. schema registration, which is handled at startup).
-pub fn from_aof_record(record: &AofRecord) -> Option<ShardRequest> {
+/// Used by both startup AOF replay and replica stream application. Returns
+/// `None` only for file-local records that have no keyspace action
+/// ([`AofRecord::Checkpoint`]) or malformed records (such as an invalid
+/// `BitOp` opcode byte).
+pub fn from_aof_record(record: AofRecord) -> Option<ShardRequest> {
     match record {
         AofRecord::Set {
             key,
             value,
             expire_ms,
         } => Some(ShardRequest::Set {
-            key: key.clone(),
-            value: value.clone(),
-            expire: expire_from_ms(*expire_ms),
-            nx: false,
-            xx: false,
+            key,
+            value,
+            expire: expire_from_ms(expire_ms),
+            condition: SetCondition::Always,
         }),
         AofRecord::SetExpireAt {
             key,
             value,
             timestamp_ms,
         } => Some(ShardRequest::Set {
-            key: key.clone(),
-            value: value.clone(),
-            // a time already past stores the key expired. AOF replay keeps
-            // it until the end, in case a later record extends its TTL
+            key,
+            value,
+            // A deadline already past stores the key expired. Startup replay
+            // holds expiry until the end in case a later record extends it.
             expire: Some(Duration::from_millis(
-                ember_persistence::aof::ms_until(*timestamp_ms).unwrap_or(0),
+                ember_persistence::aof::ms_until(timestamp_ms).unwrap_or(0),
             )),
-            nx: false,
-            xx: false,
+            condition: SetCondition::Always,
         }),
-        AofRecord::Del { key } => Some(ShardRequest::Del { key: key.clone() }),
-        AofRecord::Expire { key, seconds } => Some(ShardRequest::Expire {
-            key: key.clone(),
-            seconds: *seconds,
-        }),
-        AofRecord::LPush { key, values } => Some(ShardRequest::LPush {
-            key: key.clone(),
-            values: values.clone(),
-        }),
-        AofRecord::RPush { key, values } => Some(ShardRequest::RPush {
-            key: key.clone(),
-            values: values.clone(),
-        }),
-        AofRecord::LPop { key } => Some(ShardRequest::LPop { key: key.clone() }),
-        AofRecord::RPop { key } => Some(ShardRequest::RPop { key: key.clone() }),
-        AofRecord::LSet { key, index, value } => Some(ShardRequest::LSet {
-            key: key.clone(),
-            index: *index,
-            value: value.clone(),
-        }),
-        AofRecord::LTrim { key, start, stop } => Some(ShardRequest::LTrim {
-            key: key.clone(),
-            start: *start,
-            stop: *stop,
-        }),
+        AofRecord::Del { key } => Some(ShardRequest::Del { key }),
+        AofRecord::Expire { key, seconds } => Some(ShardRequest::Expire { key, seconds }),
+        AofRecord::LPush { key, values } => Some(ShardRequest::LPush { key, values }),
+        AofRecord::RPush { key, values } => Some(ShardRequest::RPush { key, values }),
+        AofRecord::LPop { key } => Some(ShardRequest::LPop { key }),
+        AofRecord::RPop { key } => Some(ShardRequest::RPop { key }),
+        AofRecord::LSet { key, index, value } => Some(ShardRequest::LSet { key, index, value }),
+        AofRecord::LTrim { key, start, stop } => Some(ShardRequest::LTrim { key, start, stop }),
         AofRecord::LInsert {
             key,
             before,
             pivot,
             value,
-        } => Some(ShardRequest::LInsert {
-            key: key.clone(),
-            before: *before,
-            pivot: pivot.clone(),
-            value: value.clone(),
-        }),
-        AofRecord::LRem { key, count, value } => Some(ShardRequest::LRem {
-            key: key.clone(),
-            count: *count,
-            value: value.clone(),
-        }),
+        } => Some(ShardRequest::LInsert(Box::new(LInsertRequest {
+            key,
+            position: if before {
+                InsertPosition::Before
+            } else {
+                InsertPosition::After
+            },
+            pivot,
+            value,
+        }))),
+        AofRecord::LRem { key, count, value } => Some(ShardRequest::LRem { key, count, value }),
         AofRecord::ZAdd { key, members } => Some(ShardRequest::ZAdd {
-            key: key.clone(),
-            members: members.clone(),
-            nx: false,
-            xx: false,
-            gt: false,
-            lt: false,
-            ch: false,
+            key,
+            members,
+            flags: ZAddFlags::default(),
         }),
-        AofRecord::ZRem { key, members } => Some(ShardRequest::ZRem {
-            key: key.clone(),
-            members: members.clone(),
-        }),
-        AofRecord::Persist { key } => Some(ShardRequest::Persist { key: key.clone() }),
-        AofRecord::Pexpire { key, milliseconds } => Some(ShardRequest::Pexpire {
-            key: key.clone(),
-            milliseconds: *milliseconds,
-        }),
-        AofRecord::Pexpireat { key, timestamp_ms } => Some(ShardRequest::Pexpireat {
-            key: key.clone(),
-            timestamp_ms: *timestamp_ms,
-        }),
-        AofRecord::Incr { key } => Some(ShardRequest::Incr { key: key.clone() }),
-        AofRecord::Decr { key } => Some(ShardRequest::Decr { key: key.clone() }),
-        AofRecord::HSet { key, fields } => Some(ShardRequest::HSet {
-            key: key.clone(),
-            fields: fields.clone(),
-        }),
-        AofRecord::HDel { key, fields } => Some(ShardRequest::HDel {
-            key: key.clone(),
-            fields: fields.clone(),
-        }),
-        AofRecord::HIncrBy { key, field, delta } => Some(ShardRequest::HIncrBy {
-            key: key.clone(),
-            field: field.clone(),
-            delta: *delta,
-        }),
-        AofRecord::SAdd { key, members } => Some(ShardRequest::SAdd {
-            key: key.clone(),
-            members: members.clone(),
-        }),
-        AofRecord::SRem { key, members } => Some(ShardRequest::SRem {
-            key: key.clone(),
-            members: members.clone(),
-        }),
-        AofRecord::IncrBy { key, delta } => Some(ShardRequest::IncrBy {
-            key: key.clone(),
-            delta: *delta,
-        }),
-        AofRecord::DecrBy { key, delta } => Some(ShardRequest::DecrBy {
-            key: key.clone(),
-            delta: *delta,
-        }),
-        AofRecord::Append { key, value } => Some(ShardRequest::Append {
-            key: key.clone(),
-            value: value.clone(),
-        }),
-        AofRecord::SetRange { key, offset, value } => Some(ShardRequest::SetRange {
-            key: key.clone(),
-            offset: *offset,
-            value: value.clone(),
-        }),
-        AofRecord::SetBit { key, offset, value } => Some(ShardRequest::SetBit {
-            key: key.clone(),
-            offset: *offset,
-            value: *value,
-        }),
-        AofRecord::BitOp { op, dest, keys } => {
-            use ember_protocol::command::BitOpKind;
-            let op_kind = match op {
-                0 => BitOpKind::And,
-                1 => BitOpKind::Or,
-                2 => BitOpKind::Xor,
-                _ => BitOpKind::Not,
-            };
-            Some(ShardRequest::BitOp {
-                op: op_kind,
-                dest: dest.clone(),
-                keys: keys.clone(),
-            })
+        AofRecord::ZRem { key, members } => Some(ShardRequest::ZRem { key, members }),
+        AofRecord::Persist { key } => Some(ShardRequest::Persist { key }),
+        AofRecord::Pexpire { key, milliseconds } => {
+            Some(ShardRequest::Pexpire { key, milliseconds })
         }
-        AofRecord::Rename { key, newkey } => Some(ShardRequest::Rename {
-            key: key.clone(),
-            newkey: newkey.clone(),
-        }),
+        AofRecord::Pexpireat { key, timestamp_ms } => {
+            Some(ShardRequest::Pexpireat { key, timestamp_ms })
+        }
+        AofRecord::Incr { key } => Some(ShardRequest::Incr { key }),
+        AofRecord::Decr { key } => Some(ShardRequest::Decr { key }),
+        AofRecord::HSet { key, fields } => Some(ShardRequest::HSet { key, fields }),
+        AofRecord::HDel { key, fields } => Some(ShardRequest::HDel { key, fields }),
+        AofRecord::HIncrBy { key, field, delta } => {
+            Some(ShardRequest::HIncrBy { key, field, delta })
+        }
+        AofRecord::SAdd { key, members } => Some(ShardRequest::SAdd { key, members }),
+        AofRecord::SRem { key, members } => Some(ShardRequest::SRem { key, members }),
+        AofRecord::IncrBy { key, delta } => Some(ShardRequest::IncrBy { key, delta }),
+        AofRecord::DecrBy { key, delta } => Some(ShardRequest::DecrBy { key, delta }),
+        AofRecord::Append { key, value } => Some(ShardRequest::Append { key, value }),
+        AofRecord::SetRange { key, offset, value } => {
+            Some(ShardRequest::SetRange { key, offset, value })
+        }
+        AofRecord::SetBit { key, offset, value } => {
+            Some(ShardRequest::SetBit { key, offset, value })
+        }
+        AofRecord::BitOp { op, dest, keys } => {
+            let Ok(op) = BitOpKind::try_from(op) else {
+                warn!(op, "ignoring AOF BitOp record with invalid op byte");
+                return None;
+            };
+            Some(ShardRequest::BitOp { op, dest, keys })
+        }
+        AofRecord::Rename { key, newkey } => Some(ShardRequest::Rename { key, newkey }),
         AofRecord::Copy {
             source,
             destination,
             replace,
         } => Some(ShardRequest::Copy {
-            source: source.clone(),
-            destination: destination.clone(),
-            replace: *replace,
+            source,
+            destination,
+            replace,
         }),
         AofRecord::FlushAll => Some(ShardRequest::FlushDb),
-        // only written to AOF files, never sent to replicas
         AofRecord::Checkpoint { .. } => None,
         AofRecord::Restore { key, ttl_ms, data } => Some(ShardRequest::RestoreKey {
-            key: key.clone(),
-            ttl_ms: *ttl_ms,
-            data: data.clone(),
+            key,
+            ttl_ms,
+            data,
             replace: true,
         }),
         #[cfg(feature = "vector")]
@@ -229,685 +188,318 @@ pub fn from_aof_record(record: &AofRecord) -> Option<ShardRequest> {
             quantization,
             connectivity,
             expansion_add,
-        } => Some(ShardRequest::VAdd {
-            key: key.clone(),
-            element: element.clone(),
-            vector: vector.clone(),
-            metric: *metric,
-            quantization: *quantization,
-            connectivity: *connectivity,
-            expansion_add: *expansion_add,
-        }),
+        } => Some(ShardRequest::VAdd(Box::new(VAddRequest {
+            key,
+            element,
+            vector,
+            metric,
+            quantization,
+            connectivity,
+            expansion_add,
+        }))),
         #[cfg(feature = "vector")]
-        AofRecord::VRem { key, element } => Some(ShardRequest::VRem {
-            key: key.clone(),
-            element: element.clone(),
-        }),
+        AofRecord::VRem { key, element } => Some(ShardRequest::VRem { key, element }),
         #[cfg(feature = "protobuf")]
         AofRecord::ProtoSet {
             key,
             type_name,
             data,
             expire_ms,
-        } => Some(ShardRequest::ProtoSet {
-            key: key.clone(),
-            type_name: type_name.clone(),
-            data: data.clone(),
-            expire: expire_from_ms(*expire_ms),
-            nx: false,
-            xx: false,
-        }),
-        #[cfg(feature = "protobuf")]
-        AofRecord::ProtoRegister { name, descriptor } => Some(ShardRequest::ProtoRegisterAof {
-            name: name.clone(),
-            descriptor: descriptor.clone(),
-        }),
-    }
-}
-
-/// Converts a successful mutation request+response pair into AOF records.
-///
-/// Takes ownership of the request to move keys and values directly into
-/// the records, avoiding heap allocations from cloning. Returns SmallVec
-/// since 99%+ of commands produce 0 or 1 records.
-pub(super) fn to_aof_records(
-    req: ShardRequest,
-    resp: &mut ShardResponse,
-) -> SmallVec<[AofRecord; 1]> {
-    match (req, resp) {
-        (
-            ShardRequest::Set {
-                key, value, expire, ..
-            },
-            ShardResponse::Ok,
-        ) => match expire {
-            Some(ttl) => smallvec![AofRecord::SetExpireAt {
-                key,
-                value,
-                timestamp_ms: deadline_after(ttl),
-            }],
-            None => smallvec![AofRecord::Set {
-                key,
-                value,
-                expire_ms: -1,
-            }],
-        },
-        (ShardRequest::Del { key }, ShardResponse::Bool(true))
-        | (ShardRequest::DelIfVersion { key, .. }, ShardResponse::Bool(true))
-        | (ShardRequest::Unlink { key }, ShardResponse::Bool(true)) => {
-            smallvec![AofRecord::Del { key }]
-        }
-        (ShardRequest::Expire { key, seconds }, ShardResponse::Bool(true)) => {
-            smallvec![expire_at(key, Duration::from_secs(seconds))]
-        }
-        // EXPIREAT: convert the absolute unix timestamp to a pexpire record (ms).
-        // On replay, pexpire will recompute the monotonic deadline from the stored ms.
-        // We store as Pexpireat so replay sets the same absolute deadline regardless
-        // of when recovery runs.
-        (ShardRequest::Expireat { key, timestamp }, ShardResponse::Bool(true)) => {
-            smallvec![AofRecord::Pexpireat {
-                key,
-                timestamp_ms: timestamp.saturating_mul(1000),
-            }]
-        }
-        (ShardRequest::Pexpireat { key, timestamp_ms }, ShardResponse::Bool(true)) => {
-            smallvec![AofRecord::Pexpireat { key, timestamp_ms }]
-        }
-        (ShardRequest::LPush { key, values }, ShardResponse::Len(_)) => {
-            smallvec![AofRecord::LPush { key, values }]
-        }
-        (ShardRequest::RPush { key, values }, ShardResponse::Len(_)) => {
-            smallvec![AofRecord::RPush { key, values }]
-        }
-        (ShardRequest::LPop { key }, ShardResponse::Value(Some(_))) => {
-            smallvec![AofRecord::LPop { key }]
-        }
-        (ShardRequest::RPop { key }, ShardResponse::Value(Some(_))) => {
-            smallvec![AofRecord::RPop { key }]
-        }
-        // LPopCount/RPopCount: emit one pop record per element removed.
-        (ShardRequest::LPopCount { key, .. }, ShardResponse::Array(items)) if !items.is_empty() => {
-            let n = items.len();
-            let mut records = SmallVec::with_capacity(n);
-            for _ in 0..n {
-                records.push(AofRecord::LPop { key: key.clone() });
-            }
-            records
-        }
-        (ShardRequest::RPopCount { key, .. }, ShardResponse::Array(items)) if !items.is_empty() => {
-            let n = items.len();
-            let mut records = SmallVec::with_capacity(n);
-            for _ in 0..n {
-                records.push(AofRecord::RPop { key: key.clone() });
-            }
-            records
-        }
-        (ShardRequest::LSet { key, index, value }, ShardResponse::Ok) => {
-            smallvec![AofRecord::LSet { key, index, value }]
-        }
-        (ShardRequest::LTrim { key, start, stop }, ShardResponse::Ok) => {
-            smallvec![AofRecord::LTrim { key, start, stop }]
-        }
-        (
-            ShardRequest::LInsert {
-                key,
-                before,
-                pivot,
-                value,
-            },
-            ShardResponse::Integer(n),
-        ) if *n > 0 => {
-            smallvec![AofRecord::LInsert {
-                key,
-                before,
-                pivot,
-                value,
-            }]
-        }
-        (ShardRequest::LRem { key, count, value }, ShardResponse::Len(n)) if *n > 0 => {
-            smallvec![AofRecord::LRem { key, count, value }]
-        }
-        (ShardRequest::ZAdd { key, .. }, ShardResponse::ZAddLen { applied, .. })
-            if !applied.is_empty() =>
-        {
-            smallvec![AofRecord::ZAdd {
-                key,
-                members: applied.clone(),
-            }]
-        }
-        (ShardRequest::ZRem { key, .. }, ShardResponse::ZRemLen { removed, .. })
-            if !removed.is_empty() =>
-        {
-            smallvec![AofRecord::ZRem {
-                key,
-                members: removed.clone(),
-            }]
-        }
-        // ZINCRBY: persist as a ZADD with the final score (avoids float drift on replay)
-        (ShardRequest::ZIncrBy { key, .. }, ShardResponse::ZIncrByResult { new_score, member }) => {
-            smallvec![AofRecord::ZAdd {
-                key,
-                members: vec![(*new_score, member.clone())],
-            }]
-        }
-        // ZPOPMIN/ZPOPMAX: persist as ZREM of the removed members
-        (
-            ShardRequest::ZPopMin { key, .. } | ShardRequest::ZPopMax { key, .. },
-            ShardResponse::ZPopResult(items),
-        ) if !items.is_empty() => {
-            smallvec![AofRecord::ZRem {
-                key,
-                members: items.iter().map(|(m, _)| m.clone()).collect(),
-            }]
-        }
-        // LMPOP single-key: persist as individual lpop/rpop records
-        (ShardRequest::LmpopSingle { key, left, .. }, ShardResponse::Array(items))
-            if !items.is_empty() =>
-        {
-            let n = items.len();
-            let mut records = SmallVec::with_capacity(n);
-            for _ in 0..n {
-                if left {
-                    records.push(AofRecord::LPop { key: key.clone() });
-                } else {
-                    records.push(AofRecord::RPop { key: key.clone() });
-                }
-            }
-            records
-        }
-        // ZMPOP single-key: persist as ZREM of the popped members
-        (ShardRequest::ZmpopSingle { key, .. }, ShardResponse::ZPopResult(items))
-            if !items.is_empty() =>
-        {
-            smallvec![AofRecord::ZRem {
-                key,
-                members: items.iter().map(|(m, _)| m.clone()).collect(),
-            }]
-        }
-        (ShardRequest::Incr { key }, ShardResponse::Integer(_)) => {
-            smallvec![AofRecord::Incr { key }]
-        }
-        (ShardRequest::Decr { key }, ShardResponse::Integer(_)) => {
-            smallvec![AofRecord::Decr { key }]
-        }
-        (ShardRequest::IncrBy { key, delta }, ShardResponse::Integer(_)) => {
-            smallvec![AofRecord::IncrBy { key, delta }]
-        }
-        (ShardRequest::DecrBy { key, delta }, ShardResponse::Integer(_)) => {
-            smallvec![AofRecord::DecrBy { key, delta }]
-        }
-        // INCRBYFLOAT: record as a SET with the resulting value to avoid
-        // float rounding drift during replay.
-        (ShardRequest::IncrByFloat { key, .. }, ShardResponse::BulkString(val)) => {
-            smallvec![AofRecord::Set {
-                key,
-                value: Bytes::from(val.clone()),
-                expire_ms: -1,
-            }]
-        }
-        // APPEND: record the appended value for replay
-        (ShardRequest::Append { key, value }, ShardResponse::Len(_)) => {
-            smallvec![AofRecord::Append { key, value }]
-        }
-        // SETRANGE: record the offset + overlay for replay
-        (ShardRequest::SetRange { key, offset, value }, ShardResponse::Len(_)) => {
-            smallvec![AofRecord::SetRange { key, offset, value }]
-        }
-        // SETBIT: record the offset + bit value for replay
-        (ShardRequest::SetBit { key, offset, value }, ShardResponse::Integer(_)) => {
-            smallvec![AofRecord::SetBit { key, offset, value }]
-        }
-        // BITOP: record the operation + dest + source keys for replay
-        (ShardRequest::BitOp { op, dest, keys }, ShardResponse::Integer(_)) => {
-            let op_byte: u8 = match op {
-                BitOpKind::And => 0,
-                BitOpKind::Or => 1,
-                BitOpKind::Xor => 2,
-                BitOpKind::Not => 3,
-            };
-            smallvec![AofRecord::BitOp {
-                op: op_byte,
-                dest,
-                keys,
-            }]
-        }
-        (ShardRequest::Rename { key, newkey }, ShardResponse::Ok) => {
-            smallvec![AofRecord::Rename { key, newkey }]
-        }
-        (
-            ShardRequest::Copy {
-                source,
-                destination,
-                replace,
-            },
-            ShardResponse::Bool(true),
-        ) => {
-            smallvec![AofRecord::Copy {
-                source,
-                destination,
-                replace,
-            }]
-        }
-        (ShardRequest::Persist { key }, ShardResponse::Bool(true)) => {
-            smallvec![AofRecord::Persist { key }]
-        }
-        (ShardRequest::Pexpire { key, milliseconds }, ShardResponse::Bool(true)) => {
-            smallvec![expire_at(key, Duration::from_millis(milliseconds))]
-        }
-        // Hash commands
-        (ShardRequest::HSet { key, fields }, ShardResponse::Len(_)) => {
-            smallvec![AofRecord::HSet { key, fields }]
-        }
-        (ShardRequest::HDel { key, .. }, ShardResponse::HDelLen { removed, .. })
-            if !removed.is_empty() =>
-        {
-            smallvec![AofRecord::HDel {
-                key,
-                fields: removed.clone(),
-            }]
-        }
-        (ShardRequest::HIncrBy { key, field, delta }, ShardResponse::Integer(_)) => {
-            smallvec![AofRecord::HIncrBy { key, field, delta }]
-        }
-        // HINCRBYFLOAT: record as HSET with the resulting float value to avoid
-        // float rounding drift during replay (same strategy as INCRBYFLOAT).
-        (ShardRequest::HIncrByFloat { key, field, .. }, ShardResponse::BulkString(val)) => {
-            smallvec![AofRecord::HSet {
-                key,
-                fields: vec![(field, Bytes::from(val.clone()))],
-            }]
-        }
-        // Set commands
-        (ShardRequest::SAdd { key, members }, ShardResponse::Len(count)) if *count > 0 => {
-            smallvec![AofRecord::SAdd { key, members }]
-        }
-        (ShardRequest::SRem { key, members }, ShardResponse::Len(count)) if *count > 0 => {
-            smallvec![AofRecord::SRem { key, members }]
-        }
-        // SPOP: persist as SREM of the removed members
-        (ShardRequest::SPop { key, .. }, ShardResponse::StringArray(members))
-            if !members.is_empty() =>
-        {
-            smallvec![AofRecord::SRem {
-                key,
-                members: members.clone(),
-            }]
-        }
-        // SMOVE: persist as SREM from source + SADD to destination
-        (
-            ShardRequest::SMove {
-                source,
-                destination,
-                member,
-            },
-            ShardResponse::Bool(true),
-        ) => smallvec![
-            AofRecord::SRem {
-                key: source,
-                members: vec![member.clone()],
-            },
-            AofRecord::SAdd {
-                key: destination,
-                members: vec![member],
-            },
-        ],
-        // STORE commands: persist as DEL + SADD with the resulting members
-        (
-            ShardRequest::SUnionStore { dest, .. }
-            | ShardRequest::SInterStore { dest, .. }
-            | ShardRequest::SDiffStore { dest, .. },
-            ShardResponse::SetStoreResult { count, members },
-        ) => {
-            if *count > 0 {
-                smallvec![
-                    AofRecord::Del { key: dest.clone() },
-                    AofRecord::SAdd {
-                        key: dest,
-                        members: members.clone(),
-                    },
-                ]
-            } else {
-                smallvec![AofRecord::Del { key: dest }]
-            }
-        }
-        // Z*STORE commands: persist as DEL dest + ZADD dest with the resulting members
-        (
-            ShardRequest::ZUnionStore { dest, .. }
-            | ShardRequest::ZInterStore { dest, .. }
-            | ShardRequest::ZDiffStore { dest, .. },
-            ShardResponse::ZStoreResult { count, members },
-        ) => {
-            if *count > 0 {
-                smallvec![
-                    AofRecord::Del { key: dest.clone() },
-                    AofRecord::ZAdd {
-                        key: dest,
-                        members: members.clone(),
-                    },
-                ]
-            } else {
-                smallvec![AofRecord::Del { key: dest }]
-            }
-        }
-        // Proto commands
-        #[cfg(feature = "protobuf")]
-        (
-            ShardRequest::ProtoSet {
-                key,
-                type_name,
-                data,
-                expire,
-                ..
-            },
-            ShardResponse::Ok,
-        ) => {
-            let mut records: SmallVec<[AofRecord; 1]> = smallvec![AofRecord::ProtoSet {
-                key: key.clone(),
-                type_name,
-                data,
-                expire_ms: -1,
-            }];
-            if let Some(ttl) = expire {
-                records.push(expire_at(key, ttl));
-            }
-            records
-        }
-        #[cfg(feature = "protobuf")]
-        (ShardRequest::ProtoRegisterAof { name, descriptor }, ShardResponse::Ok) => {
-            smallvec![AofRecord::ProtoRegister { name, descriptor }]
-        }
-        // atomic field ops persist as a full ProtoSet (the whole re-encoded value)
-        #[cfg(feature = "protobuf")]
-        (
-            ShardRequest::ProtoSetField { key, .. } | ShardRequest::ProtoDelField { key, .. },
-            ShardResponse::ProtoFieldUpdated {
-                type_name,
-                data,
-                expire,
-            },
-        ) => {
-            let mut records: SmallVec<[AofRecord; 1]> = smallvec![AofRecord::ProtoSet {
-                key: key.clone(),
-                type_name: type_name.clone(),
-                data: data.clone(),
-                expire_ms: -1,
-            }];
-            if let Some(ttl) = expire {
-                records.push(expire_at(key, *ttl));
-            }
-            records
-        }
-        // Vector commands
-        #[cfg(feature = "vector")]
-        (
-            ShardRequest::VAdd {
-                key,
-                metric,
-                quantization,
-                connectivity,
-                expansion_add,
-                ..
-            },
-            ShardResponse::VAddResult {
-                element, vector, ..
-            },
-        ) => smallvec![AofRecord::VAdd {
+        } => Some(ShardRequest::ProtoSet(Box::new(ProtoSetRequest {
             key,
-            element: element.clone(),
-            vector: vector.clone(),
-            metric,
-            quantization,
-            connectivity,
-            expansion_add,
-        }],
-        // VADD_BATCH: expand each applied entry into its own AofRecord::VAdd.
-        // steals applied from the response to avoid cloning vectors.
-        // the connection handler only uses added_count, so the empty vec is fine.
-        #[cfg(feature = "vector")]
-        (
-            ShardRequest::VAddBatch {
-                key,
-                metric,
-                quantization,
-                connectivity,
-                expansion_add,
-                ..
-            },
-            ShardResponse::VAddBatchResult {
-                applied, removed, ..
-            },
-        ) => {
-            let removed = std::mem::take(removed)
-                .into_iter()
-                .map(|element| AofRecord::VRem {
-                    key: key.clone(),
-                    element,
-                });
-            std::mem::take(applied)
-                .into_iter()
-                .map(|(element, vector)| AofRecord::VAdd {
-                    key: key.clone(),
-                    element,
-                    vector,
-                    metric,
-                    quantization,
-                    connectivity,
-                    expansion_add,
-                })
-                .chain(removed)
-                .collect()
+            type_name,
+            data,
+            expire: expire_from_ms(expire_ms),
+            condition: SetCondition::Always,
+        }))),
+        #[cfg(feature = "protobuf")]
+        AofRecord::ProtoRegister { name, descriptor } => {
+            Some(ShardRequest::ProtoRegisterAof { name, descriptor })
         }
-        #[cfg(feature = "vector")]
-        (ShardRequest::VRem { key, element }, ShardResponse::Bool(true)) => {
-            smallvec![AofRecord::VRem { key, element }]
-        }
-        // LMOVE: persist as lpop from source + lpush to destination.
-        // Only written when a value was actually moved (Value is Some).
-        (
-            ShardRequest::LMove {
-                source,
-                destination,
-                src_left,
-                dst_left,
-            },
-            ShardResponse::Value(Some(v)),
-        ) => {
-            let val = match v {
-                Value::String(b) => b.clone(),
-                _ => return SmallVec::new(),
-            };
-            let pop_record = if src_left {
-                AofRecord::LPop { key: source }
-            } else {
-                AofRecord::RPop { key: source }
-            };
-            let push_record = if dst_left {
-                AofRecord::LPush {
-                    key: destination,
-                    values: vec![val],
-                }
-            } else {
-                AofRecord::RPush {
-                    key: destination,
-                    values: vec![val],
-                }
-            };
-            smallvec![pop_record, push_record]
-        }
-        // GETDEL: persist as DEL when the key actually existed.
-        (ShardRequest::GetDel { key }, ShardResponse::Value(Some(_))) => {
-            smallvec![AofRecord::Del { key }]
-        }
-        // GETSET: persist as SET with the new value and no expiry.
-        (ShardRequest::GetSet { key, value }, ShardResponse::Value(_)) => {
-            smallvec![AofRecord::Set {
-                key,
-                value,
-                expire_ms: -1,
-            }]
-        }
-        // MSETNX: when all keys were new (Bool(true)), persist as individual SET records.
-        (ShardRequest::MSetNx { pairs }, ShardResponse::Bool(true)) => pairs
-            .into_iter()
-            .map(|(key, value)| AofRecord::Set {
-                key,
-                value,
-                expire_ms: -1,
-            })
-            .collect(),
-        // GETEX with a new TTL: persist as Expire (seconds) or Pexpire (ms).
-        // PERSIST (expire = Some(None)) is represented as Pexpire with 0.
-        // No TTL change (expire = None): nothing to persist.
-        (
-            ShardRequest::GetEx {
-                key,
-                expire: Some(new_expire),
-            },
-            ShardResponse::Value(Some(_)),
-        ) => match new_expire {
-            // a deadline already past deletes the key
-            Some(0) => smallvec![AofRecord::Del { key }],
-            Some(ms) => smallvec![expire_at(key, Duration::from_millis(ms))],
-            // GETEX PERSIST clears the expiry, so log a PERSIST record
-            None => smallvec![AofRecord::Persist { key }],
-        },
-        // FLUSHDB ASYNC hands its reply to a later step, so log it whatever
-        // the placeholder response says
-        (ShardRequest::FlushDb, ShardResponse::Ok) | (ShardRequest::FlushDbAsync, _) => {
-            smallvec![AofRecord::FlushAll]
-        }
-        (
-            ShardRequest::RestoreKey {
-                key, ttl_ms, data, ..
-            },
-            ShardResponse::Ok,
-        ) => {
-            let mut records: SmallVec<[AofRecord; 1]> = smallvec![AofRecord::Restore {
-                key: key.clone(),
-                ttl_ms: 0,
-                data,
-            }];
-            if ttl_ms > 0 {
-                records.push(expire_at(key, Duration::from_millis(ttl_ms)));
-            }
-            records
-        }
-        _ => SmallVec::new(),
     }
 }
 
-/// The shard's AOF writer and whether it is failing.
+/// Low-level AOF writer operations, abstracted as a trait so [`AofLog`] can be
+/// unit-tested against deterministic fault injection without runtime overhead.
+pub(super) trait AofBackend {
+    fn needs_rewrite(&self) -> bool;
+    fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError>;
+    fn flush(&mut self) -> Result<(), FormatError>;
+    fn sync(&mut self) -> Result<(), FormatError>;
+    fn truncate(&mut self, snapshot_crc: u32) -> Result<(), FormatError>;
+}
+
+impl AofBackend for AofWriter {
+    fn needs_rewrite(&self) -> bool {
+        AofWriter::needs_rewrite(self)
+    }
+
+    fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {
+        AofWriter::write_record(self, record)
+    }
+
+    fn flush(&mut self) -> Result<(), FormatError> {
+        AofWriter::flush(self)
+    }
+
+    fn sync(&mut self) -> Result<(), FormatError> {
+        AofWriter::sync(self)
+    }
+
+    fn truncate(&mut self, snapshot_crc: u32) -> Result<(), FormatError> {
+        AofWriter::truncate(self, snapshot_crc)
+    }
+}
+
+/// Error returned by [`AofLog::reset_after_snapshot`].
+#[derive(Debug)]
+pub(super) enum SnapshotAofError {
+    Truncate(FormatError),
+    #[cfg_attr(not(feature = "protobuf"), allow(dead_code))]
+    Write(FormatError),
+    Sync(FormatError),
+}
+
+impl fmt::Display for SnapshotAofError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncate(e) => write!(f, "aof truncate failed: {e}"),
+            Self::Write(e) => write!(f, "aof write failed: {e}"),
+            Self::Sync(e) => write!(f, "aof sync failed: {e}"),
+        }
+    }
+}
+
+/// The shard's AOF writer and durability failure state.
 ///
-/// Records reach the file in three steps. [`append`](Self::append) queues a
-/// write's records, [`flush`](Self::flush) writes them to the OS after each
-/// burst of commands, and [`tick`](Self::tick) fsyncs once a second under
-/// `appendfsync everysec`. Under `appendfsync always`, `append` writes and
-/// fsyncs right away. A process crash so loses at most the burst it was
-/// handling, and only a machine crash can lose up to a second.
+/// Records reach the file in three steps: [`append`](Self::append) encodes
+/// records into memory, [`flush`](Self::flush) writes buffered bytes to the OS
+/// at the end of a burst, and [`tick`](Self::tick) calls `fdatasync` once per
+/// second under `EverySec`. Under `Always`, `append` flushes and fsyncs
+/// immediately.
 ///
-/// While a write or sync keeps failing, as when the disk is full, the shard
-/// rejects writes, and the tick retries until one succeeds.
-pub(super) struct AofLog {
-    writer: AofWriter,
+/// Write failures and sync failures are tracked independently:
+/// - A vacuous `flush()` with no pending bytes never clears any failure.
+/// - A real `flush()` clears `write_errors` only — never `sync_errors`.
+/// - Only a successful `sync()` or [`reset_after_snapshot`](Self::reset_after_snapshot)
+///   clears `sync_errors`.
+pub(super) struct AofLog<W = AofWriter> {
+    writer: W,
     policy: FsyncPolicy,
     shard_id: u16,
-    /// Consecutive failed writes or syncs. Zero when the last one worked.
-    errors: u32,
+    /// Whether records have been encoded into the writer's buffer (or a prior
+    /// flush failed) and must be flushed to the OS.
+    has_pending: bool,
+    /// Consecutive failed write/flush operations.
+    write_errors: u32,
+    /// Consecutive failed fsync operations.
+    sync_errors: u32,
 }
 
-impl AofLog {
-    pub(super) fn new(writer: AofWriter, policy: FsyncPolicy, shard_id: u16) -> Self {
+impl<W: AofBackend> AofLog<W> {
+    pub(super) fn new(writer: W, policy: FsyncPolicy, shard_id: u16) -> Self {
         Self {
             writer,
             policy,
             shard_id,
-            errors: 0,
+            has_pending: false,
+            write_errors: 0,
+            sync_errors: 0,
         }
     }
 
-    /// Whether the last write or sync failed. Writes are rejected then.
+    /// Whether any write or sync failure is active. Writes are rejected while true.
     pub(super) fn failing(&self) -> bool {
-        self.errors > 0
+        self.write_errors > 0 || self.sync_errors > 0
     }
 
-    pub(super) fn writer_mut(&mut self) -> &mut AofWriter {
-        &mut self.writer
+    /// Whether the underlying AOF file requires a snapshot rewrite before appending.
+    pub(super) fn needs_rewrite(&self) -> bool {
+        self.writer.needs_rewrite()
     }
 
-    /// Queues `records`, and under `appendfsync always` writes and fsyncs
-    /// them. Returns whether they are as durable as the policy promises.
+    /// Queues `records`, and under `FsyncPolicy::Always` flushes and fsyncs them
+    /// immediately. Returns `true` if durability matches the configured policy.
     pub(super) fn append(&mut self, records: &[AofRecord]) -> bool {
         if records.is_empty() {
             return true;
         }
-        let mut result = records
-            .iter()
-            .try_for_each(|record| self.writer.write_record(record));
-        if result.is_ok() && self.policy == FsyncPolicy::Always {
-            result = self.writer.sync();
+        for record in records {
+            if let Err(e) = self.writer.write_record(record) {
+                self.record_write_error(&e);
+                return false;
+            }
+            self.has_pending = true;
         }
-        self.check("write", result)
+        if self.policy == FsyncPolicy::Always {
+            if let Err(e) = self.writer.flush() {
+                self.record_write_error(&e);
+                return false;
+            }
+            self.has_pending = false;
+            self.clear_write_errors();
+
+            if let Err(e) = self.writer.sync() {
+                self.record_sync_error(&e);
+                return false;
+            }
+            self.clear_sync_errors();
+            return true;
+        }
+        !self.failing()
     }
 
-    /// Writes the queued records to the OS. Returns whether that worked.
+    /// Writes pending buffered records to the OS.
+    ///
+    /// When nothing is pending, this is a no-op that leaves error state intact
+    /// (preventing a read-only burst from clearing a prior sync failure).
     pub(super) fn flush(&mut self) -> bool {
-        let result = self.writer.flush();
-        self.check("write", result)
-    }
-
-    /// Runs on the fsync tick: fsyncs under `appendfsync everysec`, and
-    /// retries a failed write under any policy.
-    pub(super) fn tick(&mut self) {
-        if self.policy == FsyncPolicy::EverySec || self.failing() {
-            let result = self.writer.sync();
-            self.check("sync", result);
+        if !self.has_pending {
+            return !self.failing();
         }
-    }
-
-    /// Logs a failure, at most once per 1000 in a row, and notes recovery.
-    fn check(
-        &mut self,
-        op: &str,
-        result: Result<(), ember_persistence::format::FormatError>,
-    ) -> bool {
-        let shard_id = self.shard_id;
-        match result {
+        match self.writer.flush() {
             Ok(()) => {
-                if self.errors > 0 {
-                    info!(
-                        shard_id,
-                        missed_errors = self.errors,
-                        "aof writes recovered, accepting writes again"
-                    );
-                    self.errors = 0;
-                }
-                true
+                self.has_pending = false;
+                self.clear_write_errors();
+                !self.failing()
             }
             Err(e) => {
-                self.errors = self.errors.saturating_add(1);
-                if self.errors == 1 || self.errors.is_multiple_of(1000) {
-                    error!(
-                        shard_id,
-                        consecutive_errors = self.errors,
-                        "aof {op} failed, rejecting writes until it works again: {e}"
-                    );
-                }
+                // Pending bytes remain buffered in the writer for retry.
+                self.record_write_error(&e);
                 false
             }
         }
     }
+
+    /// Runs on the periodic fsync tick: fsyncs under `EverySec`, and retries
+    /// `sync()` while failing under any policy so the shard can recover.
+    pub(super) fn tick(&mut self) {
+        if self.policy == FsyncPolicy::EverySec || self.failing() {
+            match self.writer.sync() {
+                Ok(()) => {
+                    self.has_pending = false;
+                    self.clear_all_errors();
+                }
+                Err(e) => self.record_sync_error(&e),
+            }
+        }
+    }
+
+    /// Truncates the AOF to a checkpoint referencing `snapshot_crc`, writes
+    /// `post_truncate` records (e.g. protobuf schemas), and fsyncs.
+    ///
+    /// If truncation fails, appends a fallback checkpoint to the existing AOF
+    /// so recovery still skips records already present in the snapshot.
+    pub(super) fn reset_after_snapshot(
+        &mut self,
+        snapshot_crc: u32,
+        post_truncate: &[AofRecord],
+    ) -> Result<(), SnapshotAofError> {
+        if let Err(e) = self.writer.truncate(snapshot_crc) {
+            let checkpoint = AofRecord::Checkpoint { snapshot_crc };
+            if let Err(cp_err) = self
+                .writer
+                .write_record(&checkpoint)
+                .and_then(|()| self.writer.sync())
+            {
+                warn!(
+                    shard_id = self.shard_id,
+                    "aof checkpoint after snapshot failed: {cp_err}"
+                );
+            }
+            self.record_write_error(&e);
+            return Err(SnapshotAofError::Truncate(e));
+        }
+
+        self.has_pending = false;
+        for record in post_truncate {
+            if let Err(e) = self.writer.write_record(record) {
+                self.record_write_error(&e);
+                return Err(SnapshotAofError::Write(e));
+            }
+            self.has_pending = true;
+        }
+
+        if let Err(e) = self.writer.sync() {
+            self.record_sync_error(&e);
+            return Err(SnapshotAofError::Sync(e));
+        }
+
+        self.has_pending = false;
+        self.clear_all_errors();
+        Ok(())
+    }
+
+    fn total_errors(&self) -> u32 {
+        self.write_errors.saturating_add(self.sync_errors)
+    }
+
+    fn record_write_error(&mut self, err: &FormatError) {
+        self.write_errors = self.write_errors.saturating_add(1);
+        self.log_error("write", err);
+    }
+
+    fn record_sync_error(&mut self, err: &FormatError) {
+        self.sync_errors = self.sync_errors.saturating_add(1);
+        self.log_error("sync", err);
+    }
+
+    fn log_error(&self, op: &str, err: &FormatError) {
+        let total = self.total_errors();
+        if total == 1 || total.is_multiple_of(1000) {
+            error!(
+                shard_id = self.shard_id,
+                consecutive_errors = total,
+                "aof {op} failed, rejecting writes until it works again: {err}"
+            );
+        }
+    }
+
+    fn clear_write_errors(&mut self) {
+        let missed = self.write_errors;
+        if missed > 0 {
+            self.write_errors = 0;
+            if !self.failing() {
+                self.log_recovered(missed);
+            }
+        }
+    }
+
+    fn clear_sync_errors(&mut self) {
+        let missed = self.sync_errors;
+        if missed > 0 {
+            self.sync_errors = 0;
+            if !self.failing() {
+                self.log_recovered(missed);
+            }
+        }
+    }
+
+    fn clear_all_errors(&mut self) {
+        let missed = self.total_errors();
+        if missed > 0 {
+            self.write_errors = 0;
+            self.sync_errors = 0;
+            self.log_recovered(missed);
+        }
+    }
+
+    fn log_recovered(&self, missed_errors: u32) {
+        info!(
+            shard_id = self.shard_id,
+            missed_errors, "aof writes recovered, accepting writes again"
+        );
+    }
 }
 
-/// Collects a shard's replication records during a burst and sends them
-/// to the replicas as one event at its end.
-///
-/// Every shard sends into one broadcast channel, and each send locks it,
-/// so one send per record caps the primary's write rate.
+/// Collects a shard's replication records during a burst and publishes them to
+/// replicas as a single [`ReplicationEvent`] at the end of the burst.
 pub(super) struct ReplicationLog {
     tx: broadcast::Sender<ReplicationEvent>,
-    /// Offset of the last record taken. Shared with the `ShardHandle`, so
-    /// WAIT can read it as soon as the write is applied.
-    offset: Arc<AtomicU64>,
+    /// Shard-local offset of the last record pushed (single writer).
+    local_offset: u64,
+    /// Published offset shared with [`ShardHandle`](super::ShardHandle) for `WAIT`.
+    shared_offset: Arc<AtomicU64>,
     pending: Vec<AofRecord>,
     shard_id: u16,
 }
@@ -915,46 +507,53 @@ pub(super) struct ReplicationLog {
 impl ReplicationLog {
     pub(super) fn new(
         tx: broadcast::Sender<ReplicationEvent>,
-        offset: Arc<AtomicU64>,
+        shared_offset: Arc<AtomicU64>,
         shard_id: u16,
     ) -> Self {
+        let local_offset = shared_offset.load(Ordering::Relaxed);
         Self {
             tx,
-            offset,
+            local_offset,
+            shared_offset,
             pending: Vec::new(),
             shard_id,
         }
     }
 
-    /// The offset of the last record taken.
+    /// Returns the offset of the last record pushed.
     pub(super) fn offset(&self) -> u64 {
-        self.offset.load(Ordering::Acquire)
+        self.local_offset
     }
 
-    /// Takes records applied by a write, numbering each with the next
-    /// offset.
+    /// Appends records from one mutation, advancing the published offset once.
     pub(super) fn push(&mut self, records: impl IntoIterator<Item = AofRecord>) {
-        for record in records {
-            self.offset.fetch_add(1, Ordering::Release);
-            self.pending.push(record);
+        let before = self.pending.len();
+        self.pending.extend(records);
+        let added = (self.pending.len() - before) as u64;
+        if added > 0 {
+            self.local_offset += added;
+            self.shared_offset
+                .store(self.local_offset, Ordering::Release);
         }
     }
 
-    /// Sends the records taken since the last call as one event.
+    /// Publishes all records pushed since the last flush as one event.
     pub(super) fn flush(&mut self) {
         if self.pending.is_empty() {
+            return;
+        }
+        if self.tx.receiver_count() == 0 {
+            self.pending.clear();
+            metrics::counter!("ember_replication_send_failures_total").increment(1);
             return;
         }
         let records: Arc<[AofRecord]> = std::mem::take(&mut self.pending).into();
         let event = ReplicationEvent {
             shard_id: self.shard_id,
-            offset: self.offset() + 1 - records.len() as u64,
+            offset: self.local_offset + 1 - records.len() as u64,
             records,
         };
         if self.tx.send(event).is_err() {
-            // no replicas are currently connected — normal during startup
-            // or after a replica disconnects, but tracked so operators
-            // can alert on unexpected drops in a replicated deployment.
             metrics::counter!("ember_replication_send_failures_total").increment(1);
         }
     }
@@ -962,503 +561,299 @@ impl ReplicationLog {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use super::*;
 
+    #[derive(Default)]
+    struct MockBackend {
+        fail_write: bool,
+        fail_flush: bool,
+        fail_sync: bool,
+        fail_truncate: bool,
+        write_calls: usize,
+        flush_calls: usize,
+        sync_calls: usize,
+        truncate_calls: usize,
+        records: Vec<AofRecord>,
+    }
+
+    fn io_err() -> FormatError {
+        FormatError::Io(io::Error::other("simulated disk failure"))
+    }
+
+    impl AofBackend for MockBackend {
+        fn needs_rewrite(&self) -> bool {
+            false
+        }
+
+        fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {
+            self.write_calls += 1;
+            if self.fail_write {
+                return Err(io_err());
+            }
+            self.records.push(record.clone());
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), FormatError> {
+            self.flush_calls += 1;
+            if self.fail_flush {
+                return Err(io_err());
+            }
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<(), FormatError> {
+            self.sync_calls += 1;
+            if self.fail_flush || self.fail_sync {
+                return Err(io_err());
+            }
+            Ok(())
+        }
+
+        fn truncate(&mut self, _snapshot_crc: u32) -> Result<(), FormatError> {
+            self.truncate_calls += 1;
+            if self.fail_truncate {
+                return Err(io_err());
+            }
+            self.records.clear();
+            Ok(())
+        }
+    }
+
+    fn sample_del() -> AofRecord {
+        AofRecord::Del { key: "k".into() }
+    }
+
     #[test]
-    fn aof_set_roundtrip() {
+    fn from_aof_record_set_roundtrip() {
         let record = AofRecord::Set {
             key: "foo".into(),
             value: Bytes::from("bar"),
             expire_ms: 5000,
         };
-        let req = from_aof_record(&record).expect("Set should map to ShardRequest");
+        let req = from_aof_record(record).expect("Set should map to ShardRequest");
         match req {
             ShardRequest::Set {
                 key,
                 value,
                 expire,
-                nx,
-                xx,
+                condition,
             } => {
                 assert_eq!(key, "foo");
                 assert_eq!(value, Bytes::from("bar"));
                 assert_eq!(expire, Some(Duration::from_millis(5000)));
-                assert!(!nx && !xx);
+                assert_eq!(condition, SetCondition::Always);
             }
             other => panic!("expected ShardRequest::Set, got {other:?}"),
         }
     }
 
     #[test]
-    fn aof_del_roundtrip() {
-        let record = AofRecord::Del { key: "gone".into() };
-        let req = from_aof_record(&record).unwrap();
+    fn from_aof_record_del_and_checkpoint() {
+        let req = from_aof_record(AofRecord::Del { key: "gone".into() }).unwrap();
         assert!(matches!(req, ShardRequest::Del { key } if key == "gone"));
+        assert!(from_aof_record(AofRecord::Checkpoint { snapshot_crc: 42 }).is_none());
     }
 
     #[test]
-    fn to_aof_records_for_set() {
-        let req = ShardRequest::Set {
-            key: "k".into(),
-            value: Bytes::from("v"),
-            expire: Some(Duration::from_secs(60)),
-            nx: false,
-            xx: false,
-        };
-        let mut resp = ShardResponse::Ok;
-        let before = ember_persistence::aof::unix_now_ms();
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::SetExpireAt {
-                key, timestamp_ms, ..
-            } => {
-                assert_eq!(key, "k");
-                // an absolute deadline 60s after the write
-                let after = ember_persistence::aof::unix_now_ms();
-                assert!((before + 60_000..=after + 60_000).contains(&timestamp_ms));
-            }
-            other => panic!("expected SetExpireAt, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn incr_float_keeps_ttl() {
-        let mut ks = Keyspace::new();
-        ks.set(
-            "k".into(),
-            Bytes::from("1.5"),
-            Some(Duration::from_secs(60)),
-            false,
-            false,
-        );
-        ks.set("plain".into(), Bytes::from("1.5"), None, false, false);
-        let resp = ShardResponse::BulkString(ks.incr_by_float("k", 1.0).unwrap());
-
-        let req = ShardRequest::IncrByFloat {
-            key: "k".into(),
-            delta: 1.0,
-        };
-        match incr_float_ttl(&mut ks, &req, &resp) {
-            Some(AofRecord::Pexpireat { key, timestamp_ms }) => {
-                assert_eq!(key, "k");
-                let now = ember_persistence::aof::unix_now_ms();
-                assert!((now + 59_000..=now + 60_000).contains(&timestamp_ms));
-            }
-            other => panic!("expected Pexpireat, got {other:?}"),
-        }
-
-        let req = ShardRequest::IncrByFloat {
-            key: "plain".into(),
-            delta: 1.0,
-        };
-        assert!(incr_float_ttl(&mut ks, &req, &resp).is_none());
-    }
-
-    #[test]
-    fn to_aof_records_skips_failed_set() {
-        let req = ShardRequest::Set {
-            key: "k".into(),
-            value: Bytes::from("v"),
-            expire: None,
-            nx: false,
-            xx: false,
-        };
-        let mut resp = ShardResponse::OutOfMemory;
-        assert!(to_aof_records(req, &mut resp).is_empty());
-    }
-
-    #[test]
-    fn to_aof_records_for_del() {
-        let req = ShardRequest::Del { key: "k".into() };
-        let mut resp = ShardResponse::Bool(true);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        assert!(matches!(record, AofRecord::Del { .. }));
-    }
-
-    #[test]
-    fn to_aof_records_skips_failed_del() {
-        let req = ShardRequest::Del { key: "k".into() };
-        let mut resp = ShardResponse::Bool(false);
-        assert!(to_aof_records(req, &mut resp).is_empty());
-    }
-
-    #[test]
-    fn to_aof_records_for_append() {
-        let req = ShardRequest::Append {
-            key: "k".into(),
-            value: Bytes::from("data"),
-        };
-        let mut resp = ShardResponse::Len(10);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::Append { key, value } => {
-                assert_eq!(key, "k");
-                assert_eq!(value, Bytes::from("data"));
-            }
-            other => panic!("expected Append, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_for_incr() {
-        let req = ShardRequest::Incr { key: "c".into() };
-        let mut resp = ShardResponse::Integer(1);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        assert!(matches!(record, AofRecord::Incr { .. }));
-    }
-
-    #[test]
-    fn to_aof_records_for_decr() {
-        let req = ShardRequest::Decr { key: "c".into() };
-        let mut resp = ShardResponse::Integer(-1);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        assert!(matches!(record, AofRecord::Decr { .. }));
-    }
-
-    #[test]
-    fn to_aof_records_for_incrby() {
-        let req = ShardRequest::IncrBy {
-            key: "c".into(),
-            delta: 5,
-        };
-        let mut resp = ShardResponse::Integer(15);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::IncrBy { key, delta } => {
-                assert_eq!(key, "c");
-                assert_eq!(delta, 5);
-            }
-            other => panic!("expected IncrBy, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_for_decrby() {
-        let req = ShardRequest::DecrBy {
-            key: "c".into(),
-            delta: 3,
-        };
-        let mut resp = ShardResponse::Integer(7);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::DecrBy { key, delta } => {
-                assert_eq!(key, "c");
-                assert_eq!(delta, 3);
-            }
-            other => panic!("expected DecrBy, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_for_persist() {
-        let req = ShardRequest::Persist { key: "k".into() };
-        let mut resp = ShardResponse::Bool(true);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        assert!(matches!(record, AofRecord::Persist { .. }));
-    }
-
-    #[test]
-    fn to_aof_records_for_getex() {
-        let log = |expire| {
-            let req = ShardRequest::GetEx {
-                key: "k".into(),
-                expire: Some(expire),
-            };
-            let mut resp = ShardResponse::Value(Some(Value::String(Bytes::from("v"))));
-            to_aof_records(req, &mut resp).into_iter().next().unwrap()
-        };
-        assert!(matches!(log(Some(5_000)), AofRecord::Pexpireat { .. }));
-        assert!(matches!(log(None), AofRecord::Persist { .. }));
-        // a deadline already past deletes the key, so replay must not bring
-        // it back without a TTL
-        assert!(matches!(log(Some(0)), AofRecord::Del { .. }));
-    }
-
-    #[test]
-    fn to_aof_records_skips_failed_persist() {
-        let req = ShardRequest::Persist { key: "k".into() };
-        let mut resp = ShardResponse::Bool(false);
-        assert!(to_aof_records(req, &mut resp).is_empty());
-    }
-
-    #[test]
-    fn to_aof_records_for_pexpire() {
-        let req = ShardRequest::Pexpire {
-            key: "k".into(),
-            milliseconds: 5000,
-        };
-        let mut resp = ShardResponse::Bool(true);
-        let before = ember_persistence::aof::unix_now_ms();
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::Pexpireat { key, timestamp_ms } => {
-                assert_eq!(key, "k");
-                let after = ember_persistence::aof::unix_now_ms();
-                assert!((before + 5000..=after + 5000).contains(&timestamp_ms));
-            }
-            other => panic!("expected Pexpireat, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_skips_failed_pexpire() {
-        let req = ShardRequest::Pexpire {
-            key: "k".into(),
-            milliseconds: 5000,
-        };
-        let mut resp = ShardResponse::Bool(false);
-        assert!(to_aof_records(req, &mut resp).is_empty());
-    }
-
-    #[test]
-    fn to_aof_records_for_hset() {
-        let req = ShardRequest::HSet {
-            key: "h".into(),
-            fields: vec![("f1".into(), Bytes::from("v1"))],
-        };
-        let mut resp = ShardResponse::Len(1);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::HSet { key, fields } => {
-                assert_eq!(key, "h");
-                assert_eq!(fields.len(), 1);
-            }
-            _ => panic!("expected HSet record"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_for_hdel() {
-        let req = ShardRequest::HDel {
-            key: "h".into(),
-            fields: vec!["f1".into(), "f2".into()],
-        };
-        let mut resp = ShardResponse::HDelLen {
-            count: 2,
-            removed: vec!["f1".into(), "f2".into()],
-        };
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::HDel { key, fields } => {
-                assert_eq!(key, "h");
-                assert_eq!(fields.len(), 2);
-            }
-            _ => panic!("expected HDel record"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_skips_hdel_when_none_removed() {
-        let req = ShardRequest::HDel {
-            key: "h".into(),
-            fields: vec!["f1".into()],
-        };
-        let mut resp = ShardResponse::HDelLen {
-            count: 0,
-            removed: vec![],
-        };
-        assert!(to_aof_records(req, &mut resp).is_empty());
-    }
-
-    #[test]
-    fn to_aof_records_for_hincrby() {
-        let req = ShardRequest::HIncrBy {
-            key: "h".into(),
-            field: "counter".into(),
-            delta: 5,
-        };
-        let mut resp = ShardResponse::Integer(10);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::HIncrBy { key, field, delta } => {
-                assert_eq!(key, "h");
-                assert_eq!(field, "counter");
-                assert_eq!(delta, 5);
-            }
-            _ => panic!("expected HIncrBy record"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_for_sadd() {
-        let req = ShardRequest::SAdd {
-            key: "s".into(),
-            members: vec!["m1".into(), "m2".into()],
-        };
-        let mut resp = ShardResponse::Len(2);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::SAdd { key, members } => {
-                assert_eq!(key, "s");
-                assert_eq!(members.len(), 2);
-            }
-            _ => panic!("expected SAdd record"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_skips_sadd_when_none_added() {
-        let req = ShardRequest::SAdd {
-            key: "s".into(),
-            members: vec!["m1".into()],
-        };
-        let mut resp = ShardResponse::Len(0);
-        assert!(to_aof_records(req, &mut resp).is_empty());
-    }
-
-    #[test]
-    fn to_aof_records_for_srem() {
-        let req = ShardRequest::SRem {
-            key: "s".into(),
-            members: vec!["m1".into()],
-        };
-        let mut resp = ShardResponse::Len(1);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::SRem { key, members } => {
-                assert_eq!(key, "s");
-                assert_eq!(members.len(), 1);
-            }
-            _ => panic!("expected SRem record"),
-        }
-    }
-
-    #[test]
-    fn to_aof_records_skips_srem_when_none_removed() {
-        let req = ShardRequest::SRem {
-            key: "s".into(),
-            members: vec!["m1".into()],
-        };
-        let mut resp = ShardResponse::Len(0);
-        assert!(to_aof_records(req, &mut resp).is_empty());
-    }
-
-    #[test]
-    fn to_aof_records_for_rename() {
-        let req = ShardRequest::Rename {
-            key: "old".into(),
-            newkey: "new".into(),
-        };
-        let mut resp = ShardResponse::Ok;
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::Rename { key, newkey } => {
-                assert_eq!(key, "old");
-                assert_eq!(newkey, "new");
-            }
-            other => panic!("expected Rename, got {other:?}"),
-        }
-    }
-
-    #[test]
-    #[cfg(feature = "vector")]
-    fn to_aof_records_for_vadd_batch() {
-        let req = ShardRequest::VAddBatch {
-            key: "vecs".into(),
-            entries: vec![
-                ("a".into(), vec![1.0, 2.0]),
-                ("b".into(), vec![3.0, 4.0]),
-                ("c".into(), vec![5.0, 6.0]),
-            ],
-            dim: 2,
-            metric: 0,
-            quantization: 0,
-            connectivity: 16,
-            expansion_add: 64,
-        };
-        let mut resp = ShardResponse::VAddBatchResult {
-            added_count: 3,
-            applied: vec![
-                ("a".into(), vec![1.0, 2.0]),
-                ("b".into(), vec![3.0, 4.0]),
-                ("c".into(), vec![5.0, 6.0]),
-            ],
-            removed: vec!["d".into()],
-            error: Some("index full".into()),
-        };
-        let mut records = to_aof_records(req, &mut resp);
-        assert_eq!(records.len(), 4);
-        // an existing element whose update failed is logged as removed
-        assert_eq!(
-            records.pop(),
-            Some(AofRecord::VRem {
-                key: "vecs".into(),
-                element: "d".into()
+    fn from_aof_record_bitop_validates_opcode() {
+        for (byte, expected) in [
+            (0u8, BitOpKind::And),
+            (1, BitOpKind::Or),
+            (2, BitOpKind::Xor),
+            (3, BitOpKind::Not),
+        ] {
+            let req = from_aof_record(AofRecord::BitOp {
+                op: byte,
+                dest: "d".into(),
+                keys: vec!["a".into()],
             })
-        );
-        for (i, record) in records.iter().enumerate() {
-            match record {
-                AofRecord::VAdd {
-                    key,
-                    element,
-                    metric,
-                    quantization,
-                    connectivity,
-                    expansion_add,
-                    ..
-                } => {
-                    assert_eq!(key, "vecs");
-                    assert_eq!(*metric, 0);
-                    assert_eq!(*quantization, 0);
-                    assert_eq!(*connectivity, 16);
-                    assert_eq!(*expansion_add, 64);
-                    match i {
-                        0 => assert_eq!(element, "a"),
-                        1 => assert_eq!(element, "b"),
-                        2 => assert_eq!(element, "c"),
-                        _ => unreachable!(),
-                    }
-                }
-                other => panic!("expected VAdd, got {other:?}"),
-            }
+            .unwrap();
+            assert!(matches!(req, ShardRequest::BitOp { op, .. } if op == expected));
         }
+        assert!(from_aof_record(AofRecord::BitOp {
+            op: 99,
+            dest: "d".into(),
+            keys: vec![],
+        })
+        .is_none());
     }
 
     #[test]
-    fn to_aof_records_for_copy() {
-        let req = ShardRequest::Copy {
-            source: "src".into(),
-            destination: "dst".into(),
-            replace: true,
+    fn aof_log_vacuous_flush_does_not_clear_sync_failure() {
+        let backend = MockBackend {
+            fail_sync: true,
+            ..MockBackend::default()
         };
-        let mut resp = ShardResponse::Bool(true);
-        let record = to_aof_records(req, &mut resp).into_iter().next().unwrap();
-        match record {
-            AofRecord::Copy {
-                source,
-                destination,
-                replace,
-            } => {
-                assert_eq!(source, "src");
-                assert_eq!(destination, "dst");
-                assert!(replace);
-            }
-            other => panic!("expected Copy, got {other:?}"),
-        }
+        let mut log = AofLog::new(backend, FsyncPolicy::EverySec, 0);
+
+        // Periodic tick fails sync_data().
+        log.tick();
+        assert!(log.failing());
+        assert_eq!(log.writer.flush_calls, 0);
+
+        // A read-only burst calls flush() with nothing pending: must NOT clear failure.
+        assert!(!log.flush());
+        assert!(log.failing());
+        assert_eq!(log.writer.flush_calls, 0);
+
+        // Once disk recovers, the next tick clears the failure.
+        log.writer.fail_sync = false;
+        log.tick();
+        assert!(!log.failing());
     }
 
     #[test]
-    fn to_aof_records_skips_copy_no_op() {
-        let req = ShardRequest::Copy {
-            source: "src".into(),
-            destination: "dst".into(),
-            replace: false,
+    fn aof_log_flush_failure_retries_and_recovers() {
+        let backend = MockBackend {
+            fail_flush: true,
+            ..MockBackend::default()
         };
-        let mut resp = ShardResponse::Bool(false);
-        assert!(to_aof_records(req, &mut resp).is_empty());
+        let mut log = AofLog::new(backend, FsyncPolicy::EverySec, 0);
+
+        assert!(log.append(&[sample_del()]));
+        assert!(!log.flush());
+        assert!(log.failing());
+        assert_eq!(log.write_errors, 1);
+
+        // Still failing on retry.
+        assert!(!log.flush());
+        assert_eq!(log.write_errors, 2);
+
+        // Disk recovers: pending records flush and clear write_errors.
+        log.writer.fail_flush = false;
+        assert!(log.flush());
+        assert!(!log.failing());
     }
 
     #[test]
-    fn to_aof_records_skips_nx_blocked_set() {
-        let req = ShardRequest::Set {
-            key: "k".into(),
-            value: Bytes::from("v"),
-            expire: None,
-            nx: true,
-            xx: false,
+    fn aof_log_flush_never_clears_sync_error_when_both_failed() {
+        let backend = MockBackend {
+            fail_flush: true,
+            fail_sync: true,
+            ..MockBackend::default()
         };
-        // when NX blocks, the shard returns Value(None), not Ok
-        let mut resp = ShardResponse::Value(None);
-        assert!(to_aof_records(req, &mut resp).is_empty());
+        let mut log = AofLog::new(backend, FsyncPolicy::EverySec, 0);
+
+        log.append(&[sample_del()]);
+        assert!(!log.flush());
+        log.tick();
+        assert_eq!(log.write_errors, 1);
+        assert_eq!(log.sync_errors, 1);
+
+        // Flush succeeds, clearing write_errors, but sync_errors remains active.
+        log.writer.fail_flush = false;
+        assert!(!log.flush());
+        assert_eq!(log.write_errors, 0);
+        assert_eq!(log.sync_errors, 1);
+        assert!(log.failing());
+
+        // Sync recovers on tick.
+        log.writer.fail_sync = false;
+        log.tick();
+        assert!(!log.failing());
+    }
+
+    #[test]
+    fn aof_log_always_policy_sync_failure_persists_across_read_bursts() {
+        let backend = MockBackend {
+            fail_sync: true,
+            ..MockBackend::default()
+        };
+        let mut log = AofLog::new(backend, FsyncPolicy::Always, 0);
+
+        // Flush succeeds, sync fails -> sync_errors = 1, has_pending = false.
+        assert!(!log.append(&[sample_del()]));
+        assert!(log.failing());
+        assert_eq!(log.write_errors, 0);
+        assert_eq!(log.sync_errors, 1);
+
+        // Read-only flush must not reset sync_errors.
+        let flushes_before = log.writer.flush_calls;
+        assert!(!log.flush());
+        assert_eq!(log.writer.flush_calls, flushes_before);
+        assert!(log.failing());
+
+        // Recovery on tick.
+        log.writer.fail_sync = false;
+        log.tick();
+        assert!(!log.failing());
+    }
+
+    #[test]
+    fn aof_log_reset_after_snapshot_clears_errors_and_propagates_failures() {
+        let backend = MockBackend {
+            fail_sync: true,
+            ..MockBackend::default()
+        };
+        let mut log = AofLog::new(backend, FsyncPolicy::EverySec, 0);
+        log.tick();
+        assert!(log.failing());
+
+        // Snapshot rewrite succeeds once disk is healthy, clearing prior errors.
+        log.writer.fail_sync = false;
+        log.reset_after_snapshot(123, &[sample_del()]).unwrap();
+        assert!(!log.failing());
+        assert_eq!(log.writer.truncate_calls, 1);
+        assert_eq!(log.writer.records.len(), 1);
+
+        // Truncate failure writes fallback checkpoint and marks log failing.
+        log.writer.fail_truncate = true;
+        let err = log.reset_after_snapshot(456, &[]).unwrap_err();
+        assert!(matches!(err, SnapshotAofError::Truncate(_)));
+        assert!(log.failing());
+        assert!(matches!(
+            log.writer.records.last(),
+            Some(AofRecord::Checkpoint { snapshot_crc: 456 })
+        ));
+
+        // Post-truncate write failure marks log failing and propagates error.
+        log.writer.fail_truncate = false;
+        log.writer.fail_write = true;
+        let err = log.reset_after_snapshot(789, &[sample_del()]).unwrap_err();
+        assert!(matches!(err, SnapshotAofError::Write(_)));
+        assert!(log.failing());
+
+        // Post-truncate sync failure marks log failing and propagates error.
+        log.writer.fail_write = false;
+        log.writer.fail_sync = true;
+        let err = log.reset_after_snapshot(999, &[]).unwrap_err();
+        assert!(matches!(err, SnapshotAofError::Sync(_)));
+        assert!(log.failing());
+    }
+
+    #[test]
+    fn replication_log_batches_offsets_and_skips_when_no_receivers() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let shared = Arc::new(AtomicU64::new(0));
+        let mut log = ReplicationLog::new(tx.clone(), Arc::clone(&shared), 3);
+
+        log.push([sample_del(), sample_del()]);
+        assert_eq!(log.offset(), 2);
+        assert_eq!(shared.load(Ordering::Acquire), 2);
+        log.flush();
+
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.shard_id, 3);
+        assert_eq!(event.offset, 1);
+        assert_eq!(event.records.len(), 2);
+
+        // Drop all subscribers: offsets still advance, flush clears pending cleanly.
+        drop(rx);
+        log.push([sample_del()]);
+        assert_eq!(log.offset(), 3);
+        assert_eq!(shared.load(Ordering::Acquire), 3);
+        log.flush();
+        assert!(log.pending.is_empty());
+
+        // Re-subscribing gets the next contiguous offset.
+        let mut rx2 = tx.subscribe();
+        log.push([sample_del(), sample_del()]);
+        log.flush();
+        let event2 = rx2.try_recv().unwrap();
+        assert_eq!(event2.offset, 4);
+        assert_eq!(event2.records.len(), 2);
     }
 }

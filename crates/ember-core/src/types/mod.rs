@@ -1,7 +1,7 @@
 //! Data type representations for stored values.
 //!
 //! Each variant maps to a Redis-like data type. Strings, lists, sorted
-//! sets, hashes, and sets are supported.
+//! sets, hashes, sets, vector sets, and protobuf messages are supported.
 
 mod block_list;
 pub mod hash;
@@ -14,16 +14,23 @@ pub mod vector;
 use bytes::Bytes;
 
 use hash::HashValue;
-use list::ListValue;
-use set::SetValue;
+pub use list::{InsertPosition, ListSide, ListValue};
+pub use set::SetValue;
 use sorted_set::SortedSet;
+
+/// Error returned when cloning a [`Value`] fails (for example, when rebuilding
+/// an HNSW vector index runs out of memory).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("failed to clone value: {0}")]
+pub struct ValueCloneError(String);
 
 /// A stored value in the keyspace.
 ///
-/// Each variant maps to a Redis-like data type. We implement `PartialEq`
-/// manually because `SortedSet` contains `OrderedFloat` and `BTreeMap`
-/// which need custom comparison.
-#[derive(Debug, Clone)]
+/// Each variant maps to a Redis-like data type. `PartialEq` is implemented
+/// manually because `SortedSet` compares ordered `(member, score)` sequences.
+/// Fallible cloning goes through [`Value::try_clone`] because cloning an HNSW
+/// vector index can fail under memory pressure.
+#[derive(Debug)]
 pub enum Value {
     /// Binary-safe string data. Uses `Bytes` for cheap cloning
     /// and zero-copy slicing.
@@ -40,7 +47,7 @@ pub enum Value {
 
     /// Hash map of field names to values. Uses a dual-representation
     /// scheme: small hashes (≤32 fields) use a packed byte buffer for cache
-    /// locality, larger hashes auto-promote to HashMap. Boxed to reduce
+    /// locality, larger hashes auto-promote to an `IndexMap`. Boxed to reduce
     /// inline Value enum size.
     Hash(Box<HashValue>),
 
@@ -93,9 +100,54 @@ impl PartialEq for Value {
 }
 
 impl Value {
+    /// Fallibly clones this value.
+    ///
+    /// Cheap for strings (`Bytes` refcount bump) and in-memory collections;
+    /// rebuilds the HNSW index for vector sets and propagates allocation or
+    /// index errors instead of silently returning corrupt data.
+    pub fn try_clone(&self) -> Result<Self, ValueCloneError> {
+        Ok(match self {
+            Value::String(b) => Value::String(b.clone()),
+            Value::List(l) => Value::List(l.clone()),
+            Value::SortedSet(ss) => Value::SortedSet(ss.clone()),
+            Value::Hash(h) => Value::Hash(h.clone()),
+            Value::Set(s) => Value::Set(s.clone()),
+            #[cfg(feature = "vector")]
+            Value::Vector(vs) => Value::Vector(Box::new(
+                vs.try_clone().map_err(|e| ValueCloneError(e.to_string()))?,
+            )),
+            #[cfg(feature = "protobuf")]
+            Value::Proto { type_name, data } => Value::Proto {
+                type_name: type_name.clone(),
+                data: data.clone(),
+            },
+        })
+    }
+
+    pub(crate) fn as_string(&self) -> Option<&Bytes> {
+        match self {
+            Value::String(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_list(&self) -> Option<&ListValue> {
+        match self {
+            Value::List(list) => Some(list),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_list_mut(&mut self) -> Option<&mut ListValue> {
         match self {
             Value::List(list) => Some(list),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_set(&self) -> Option<&SetValue> {
+        match self {
+            Value::Set(set) => Some(set),
             _ => None,
         }
     }
@@ -107,9 +159,23 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_hash(&self) -> Option<&HashValue> {
+        match self {
+            Value::Hash(hash) => Some(hash),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_hash_mut(&mut self) -> Option<&mut HashValue> {
         match self {
             Value::Hash(hash) => Some(hash),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_zset(&self) -> Option<&SortedSet> {
+        match self {
+            Value::SortedSet(zset) => Some(zset),
             _ => None,
         }
     }
@@ -121,14 +187,32 @@ impl Value {
         }
     }
 
-    /// Returns `true` for a list, set, hash or sorted set with no members.
-    /// The keyspace removes such keys, as Redis does.
+    #[cfg(feature = "vector")]
+    pub(crate) fn as_vector(&self) -> Option<&vector::VectorSet> {
+        match self {
+            Value::Vector(vs) => Some(vs),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "vector")]
+    pub(crate) fn as_vector_mut(&mut self) -> Option<&mut vector::VectorSet> {
+        match self {
+            Value::Vector(vs) => Some(vs),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for a list, set, hash, sorted set, or vector set with no
+    /// members. The keyspace removes such keys, as Redis does.
     pub(crate) fn is_empty_collection(&self) -> bool {
         match self {
             Value::List(list) => list.is_empty(),
             Value::Set(set) => set.is_empty(),
             Value::Hash(hash) => hash.is_empty(),
             Value::SortedSet(zset) => zset.is_empty(),
+            #[cfg(feature = "vector")]
+            Value::Vector(vs) => vs.is_empty(),
             _ => false,
         }
     }
@@ -153,7 +237,6 @@ pub fn type_name(value: &Value) -> &'static str {
 pub fn encoding_name(value: &Value) -> &'static str {
     match value {
         Value::String(b) => {
-            // check if it parses as an integer
             if let Ok(s) = std::str::from_utf8(b) {
                 if s.parse::<i64>().is_ok() {
                     return "int";
@@ -166,10 +249,7 @@ pub fn encoding_name(value: &Value) -> &'static str {
             }
         }
         Value::List(_) => "listpack",
-        Value::Hash(h) => match h.as_ref() {
-            hash::HashValue::Packed(_) => "listpack",
-            hash::HashValue::Full(_) => "hashtable",
-        },
+        Value::Hash(h) => h.encoding_name(),
         Value::Set(_) => "hashtable",
         Value::SortedSet(_) => "skiplist",
         #[cfg(feature = "vector")]

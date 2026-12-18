@@ -1,6 +1,14 @@
 //! Automatic failover: elections, votes and promotion, plus CLUSTER FAILOVER.
 
-use super::*;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use ember_cluster::{Election, NodeId, NodeRole, PeerRole};
+use ember_protocol::Frame;
+use tracing::{debug, error, info, warn};
+
+use super::{ClusterCoordinator, ElectionAttempt};
 
 /// Delay before a replica asks for votes, as in Redis Cluster. Each other
 /// replica of the failed primary with more data adds `ELECTION_RANK_MS`, so
@@ -25,6 +33,29 @@ pub(super) const MAX_VOTE_EPOCH_AHEAD: u64 = 100;
 /// Grace period given to the primary during a default (non-FORCE) failover.
 const FAILOVER_GRACE_MS: u64 = 500;
 
+/// Mode for `CLUSTER FAILOVER [FORCE|TAKEOVER]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailoverMode {
+    /// Wait a short grace period (`FAILOVER_GRACE_MS`) for in-flight
+    /// replication records before promoting and claiming slots over gossip.
+    Default,
+    /// Skip the grace period and promote immediately (for an unreachable primary).
+    Force,
+    /// Skip all primary coordination and promote locally immediately, relying
+    /// on gossip convergence to propagate the new role and epoch.
+    Takeover,
+}
+
+/// Clears `ClusterCoordinator::electing` whenever an election exits, including
+/// on task cancellation or panic.
+struct ElectingGuard<'a>(&'a AtomicBool);
+
+impl Drop for ElectingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl ClusterCoordinator {
     /// Runs an automatic failover election after `failed_primary` is
     /// confirmed dead.
@@ -33,47 +64,51 @@ impl ClusterCoordinator {
     /// themselves, so it retries while the primary stays down and this node
     /// is still a replica. Each round uses a higher epoch, since a primary
     /// votes at most once per epoch.
-    pub(super) async fn start_election(self: &Arc<Self>, failed_primary: NodeId) {
-        use std::sync::atomic::Ordering;
+    pub(super) async fn start_election(&self, failed_primary: NodeId) {
         if self.electing.swap(true, Ordering::AcqRel) {
-            debug!("election: one is already running; ignoring the failure of {failed_primary}");
+            debug!(
+                "election: one is already running; ignoring the failure of {}",
+                failed_primary.short()
+            );
             return;
         }
+        let _guard = ElectingGuard(&self.electing);
+
         let mut finished = false;
         for round in 1..=ELECTION_ROUNDS {
-            if !self.election_round(failed_primary, round).await || !self.is_replica().await {
+            if !self.election_round(failed_primary, round).await || !self.is_replica() {
                 finished = true;
                 break;
             }
         }
         if !finished {
             warn!(
-                "election: gave up on failed primary {failed_primary} after {ELECTION_ROUNDS} rounds"
+                "election: gave up on failed primary {} after {ELECTION_ROUNDS} rounds",
+                failed_primary.short()
             );
         }
-        self.electing.store(false, Ordering::Release);
     }
 
     /// Runs one election round. Waits a delay set by this replica's rank,
-    /// sends a `VoteRequest` to every voter, and waits up to 5 seconds for a
-    /// quorum of primaries to respond with `VoteGranted`. Returns `true` if
-    /// the round timed out and another may follow.
-    pub(super) async fn election_round(
-        self: &Arc<Self>,
-        failed_primary: NodeId,
-        round: u64,
-    ) -> bool {
-        let offset = self.repl_offset.load(std::sync::atomic::Ordering::Relaxed);
-        let rank = self.gossip.lock().await.replica_rank(failed_primary) as u64;
+    /// sends a `VoteRequest` to every voter, and waits up to 5 seconds (or
+    /// until notified of promotion) for a quorum of primaries to respond with
+    /// `VoteGranted`. Returns `true` if the round timed out and another may
+    /// follow.
+    async fn election_round(&self, failed_primary: NodeId, round: u64) -> bool {
+        let offset = self.repl_offset.load(Ordering::Relaxed);
+        let rank = self.lock_gossip().replica_rank(failed_primary) as u64;
         let delay =
             ELECTION_DELAY_MS + rank * ELECTION_RANK_MS + rand::random_range(0..ELECTION_JITTER_MS);
-        debug!("election: rank {rank} among the replicas of {failed_primary}; waiting {delay} ms");
-        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        debug!(
+            "election: rank {rank} among the replicas of {}; waiting {delay} ms",
+            failed_primary.short()
+        );
+        tokio::time::sleep(Duration::from_millis(delay)).await;
 
         // Re-read cluster state — the primary may have recovered during our
         // sleep, or another replica may already have taken over its slots.
         let (epoch, voters, still_failed) = {
-            let state = self.state.read().await;
+            let state = self.read_state();
             let epoch = state.config_epoch.saturating_add(round);
             // every other primary votes, reachable or not. counting only
             // the ones this node can reach would let a replica cut off from
@@ -86,8 +121,7 @@ impl ClusterCoordinator {
             let still_failed = state
                 .nodes
                 .get(&failed_primary)
-                .map(|n| n.flags.fail)
-                .unwrap_or(true)
+                .is_none_or(|n| n.flags.fail)
                 && !state.slot_map.slots_for_node(failed_primary).is_empty();
             (epoch, voters, still_failed)
         };
@@ -95,7 +129,7 @@ impl ClusterCoordinator {
         if !still_failed {
             debug!(
                 "election: primary {} recovered or was replaced before the election",
-                failed_primary
+                failed_primary.short()
             );
             return false;
         }
@@ -108,8 +142,9 @@ impl ClusterCoordinator {
         let quorum = Election::quorum(total_primaries);
         if voters.len() < quorum {
             warn!(
-                "election: automatic failover of {failed_primary} needs {quorum} votes but \
+                "election: automatic failover of {} needs {quorum} votes but \
                  only {} other primaries exist; add primaries for automatic failover",
+                failed_primary.short(),
                 voters.len()
             );
             return false;
@@ -117,16 +152,20 @@ impl ClusterCoordinator {
 
         // ask every voter directly
         let requests: Vec<_> = {
-            let gossip = self.gossip.lock().await;
+            let gossip = self.lock_gossip();
             voters
                 .iter()
                 .filter_map(|&voter| gossip.vote_request(voter, failed_primary, epoch, offset))
                 .collect()
         };
 
-        // Initialize the election.
+        // Initialize the election and register our wakeup before sending
+        // requests so a fast promotion never misses the notification.
+        let notified = self.election_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         {
-            let mut guard = self.election.lock().await;
+            let mut guard = self.lock_election();
             *guard = Some(ElectionAttempt {
                 inner: Election::new(epoch),
                 voters,
@@ -137,17 +176,14 @@ impl ClusterCoordinator {
 
         self.send_direct(requests).await;
 
-        // Wait for votes; give the cluster time to respond.
-        tokio::time::sleep(std::time::Duration::from_secs(ELECTION_TIMEOUT_SECS)).await;
+        // Wait for promotion or timeout.
+        let _ = tokio::time::timeout(Duration::from_secs(ELECTION_TIMEOUT_SECS), notified).await;
 
         // Timed out without quorum — clear election state.
-        let mut guard = self.election.lock().await;
+        let mut guard = self.lock_election();
         match *guard {
             Some(ref e) if e.inner.epoch == epoch && !e.inner.is_promoted() => {
-                warn!(
-                    "election: timed out for epoch {} without reaching quorum",
-                    epoch
-                );
+                warn!("election: timed out for epoch {epoch} without reaching quorum");
                 *guard = None;
                 true
             }
@@ -155,10 +191,12 @@ impl ClusterCoordinator {
         }
     }
 
-    /// Handles an incoming `VoteRequest` gossip event.
+    /// Handles an incoming `VoteRequested` gossip event.
     ///
-    /// If this node is a primary and hasn't voted in the given epoch, it
-    /// grants its vote to the candidate and broadcasts `VoteGranted` via gossip.
+    /// If this node is a voting primary and hasn't voted in the given epoch,
+    /// it persists `last_vote_epoch` to `nodes.conf` and sends `VoteGranted`
+    /// directly to the candidate. If persisting the vote fails, the vote is
+    /// withheld so a restart cannot double-vote in the same epoch.
     pub(super) async fn handle_vote_request(
         &self,
         candidate: NodeId,
@@ -168,9 +206,6 @@ impl ClusterCoordinator {
         // Only primaries vote, and only when this node also sees the
         // primary being replaced as failing. Otherwise a replica that merely
         // lost its own link to a healthy primary could take over its slots.
-        // The candidate names that primary in the request, since news of
-        // who replicates whom may not have reached this node yet; if it has,
-        // the two must agree.
         //
         // As in Redis Cluster, once a primary votes for a replica to
         // replace a failed primary, it votes for no other replica of it for
@@ -179,68 +214,81 @@ impl ClusterCoordinator {
         // By then the winner has claimed the slots, and the other replicas
         // stop their elections. The same replica can ask again, since a
         // round can fall short of a quorum.
-        let cooldown = 2 * self.gossip.lock().await.failure_timeout();
-        let mut votes = self.failover_votes.lock().await;
-        if let Some((chosen, at)) = votes.get(&failed_primary) {
-            if *chosen != candidate && at.elapsed() < cooldown {
-                debug!(
-                    "election: voted for {chosen} to replace {failed_primary}; not voting for {candidate}"
-                );
-                return;
-            }
-        }
+        let cooldown = 2 * self.lock_gossip().failure_timeout();
         {
-            let mut state = self.state.write().await;
-            // as in Redis Cluster, only a primary serving slots votes, only
-            // for a known replica of the failed primary, and only once that
-            // primary is marked failed, not merely suspected
-            let is_voter = state.voting_primaries().any(|n| n.id == self.local_id);
-            let primary_failed = state
-                .nodes
-                .get(&failed_primary)
-                .is_some_and(|primary| primary.flags.fail);
-            let replicates_failed = state
-                .nodes
-                .get(&candidate)
-                .is_some_and(|c| c.replicates == Some(failed_primary));
-            if !(is_voter && primary_failed && replicates_failed) {
-                debug!(
-                    "election: not voting for {candidate}; this node doesn't vote, or the \
-                     candidate isn't a replica of {failed_primary}, which isn't marked failed"
-                );
-                return;
+            let mut votes = self.lock_failover_votes();
+            if let Some((chosen, at)) = votes.get(&failed_primary) {
+                if *chosen != candidate && at.elapsed() < cooldown {
+                    debug!(
+                        "election: voted for {} to replace {}; not voting for {}",
+                        chosen.short(),
+                        failed_primary.short(),
+                        candidate.short()
+                    );
+                    return;
+                }
             }
-            // a request far ahead of every epoch seen here would use up the
-            // epochs that later elections need
-            if epoch > state.config_epoch.saturating_add(MAX_VOTE_EPOCH_AHEAD) {
-                debug!(
-                    "election: not voting in epoch {epoch}, far past the current {}",
-                    state.config_epoch
-                );
-                return;
+            {
+                let mut state = self.write_state();
+                // as in Redis Cluster, only a primary serving slots votes, only
+                // for a known replica of the failed primary, and only once that
+                // primary is marked failed, not merely suspected
+                let is_voter = state.voting_primaries().any(|n| n.id == self.local_id);
+                let primary_failed = state
+                    .nodes
+                    .get(&failed_primary)
+                    .is_some_and(|primary| primary.flags.fail);
+                let replicates_failed = state
+                    .nodes
+                    .get(&candidate)
+                    .is_some_and(|c| c.replicates == Some(failed_primary));
+                if !(is_voter && primary_failed && replicates_failed) {
+                    debug!(
+                        "election: not voting for {}; this node doesn't vote, or the \
+                         candidate isn't a replica of {}, which isn't marked failed",
+                        candidate.short(),
+                        failed_primary.short()
+                    );
+                    return;
+                }
+                // a request far ahead of every epoch seen here would use up the
+                // epochs that later elections need
+                if epoch > state.config_epoch.saturating_add(MAX_VOTE_EPOCH_AHEAD) {
+                    debug!(
+                        "election: not voting in epoch {epoch}, far past the current {}",
+                        state.config_epoch
+                    );
+                    return;
+                }
+                // one vote per epoch
+                if epoch <= state.last_vote_epoch {
+                    debug!(
+                        "election: already voted in epoch {} (requested {epoch}); ignoring",
+                        state.last_vote_epoch
+                    );
+                    return;
+                }
+                state.last_vote_epoch = epoch;
             }
-            // one vote per epoch
-            if epoch <= state.last_vote_epoch {
-                debug!(
-                    "election: already voted in epoch {} (requested {}); ignoring",
-                    state.last_vote_epoch, epoch
-                );
-                return;
-            }
-            state.last_vote_epoch = epoch;
+            votes.insert(failed_primary, (candidate, Instant::now()));
         }
-        votes.insert(failed_primary, (candidate, std::time::Instant::now()));
-        drop(votes);
-        // the vote goes to disk before it is granted, so a restart can't
-        // lead to a second vote in the same epoch
-        self.save_config().await;
+
+        // The vote must reach disk before it is granted, so a restart can't
+        // lead to a second vote in the same epoch.
+        if let Err(e) = self.save_config().await {
+            error!(
+                "election: refusing to grant vote to {} for epoch {epoch}: failed to persist nodes.conf: {e}",
+                candidate.short()
+            );
+            return;
+        }
 
         info!(
-            "election: granting vote to candidate {} for epoch {}",
-            candidate, epoch
+            "election: granting vote to candidate {} for epoch {epoch}",
+            candidate.short()
         );
 
-        let grant = self.gossip.lock().await.vote_granted(candidate, epoch);
+        let grant = self.lock_gossip().vote_granted(candidate, epoch);
         self.send_direct(grant).await;
     }
 
@@ -248,57 +296,43 @@ impl ClusterCoordinator {
     ///
     /// If this node is the intended candidate and has an in-progress election,
     /// records the vote. Triggers promotion when quorum is reached.
-    pub(super) async fn handle_vote_granted(
-        self: &Arc<Self>,
-        from: NodeId,
-        candidate: NodeId,
-        epoch: u64,
-    ) {
+    pub(super) async fn handle_vote_granted(&self, voter: NodeId, candidate: NodeId, epoch: u64) {
         if candidate != self.local_id {
             return; // not meant for us
         }
 
         let should_promote = {
-            let mut guard = self.election.lock().await;
+            let mut guard = self.lock_election();
             match guard.as_mut() {
-                Some(attempt) if attempt.inner.epoch == epoch && attempt.voters.contains(&from) => {
+                Some(attempt)
+                    if attempt.inner.epoch == epoch && attempt.voters.contains(&voter) =>
+                {
                     // the failed primary counts toward the total, though it
                     // can't vote
-                    attempt.inner.record_vote(from, attempt.voters.len() + 1)
+                    attempt.inner.record_vote(voter, attempt.voters.len() + 1)
                 }
                 _ => false,
             }
         };
 
         if should_promote {
-            info!(
-                "election: quorum reached for epoch {}; promoting self",
-                epoch
-            );
+            info!("election: quorum reached for epoch {epoch}; promoting self");
             if let Err(e) = self.promote_self(Some(epoch)).await {
                 warn!("election: won epoch {epoch} but could not promote: {e}");
             }
+            self.election_notify.notify_waiters();
         }
     }
 
     /// CLUSTER FAILOVER [FORCE|TAKEOVER]
     ///
     /// Promotes this replica to primary. Must be run on a replica node.
-    ///
-    /// Three modes:
-    /// - **Default**: waits 500ms for replication to catch up, then promotes
-    ///   and claims the primary's slots at a new config epoch over gossip.
-    /// - **FORCE**: skips the grace period. Use when the primary is
-    ///   unreachable and you accept possible data loss.
-    /// - **TAKEOVER**: skips coordination with the primary. Updates local
-    ///   state and announces the new role via gossip.
-    pub async fn cluster_failover(&self, force: bool, takeover: bool) -> Frame {
+    pub async fn cluster_failover(&self, mode: FailoverMode) -> Frame {
         // verify we are a replica with a configured primary
         let primary_id = {
-            let state = self.state.read().await;
-            let local = match state.nodes.get(&self.local_id) {
-                Some(n) => n,
-                None => return Frame::Error("ERR local node not found in cluster state".into()),
+            let state = self.read_state();
+            let Some(local) = state.local_node() else {
+                return Frame::Error("ERR local node not found in cluster state".into());
             };
             if local.role != NodeRole::Replica {
                 return Frame::Error("ERR You should send CLUSTER FAILOVER to a replica".into());
@@ -309,32 +343,27 @@ impl ClusterCoordinator {
             }
         };
 
-        if takeover {
-            // TAKEOVER: immediate local promotion, no primary coordination.
-            // The replica asserts itself as primary and gossips the change;
-            // the rest of the cluster learns via gossip convergence.
-            if let Err(e) = self.promote_self(None).await {
-                return Frame::Error(format!("ERR {e}"));
-            }
-            info!(local_id = %self.local_id, %primary_id, "TAKEOVER: promoted to primary");
-            return Frame::Simple("OK".into());
-        }
-
-        // default and FORCE: promote, then announce the new role and slots
-        // over gossip at a newer epoch.
-        if !force {
-            // give the replication stream a brief window to deliver
-            // any in-flight records before we cut over. a future improvement
-            // could track the exact offset and wait for full catchup.
-            tokio::time::sleep(std::time::Duration::from_millis(FAILOVER_GRACE_MS)).await;
+        if mode == FailoverMode::Default {
+            // Give the replication stream a brief window to deliver any
+            // in-flight records before cutting over.
+            tokio::time::sleep(Duration::from_millis(FAILOVER_GRACE_MS)).await;
         }
 
         if let Err(e) = self.promote_self(None).await {
             return Frame::Error(format!("ERR {e}"));
         }
 
-        let mode = if force { "FORCE" } else { "default" };
-        info!(local_id = %self.local_id, %primary_id, mode, "promoted to primary");
+        let label = match mode {
+            FailoverMode::Default => "default",
+            FailoverMode::Force => "FORCE",
+            FailoverMode::Takeover => "TAKEOVER",
+        };
+        info!(
+            local_id = %self.local_id.short(),
+            primary_id = %primary_id.short(),
+            mode = label,
+            "promoted to primary"
+        );
         Frame::Simple("OK".into())
     }
 
@@ -343,11 +372,12 @@ impl ClusterCoordinator {
     /// CLUSTER FAILOVER, takes the next epoch.
     async fn promote_self(&self, epoch: Option<u64>) -> Result<(), String> {
         {
-            let mut state = self.state.write().await;
+            let mut state = self.write_state();
             match epoch {
-                Some(epoch) => state.promote_replica_at(self.local_id, epoch)?,
-                None => state.promote_replica(self.local_id)?,
+                Some(epoch) => state.promote_replica_at(self.local_id, epoch),
+                None => state.promote_replica(self.local_id),
             }
+            .map_err(|e| e.to_string())?;
         }
         self.finish_promotion().await;
         Ok(())
@@ -356,10 +386,10 @@ impl ClusterCoordinator {
     /// Completes a promotion that has already updated the local state:
     /// stops pulling from the old primary, announces the new role, and
     /// saves the config.
-    pub(super) async fn finish_promotion(&self) {
-        self.stop_replication_client().await;
+    async fn finish_promotion(&self) {
+        self.stop_replication_client();
         self.announce_promotion().await;
-        self.save_config().await;
+        let _ = self.save_config().await;
     }
 
     /// Tells the cluster this node is now a primary and which slots it owns.
@@ -368,18 +398,18 @@ impl ClusterCoordinator {
     /// one on this node's earlier role update and would ignore a new update
     /// that reused it. The slots go straight to every peer as well, so no
     /// peer keeps routing them to the old primary.
-    pub(super) async fn announce_promotion(&self) {
+    async fn announce_promotion(&self) {
         let (slots, epoch) = {
-            let state = self.state.read().await;
+            let state = self.read_state();
             (
                 state.slot_map.slots_for_node(self.local_id),
                 state.local_epoch(),
             )
         };
         {
-            let mut gossip = self.gossip.lock().await;
+            let mut gossip = self.lock_gossip();
             let incarnation = gossip.bump_incarnation();
-            gossip.queue_role_update(self.local_id, incarnation, true, None);
+            gossip.queue_role_update(self.local_id, incarnation, PeerRole::Primary);
         }
         self.broadcast_local_slots(slots, epoch).await;
     }

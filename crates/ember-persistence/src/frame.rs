@@ -20,27 +20,42 @@
 //! zeroed. Readers report both as [`Frame::Torn`]. Any other damage, a
 //! length that fails its check or a body that fails its CRC, is an error.
 
-use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use crate::format::{self, FormatError};
 
 /// The file layout version. Files in any other layout are refused.
-pub const VERSION: u8 = 6;
+pub(crate) const VERSION: u8 = 6;
+
+/// Byte length of the unencrypted header prefix: `[magic: 4B][version: 1B][flags: 1B]`.
+pub(crate) const HEADER_LEN: usize = 6;
+
+/// Byte length of an encrypted file header: `[magic: 4B][version: 1B][flags: 1B][salt: 16B]`.
+#[cfg(feature = "encryption")]
+pub(crate) const ENCRYPTED_HEADER_LEN: usize = HEADER_LEN + crate::encryption::SALT_SIZE;
+
+/// Byte length of a frame header: `[len: 4B][!len: 4B]`.
+const FRAME_HEADER_LEN: usize = 8;
+
+/// Byte length of a frame's trailing CRC32.
+const FRAME_CRC_LEN: usize = 4;
 
 /// Header flag: frame bodies are encrypted.
 const FLAG_ENCRYPTED: u8 = 1;
 
+/// Maximum sealing overhead reserved below `u32::MAX` (nonce + AEAD tag + margin).
+const MAX_SEAL_OVERHEAD: usize = 64;
+
 /// The key for encrypted files. A type with no values in builds without
 /// the `encryption` feature, so code can take an `Option<&Key>` either way.
 #[cfg(feature = "encryption")]
-pub use crate::encryption::EncryptionKey as Key;
+pub(crate) use crate::encryption::EncryptionKey as Key;
 #[cfg(not(feature = "encryption"))]
 #[derive(Debug, Clone)]
-pub enum Key {}
+pub(crate) enum Key {}
 
 /// How a file's frame bodies are encoded.
-pub enum Codec {
+pub(crate) enum Codec {
     Plain,
     #[cfg(feature = "encryption")]
     Encrypted {
@@ -52,7 +67,7 @@ pub enum Codec {
 }
 
 impl Codec {
-    pub fn is_encrypted(&self) -> bool {
+    pub(crate) fn is_encrypted(&self) -> bool {
         !matches!(self, Codec::Plain)
     }
 
@@ -64,56 +79,85 @@ impl Codec {
         }
     }
 
-    /// Encodes the next record or entry as a frame body. Fails, without
-    /// using up the position, when the body would be too long for a frame,
-    /// so the frames after it keep their positions.
-    pub fn seal<'a>(&mut self, plain: &'a [u8]) -> Result<Cow<'a, [u8]>, FormatError> {
-        const MAX_SEAL_OVERHEAD: usize = 64;
-        if plain.len() > u32::MAX as usize - MAX_SEAL_OVERHEAD {
+    fn check_plain_len(len: usize) -> Result<(), FormatError> {
+        if len > u32::MAX as usize - MAX_SEAL_OVERHEAD {
             return Err(FormatError::InvalidData(format!(
-                "record of {} bytes is too long for a frame",
-                plain.len()
+                "record of {len} bytes is too long for a frame"
             )));
         }
+        Ok(())
+    }
+
+    /// Appends the sealed body for `plain` directly into `out`.
+    ///
+    /// Fails without advancing the frame position when `plain` is too long
+    /// or encryption fails.
+    #[cfg(feature = "encryption")]
+    pub(crate) fn seal_append(
+        &mut self,
+        plain: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), FormatError> {
+        Self::check_plain_len(plain.len())?;
         match self {
-            Codec::Plain => Ok(Cow::Borrowed(plain)),
-            #[cfg(feature = "encryption")]
+            Codec::Plain => {
+                out.extend_from_slice(plain);
+                Ok(())
+            }
             Codec::Encrypted { cipher, next } => {
-                let (nonce, ciphertext) = cipher.encrypt(*next, plain)?;
+                cipher.encrypt_into(*next, plain, out)?;
                 *next += 1;
-                let mut body = Vec::with_capacity(nonce.len() + ciphertext.len());
-                body.extend_from_slice(&nonce);
-                body.extend_from_slice(&ciphertext);
-                Ok(Cow::Owned(body))
+                Ok(())
             }
         }
     }
 
-    /// Decodes the next frame body back into the record or entry bytes.
-    pub fn open(&mut self, body: Vec<u8>) -> Result<Vec<u8>, FormatError> {
+    /// Encodes `plain` as a frame body.
+    ///
+    /// For plaintext files this borrows `plain` directly without copying.
+    /// For encrypted files it encrypts into `scratch` (clearing it first)
+    /// and returns a slice of `scratch`.
+    pub(crate) fn seal_with_scratch<'a>(
+        &mut self,
+        plain: &'a [u8],
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8], FormatError> {
+        Self::check_plain_len(plain.len())?;
+        match self {
+            Codec::Plain => {
+                let _ = scratch;
+                Ok(plain)
+            }
+            #[cfg(feature = "encryption")]
+            Codec::Encrypted { cipher, next } => {
+                scratch.clear();
+                cipher.encrypt_into(*next, plain, scratch)?;
+                *next += 1;
+                Ok(scratch.as_slice())
+            }
+        }
+    }
+
+    /// Decodes the next frame body in place back into the record or entry bytes.
+    pub(crate) fn open<'a>(&mut self, body: &'a mut [u8]) -> Result<&'a [u8], FormatError> {
         match self {
             Codec::Plain => Ok(body),
             #[cfg(feature = "encryption")]
             Codec::Encrypted { cipher, next } => {
-                use crate::encryption::NONCE_SIZE;
-                if body.len() < NONCE_SIZE {
-                    return Err(FormatError::DecryptionFailed);
-                }
-                let (nonce, ciphertext) = body.split_at(NONCE_SIZE);
-                let nonce: &[u8; NONCE_SIZE] = nonce.try_into().expect("split at NONCE_SIZE");
-                let plain = cipher.decrypt(*next, nonce, ciphertext)?;
+                let plain = cipher.decrypt_in_place(*next, body)?;
                 *next += 1;
                 Ok(plain)
             }
         }
     }
 
-    /// Reads past the frames left in `r`, so the next frame sealed follows
-    /// them. Used to append to an existing file.
-    pub fn skip_frames(&mut self, r: &mut impl Read) -> Result<(), FormatError> {
+    /// Reads past the frames left in `r` so the next frame sealed follows them.
+    /// Used to append to an existing file.
+    pub(crate) fn skip_frames(&mut self, r: &mut impl Read) -> Result<(), FormatError> {
         #[cfg(feature = "encryption")]
         if let Codec::Encrypted { next, .. } = self {
-            while let Frame::Body(_) = read_frame(r)? {
+            let mut scratch = Vec::new();
+            while let (Frame::Body, _) = read_frame(r, &mut scratch)? {
                 *next += 1;
             }
         }
@@ -126,14 +170,14 @@ impl Codec {
 /// The header fields before the salt, which an encrypted file's key is
 /// bound to.
 #[cfg(feature = "encryption")]
-fn bound_header(magic: &[u8; 4], version: u8, flags: u8) -> [u8; 6] {
+fn bound_header(magic: &[u8; 4], version: u8, flags: u8) -> [u8; HEADER_LEN] {
     let [a, b, c, d] = *magic;
     [a, b, c, d, version, flags]
 }
 
 /// Writes a header for a new file and returns the codec for its frames.
 /// With a key, the file is encrypted under a fresh salt.
-pub fn write_header(
+pub(crate) fn write_header(
     out: &mut Vec<u8>,
     magic: &[u8; 4],
     key: Option<&Key>,
@@ -156,15 +200,15 @@ pub fn write_header(
     }
 }
 
-/// Reads a file header and returns the codec for its frames. An encrypted
-/// file needs `key`, and with a key only encrypted files are read: anyone
-/// who can write to the data directory could otherwise swap in a plaintext
-/// file with data of their own.
-pub fn read_header(
+/// Reads a file header and returns the codec and header byte length.
+///
+/// An encrypted file requires `key`, and with a key only encrypted files are
+/// accepted so a plaintext file cannot be substituted in the data directory.
+pub(crate) fn read_header(
     r: &mut impl Read,
     magic: &[u8; 4],
     #[allow(unused_variables)] key: Option<&Key>,
-) -> Result<Codec, FormatError> {
+) -> Result<(Codec, usize), FormatError> {
     let mut found = [0u8; 4];
     format::read_exact(r, &mut found)?;
     if &found != magic {
@@ -181,39 +225,70 @@ pub fn read_header(
         )));
     }
     match (flags & FLAG_ENCRYPTED != 0, key) {
-        (false, None) => Ok(Codec::Plain),
+        (false, None) => Ok((Codec::Plain, HEADER_LEN)),
         (false, Some(_)) => Err(FormatError::NotEncrypted),
         (true, None) => Err(FormatError::EncryptionRequired),
         #[cfg(feature = "encryption")]
         (true, Some(key)) => {
             let header = bound_header(&found, version, flags);
-            Ok(Codec::encrypted(key.read_file_cipher(r, &header)?))
+            Ok((
+                Codec::encrypted(key.read_file_cipher(r, &header)?),
+                ENCRYPTED_HEADER_LEN,
+            ))
         }
         #[cfg(not(feature = "encryption"))]
         (true, Some(never)) => match *never {},
     }
 }
 
-/// Appends `body` to `out` as one frame.
-pub fn write_frame(out: &mut Vec<u8>, body: &[u8]) -> io::Result<()> {
+/// Appends one frame to `out`, writing its body directly in place via `write_body`.
+///
+/// If `write_body` fails or produces more than `u32::MAX` bytes, `out` is
+/// truncated back to its original length.
+pub(crate) fn write_frame_with<F>(out: &mut Vec<u8>, write_body: F) -> Result<(), FormatError>
+where
+    F: FnOnce(&mut Vec<u8>) -> Result<(), FormatError>,
+{
+    let frame_start = out.len();
+    out.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
+    let body_start = out.len();
+    if let Err(e) = write_body(out) {
+        out.truncate(frame_start);
+        return Err(e);
+    }
+    let body_len = out.len() - body_start;
+    let Ok(len) = u32::try_from(body_len) else {
+        out.truncate(frame_start);
+        return Err(FormatError::InvalidData(format!(
+            "record of {body_len} bytes exceeds u32::MAX"
+        )));
+    };
+    out[frame_start..frame_start + 4].copy_from_slice(&len.to_le_bytes());
+    out[frame_start + 4..frame_start + FRAME_HEADER_LEN].copy_from_slice(&(!len).to_le_bytes());
+    let crc = format::crc32(&out[body_start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// Writes `body` directly to `w` as one frame without an intermediate copy buffer.
+pub(crate) fn write_frame_to(w: &mut impl Write, body: &[u8]) -> Result<(), FormatError> {
     let len = u32::try_from(body.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("record of {} bytes exceeds u32::MAX", body.len()),
-        )
+        FormatError::InvalidData(format!("record of {} bytes exceeds u32::MAX", body.len()))
     })?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&(!len).to_le_bytes());
-    out.extend_from_slice(body);
-    out.extend_from_slice(&format::crc32(body).to_le_bytes());
+    let mut head = [0u8; FRAME_HEADER_LEN];
+    head[..4].copy_from_slice(&len.to_le_bytes());
+    head[4..].copy_from_slice(&(!len).to_le_bytes());
+    w.write_all(&head)?;
+    w.write_all(body)?;
+    w.write_all(&format::crc32(body).to_le_bytes())?;
     Ok(())
 }
 
 /// What [`read_frame`] found.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Frame {
-    /// A whole frame's body.
-    Body(Vec<u8>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Frame {
+    /// A whole frame's body was read into the caller's buffer.
+    Body,
     /// The end of the file, at a frame boundary.
     End,
     /// The rest of the file is part of one frame or zeros, as a crash
@@ -221,45 +296,54 @@ pub enum Frame {
     Torn,
 }
 
-/// Reads the next frame.
-pub fn read_frame(r: &mut impl Read) -> Result<Frame, FormatError> {
-    let mut head = [0u8; 8];
+/// Reads the next frame into `body` (clearing `body` first).
+///
+/// Returns `(Frame::Body, consumed)` where `consumed` is the exact on-disk
+/// byte length of the frame (`8 + body.len() + 4`), or `(Frame::End | Frame::Torn, 0)`.
+pub(crate) fn read_frame(
+    r: &mut impl Read,
+    body: &mut Vec<u8>,
+) -> Result<(Frame, usize), FormatError> {
+    body.clear();
+    let mut head = [0u8; FRAME_HEADER_LEN];
     let got = read_up_to(r, &mut head)?;
     if got == 0 {
-        return Ok(Frame::End);
+        return Ok((Frame::End, 0));
     }
     if got < head.len() {
-        return Ok(Frame::Torn);
+        return Ok((Frame::Torn, 0));
     }
-    let len = u32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
-    let check = u32::from_le_bytes(head[4..].try_into().expect("4 bytes"));
+    let [b0, b1, b2, b3, c0, c1, c2, c3] = head;
+    let len = u32::from_le_bytes([b0, b1, b2, b3]);
+    let check = u32::from_le_bytes([c0, c1, c2, c3]);
     if check != !len {
-        if head == [0; 8] && rest_is_zero(r)? {
-            return Ok(Frame::Torn);
+        if head == [0; FRAME_HEADER_LEN] && rest_is_zero(r)? {
+            return Ok((Frame::Torn, 0));
         }
         return Err(FormatError::InvalidData(
             "frame length failed its check".into(),
         ));
     }
 
-    // write_frame accepts any u32 length, so reading must too, or a large
-    // record would make the file unreadable. the buffer grows as bytes
-    // arrive, so a torn frame with a huge length doesn't allocate it all
-    let mut body = Vec::with_capacity((len as usize).min(64 * 1024));
-    r.by_ref().take(u64::from(len)).read_to_end(&mut body)?;
-    if body.len() < len as usize {
-        return Ok(Frame::Torn);
+    // Writers accept any u32 length, so reading must too. Reserve gradually
+    // so a torn frame with a huge length does not allocate it all upfront.
+    let len_usize = len as usize;
+    body.reserve(len_usize.min(64 * 1024));
+    r.by_ref().take(u64::from(len)).read_to_end(body)?;
+    if body.len() < len_usize {
+        body.clear();
+        return Ok((Frame::Torn, 0));
     }
-    let mut crc = [0u8; 4];
+    let mut crc = [0u8; FRAME_CRC_LEN];
     if read_up_to(r, &mut crc)? < crc.len() {
-        return Ok(Frame::Torn);
+        body.clear();
+        return Ok((Frame::Torn, 0));
     }
-    format::verify_crc32(&body, u32::from_le_bytes(crc))?;
-    Ok(Frame::Body(body))
+    format::verify_crc32(body, u32::from_le_bytes(crc))?;
+    Ok((Frame::Body, FRAME_HEADER_LEN + len_usize + FRAME_CRC_LEN))
 }
 
-/// Fills `buf` as far as the input allows and returns how many bytes it
-/// read.
+/// Fills `buf` as far as the input allows and returns how many bytes it read.
 fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> Result<usize, FormatError> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -291,37 +375,55 @@ fn rest_is_zero(r: &mut impl Read) -> Result<bool, FormatError> {
 mod tests {
     use super::*;
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReadResult {
+        Body(Vec<u8>),
+        End,
+        Torn,
+    }
+
     fn frames(bodies: &[&[u8]]) -> Vec<u8> {
         let mut out = Vec::new();
         for body in bodies {
-            write_frame(&mut out, body).unwrap();
+            write_frame_to(&mut out, body).unwrap();
         }
         out
     }
 
-    fn read_all(mut data: &[u8]) -> Result<Vec<Frame>, FormatError> {
+    fn read_all(mut data: &[u8]) -> Result<(Vec<ReadResult>, usize), FormatError> {
         let mut found = Vec::new();
+        let mut total_consumed = 0;
+        let mut buf = Vec::new();
         loop {
-            let frame = read_frame(&mut data)?;
-            let last = !matches!(frame, Frame::Body(_));
-            found.push(frame);
-            if last {
-                return Ok(found);
+            let (kind, consumed) = read_frame(&mut data, &mut buf)?;
+            total_consumed += consumed;
+            match kind {
+                Frame::Body => found.push(ReadResult::Body(buf.clone())),
+                Frame::End => {
+                    found.push(ReadResult::End);
+                    return Ok((found, total_consumed));
+                }
+                Frame::Torn => {
+                    found.push(ReadResult::Torn);
+                    return Ok((found, total_consumed));
+                }
             }
         }
     }
 
-    fn body(b: &[u8]) -> Frame {
-        Frame::Body(b.to_vec())
+    fn body(b: &[u8]) -> ReadResult {
+        ReadResult::Body(b.to_vec())
     }
 
     #[test]
     fn frames_round_trip() {
         let data = frames(&[b"one", b"", b"three"]);
+        let (found, consumed) = read_all(&data).unwrap();
         assert_eq!(
-            read_all(&data).unwrap(),
-            [body(b"one"), body(b""), body(b"three"), Frame::End]
+            found,
+            [body(b"one"), body(b""), body(b"three"), ReadResult::End]
         );
+        assert_eq!(consumed, data.len());
     }
 
     #[test]
@@ -329,19 +431,20 @@ mod tests {
         let data = frames(&[b"first", b"second"]);
         let first_len = frames(&[b"first"]).len();
         for cut in first_len + 1..data.len() {
-            assert_eq!(
-                read_all(&data[..cut]).unwrap(),
-                [body(b"first"), Frame::Torn],
-                "cut at {cut}"
-            );
+            let (found, consumed) = read_all(&data[..cut]).unwrap();
+            assert_eq!(found, [body(b"first"), ReadResult::Torn], "cut at {cut}");
+            assert_eq!(consumed, first_len, "consumed at cut {cut}");
         }
     }
 
     #[test]
     fn a_zeroed_tail_reads_as_torn() {
         let mut data = frames(&[b"first"]);
+        let first_len = data.len();
         data.extend_from_slice(&[0; 100]);
-        assert_eq!(read_all(&data).unwrap(), [body(b"first"), Frame::Torn]);
+        let (found, consumed) = read_all(&data).unwrap();
+        assert_eq!(found, [body(b"first"), ReadResult::Torn]);
+        assert_eq!(consumed, first_len);
     }
 
     #[test]
@@ -363,7 +466,10 @@ mod tests {
         data.extend_from_slice(&len.to_le_bytes());
         data.extend_from_slice(&(!len).to_le_bytes());
         data.extend_from_slice(b"partial body");
-        assert_eq!(read_all(&data).unwrap(), [body(b"first"), Frame::Torn]);
+        assert_eq!(
+            read_all(&data).unwrap().0,
+            [body(b"first"), ReadResult::Torn]
+        );
     }
 
     #[test]
@@ -391,9 +497,9 @@ mod tests {
         assert!(!write_header(&mut out, b"TEST", None)
             .unwrap()
             .is_encrypted());
-        assert!(!read_header(&mut out.as_slice(), b"TEST", None)
-            .unwrap()
-            .is_encrypted());
+        let (codec, len) = read_header(&mut out.as_slice(), b"TEST", None).unwrap();
+        assert!(!codec.is_encrypted());
+        assert_eq!(len, HEADER_LEN);
         assert!(matches!(
             read_header(&mut out.as_slice(), b"ELSE", None),
             Err(FormatError::InvalidMagic)
@@ -411,19 +517,22 @@ mod tests {
         let key = Key::from_bytes([7; 32]);
         let mut out = Vec::new();
         let mut codec = write_header(&mut out, b"TEST", Some(&key)).unwrap();
-        let sealed = codec.seal(b"secret").unwrap().into_owned();
+        let mut sealed = Vec::new();
+        codec.seal_append(b"secret", &mut sealed).unwrap();
         assert_ne!(sealed, b"secret");
 
-        let mut reopened = read_header(&mut out.as_slice(), b"TEST", Some(&key)).unwrap();
-        assert_eq!(reopened.open(sealed.clone()).unwrap(), b"secret");
+        let (mut reopened, len) = read_header(&mut out.as_slice(), b"TEST", Some(&key)).unwrap();
+        assert_eq!(len, ENCRYPTED_HEADER_LEN);
+        let mut copy = sealed.clone();
+        assert_eq!(reopened.open(&mut copy).unwrap(), b"secret");
         assert!(matches!(
             read_header(&mut out.as_slice(), b"TEST", None),
             Err(FormatError::EncryptionRequired)
         ));
         let wrong = Key::from_bytes([8; 32]);
-        let mut other = read_header(&mut out.as_slice(), b"TEST", Some(&wrong)).unwrap();
+        let (mut other, _) = read_header(&mut out.as_slice(), b"TEST", Some(&wrong)).unwrap();
         assert!(matches!(
-            other.open(sealed),
+            other.open(&mut sealed),
             Err(FormatError::DecryptionFailed)
         ));
     }
@@ -434,13 +543,14 @@ mod tests {
         let key = Key::from_bytes([7; 32]);
         let mut out = Vec::new();
         let mut codec = write_header(&mut out, b"EAOF", Some(&key)).unwrap();
-        let sealed = codec.seal(b"record").unwrap().into_owned();
+        let mut sealed = Vec::new();
+        codec.seal_append(b"record", &mut sealed).unwrap();
 
         // the same file relabeled as another type
         out[..4].copy_from_slice(b"ESNP");
-        let mut relabeled = read_header(&mut out.as_slice(), b"ESNP", Some(&key)).unwrap();
+        let (mut relabeled, _) = read_header(&mut out.as_slice(), b"ESNP", Some(&key)).unwrap();
         assert!(matches!(
-            relabeled.open(sealed),
+            relabeled.open(&mut sealed),
             Err(FormatError::DecryptionFailed)
         ));
     }
@@ -465,8 +575,7 @@ mod tests {
         let mut codec = write_header(&mut out, b"TEST", Some(key)).unwrap();
         let header_len = out.len();
         for body in bodies {
-            let sealed = codec.seal(body).unwrap().into_owned();
-            write_frame(&mut out, &sealed).unwrap();
+            write_frame_with(&mut out, |buf| codec.seal_append(body, buf)).unwrap();
         }
         (out, header_len)
     }
@@ -477,10 +586,11 @@ mod tests {
         let key = Key::from_bytes([7; 32]);
         let open_all = |data: &[u8]| -> Result<Vec<Vec<u8>>, FormatError> {
             let mut r = data;
-            let mut codec = read_header(&mut r, b"TEST", Some(&key))?;
+            let (mut codec, _) = read_header(&mut r, b"TEST", Some(&key))?;
             let mut found = Vec::new();
-            while let Frame::Body(body) = read_frame(&mut r)? {
-                found.push(codec.open(body)?);
+            let mut buf = Vec::new();
+            while let (Frame::Body, _) = read_frame(&mut r, &mut buf)? {
+                found.push(codec.open(&mut buf)?.to_vec());
             }
             Ok(found)
         };
@@ -508,16 +618,16 @@ mod tests {
         let key = Key::from_bytes([7; 32]);
         let (mut file, _) = encrypted_file(&key, &[b"first"]);
         let mut r = file.as_slice();
-        let mut codec = read_header(&mut r, b"TEST", Some(&key)).unwrap();
+        let (mut codec, _) = read_header(&mut r, b"TEST", Some(&key)).unwrap();
         codec.skip_frames(&mut r).unwrap();
-        let sealed = codec.seal(b"second").unwrap().into_owned();
-        write_frame(&mut file, &sealed).unwrap();
+        write_frame_with(&mut file, |buf| codec.seal_append(b"second", buf)).unwrap();
 
         let mut r = file.as_slice();
-        let mut codec = read_header(&mut r, b"TEST", Some(&key)).unwrap();
+        let (mut codec, _) = read_header(&mut r, b"TEST", Some(&key)).unwrap();
         let mut found = Vec::new();
-        while let Frame::Body(body) = read_frame(&mut r).unwrap() {
-            found.push(codec.open(body).unwrap());
+        let mut buf = Vec::new();
+        while let (Frame::Body, _) = read_frame(&mut r, &mut buf).unwrap() {
+            found.push(codec.open(&mut buf).unwrap().to_vec());
         }
         assert_eq!(found, [b"first".to_vec(), b"second".to_vec()]);
     }

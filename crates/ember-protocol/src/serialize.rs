@@ -4,10 +4,9 @@
 //! allocations. Integer-to-string conversion uses `itoa` for fast
 //! stack-based formatting.
 
-use bytes::BufMut;
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 
-use crate::types::Frame;
+use crate::types::{wire, Frame};
 
 /// Maximum nesting depth for serialization. Matches the parser's limit.
 const MAX_SERIALIZE_DEPTH: usize = 64;
@@ -20,12 +19,6 @@ impl Frame {
     /// [`MAX_SERIALIZE_DEPTH`] levels to prevent stack overflow.
     #[inline]
     pub fn serialize(&self, dst: &mut BytesMut) {
-        self.serialize_inner(dst, 0);
-    }
-
-    fn serialize_inner(&self, dst: &mut BytesMut, depth: usize) {
-        use crate::types::wire;
-
         match self {
             Frame::Simple(s) => match s.as_str() {
                 "OK" => dst.put_slice(wire::OK),
@@ -37,59 +30,87 @@ impl Frame {
                 0 => dst.put_slice(wire::ZERO),
                 1 => dst.put_slice(wire::ONE),
                 -1 => dst.put_slice(wire::NEG_ONE),
-                _ => {
-                    dst.put_u8(b':');
-                    write_i64(*n, dst);
-                    dst.put_slice(b"\r\n");
-                }
+                _ => write_integer_frame(*n, dst),
             },
-            Frame::Bulk(data) => {
-                dst.put_u8(b'$');
-                write_i64(data.len() as i64, dst);
-                dst.put_slice(b"\r\n");
-                dst.put_slice(data);
-                dst.put_slice(b"\r\n");
-            }
-            Frame::Array(items) => {
-                if depth >= MAX_SERIALIZE_DEPTH {
-                    // emit an error frame instead of overflowing the stack
-                    dst.put_slice(b"-ERR nesting too deep\r\n");
-                    return;
-                }
-                dst.put_u8(b'*');
-                write_i64(items.len() as i64, dst);
-                dst.put_slice(b"\r\n");
-                for item in items {
-                    item.serialize_inner(dst, depth + 1);
-                }
-            }
-            Frame::Null => {
-                dst.put_slice(wire::NULL);
-            }
-            Frame::Map(pairs) => {
-                if depth >= MAX_SERIALIZE_DEPTH {
-                    dst.put_slice(b"-ERR nesting too deep\r\n");
-                    return;
-                }
-                dst.put_u8(b'%');
-                write_i64(pairs.len() as i64, dst);
-                dst.put_slice(b"\r\n");
-                for (key, val) in pairs {
-                    key.serialize_inner(dst, depth + 1);
-                    val.serialize_inner(dst, depth + 1);
-                }
-            }
+            Frame::Bulk(data) => write_bulk_frame(data, dst),
+            Frame::Null => dst.put_slice(wire::NULL),
+            Frame::Array(_) | Frame::Map(_) => self.serialize_nested(dst, 0),
         }
     }
+
+    #[inline(never)]
+    fn serialize_nested(&self, dst: &mut BytesMut, depth: usize) {
+        match self {
+            Frame::Array(_) | Frame::Map(_) if depth >= MAX_SERIALIZE_DEPTH => {
+                // Emit an error frame instead of overflowing the stack.
+                dst.put_slice(b"-ERR nesting too deep\r\n");
+            }
+            Frame::Array(items) => {
+                dst.put_u8(b'*');
+                write_int(items.len(), dst);
+                dst.put_slice(b"\r\n");
+                for item in items {
+                    item.serialize_at(dst, depth + 1);
+                }
+            }
+            Frame::Map(pairs) => {
+                dst.put_u8(b'%');
+                write_int(pairs.len(), dst);
+                dst.put_slice(b"\r\n");
+                for (key, val) in pairs {
+                    key.serialize_at(dst, depth + 1);
+                    val.serialize_at(dst, depth + 1);
+                }
+            }
+            _ => self.serialize(dst),
+        }
+    }
+
+    #[inline]
+    fn serialize_at(&self, dst: &mut BytesMut, depth: usize) {
+        match self {
+            Frame::Array(_) | Frame::Map(_) => self.serialize_nested(dst, depth),
+            _ => self.serialize(dst),
+        }
+    }
+}
+
+#[inline]
+fn write_bulk_frame(data: &[u8], dst: &mut BytesMut) {
+    let mut len_buf = itoa::Buffer::new();
+    let len_str = len_buf.format(data.len()).as_bytes();
+    let mut hdr = [0u8; 24];
+    hdr[0] = b'$';
+    let hdr_len = 1 + len_str.len();
+    hdr[1..hdr_len].copy_from_slice(len_str);
+    hdr[hdr_len] = b'\r';
+    hdr[hdr_len + 1] = b'\n';
+    dst.put_slice(&hdr[..hdr_len + 2]);
+    dst.put_slice(data);
+    dst.put_slice(b"\r\n");
+}
+
+#[inline]
+fn write_integer_frame(n: i64, dst: &mut BytesMut) {
+    let mut buf = itoa::Buffer::new();
+    let digits = buf.format(n).as_bytes();
+    let mut line = [0u8; 24];
+    line[0] = b':';
+    let end = 1 + digits.len();
+    line[1..end].copy_from_slice(digits);
+    line[end] = b'\r';
+    line[end + 1] = b'\n';
+    dst.put_slice(&line[..end + 2]);
 }
 
 /// Writes a simple string or error line. CR and LF become spaces, because
 /// these frames end at the first CRLF: an error message that echoes client
 /// input could otherwise add replies of its own.
+#[inline(never)]
 fn put_line(prefix: u8, text: &str, dst: &mut BytesMut) {
     dst.put_u8(prefix);
     let bytes = text.as_bytes();
-    if bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
+    if memchr::memchr2(b'\r', b'\n', bytes).is_some() {
         dst.extend(bytes.iter().map(|&b| match b {
             b'\r' | b'\n' => b' ',
             b => b,
@@ -100,9 +121,9 @@ fn put_line(prefix: u8, text: &str, dst: &mut BytesMut) {
     dst.put_slice(b"\r\n");
 }
 
-/// Writes an i64 as its decimal ASCII representation directly into the buffer.
+/// Writes an integer as its decimal ASCII representation directly into the buffer.
 #[inline]
-fn write_i64(val: i64, dst: &mut BytesMut) {
+fn write_int<I: itoa::Integer>(val: I, dst: &mut BytesMut) {
     let mut buf = itoa::Buffer::new();
     dst.put_slice(buf.format(val).as_bytes());
 }

@@ -3,6 +3,7 @@ name = "emberkv-cli"
 description = "Interactive CLI tool for ember"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -15,16 +16,14 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "signal", "macros"] }
 bytes = { workspace = true }
 ember-protocol = { workspace = true }
 ember-client = { workspace = true }
-thiserror = { workspace = true }
 rand = { workspace = true }
-tokio-rustls = { workspace = true }
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-rustls-native-certs = { workspace = true }
 rustyline = "15"
 colored = "3"
 dirs = "6"
+
+[lints]
+workspace = true

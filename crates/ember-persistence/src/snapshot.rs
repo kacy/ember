@@ -32,6 +32,8 @@
 //! The trailing CRC identifies the snapshot: the AOF's checkpoint record
 //! names the snapshot it follows by it.
 
+#[cfg(feature = "encryption")]
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -48,31 +50,13 @@ const TYPE_LIST: u8 = 1;
 const TYPE_SORTED_SET: u8 = 2;
 const TYPE_HASH: u8 = 3;
 const TYPE_SET: u8 = 4;
-#[cfg(feature = "vector")]
-const TYPE_VECTOR: u8 = 6;
 #[cfg(feature = "protobuf")]
 const TYPE_PROTO: u8 = 5;
+#[cfg(feature = "vector")]
+const TYPE_VECTOR: u8 = 6;
 
-/// Converts raw bytes to a UTF-8 string, returning a descriptive error
-/// on invalid data. `field` names the field for the error message
-/// (e.g. "key", "member", "hash field").
-fn parse_utf8(bytes: Vec<u8>, field: &str) -> Result<String, FormatError> {
-    String::from_utf8(bytes).map_err(|_| {
-        FormatError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{field} is not valid utf-8"),
-        ))
-    })
-}
-
-/// Reads a UTF-8 string from a length-prefixed byte field.
-fn read_snap_string(r: &mut impl io::Read, field: &str) -> Result<String, FormatError> {
-    let bytes = format::read_bytes(r)?;
-    parse_utf8(bytes, field)
-}
-
-/// Parses a type-tagged SnapValue from a reader (v2+ format):
-/// `[type_tag][payload]`, as written by [`write_snap_value`].
+/// Parses a type-tagged `SnapValue` (`[type_tag][payload]`) as written by
+/// [`write_snap_value`].
 fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
     let type_tag = format::read_u8(r)?;
     match type_tag {
@@ -100,7 +84,7 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
                         "sorted set score {score} is not finite"
                     )));
                 }
-                let member = read_snap_string(r, "member")?;
+                let member = format::read_string(r, "member")?;
                 members.push((score, member));
             }
             Ok(SnapValue::SortedSet(members))
@@ -110,7 +94,7 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
             format::validate_collection_count(count, "hash")?;
             let mut map = HashMap::with_capacity(format::capped_capacity(count));
             for _ in 0..count {
-                let field = read_snap_string(r, "hash field")?;
+                let field = format::read_string(r, "hash field")?;
                 let value = format::read_bytes(r)?;
                 map.insert(field, Bytes::from(value));
             }
@@ -121,7 +105,7 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
             format::validate_collection_count(count, "set")?;
             let mut set = HashSet::with_capacity(format::capped_capacity(count));
             for _ in 0..count {
-                let member = read_snap_string(r, "set member")?;
+                let member = format::read_string(r, "set member")?;
                 set.insert(member);
             }
             Ok(SnapValue::Set(set))
@@ -129,33 +113,11 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
         #[cfg(feature = "vector")]
         TYPE_VECTOR => {
             let metric = format::read_u8(r)?;
-            if metric > 2 {
-                return Err(FormatError::InvalidData(format!(
-                    "unknown vector metric: {metric}"
-                )));
-            }
             let quantization = format::read_u8(r)?;
-            if quantization > 2 {
-                return Err(FormatError::InvalidData(format!(
-                    "unknown vector quantization: {quantization}"
-                )));
-            }
             let connectivity = format::read_u32(r)?;
             let expansion_add = format::read_u32(r)?;
-            if connectivity.max(expansion_add) > format::MAX_PERSISTED_HNSW_PARAM {
-                return Err(FormatError::InvalidData(format!(
-                    "vector connectivity {connectivity} or expansion {expansion_add} \
-                     exceeds max {}",
-                    format::MAX_PERSISTED_HNSW_PARAM
-                )));
-            }
             let dim = format::read_u32(r)?;
-            if dim > format::MAX_PERSISTED_VECTOR_DIMS {
-                return Err(FormatError::InvalidData(format!(
-                    "vector dimension {dim} exceeds max {}",
-                    format::MAX_PERSISTED_VECTOR_DIMS
-                )));
-            }
+            format::validate_vector_params(metric, quantization, connectivity, expansion_add, dim)?;
             let count = format::read_u32(r)?;
             if count > format::MAX_PERSISTED_VECTOR_COUNT {
                 return Err(FormatError::InvalidData(format!(
@@ -166,11 +128,8 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
             format::validate_vector_total(dim, count)?;
             let mut elements = Vec::with_capacity(format::capped_capacity(count));
             for _ in 0..count {
-                let name = read_snap_string(r, "vector element name")?;
-                let mut vector = Vec::with_capacity(dim as usize);
-                for _ in 0..dim {
-                    vector.push(format::read_f32(r)?);
-                }
+                let name = format::read_string(r, "vector element name")?;
+                let vector = format::read_finite_f32s(r, dim)?;
                 elements.push((name, vector));
             }
             Ok(SnapValue::Vector {
@@ -184,7 +143,7 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
         }
         #[cfg(feature = "protobuf")]
         TYPE_PROTO => {
-            let type_name = read_snap_string(r, "proto type_name")?;
+            let type_name = format::read_string(r, "proto type_name")?;
             let data = format::read_bytes(r)?;
             Ok(SnapValue::Proto {
                 type_name,
@@ -223,22 +182,12 @@ pub enum SnapValue {
     Proto { type_name: String, data: Bytes },
 }
 
-/// A single entry in a snapshot file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SnapEntry {
-    pub key: String,
-    pub value: SnapValue,
-    /// Unix time in milliseconds at which the key expires, or 0 for none.
-    pub expires_at_ms: u64,
-}
-
-impl SnapEntry {
-    /// Estimates the serialized byte size for buffer pre-allocation.
+impl SnapValue {
+    /// Estimates the serialized byte size (`[type_tag][payload]`) for buffer pre-allocation.
     fn estimated_size(&self) -> usize {
         const LEN_PREFIX: usize = 4;
 
-        let key_size = LEN_PREFIX + self.key.len();
-        let value_size = match &self.value {
+        match self {
             SnapValue::String(data) => 1 + LEN_PREFIX + data.len(),
             SnapValue::List(deque) => {
                 let items: usize = deque.iter().map(|v| LEN_PREFIX + v.len()).sum();
@@ -260,10 +209,10 @@ impl SnapEntry {
                 1 + 4 + items
             }
             #[cfg(feature = "vector")]
-            SnapValue::Vector { dim, elements, .. } => {
+            SnapValue::Vector { elements, .. } => {
                 let items: usize = elements
                     .iter()
-                    .map(|(name, _)| LEN_PREFIX + name.len() + (*dim as usize) * 4)
+                    .map(|(name, v)| LEN_PREFIX + name.len() + v.len() * 4)
                     .sum();
                 // tag + metric + quant + connectivity + expansion + dim + count + items
                 1 + 2 + 4 + 4 + 4 + 4 + items
@@ -272,9 +221,24 @@ impl SnapEntry {
             SnapValue::Proto { type_name, data } => {
                 1 + LEN_PREFIX + type_name.len() + LEN_PREFIX + data.len()
             }
-        };
-        // key + value + expires_at_ms
-        key_size + value_size + 8
+        }
+    }
+}
+
+/// A single entry in a snapshot file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapEntry {
+    pub key: String,
+    pub value: SnapValue,
+    /// Unix time in milliseconds at which the key expires, or 0 for none.
+    pub expires_at_ms: u64,
+}
+
+impl SnapEntry {
+    /// Estimates the serialized byte size for buffer pre-allocation.
+    fn estimated_size(&self) -> usize {
+        // key_len(4) + key + value + expires_at_ms(8)
+        4 + self.key.len() + self.value.estimated_size() + 8
     }
 }
 
@@ -284,7 +248,7 @@ impl SnapEntry {
 /// The format matches the per-entry body in snapshot files (minus the
 /// key and expire_ms).
 pub fn serialize_snap_value(value: &SnapValue) -> Result<Vec<u8>, FormatError> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(value.estimated_size());
     write_snap_value(&mut buf, value)?;
     Ok(buf)
 }
@@ -360,19 +324,19 @@ fn write_snap_value(buf: &mut Vec<u8>, value: &SnapValue) -> Result<(), FormatEr
     Ok(())
 }
 
-/// Encodes an entry as `[key][type_tag][payload][expires_at_ms]`.
-fn encode_entry(entry: &SnapEntry) -> Result<Vec<u8>, FormatError> {
-    let mut buf = Vec::with_capacity(entry.estimated_size());
-    format::write_bytes(&mut buf, entry.key.as_bytes())?;
-    write_snap_value(&mut buf, &entry.value)?;
+/// Appends an entry as `[key][type_tag][payload][expires_at_ms]` into `buf`.
+fn encode_entry_into(entry: &SnapEntry, buf: &mut Vec<u8>) -> Result<(), FormatError> {
+    buf.reserve(entry.estimated_size());
+    format::write_bytes(buf, entry.key.as_bytes())?;
+    write_snap_value(buf, &entry.value)?;
     buf.extend_from_slice(&entry.expires_at_ms.to_le_bytes());
-    Ok(buf)
+    Ok(())
 }
 
-/// Decodes an entry written by [`encode_entry`].
+/// Decodes an entry written by [`encode_entry_into`].
 fn decode_entry(data: &[u8]) -> Result<SnapEntry, FormatError> {
     let mut r = io::Cursor::new(data);
-    let key = read_snap_string(&mut r, "key")?;
+    let key = format::read_string(&mut r, "key")?;
     let value = parse_snap_value(&mut r)?;
     let mut expires_at_ms = [0u8; 8];
     format::read_exact(&mut r, &mut expires_at_ms)?;
@@ -389,9 +353,16 @@ fn decode_entry(data: &[u8]) -> Result<SnapEntry, FormatError> {
 }
 
 /// Deserializes a `SnapValue` from bytes produced by [`serialize_snap_value`].
+/// Trailing bytes after the value are rejected.
 pub fn deserialize_snap_value(data: &[u8]) -> Result<SnapValue, FormatError> {
     let mut cursor = io::Cursor::new(data);
-    parse_snap_value(&mut cursor)
+    let value = parse_snap_value(&mut cursor)?;
+    if cursor.position() != data.len() as u64 {
+        return Err(FormatError::InvalidData(
+            "serialized value has trailing bytes".into(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Length of the trailer fields: entry count, CRC and shard ID.
@@ -406,14 +377,17 @@ struct Encoder<W: Write> {
     /// Running CRC over the entry frame bodies, for the trailer.
     hasher: crc32fast::Hasher,
     count: u32,
-    frame: Vec<u8>,
+    /// Reusable plaintext encoding buffer across entries.
+    plain: Vec<u8>,
+    /// Reusable sealed-body buffer when encryption is enabled.
+    sealed: Vec<u8>,
 }
 
 impl<W: Write> Encoder<W> {
     fn new(mut out: W, shard_id: u16, key: Option<&Key>) -> Result<Self, FormatError> {
-        let mut header = Vec::new();
+        let mut header = Vec::with_capacity(frame::HEADER_LEN + 18);
         let codec = frame::write_header(&mut header, format::SNAP_MAGIC, key)?;
-        header.extend_from_slice(&shard_id.to_le_bytes());
+        format::write_u16(&mut header, shard_id)?;
         out.write_all(&header)?;
         Ok(Self {
             out,
@@ -421,17 +395,19 @@ impl<W: Write> Encoder<W> {
             shard_id,
             hasher: crc32fast::Hasher::new(),
             count: 0,
-            frame: Vec::new(),
+            plain: Vec::new(),
+            sealed: Vec::new(),
         })
     }
 
     fn write_entry(&mut self, entry: &SnapEntry) -> Result<(), FormatError> {
-        let plain = encode_entry(entry)?;
-        let body = self.codec.seal(&plain)?;
-        self.hasher.update(&body);
-        self.frame.clear();
-        frame::write_frame(&mut self.frame, &body)?;
-        self.out.write_all(&self.frame)?;
+        self.plain.clear();
+        encode_entry_into(entry, &mut self.plain)?;
+        let body = self
+            .codec
+            .seal_with_scratch(&self.plain, &mut self.sealed)?;
+        self.hasher.update(body);
+        frame::write_frame_to(&mut self.out, body)?;
         self.count = self.count.checked_add(1).ok_or_else(|| {
             FormatError::InvalidData("snapshot has more than u32::MAX entries".into())
         })?;
@@ -441,16 +417,21 @@ impl<W: Write> Encoder<W> {
     /// Writes the trailer and returns the output and the snapshot's CRC.
     fn finish(mut self) -> Result<(W, u32), FormatError> {
         let crc = self.hasher.finalize();
-        let mut fields = Vec::with_capacity(TRAILER_LEN);
-        fields.extend_from_slice(&self.count.to_le_bytes());
-        fields.extend_from_slice(&crc.to_le_bytes());
-        fields.extend_from_slice(&self.shard_id.to_le_bytes());
-        let mut trailer = Vec::new();
-        frame::write_frame(&mut trailer, &[])?;
-        frame::write_frame(&mut trailer, &self.codec.seal(&fields)?)?;
-        self.out.write_all(&trailer)?;
+        let mut fields = [0u8; TRAILER_LEN];
+        fields[..4].copy_from_slice(&self.count.to_le_bytes());
+        fields[4..8].copy_from_slice(&crc.to_le_bytes());
+        fields[8..10].copy_from_slice(&self.shard_id.to_le_bytes());
+        frame::write_frame_to(&mut self.out, &[])?;
+        let trailer = self.codec.seal_with_scratch(&fields, &mut self.sealed)?;
+        frame::write_frame_to(&mut self.out, trailer)?;
         Ok((self.out, crc))
     }
+}
+
+/// Result of advancing a [`Decoder`] by one step.
+enum EntryOrCrc {
+    Entry(SnapEntry),
+    Done(u32),
 }
 
 /// Reads a snapshot written by [`Encoder`].
@@ -462,11 +443,13 @@ struct Decoder<R: io::Read> {
     count: u32,
     /// The CRC, once the trailer has been read and checked.
     crc: Option<u32>,
+    /// Reusable buffer for reading and decrypting frame bodies.
+    buf: Vec<u8>,
 }
 
 impl<R: io::Read> Decoder<R> {
     fn new(mut input: R, key: Option<&Key>) -> Result<Self, FormatError> {
-        let codec = frame::read_header(&mut input, format::SNAP_MAGIC, key)?;
+        let (codec, _) = frame::read_header(&mut input, format::SNAP_MAGIC, key)?;
         let shard_id = format::read_u16(&mut input)?;
         Ok(Self {
             input,
@@ -475,29 +458,29 @@ impl<R: io::Read> Decoder<R> {
             hasher: crc32fast::Hasher::new(),
             count: 0,
             crc: None,
+            buf: Vec::new(),
         })
     }
 
-    /// Reads the next entry, or `None` after the last one, once the
-    /// trailer has checked out.
-    fn read_entry(&mut self) -> Result<Option<SnapEntry>, FormatError> {
-        if self.crc.is_some() {
-            return Ok(None);
+    /// Reads the next entry, or verifies the trailer and returns the snapshot CRC.
+    fn next_entry_or_crc(&mut self) -> Result<EntryOrCrc, FormatError> {
+        if let Some(crc) = self.crc {
+            return Ok(EntryOrCrc::Done(crc));
         }
-        match frame::read_frame(&mut self.input)? {
-            // a snapshot is renamed into place only once it is complete
-            Frame::End | Frame::Torn => Err(FormatError::UnexpectedEof),
-            Frame::Body(body) if body.is_empty() => {
-                let Frame::Body(sealed) = frame::read_frame(&mut self.input)? else {
+        match frame::read_frame(&mut self.input, &mut self.buf)? {
+            // A snapshot is renamed into place only once it is complete.
+            (Frame::End | Frame::Torn, _) => Err(FormatError::UnexpectedEof),
+            (Frame::Body, _) if self.buf.is_empty() => {
+                let (Frame::Body, _) = frame::read_frame(&mut self.input, &mut self.buf)? else {
                     return Err(FormatError::UnexpectedEof);
                 };
-                let fields = self.codec.open(sealed)?;
+                let fields = self.codec.open(&mut self.buf)?;
                 if fields.len() != TRAILER_LEN {
                     return Err(FormatError::InvalidData(
                         "snapshot trailer has the wrong length".into(),
                     ));
                 }
-                let mut r = fields.as_slice();
+                let mut r = fields;
                 let count = format::read_u32(&mut r)?;
                 let stored = format::read_u32(&mut r)?;
                 if format::read_u16(&mut r)? != self.shard_id {
@@ -514,20 +497,59 @@ impl<R: io::Read> Decoder<R> {
                 let crc = self.hasher.clone().finalize();
                 format::verify_crc32_values(crc, stored)?;
                 self.crc = Some(crc);
-                Ok(None)
+                Ok(EntryOrCrc::Done(crc))
             }
-            Frame::Body(body) => {
-                self.hasher.update(&body);
-                self.count += 1;
-                Ok(Some(decode_entry(&self.codec.open(body)?)?))
+            (Frame::Body, _) => {
+                self.hasher.update(&self.buf);
+                self.count = self.count.checked_add(1).ok_or_else(|| {
+                    FormatError::InvalidData("snapshot entry count overflow".into())
+                })?;
+                let plain = self.codec.open(&mut self.buf)?;
+                Ok(EntryOrCrc::Entry(decode_entry(plain)?))
             }
+        }
+    }
+
+    /// Reads the next entry, or `None` after the last one, once the
+    /// trailer has checked out.
+    fn read_entry(&mut self) -> Result<Option<SnapEntry>, FormatError> {
+        match self.next_entry_or_crc()? {
+            EntryOrCrc::Entry(entry) => Ok(Some(entry)),
+            EntryOrCrc::Done(_) => Ok(None),
         }
     }
 
     /// Reads any entries left and returns the snapshot's CRC.
     fn finish(mut self) -> Result<u32, FormatError> {
-        while self.read_entry()?.is_some() {}
-        Ok(self.crc.expect("set when read_entry returns None"))
+        loop {
+            if let EntryOrCrc::Done(crc) = self.next_entry_or_crc()? {
+                return Ok(crc);
+            }
+        }
+    }
+}
+
+/// Removes a temporary file on drop unless disarmed after a successful rename.
+struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -537,9 +559,8 @@ impl<R: io::Read> Decoder<R> {
 /// renamed to the final path by [`finish`](Self::finish).
 pub struct SnapshotWriter {
     final_path: PathBuf,
-    tmp_path: PathBuf,
-    /// Taken by `finish()`. Until then, `Drop` removes the temp file.
-    encoder: Option<Encoder<BufWriter<File>>>,
+    encoder: Encoder<BufWriter<File>>,
+    tmp: TempGuard,
 }
 
 impl SnapshotWriter {
@@ -554,9 +575,9 @@ impl SnapshotWriter {
     pub fn create_encrypted(
         path: impl Into<PathBuf>,
         shard_id: u16,
-        key: Key,
+        key: impl Borrow<Key>,
     ) -> Result<Self, FormatError> {
-        Self::create_with(path.into(), shard_id, Some(&key))
+        Self::create_with(path.into(), shard_id, Some(key.borrow()))
     }
 
     fn create_with(
@@ -565,52 +586,37 @@ impl SnapshotWriter {
         key: Option<&Key>,
     ) -> Result<Self, FormatError> {
         let tmp_path = final_path.with_extension("snap.tmp");
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&tmp_path)?;
+        let file = format::open_private_file(
+            &tmp_path,
+            OpenOptions::new().write(true).create(true).truncate(true),
+        )?;
+        let tmp = TempGuard::new(tmp_path);
         let encoder = Encoder::new(BufWriter::new(file), shard_id, key)?;
         Ok(Self {
             final_path,
-            tmp_path,
-            encoder: Some(encoder),
+            encoder,
+            tmp,
         })
     }
 
     /// Writes a single entry to the snapshot.
     pub fn write_entry(&mut self, entry: &SnapEntry) -> Result<(), FormatError> {
-        self.encoder
-            .as_mut()
-            .expect("taken only by finish")
-            .write_entry(entry)
+        self.encoder.write_entry(entry)
     }
 
     /// Finalizes the snapshot: writes the trailer, fsyncs, and atomically
     /// renames the temp file to the final path. Returns the snapshot's CRC,
     /// which identifies it.
     pub fn finish(mut self) -> Result<u32, FormatError> {
-        let encoder = self.encoder.take().expect("taken only by finish");
-        let (out, crc) = encoder.finish()?;
+        let (out, crc) = self.encoder.finish()?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
 
-        fs::rename(&self.tmp_path, &self.final_path)?;
+        fs::rename(&self.tmp.path, &self.final_path)?;
+        self.tmp.disarm();
         // fsync the parent directory so the rename is durable across crashes
-        crate::aof::sync_parent_dir(&self.final_path);
+        format::sync_parent_dir(&self.final_path);
         Ok(crc)
-    }
-}
-
-impl Drop for SnapshotWriter {
-    fn drop(&mut self) {
-        if self.encoder.is_some() {
-            // best-effort cleanup of incomplete temp file
-            let _ = fs::remove_file(&self.tmp_path);
-        }
     }
 }
 
@@ -628,8 +634,8 @@ impl SnapshotReader {
 
     /// Opens a snapshot file encrypted with `key`.
     #[cfg(feature = "encryption")]
-    pub fn open_encrypted(path: impl AsRef<Path>, key: Key) -> Result<Self, FormatError> {
-        Self::open_with(path.as_ref(), Some(&key))
+    pub fn open_encrypted(path: impl AsRef<Path>, key: &Key) -> Result<Self, FormatError> {
+        Self::open_with(path.as_ref(), Some(key))
     }
 
     pub(crate) fn open_with(path: &Path, key: Option<&Key>) -> Result<Self, FormatError> {
@@ -1097,14 +1103,14 @@ mod tests {
             ];
 
             {
-                let mut writer = SnapshotWriter::create_encrypted(&path, 7, key.clone())?;
+                let mut writer = SnapshotWriter::create_encrypted(&path, 7, &key)?;
                 for entry in &entries {
                     writer.write_entry(entry)?;
                 }
                 writer.finish()?;
             }
 
-            let mut reader = SnapshotReader::open_encrypted(&path, key)?;
+            let mut reader = SnapshotReader::open_encrypted(&path, &key)?;
             assert_eq!(reader.shard_id, 7);
 
             let mut got = Vec::new();
@@ -1136,13 +1142,14 @@ mod tests {
 
         /// Reads every entry and the trailer of the snapshot at `path`.
         fn read_all(path: &Path) -> std::result::Result<(), FormatError> {
-            let mut reader = SnapshotReader::open_encrypted(path, test_key())?;
+            let key = test_key();
+            let mut reader = SnapshotReader::open_encrypted(path, &key)?;
             while reader.read_entry()?.is_some() {}
             reader.verify_footer().map(drop)
         }
 
         /// Length of an encrypted snapshot's header and shard ID.
-        const HEADER_LEN: usize = 6 + crate::encryption::SALT_SIZE + 2;
+        const HEADER_LEN: usize = frame::ENCRYPTED_HEADER_LEN + 2;
 
         #[test]
         fn a_forged_trailer_cannot_empty_an_encrypted_snapshot() -> Result {
@@ -1152,12 +1159,12 @@ mod tests {
 
             // the entries dropped, and a plaintext trailer for zero entries
             let mut forged = data[..HEADER_LEN].to_vec();
-            frame::write_frame(&mut forged, &[])?;
-            let mut fields = Vec::new();
-            fields.extend_from_slice(&0u32.to_le_bytes());
-            fields.extend_from_slice(&crc32fast::Hasher::new().finalize().to_le_bytes());
-            fields.extend_from_slice(&0u16.to_le_bytes());
-            frame::write_frame(&mut forged, &fields)?;
+            frame::write_frame_to(&mut forged, &[])?;
+            let mut fields = [0u8; TRAILER_LEN];
+            fields[..4].copy_from_slice(&0u32.to_le_bytes());
+            fields[4..8].copy_from_slice(&crc32fast::Hasher::new().finalize().to_le_bytes());
+            fields[8..10].copy_from_slice(&0u16.to_le_bytes());
+            frame::write_frame_to(&mut forged, &fields)?;
             fs::write(&path, forged)?;
             assert!(read_all(&path).is_err());
             Ok(())
@@ -1182,7 +1189,7 @@ mod tests {
             let wrong_key = EncryptionKey::from_bytes([0xFF; 32]);
 
             {
-                let mut writer = SnapshotWriter::create_encrypted(&path, 0, key)?;
+                let mut writer = SnapshotWriter::create_encrypted(&path, 0, &key)?;
                 writer.write_entry(&SnapEntry {
                     key: "k".into(),
                     value: SnapValue::String(Bytes::from("v")),
@@ -1191,7 +1198,7 @@ mod tests {
                 writer.finish()?;
             }
 
-            let mut reader = SnapshotReader::open_encrypted(&path, wrong_key)?;
+            let mut reader = SnapshotReader::open_encrypted(&path, &wrong_key)?;
             let err = reader.read_entry().unwrap_err();
             assert!(matches!(err, FormatError::DecryptionFailed));
             Ok(())
@@ -1212,20 +1219,20 @@ mod tests {
             }
 
             assert!(matches!(
-                SnapshotReader::open_encrypted(&path, test_key()),
+                SnapshotReader::open_encrypted(&path, &test_key()),
                 Err(FormatError::NotEncrypted)
             ));
             Ok(())
         }
 
         #[test]
-        fn v3_snapshot_without_key_returns_error() -> Result {
+        fn encrypted_snapshot_without_key_returns_error() -> Result {
             let dir = temp_dir();
-            let path = dir.path().join("v3_nokey.snap");
+            let path = dir.path().join("enc_nokey.snap");
             let key = test_key();
 
             {
-                let mut writer = SnapshotWriter::create_encrypted(&path, 0, key)?;
+                let mut writer = SnapshotWriter::create_encrypted(&path, 0, &key)?;
                 writer.write_entry(&SnapEntry {
                     key: "k".into(),
                     value: SnapValue::String(Bytes::from("v")),
@@ -1285,14 +1292,14 @@ mod tests {
             ];
 
             {
-                let mut writer = SnapshotWriter::create_encrypted(&path, 0, key.clone())?;
+                let mut writer = SnapshotWriter::create_encrypted(&path, 0, &key)?;
                 for entry in &entries {
                     writer.write_entry(entry)?;
                 }
                 writer.finish()?;
             }
 
-            let mut reader = SnapshotReader::open_encrypted(&path, key)?;
+            let mut reader = SnapshotReader::open_encrypted(&path, &key)?;
             let mut got = Vec::new();
             while let Some(entry) = reader.read_entry()? {
                 got.push(entry);
@@ -1357,6 +1364,26 @@ mod tests {
         assert!(deserialize_snap_value(&data).is_err());
     }
 
+    #[cfg(feature = "vector")]
+    #[test]
+    fn snap_value_refuses_non_finite_vector_values() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let value = SnapValue::Vector {
+                metric: 0,
+                quantization: 0,
+                connectivity: 16,
+                expansion_add: 64,
+                dim: 2,
+                elements: vec![("a".into(), vec![1.0, bad])],
+            };
+            let data = serialize_snap_value(&value).unwrap();
+            assert!(matches!(
+                deserialize_snap_value(&data),
+                Err(FormatError::InvalidData(_))
+            ));
+        }
+    }
+
     #[test]
     fn snap_value_roundtrip_hash() {
         let mut map = HashMap::new();
@@ -1389,8 +1416,15 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_invalid_data() {
+    fn deserialize_invalid_data_and_trailing_bytes() {
         assert!(deserialize_snap_value(&[]).is_err());
         assert!(deserialize_snap_value(&[255]).is_err());
+
+        let mut data = serialize_snap_value(&SnapValue::String(Bytes::from("ok"))).unwrap();
+        data.push(0xAA);
+        assert!(matches!(
+            deserialize_snap_value(&data),
+            Err(FormatError::InvalidData(_))
+        ));
     }
 }

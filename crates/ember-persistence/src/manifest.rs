@@ -7,75 +7,119 @@
 //! startup.
 
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::format;
 
 const MANIFEST_FILE: &str = "shards";
+
+/// Errors returned when checking or persisting the shard-count manifest.
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestError {
+    /// The data directory already contains data written with a different shard count.
+    #[error(
+        "{path} holds data for {expected} shards, but the server is configured for \
+         {configured}. set shards = {expected} to use this data",
+        path = path.display()
+    )]
+    ShardCountMismatch {
+        path: PathBuf,
+        expected: usize,
+        configured: usize,
+    },
+
+    /// The manifest file exists but does not contain a valid shard count.
+    #[error("{} does not hold a shard count", path.display())]
+    InvalidManifest { path: PathBuf },
+
+    /// An I/O error occurred while reading or writing the data directory.
+    #[error("cannot check shard count in {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
 
 /// Checks that `data_dir` was written with `shard_count` shards, then
 /// records that count.
 ///
 /// Uses the saved count when there is one. A directory from before the
 /// count was saved falls back to the highest shard number among its files.
-/// Returns a message for the operator when the counts differ.
-pub fn check_shard_count(data_dir: &Path, shard_count: usize) -> Result<(), String> {
-    let io_error =
-        |e: io::Error| format!("cannot check shard count in {}: {e}", data_dir.display());
+/// Returns a [`ManifestError`] when the counts differ or I/O fails.
+pub fn check_shard_count(data_dir: &Path, shard_count: usize) -> Result<(), ManifestError> {
+    let io_error = |source: io::Error| ManifestError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    };
     fs::create_dir_all(data_dir).map_err(io_error)?;
 
     let manifest = data_dir.join(MANIFEST_FILE);
-    let previous = match fs::read_to_string(&manifest) {
-        Ok(contents) => Some(
-            contents
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| format!("{} does not hold a shard count", manifest.display()))?,
-        ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => shard_count_from_files(data_dir)?,
+    let (previous, has_manifest) = match fs::read_to_string(&manifest) {
+        Ok(contents) => {
+            let count =
+                contents
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| ManifestError::InvalidManifest {
+                        path: manifest.clone(),
+                    })?;
+            (Some(count), true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (shard_count_from_files(data_dir)?, false),
         Err(e) => return Err(io_error(e)),
     };
 
-    match previous {
-        Some(previous) if previous != shard_count => {
-            return Err(format!(
-                "{} holds data for {previous} shards, but the server is configured for \
-                 {shard_count}. set shards = {previous} to use this data",
-                data_dir.display()
-            ));
+    if let Some(previous) = previous {
+        if previous != shard_count {
+            return Err(ManifestError::ShardCountMismatch {
+                path: data_dir.to_path_buf(),
+                expected: previous,
+                configured: shard_count,
+            });
         }
-        // a manifest that already holds the count is left alone
-        Some(_) if manifest.exists() => return Ok(()),
-        _ => {}
+        // A manifest that already holds the matching count is left alone.
+        if has_manifest {
+            return Ok(());
+        }
     }
 
-    // synced before and after the rename, so a power loss can't leave an
-    // empty manifest that would stop the next start
+    // Synced before and after the rename so a power loss cannot leave an
+    // empty manifest that would prevent the next startup.
     let tmp = data_dir.join(format!("{MANIFEST_FILE}.tmp"));
-    let mut file = fs::File::create(&tmp).map_err(io_error)?;
-    file.write_all(format!("{shard_count}\n").as_bytes())
-        .and_then(|()| file.sync_all())
+    format::write_atomic_private(&manifest, &tmp, format!("{shard_count}\n").as_bytes())
         .map_err(io_error)?;
-    fs::rename(&tmp, &manifest).map_err(io_error)?;
-    crate::aof::sync_parent_dir(&manifest);
     Ok(())
 }
 
 /// Infers the shard count from `shard-<id>.aof` and `shard-<id>.snap` files.
 /// Returns `None` for a directory with no shard files.
-fn shard_count_from_files(data_dir: &Path) -> Result<Option<usize>, String> {
-    let entries =
-        fs::read_dir(data_dir).map_err(|e| format!("cannot read {}: {e}", data_dir.display()))?;
-    let highest = entries
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter_map(|name| {
-            let id = name
-                .strip_prefix("shard-")?
-                .strip_suffix(".aof")
-                .or_else(|| name.strip_prefix("shard-")?.strip_suffix(".snap"))?;
-            id.parse::<usize>().ok()
-        })
-        .max();
-    Ok(highest.map(|id| id + 1))
+fn shard_count_from_files(data_dir: &Path) -> Result<Option<usize>, ManifestError> {
+    let io_error = |source: io::Error| ManifestError::Io {
+        path: data_dir.to_path_buf(),
+        source,
+    };
+    let mut highest: Option<usize> = None;
+    for entry in fs::read_dir(data_dir).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("shard-") else {
+            continue;
+        };
+        let Some(id_str) = rest
+            .strip_suffix(".aof")
+            .or_else(|| rest.strip_suffix(".snap"))
+        else {
+            continue;
+        };
+        if let Ok(id) = id_str.parse::<usize>() {
+            highest = Some(highest.map_or(id, |cur| cur.max(id)));
+        }
+    }
+    Ok(highest.and_then(|id| id.checked_add(1)))
 }
 
 #[cfg(test)]
@@ -89,7 +133,15 @@ mod tests {
         check_shard_count(dir.path(), 4).unwrap();
 
         let err = check_shard_count(dir.path(), 2).unwrap_err();
-        assert!(err.contains("4 shards"), "{err}");
+        assert!(matches!(
+            err,
+            ManifestError::ShardCountMismatch {
+                expected: 4,
+                configured: 2,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("4 shards"), "{err}");
     }
 
     #[test]
@@ -99,12 +151,28 @@ mod tests {
             fs::write(dir.path().join(file), b"").unwrap();
         }
         let err = check_shard_count(dir.path(), 8).unwrap_err();
-        assert!(err.contains("3 shards"), "{err}");
+        assert!(matches!(
+            err,
+            ManifestError::ShardCountMismatch {
+                expected: 3,
+                configured: 8,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("3 shards"), "{err}");
 
         check_shard_count(dir.path(), 3).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join(MANIFEST_FILE)).unwrap(),
             "3\n"
         );
+    }
+
+    #[test]
+    fn rejects_invalid_manifest_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(MANIFEST_FILE), "not-a-number\n").unwrap();
+        let err = check_shard_count(dir.path(), 4).unwrap_err();
+        assert!(matches!(err, ManifestError::InvalidManifest { .. }));
     }
 }

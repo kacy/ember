@@ -43,7 +43,7 @@ pub enum Frame {
 /// Pre-computed wire bytes for the most common responses.
 /// Writing these directly to the output buffer avoids per-field
 /// serialization overhead.
-pub mod wire {
+pub(crate) mod wire {
     /// `+OK\r\n`
     pub const OK: &[u8] = b"+OK\r\n";
     /// `+PONG\r\n`
@@ -58,13 +58,6 @@ pub mod wire {
     pub const NEG_ONE: &[u8] = b":-1\r\n";
 }
 
-impl Frame {
-    /// Returns `true` if this frame is a null value.
-    pub fn is_null(&self) -> bool {
-        matches!(self, Frame::Null)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,13 +68,6 @@ mod tests {
         assert_ne!(Frame::Simple("OK".into()), Frame::Simple("ERR".into()));
         assert_eq!(Frame::Integer(42), Frame::Integer(42));
         assert_eq!(Frame::Null, Frame::Null);
-    }
-
-    #[test]
-    fn is_null() {
-        assert!(Frame::Null.is_null());
-        assert!(!Frame::Simple("OK".into()).is_null());
-        assert!(!Frame::Integer(0).is_null());
     }
 
     #[test]

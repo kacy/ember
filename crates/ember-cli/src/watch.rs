@@ -9,14 +9,15 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use colored::Colorize;
-use ember_client::Client;
+use ember_client::TlsClientConfig;
+use tokio::time::MissedTickBehavior;
 
+use crate::connect;
 use crate::format::format_response;
-use crate::tls::TlsClientConfig;
 
 /// Polls `key` every `interval_ms` milliseconds and prints its value when
 /// it changes. Runs until ctrl-c is pressed or the connection fails.
-pub fn run_watch(
+pub(crate) fn run_watch(
     host: &str,
     port: u16,
     password: Option<&str>,
@@ -24,15 +25,7 @@ pub fn run_watch(
     key: &str,
     interval_ms: u64,
 ) -> ExitCode {
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("{}", format!("failed to create runtime: {e}").red());
-            return ExitCode::FAILURE;
-        }
-    };
-
-    rt.block_on(run_watch_async(host, port, password, tls, key, interval_ms))
+    connect::run_with_runtime(run_watch_async(host, port, password, tls, key, interval_ms))
 }
 
 async fn run_watch_async(
@@ -43,34 +36,19 @@ async fn run_watch_async(
     key: &str,
     interval_ms: u64,
 ) -> ExitCode {
-    let conn = match tls {
-        Some(tls) => Client::connect_tls(host, port, tls).await,
-        None => Client::connect(host, port).await,
-    };
-    let mut conn = match conn {
+    let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                format!("could not connect to {host}:{port}: {e}").red()
-            );
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
 
-    if let Some(pw) = password {
-        if let Err(e) = conn.auth(pw).await {
-            eprintln!("{}", format!("authentication failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-    }
-
+    let period_ms = interval_ms.max(1);
     println!("watching key: {}", key.cyan());
-    println!("interval: {}ms  (ctrl-c to stop)", interval_ms);
+    println!("interval: {period_ms}ms  (ctrl-c to stop)");
     println!();
 
-    let interval = Duration::from_millis(interval_ms);
+    let mut ticker = tokio::time::interval(Duration::from_millis(period_ms));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
     let mut last_value: Option<String> = None;
     let mut exit_code = ExitCode::SUCCESS;
 
@@ -87,12 +65,12 @@ async fn run_watch_async(
                 break;
             }
 
-            _ = tokio::time::sleep(interval) => {
+            _ = ticker.tick() => {
                 match conn.send(&["GET", key]).await {
                     Ok(frame) => {
                         let formatted = format_response(&frame);
-                        if Some(&formatted) != last_value.as_ref() {
-                            println!("{} {}", timestamp().dimmed(), formatted);
+                        if last_value.as_deref() != Some(formatted.as_str()) {
+                            println!("{} {formatted}", timestamp().dimmed());
                             last_value = Some(formatted);
                         }
                     }

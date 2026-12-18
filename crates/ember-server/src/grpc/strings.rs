@@ -5,21 +5,20 @@ use ember_protocol::command::{BitOpKind, BitRange, BitRangeUnit, SetExpire};
 use ember_protocol::Command;
 use tonic::{Request, Response, Status};
 
-use super::proto::*;
-use super::{reply, EmberService};
+use super::{proto, reply, EmberService};
 
 pub(super) async fn get(
     svc: &EmberService,
-    request: Request<GetRequest>,
-) -> Result<Response<GetResponse>, Status> {
+    request: Request<proto::GetRequest>,
+) -> Result<Response<proto::GetResponse>, Status> {
     let frame = svc.call(request, |r| Command::Get { key: r.key }).await?;
-    get_response(frame)
+    reply::get_response(frame)
 }
 
 pub(super) async fn set(
     svc: &EmberService,
-    request: Request<SetRequest>,
-) -> Result<Response<SetResponse>, Status> {
+    request: Request<proto::SetRequest>,
+) -> Result<Response<proto::SetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::Set {
             expire: set_expire(r.expire_seconds, r.expire_millis),
@@ -29,142 +28,142 @@ pub(super) async fn set(
             xx: r.xx,
         })
         .await?;
-    Ok(Response::new(SetResponse {
+    Ok(Response::new(proto::SetResponse {
         ok: reply::flag(frame)?,
     }))
 }
 
 pub(super) async fn m_get(
     svc: &EmberService,
-    request: Request<MGetRequest>,
-) -> Result<Response<MGetResponse>, Status> {
+    request: Request<proto::MGetRequest>,
+) -> Result<Response<proto::MGetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::MGet { keys: r.keys })
         .await?;
     let values = reply::opt_byte_list(frame)?
         .into_iter()
-        .map(|value| OptionalValue { value })
+        .map(|value| proto::OptionalValue { value })
         .collect();
-    Ok(Response::new(MGetResponse { values }))
+    Ok(Response::new(proto::MGetResponse { values }))
 }
 
 pub(super) async fn m_set(
     svc: &EmberService,
-    request: Request<MSetRequest>,
-) -> Result<Response<MSetResponse>, Status> {
+    request: Request<proto::MSetRequest>,
+) -> Result<Response<proto::MSetResponse>, Status> {
     svc.call(request, |r| Command::MSet {
         pairs: key_values(r.pairs),
     })
     .await?;
-    Ok(Response::new(MSetResponse {}))
+    Ok(Response::new(proto::MSetResponse {}))
 }
 
 pub(super) async fn incr(
     svc: &EmberService,
-    request: Request<IncrRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::IncrRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |r| Command::Incr { key: r.key }).await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn incr_by(
     svc: &EmberService,
-    request: Request<IncrByRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::IncrByRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::IncrBy {
             key: r.key,
             delta: r.delta,
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn decr_by(
     svc: &EmberService,
-    request: Request<DecrByRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::DecrByRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::DecrBy {
             key: r.key,
             delta: r.delta,
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn incr_by_float(
     svc: &EmberService,
-    request: Request<IncrByFloatRequest>,
-) -> Result<Response<FloatResponse>, Status> {
+    request: Request<proto::IncrByFloatRequest>,
+) -> Result<Response<proto::FloatResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::IncrByFloat {
             key: r.key,
             delta: r.delta,
         })
         .await?;
-    Ok(Response::new(FloatResponse {
+    Ok(Response::new(proto::FloatResponse {
         value: reply::string(frame)?,
     }))
 }
 
 pub(super) async fn append(
     svc: &EmberService,
-    request: Request<AppendRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::AppendRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::Append {
             key: r.key,
             value: Bytes::from(r.value),
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn strlen(
     svc: &EmberService,
-    request: Request<StrlenRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::StrlenRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::Strlen { key: r.key })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn decr(
     svc: &EmberService,
-    request: Request<DecrRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::DecrRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |r| Command::Decr { key: r.key }).await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn get_del(
     svc: &EmberService,
-    request: Request<GetDelRequest>,
-) -> Result<Response<GetResponse>, Status> {
+    request: Request<proto::GetDelRequest>,
+) -> Result<Response<proto::GetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::GetDel { key: r.key })
         .await?;
-    get_response(frame)
+    reply::get_response(frame)
 }
 
 pub(super) async fn get_ex(
     svc: &EmberService,
-    request: Request<GetExRequest>,
-) -> Result<Response<GetResponse>, Status> {
+    request: Request<proto::GetExRequest>,
+) -> Result<Response<proto::GetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::GetEx {
             expire: getex_expiry(&r),
             key: r.key,
         })
         .await?;
-    get_response(frame)
+    reply::get_response(frame)
 }
 
 /// Maps the GETEX expiry fields to the command's convention: `None` leaves
 /// the TTL alone, `Some(None)` removes it, and `Some(Some(_))` sets it.
-fn getex_expiry(req: &GetExRequest) -> Option<Option<SetExpire>> {
+fn getex_expiry(req: &proto::GetExRequest) -> Option<Option<SetExpire>> {
     if req.persist {
         Some(None)
     } else {
@@ -174,7 +173,7 @@ fn getex_expiry(req: &GetExRequest) -> Option<Option<SetExpire>> {
 
 /// The expiry for a pair of seconds and milliseconds fields, where 0 means
 /// unset and milliseconds take precedence.
-pub(super) fn set_expire(seconds: u64, millis: u64) -> Option<SetExpire> {
+fn set_expire(seconds: u64, millis: u64) -> Option<SetExpire> {
     if millis > 0 {
         Some(SetExpire::Px(millis))
     } else if seconds > 0 {
@@ -186,8 +185,8 @@ pub(super) fn set_expire(seconds: u64, millis: u64) -> Option<SetExpire> {
 
 pub(super) async fn get_range(
     svc: &EmberService,
-    request: Request<GetRangeRequest>,
-) -> Result<Response<GetResponse>, Status> {
+    request: Request<proto::GetRangeRequest>,
+) -> Result<Response<proto::GetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::GetRange {
             key: r.key,
@@ -195,13 +194,13 @@ pub(super) async fn get_range(
             end: r.end,
         })
         .await?;
-    get_response(frame)
+    reply::get_response(frame)
 }
 
 pub(super) async fn set_range(
     svc: &EmberService,
-    request: Request<SetRangeRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::SetRangeRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             let offset = usize::try_from(r.offset)
@@ -213,26 +212,26 @@ pub(super) async fn set_range(
             })
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn getset(
     svc: &EmberService,
-    request: Request<GetsetRequest>,
-) -> Result<Response<GetResponse>, Status> {
+    request: Request<proto::GetsetRequest>,
+) -> Result<Response<proto::GetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::GetSet {
             key: r.key,
             value: Bytes::from(r.value),
         })
         .await?;
-    get_response(frame)
+    reply::get_response(frame)
 }
 
 pub(super) async fn msetnx(
     svc: &EmberService,
-    request: Request<MsetnxRequest>,
-) -> Result<Response<BoolResponse>, Status> {
+    request: Request<proto::MsetnxRequest>,
+) -> Result<Response<proto::BoolResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             if r.pairs.is_empty() {
@@ -243,28 +242,26 @@ pub(super) async fn msetnx(
             })
         })
         .await?;
-    Ok(Response::new(BoolResponse {
-        value: reply::flag(frame)?,
-    }))
+    reply::bool_response(frame)
 }
 
 pub(super) async fn getbit(
     svc: &EmberService,
-    request: Request<GetbitRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::GetbitRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::GetBit {
             key: r.key,
             offset: r.offset,
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn setbit(
     svc: &EmberService,
-    request: Request<SetbitRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::SetbitRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             Ok(Command::SetBit {
@@ -274,26 +271,26 @@ pub(super) async fn setbit(
             })
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn bitcount(
     svc: &EmberService,
-    request: Request<BitcountRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::BitcountRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::BitCount {
             range: bit_range(r.has_range, r.start, r.end, &r.unit),
             key: r.key,
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn bitpos(
     svc: &EmberService,
-    request: Request<BitposRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::BitposRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             Ok(Command::BitPos {
@@ -303,13 +300,13 @@ pub(super) async fn bitpos(
             })
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn bitop(
     svc: &EmberService,
-    request: Request<BitopRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::BitopRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             if r.keys.is_empty() {
@@ -333,7 +330,7 @@ pub(super) async fn bitop(
             })
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 fn bit(value: u32, msg: &'static str) -> Result<u8, Status> {
@@ -355,23 +352,11 @@ fn bit_range(has_range: bool, start: i64, end: i64, unit: &str) -> Option<BitRan
     })
 }
 
-fn key_values(pairs: Vec<KeyValue>) -> Vec<(String, Bytes)> {
+fn key_values(pairs: Vec<proto::KeyValue>) -> Vec<(String, Bytes)> {
     pairs
         .into_iter()
         .map(|kv| (kv.key, Bytes::from(kv.value)))
         .collect()
-}
-
-pub(super) fn int_response(frame: ember_protocol::Frame) -> Result<Response<IntResponse>, Status> {
-    Ok(Response::new(IntResponse {
-        value: reply::int(frame)?,
-    }))
-}
-
-pub(super) fn get_response(frame: ember_protocol::Frame) -> Result<Response<GetResponse>, Status> {
-    Ok(Response::new(GetResponse {
-        value: reply::opt_bytes(frame)?,
-    }))
 }
 
 #[cfg(test)]
@@ -380,7 +365,7 @@ mod tests {
 
     #[test]
     fn getex_expiry_keeps_huge_seconds() {
-        let req = GetExRequest {
+        let req = proto::GetExRequest {
             expire_seconds: u64::MAX,
             ..Default::default()
         };

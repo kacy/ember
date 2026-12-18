@@ -465,6 +465,7 @@ crates/
   ember-protocol/     RESP3 wire protocol
   ember-persistence/  AOF and snapshot durability
   ember-cluster/      gossip, failover, slot management, migration
+  ember-client/       async RESP3 client library
   ember-cli/          interactive CLI client (REPL, cluster subcommands, benchmark)
 ```
 
@@ -479,12 +480,19 @@ tested on GCP c2-standard-8 (8 vCPU Intel Xeon @ 3.10GHz). see [bench/README.md]
 
 redis-benchmark, 64B values, P=16, 8 threads. take these comparisons with a grain of salt — ember is a small indie project; Redis and Dragonfly are battle-tested systems built by large teams over many years. see [bench/README.md](bench/README.md) for important caveats.
 
-**highlights**:
+**highlights** (GCP c2-standard-8, 8 vCPU):
 - 1.79M SET/sec, 2.00M GET/sec (redis-benchmark, 64B, P=16)
 - p99 latency: 1.25ms SET, 1.17ms GET (P=1)
 - vector insert: 5.5k vectors/sec (8-shard), 2.4k vectors/sec (single key); query: 1.8k queries/sec, p99=0.62ms
 - vector memory: 4-6x less than chromadb/pgvector/qdrant (29-31 MB vs 139-178 MB for 100k vectors)
 - memory: 180 bytes/key for strings, 215 bytes/key for hashes (redis: 173/170 bytes/key)
+
+**latest local suite** (AMD Ryzen 9 9950X, 16c/32t, `ember-cli benchmark`, 64B values, 50 clients — see [bench/README.md](bench/README.md) for full tables and Criterion micro-benchmarks):
+- 4.59M SET/sec, 5.22M GET/sec at P=16 (p99: 28µs / 26µs); peaks at 6.02M SET/sec and 5.94M GET/sec at P=64
+- 918k SET/sec, 902k GET/sec at P=1 (p50: 50µs, p99: 116µs)
+- 4.37M–4.91M ops/sec across all data types at P=16 (`SET`, `GET`, `LPUSH`, `SADD`, `ZADD`, `HSET`, `HGET`)
+- AES-256-GCM encrypted AOF (`everysec`, P=16): 4.38M SET/sec (~9% overhead vs plaintext AOF), 4.96M GET/sec (0% overhead)
+- vector similarity (100k × 128-dim, cosine, k=10): 8.3k inserts/sec, 3.6k queries/sec (RESP) / 4.4k queries/sec (gRPC, p99=0.28ms)
 
 ```bash
 ./bench/bench-quick.sh       # quick sanity check
@@ -495,7 +503,7 @@ redis-benchmark, 64B values, P=16, 8 threads. take these comparisons with a grai
 ./bench/bench-all.sh         # run everything
 ```
 
-**190+ commands, 1,690+ tests, ~25k lines of code** (~47k including tests and comments). see [bench/README.md](bench/README.md) for full methodology and results.
+**190+ commands, 1,980+ tests**. see [bench/README.md](bench/README.md) for full methodology and results.
 
 ## architecture
 

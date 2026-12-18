@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use ember_core::keyspace::Keyspace;
+use ember_core::keyspace::{Keyspace, SetCondition};
 use ember_core::memory;
 use ember_core::types::Value;
 
@@ -24,7 +24,12 @@ fn populated_keyspace(value_size: usize) -> Keyspace {
     let mut ks = Keyspace::new();
     let value = make_value(value_size);
     for i in 0..KEY_COUNT {
-        ks.set(format!("key:{i}"), value.clone(), None, false, false);
+        ks.set(
+            format!("key:{i}"),
+            value.clone(),
+            None,
+            SetCondition::Always,
+        );
     }
     ks
 }
@@ -58,9 +63,9 @@ fn bench_set_overwrite(c: &mut Criterion) {
             |b, &size| {
                 let mut ks = Keyspace::new();
                 let value = make_value(size);
-                ks.set("key".into(), value.clone(), None, false, false);
+                ks.set("key".into(), value.clone(), None, SetCondition::Always);
                 b.iter(|| {
-                    black_box(ks.set("key".into(), value.clone(), None, false, false));
+                    black_box(ks.set("key".into(), value.clone(), None, SetCondition::Always));
                 });
             },
         );
@@ -76,9 +81,9 @@ fn bench_set_with_expiry(c: &mut Criterion) {
 
     group.bench_function("64B_with_ttl", |b| {
         let mut ks = Keyspace::new();
-        ks.set("key".into(), value.clone(), ttl, false, false);
+        ks.set("key".into(), value.clone(), ttl, SetCondition::Always);
         b.iter(|| {
-            black_box(ks.set("key".into(), value.clone(), ttl, false, false));
+            black_box(ks.set("key".into(), value.clone(), ttl, SetCondition::Always));
         });
     });
 
@@ -96,7 +101,7 @@ fn bench_mixed(c: &mut Criterion) {
             if i.is_multiple_of(2) {
                 let _ = black_box(ks.get(&key));
             } else {
-                black_box(ks.set(key, value.clone(), None, false, false));
+                black_box(ks.set(key, value.clone(), None, SetCondition::Always));
             }
             i += 1;
         });

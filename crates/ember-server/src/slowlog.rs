@@ -26,21 +26,18 @@ pub struct SlowLogEntry {
 /// Configuration for the slow log.
 #[derive(Debug, Clone, Copy)]
 pub struct SlowLogConfig {
-    /// Commands slower than this are logged. 0 means log everything.
-    /// Negative means disabled (matching Redis semantics where -1 disables).
-    pub slower_than: Duration,
+    /// Commands slower than this are logged. `Some(Duration::ZERO)` logs every
+    /// command; `None` disables the slow log (matching Redis `-1`).
+    pub slower_than: Option<Duration>,
     /// Maximum number of entries to keep. Oldest are evicted when full.
     pub max_len: usize,
-    /// Whether the slow log is enabled at all.
-    pub enabled: bool,
 }
 
 impl Default for SlowLogConfig {
     fn default() -> Self {
         Self {
-            slower_than: Duration::from_micros(10_000), // 10ms, matches Redis
+            slower_than: Some(Duration::from_micros(10_000)), // 10ms, matches Redis
             max_len: 128,
-            enabled: true,
         }
     }
 }
@@ -66,10 +63,9 @@ struct SlowLogInner {
 impl SlowLog {
     /// Creates a new slow log with the given configuration.
     pub fn new(config: SlowLogConfig) -> Self {
-        let threshold_us = if config.enabled {
-            config.slower_than.as_micros() as i64
-        } else {
-            -1
+        let threshold_us = match config.slower_than {
+            Some(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+            None => -1,
         };
         Self {
             threshold_us: AtomicI64::new(threshold_us),
@@ -162,6 +158,12 @@ impl SlowLog {
         self.lock_inner().entries.len()
     }
 
+    /// Returns `true` if the log currently contains no entries.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Clears all entries from the log.
     pub fn reset(&self) {
         self.lock_inner().entries.clear();
@@ -197,17 +199,19 @@ mod tests {
     #[test]
     fn records_slow_command() {
         let log = SlowLog::new(SlowLogConfig {
-            slower_than: Duration::from_millis(1),
+            slower_than: Some(Duration::from_millis(1)),
             max_len: 10,
-            enabled: true,
         });
+
+        assert!(log.is_empty());
 
         // fast command — should not be recorded
         log.maybe_record(Duration::from_micros(500), "GET fast");
-        assert_eq!(log.len(), 0);
+        assert!(log.is_empty());
 
         // slow command — should be recorded
         log.maybe_record(Duration::from_millis(5), "SET slow value");
+        assert!(!log.is_empty());
         assert_eq!(log.len(), 1);
 
         let entries = log.get(None);
@@ -219,20 +223,18 @@ mod tests {
     #[test]
     fn a_max_len_of_zero_keeps_nothing() {
         let log = SlowLog::new(SlowLogConfig {
-            slower_than: Duration::ZERO,
+            slower_than: Some(Duration::ZERO),
             max_len: 0,
-            enabled: true,
         });
         log.maybe_record(Duration::from_millis(5), "get");
-        assert_eq!(log.len(), 0);
+        assert!(log.is_empty());
     }
 
     #[test]
     fn ring_buffer_evicts_oldest() {
         let log = SlowLog::new(SlowLogConfig {
-            slower_than: Duration::ZERO,
+            slower_than: Some(Duration::ZERO),
             max_len: 3,
-            enabled: true,
         });
 
         for i in 0..5 {
@@ -250,9 +252,8 @@ mod tests {
     #[test]
     fn get_with_count() {
         let log = SlowLog::new(SlowLogConfig {
-            slower_than: Duration::ZERO,
+            slower_than: Some(Duration::ZERO),
             max_len: 10,
-            enabled: true,
         });
 
         for i in 0..5 {
@@ -268,27 +269,37 @@ mod tests {
     #[test]
     fn reset_clears_entries() {
         let log = SlowLog::new(SlowLogConfig {
-            slower_than: Duration::ZERO,
+            slower_than: Some(Duration::ZERO),
             max_len: 10,
-            enabled: true,
         });
 
         log.maybe_record(Duration::from_millis(1), "CMD 1");
         assert_eq!(log.len(), 1);
 
         log.reset();
-        assert_eq!(log.len(), 0);
+        assert!(log.is_empty());
     }
 
     #[test]
     fn disabled_log_records_nothing() {
         let log = SlowLog::new(SlowLogConfig {
-            slower_than: Duration::ZERO,
+            slower_than: None,
             max_len: 10,
-            enabled: false,
         });
 
+        assert!(!log.is_enabled());
         log.maybe_record(Duration::from_millis(100), "SLOW CMD");
-        assert_eq!(log.len(), 0);
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn saturates_huge_duration_threshold() {
+        let log = SlowLog::new(SlowLogConfig {
+            slower_than: Some(Duration::MAX),
+            max_len: 10,
+        });
+        assert!(log.is_enabled());
+        log.maybe_record(Duration::from_secs(60), "GET k");
+        assert!(log.is_empty());
     }
 }

@@ -4,16 +4,12 @@ use bytes::Bytes;
 use ember_protocol::Command;
 use tonic::{Request, Response, Status};
 
-use super::keyspace::{bool_response, scan_count};
-use super::lists::array_response;
-use super::proto::*;
-use super::strings::{get_response, int_response};
-use super::{reply, EmberService};
+use super::{proto, reply, EmberService};
 
 pub(super) async fn h_set(
     svc: &EmberService,
-    request: Request<HSetRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::HSetRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HSet {
             key: r.key,
@@ -24,72 +20,72 @@ pub(super) async fn h_set(
                 .collect(),
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn h_get(
     svc: &EmberService,
-    request: Request<HGetRequest>,
-) -> Result<Response<GetResponse>, Status> {
+    request: Request<proto::HGetRequest>,
+) -> Result<Response<proto::GetResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HGet {
             key: r.key,
             field: r.field,
         })
         .await?;
-    get_response(frame)
+    reply::get_response(frame)
 }
 
 pub(super) async fn h_get_all(
     svc: &EmberService,
-    request: Request<HGetAllRequest>,
-) -> Result<Response<HashResponse>, Status> {
+    request: Request<proto::HGetAllRequest>,
+) -> Result<Response<proto::HashResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HGetAll { key: r.key })
         .await?;
-    Ok(Response::new(HashResponse {
+    Ok(Response::new(proto::HashResponse {
         fields: reply::field_values(frame)?,
     }))
 }
 
 pub(super) async fn h_del(
     svc: &EmberService,
-    request: Request<HDelRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::HDelRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HDel {
             key: r.key,
             fields: r.fields,
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn h_exists(
     svc: &EmberService,
-    request: Request<HExistsRequest>,
-) -> Result<Response<BoolResponse>, Status> {
+    request: Request<proto::HExistsRequest>,
+) -> Result<Response<proto::BoolResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HExists {
             key: r.key,
             field: r.field,
         })
         .await?;
-    bool_response(frame)
+    reply::bool_response(frame)
 }
 
 pub(super) async fn h_len(
     svc: &EmberService,
-    request: Request<HLenRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::HLenRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |r| Command::HLen { key: r.key }).await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn h_incr_by(
     svc: &EmberService,
-    request: Request<HIncrByRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::HIncrByRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HIncrBy {
             key: r.key,
@@ -97,31 +93,29 @@ pub(super) async fn h_incr_by(
             delta: r.delta,
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn h_keys(
     svc: &EmberService,
-    request: Request<HKeysRequest>,
-) -> Result<Response<KeysResponse>, Status> {
+    request: Request<proto::HKeysRequest>,
+) -> Result<Response<proto::KeysResponse>, Status> {
     let frame = svc.call(request, |r| Command::HKeys { key: r.key }).await?;
-    Ok(Response::new(KeysResponse {
-        keys: reply::string_list(frame)?,
-    }))
+    reply::keys_response(frame)
 }
 
 pub(super) async fn h_vals(
     svc: &EmberService,
-    request: Request<HValsRequest>,
-) -> Result<Response<ArrayResponse>, Status> {
+    request: Request<proto::HValsRequest>,
+) -> Result<Response<proto::ArrayResponse>, Status> {
     let frame = svc.call(request, |r| Command::HVals { key: r.key }).await?;
-    array_response(frame)
+    reply::array_response(frame)
 }
 
 pub(super) async fn hm_get(
     svc: &EmberService,
-    request: Request<HmGetRequest>,
-) -> Result<Response<OptionalArrayResponse>, Status> {
+    request: Request<proto::HmGetRequest>,
+) -> Result<Response<proto::OptionalArrayResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HMGet {
             key: r.key,
@@ -130,25 +124,27 @@ pub(super) async fn hm_get(
         .await?;
     let values = reply::opt_byte_list(frame)?
         .into_iter()
-        .map(|value| OptionalValue { value })
+        .map(|value| proto::OptionalValue { value })
         .collect();
-    Ok(Response::new(OptionalArrayResponse { values }))
+    Ok(Response::new(proto::OptionalArrayResponse { values }))
 }
 
 pub(super) async fn h_scan(
     svc: &EmberService,
-    request: Request<HScanRequest>,
-) -> Result<Response<HScanResponse>, Status> {
+    request: Request<proto::HScanRequest>,
+) -> Result<Response<proto::HScanResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::HScan {
-            key: r.key,
-            cursor: r.cursor,
-            pattern: r.pattern,
-            count: scan_count(r.count),
+        .try_call(request, |r| {
+            Ok(Command::HScan {
+                key: r.key,
+                cursor: r.cursor,
+                pattern: r.pattern,
+                count: reply::scan_count(r.count)?,
+            })
         })
         .await?;
     let (cursor, page) = reply::scan(frame)?;
-    Ok(Response::new(HScanResponse {
+    Ok(Response::new(proto::HScanResponse {
         cursor,
         fields: reply::field_values(page)?,
     }))
@@ -157,8 +153,8 @@ pub(super) async fn h_scan(
 /// With values, the array alternates field and value.
 pub(super) async fn hrandfield(
     svc: &EmberService,
-    request: Request<HrandfieldRequest>,
-) -> Result<Response<ArrayResponse>, Status> {
+    request: Request<proto::HrandfieldRequest>,
+) -> Result<Response<proto::ArrayResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::HRandField {
             key: r.key,
@@ -166,7 +162,7 @@ pub(super) async fn hrandfield(
             with_values: r.with_values,
         })
         .await?;
-    Ok(Response::new(ArrayResponse {
+    Ok(Response::new(proto::ArrayResponse {
         values: reply::one_or_many(frame)?,
     }))
 }

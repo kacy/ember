@@ -1,71 +1,60 @@
-//! Keyspace management command handlers (TTL, expiry, scan, type, etc.).
+//! Multi-key and broadcast keyspace handlers (`DEL`, `UNLINK`, `EXISTS`, `TOUCH`, `KEYS`, `SCAN`, `RANDOMKEY`, `SORT ... STORE`).
+
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use ember_core::{ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
+use crate::keyspace_notifications::{notify_keyspace_event, FLAG_G};
+
 use super::ExecCtx;
 
-pub(in crate::connection) async fn expireat(
-    key: String,
-    timestamp: u64,
+async fn delete_keys<F>(
+    keys: Vec<String>,
+    event: &'static str,
+    make_req: F,
     cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::Expireat {
-        key: key.clone(),
-        timestamp,
-    };
-    let frame = super::route_to_shard(cx, idx, req, super::resp_bool_int).await;
-    if matches!(frame, Frame::Integer(1)) {
-        cx.notify_write(crate::keyspace_notifications::FLAG_G, "expireat", &key);
+) -> Frame
+where
+    F: Fn(String) -> ShardRequest,
+{
+    match cx.engine.route_multi(&keys, make_req).await {
+        Ok(responses) => {
+            let flags = cx.ctx.keyspace_event_flags.load(Ordering::Relaxed);
+            let mut count = 0i64;
+            for (key, resp) in keys.iter().zip(&responses) {
+                match resp {
+                    ShardResponse::Bool(true) => {
+                        count += 1;
+                        if flags != 0 {
+                            notify_keyspace_event(flags, FLAG_G, event, key, cx.pubsub);
+                        }
+                    }
+                    ShardResponse::Err(msg) => return Frame::Error(msg.clone()),
+                    _ => {}
+                }
+            }
+            Frame::Integer(count)
+        }
+        Err(e) => Frame::Error(format!("ERR {e}")),
     }
-    frame
-}
-
-pub(in crate::connection) async fn pexpireat(
-    key: String,
-    timestamp_ms: u64,
-    cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::Pexpireat {
-        key: key.clone(),
-        timestamp_ms,
-    };
-    let frame = super::route_to_shard(cx, idx, req, super::resp_bool_int).await;
-    if matches!(frame, Frame::Integer(1)) {
-        cx.notify_write(crate::keyspace_notifications::FLAG_G, "pexpireat", &key);
-    }
-    frame
-}
-
-pub(in crate::connection) async fn expiretime(key: String, cx: &ExecCtx<'_>) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::Expiretime { key };
-    super::route_to_shard(cx, idx, req, super::resp_integer).await
-}
-
-pub(in crate::connection) async fn pexpiretime(key: String, cx: &ExecCtx<'_>) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::Pexpiretime { key };
-    super::route_to_shard(cx, idx, req, super::resp_integer).await
 }
 
 pub(in crate::connection) async fn del(keys: Vec<String>, cx: &ExecCtx<'_>) -> Frame {
-    super::multi_key_bool(cx.engine, &keys, |k| ShardRequest::Del { key: k }).await
+    delete_keys(keys, "del", |key| ShardRequest::Del { key }, cx).await
 }
 
 pub(in crate::connection) async fn unlink(keys: Vec<String>, cx: &ExecCtx<'_>) -> Frame {
-    super::multi_key_bool(cx.engine, &keys, |k| ShardRequest::Unlink { key: k }).await
+    delete_keys(keys, "unlink", |key| ShardRequest::Unlink { key }, cx).await
 }
 
 pub(in crate::connection) async fn exists(keys: Vec<String>, cx: &ExecCtx<'_>) -> Frame {
-    super::multi_key_bool(cx.engine, &keys, |k| ShardRequest::Exists { key: k }).await
+    super::multi_key_bool(cx.engine, &keys, |key| ShardRequest::Exists { key }).await
 }
 
 pub(in crate::connection) async fn touch(keys: Vec<String>, cx: &ExecCtx<'_>) -> Frame {
-    super::multi_key_bool(cx.engine, &keys, |k| ShardRequest::Touch { key: k }).await
+    super::multi_key_bool(cx.engine, &keys, |key| ShardRequest::Touch { key }).await
 }
 
 pub(in crate::connection) async fn keys(pattern: String, cx: &ExecCtx<'_>) -> Frame {
@@ -100,83 +89,12 @@ pub(in crate::connection) async fn scan(
     count: Option<usize>,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    // cursor encoding: (shard_id << 48) | position_within_shard
-    //
-    // this gives us 16 bits for shard_id (up to 65536 shards) and 48 bits
-    // for position within each shard. cursor 0 always means "start fresh".
-    //
-    // the cursor is opaque to clients — they just pass back whatever we
-    // returned last time. this lets us iterate across the sharded keyspace
-    // without clients needing to know the topology.
-    let shard_count = cx.engine.shard_count();
-    let count = count.unwrap_or(10);
-
-    let (shard_id, position) = if cursor == 0 {
-        (0usize, 0u64)
-    } else {
-        let shard_id = (cursor >> 48) as usize;
-        let position = cursor & 0xFFFF_FFFF_FFFF;
-
-        // guard against invalid cursor (shard_id out of range)
-        if shard_id >= shard_count {
-            return Frame::Array(vec![Frame::Bulk(Bytes::from("0")), Frame::Array(vec![])]);
-        }
-
-        (shard_id, position)
-    };
-
-    // collect keys from current shard and possibly subsequent shards
-    let mut all_keys = Vec::new();
-    let mut current_shard = shard_id;
-    let mut current_pos = position;
-
-    while all_keys.len() < count && current_shard < shard_count {
-        let req = ShardRequest::Scan {
-            cursor: current_pos,
-            count: count.saturating_sub(all_keys.len()),
-            pattern: pattern.clone(),
-        };
-        match cx.engine.send_to_shard(current_shard, req).await {
-            Ok(ShardResponse::Scan {
-                cursor: next_pos,
-                keys,
-            }) => {
-                all_keys.extend(keys);
-                if next_pos == 0 {
-                    // shard exhausted, move to next
-                    current_shard += 1;
-                    current_pos = 0;
-                } else {
-                    current_pos = next_pos;
-                    break; // have more in this shard, stop here
-                }
-            }
-            Ok(other) => {
-                return Frame::Error(format!("ERR unexpected shard response: {other:?}"));
-            }
-            Err(e) => {
-                return Frame::Error(format!("ERR {e}"));
-            }
-        }
-    }
-
-    // compute next cursor
-    let next_cursor = if current_shard >= shard_count {
-        0 // scan complete
-    } else {
-        ((current_shard as u64) << 48) | current_pos
-    };
-
-    // return [cursor, [keys...]]
-    let cursor_str = next_cursor.to_string();
-    let keys_frames: Vec<Frame> = all_keys
-        .into_iter()
-        .map(|k| Frame::Bulk(Bytes::from(k)))
-        .collect();
-    Frame::Array(vec![
-        Frame::Bulk(Bytes::from(cursor_str)),
-        Frame::Array(keys_frames),
-    ])
+    super::shard_scan(cursor, count, cx, |pos, rem| ShardRequest::Scan {
+        cursor: pos,
+        count: rem,
+        pattern: pattern.clone(),
+    })
+    .await
 }
 
 pub(in crate::connection) async fn randomkey(cx: &ExecCtx<'_>) -> Frame {
@@ -184,35 +102,20 @@ pub(in crate::connection) async fn randomkey(cx: &ExecCtx<'_>) -> Frame {
         Ok(responses) => {
             let ks: Vec<String> = responses
                 .into_iter()
-                .flat_map(|r| match r {
-                    ShardResponse::StringArray(v) => v,
-                    _ => vec![],
+                .filter_map(|r| match r {
+                    ShardResponse::OptionalString(k) => k,
+                    _ => None,
                 })
                 .collect();
-            if ks.is_empty() {
-                Frame::Null
-            } else {
-                use rand::seq::IndexedRandom;
-                let mut rng = rand::rng();
-                match ks.choose(&mut rng) {
-                    Some(k) => Frame::Bulk(Bytes::from(k.to_owned())),
-                    None => Frame::Null,
-                }
+            use rand::seq::IndexedRandom;
+            let mut rng = rand::rng();
+            match ks.choose(&mut rng) {
+                Some(k) => Frame::Bulk(Bytes::from(k.to_owned())),
+                None => Frame::Null,
             }
         }
         Err(e) => Frame::Error(format!("ERR {e}")),
     }
-}
-
-pub(in crate::connection) async fn memory_usage(key: String, cx: &ExecCtx<'_>) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::MemoryUsage { key };
-    super::route_to_shard(cx, idx, req, |resp| match resp {
-        ShardResponse::Integer(-1) => Frame::Null,
-        ShardResponse::Integer(n) => Frame::Integer(n),
-        other => Frame::Error(format!("ERR unexpected shard response: {other:?}")),
-    })
-    .await
 }
 
 /// SORT ... STORE: sorts on the source key's shard, then replaces `dest`
@@ -235,6 +138,7 @@ pub(in crate::connection) async fn sort_store(
     let items = match cx.engine.send_to_shard(src_idx, sort).await {
         Ok(ShardResponse::Array(items)) => items,
         Ok(ShardResponse::WrongType) => return super::wrongtype_error(),
+        Ok(ShardResponse::Err(msg)) => return Frame::Error(msg),
         Ok(other) => return Frame::Error(format!("ERR unexpected shard response: {other:?}")),
         Err(e) => return Frame::Error(format!("ERR {e}")),
     };

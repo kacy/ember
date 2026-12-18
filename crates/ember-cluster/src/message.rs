@@ -3,48 +3,124 @@
 //! Uses a compact binary encoding for efficiency over the network.
 //! All multi-byte integers are little-endian.
 
-use std::io::{self, Read};
+use std::io;
 use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::auth::{ClusterSecret, TAG_LEN};
-use crate::{NodeId, SlotRange};
+use crate::{NodeId, NodeRole, SlotRange};
 
 /// Maximum number of members in a Welcome message or updates in a Ping/Ack.
 /// Prevents allocation bombs from crafted messages.
 const MAX_COLLECTION_COUNT: usize = 1024;
 
-/// Address family discriminant for IPv4 (standard AF_INET byte count: 4).
+/// Most slot ranges one node can own: every other slot, each on its own.
+/// Slot lists get this limit rather than `MAX_COLLECTION_COUNT`, which is
+/// too small for a node that owns many scattered slots after resharding.
+const MAX_SLOT_RANGES: usize = crate::SLOT_COUNT as usize / 2;
+
+/// Most bytes of member entries in one Welcome. A UDP datagram holds at
+/// most 65,507 bytes, and smaller ones are less likely to be fragmented.
+const WELCOME_MEMBER_BYTES: usize = 8 * 1024;
+
+/// How far a signed message's send time may be from the receiver's clock.
+/// Nodes with a cluster secret need clocks that agree within this.
+pub const MAX_MESSAGE_AGE: Duration = Duration::from_secs(30);
+
+/// Wire discriminant for IPv4 addresses (4-byte address + 2-byte port).
 const ADDR_IPV4: u8 = 4;
-/// Address family discriminant for IPv6 (standard AF_INET6 byte count: 6 hex groups, 16 bytes).
+/// Wire discriminant for IPv6 addresses (16-byte address + 2-byte port).
 const ADDR_IPV6: u8 = 6;
 
-// Safe read helpers that return io::Error instead of panicking on truncated input.
+const NODE_ID_LEN: usize = 16;
 
-fn safe_get_u8(buf: &mut &[u8]) -> io::Result<u8> {
-    if buf.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "need 1 byte"));
-    }
-    Ok(buf.get_u8())
+// Message type tags.
+const MSG_PING: u8 = 1;
+const MSG_PING_REQ: u8 = 2;
+const MSG_ACK: u8 = 3;
+const MSG_JOIN: u8 = 4;
+const MSG_WELCOME: u8 = 5;
+const MSG_SLOTS_ANNOUNCE: u8 = 6;
+const MSG_ELECTION: u8 = 7;
+
+// Piggybacked update tags.
+const UPDATE_ALIVE: u8 = 1;
+const UPDATE_SUSPECT: u8 = 2;
+const UPDATE_DEAD: u8 = 3;
+// 4 was Left, which nothing sent.
+const UPDATE_SLOTS_CHANGED: u8 = 5;
+const UPDATE_ROLE_CHANGED: u8 = 6;
+
+// Election payload tags (carried only inside MSG_ELECTION, never piggybacked).
+const ELECTION_VOTE_REQUEST: u8 = 7;
+const ELECTION_VOTE_GRANTED: u8 = 8;
+
+/// Role of a peer in gossip messages and member state.
+///
+/// Combines primary/replica status with the optional replicated primary ID so
+/// the invalid combination of a primary replicating another node cannot be
+/// represented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRole {
+    /// Primary node that owns slots and accepts writes.
+    Primary,
+    /// Replica node mirroring the given primary, if assigned.
+    Replica(Option<NodeId>),
 }
 
-fn safe_get_u16_le(buf: &mut &[u8]) -> io::Result<u16> {
-    if buf.len() < 2 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "need 2 bytes"));
+impl PeerRole {
+    /// Returns `true` if this role is primary.
+    pub fn is_primary(self) -> bool {
+        matches!(self, Self::Primary)
     }
-    Ok(buf.get_u16_le())
+
+    /// Returns the primary node ID if this is a replica with a configured primary.
+    pub fn replicates(self) -> Option<NodeId> {
+        match self {
+            Self::Primary => None,
+            Self::Replica(primary) => primary,
+        }
+    }
+
+    /// Converts to the topology [`NodeRole`].
+    pub fn node_role(self) -> NodeRole {
+        match self {
+            Self::Primary => NodeRole::Primary,
+            Self::Replica(_) => NodeRole::Replica,
+        }
+    }
 }
 
-fn safe_get_u64_le(buf: &mut &[u8]) -> io::Result<u64> {
-    if buf.len() < 8 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "need 8 bytes"));
-    }
-    Ok(buf.get_u64_le())
+/// Payload of a direct [`GossipMessage::Election`] message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElectionMessage {
+    /// A replica requesting votes to take over a failed primary.
+    VoteRequest {
+        /// Candidate requesting votes.
+        candidate: NodeId,
+        /// Primary the candidate wants to replace; voters verify its health
+        /// themselves before granting.
+        failed_primary: NodeId,
+        /// Config epoch this election is contesting.
+        epoch: u64,
+        /// Candidate's replication offset; higher signals more up-to-date data.
+        offset: u64,
+    },
+    /// A primary granting its vote to a candidate replica.
+    VoteGranted {
+        /// Primary casting the vote.
+        voter: NodeId,
+        /// Candidate receiving the vote.
+        candidate: NodeId,
+        /// Config epoch this vote is for.
+        epoch: u64,
+    },
 }
 
 /// Message types for the SWIM gossip protocol.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GossipMessage {
     /// Direct probe to check if a node is alive.
     Ping {
@@ -88,9 +164,8 @@ pub enum GossipMessage {
         members: Vec<MemberInfo>,
     },
 
-    /// Direct slot announcement: the sender is telling peers its current slot
-    /// ownership without going through the normal piggybacking mechanism.
-    /// Used by `broadcast_local_slots` to eagerly push slot state to all peers.
+    /// Direct slot announcement pushing current slot ownership to all peers
+    /// without waiting for epidemic piggybacking.
     SlotsAnnounce {
         sender: NodeId,
         incarnation: u64,
@@ -98,14 +173,16 @@ pub enum GossipMessage {
         slots: Vec<SlotRange>,
     },
 
-    /// A failover vote request or grant, sent straight to the node it is
-    /// for and never relayed, so the receiver can check who sent it.
-    /// `update` is a `VoteRequest` or `VoteGranted`.
-    Election { sender: NodeId, update: NodeUpdate },
+    /// A failover vote request or grant, sent straight to the target node
+    /// and never relayed, so the receiver can verify the sender's address.
+    Election {
+        sender: NodeId,
+        message: ElectionMessage,
+    },
 }
 
-/// A state update about a node, piggybacked on protocol messages.
-#[derive(Debug, Clone, PartialEq)]
+/// A state update about a node, piggybacked on Ping and Ack messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeUpdate {
     /// Node is alive with given incarnation number.
     Alive {
@@ -117,8 +194,8 @@ pub enum NodeUpdate {
     Suspect { node: NodeId, incarnation: u64 },
     /// Node has been confirmed dead.
     Dead { node: NodeId, incarnation: u64 },
-    /// Node's slot ownership changed. `config_epoch` is the node's config
-    /// epoch: when two nodes claim a slot, the higher epoch wins.
+    /// Node's slot ownership changed. When two nodes claim a slot, the higher
+    /// `config_epoch` wins.
     SlotsChanged {
         node: NodeId,
         incarnation: u64,
@@ -129,112 +206,68 @@ pub enum NodeUpdate {
     RoleChanged {
         node: NodeId,
         incarnation: u64,
-        /// `true` if the node is now a primary, `false` if replica.
-        is_primary: bool,
-        /// The primary this node replicates from, if it is a replica.
-        replicates: Option<NodeId>,
-    },
-    /// A replica is requesting votes to take over a failed primary.
-    VoteRequest {
-        /// The candidate requesting votes.
-        candidate: NodeId,
-        /// The primary the candidate wants to replace. Voters check this
-        /// node's health themselves before granting.
-        failed_primary: NodeId,
-        /// Config epoch this election is contesting.
-        epoch: u64,
-        /// Candidate's replication offset; higher value signals the most up-to-date replica.
-        offset: u64,
-    },
-    /// A primary is granting its vote to a candidate replica.
-    VoteGranted {
-        /// The primary casting the vote.
-        from: NodeId,
-        /// The candidate receiving the vote.
-        candidate: NodeId,
-        /// The epoch this vote is for.
-        epoch: u64,
+        role: PeerRole,
     },
 }
 
-/// Information about a cluster member.
-#[derive(Debug, Clone, PartialEq)]
+/// Information about a cluster member sent in [`GossipMessage::Welcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberInfo {
     pub id: NodeId,
     pub addr: SocketAddr,
     pub incarnation: u64,
-    pub is_primary: bool,
-    /// The primary this member replicates, if it is a replica.
-    pub replicates: Option<NodeId>,
+    pub role: PeerRole,
     pub config_epoch: u64,
     pub slots: Vec<SlotRange>,
 }
 
-// Wire format constants
-const MSG_PING: u8 = 1;
-const MSG_PING_REQ: u8 = 2;
-const MSG_ACK: u8 = 3;
-const MSG_JOIN: u8 = 4;
-const MSG_WELCOME: u8 = 5;
-const MSG_SLOTS_ANNOUNCE: u8 = 6;
-const MSG_ELECTION: u8 = 7;
-
-const UPDATE_ALIVE: u8 = 1;
-const UPDATE_SUSPECT: u8 = 2;
-const UPDATE_DEAD: u8 = 3;
-// 4 was Left, which nothing sent
-const UPDATE_SLOTS_CHANGED: u8 = 5;
-const UPDATE_ROLE_CHANGED: u8 = 6;
-const UPDATE_VOTE_REQUEST: u8 = 7;
-const UPDATE_VOTE_GRANTED: u8 = 8;
-
-/// Writes a count-capped slice into `buf` using a per-item encoder.
-///
-/// Writes `min(items.len(), MAX_COLLECTION_COUNT)` as a u16, then calls
-/// `encode_one` for each item in the truncated slice. Used everywhere a
-/// repeated list is encoded to avoid duplicating the truncation logic.
-fn encode_slice<T, F>(buf: &mut BytesMut, items: &[T], encode_one: F)
-where
-    F: Fn(&mut BytesMut, &T),
-{
-    let count = items.len().min(MAX_COLLECTION_COUNT);
-    buf.put_u16_le(count as u16);
-    for item in &items[..count] {
-        encode_one(buf, item);
+impl NodeUpdate {
+    /// Returns the exact number of wire bytes this update encodes to.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            NodeUpdate::Alive { addr, .. } => 1 + NODE_ID_LEN + socket_addr_encoded_len(*addr) + 8,
+            NodeUpdate::Suspect { .. } | NodeUpdate::Dead { .. } => 1 + NODE_ID_LEN + 8,
+            NodeUpdate::SlotsChanged { slots, .. } => slots_changed_encoded_len(slots),
+            NodeUpdate::RoleChanged { role, .. } => {
+                1 + NODE_ID_LEN + 8 + peer_role_encoded_len(*role)
+            }
+        }
     }
 }
 
-/// Most slot ranges one node can own: every other slot, each on its own.
-/// Slot lists get this limit rather than `MAX_COLLECTION_COUNT`, which is
-/// too small for a node that owns many scattered slots after resharding.
-const MAX_SLOT_RANGES: usize = crate::SLOT_COUNT as usize / 2;
-
-/// Writes a node's slot ranges as `[count: u16][start: u16, end: u16]*`.
-fn encode_slot_ranges(buf: &mut BytesMut, ranges: &[SlotRange]) {
-    // disjoint ranges never exceed the limit, so nothing is dropped here
-    debug_assert!(ranges.len() <= MAX_SLOT_RANGES);
-    buf.put_u16_le(ranges.len().min(MAX_SLOT_RANGES) as u16);
-    for range in ranges.iter().take(MAX_SLOT_RANGES) {
-        buf.put_u16_le(range.start);
-        buf.put_u16_le(range.end);
+impl MemberInfo {
+    /// Returns the exact number of wire bytes this member entry encodes to.
+    pub fn encoded_len(&self) -> usize {
+        NODE_ID_LEN
+            + socket_addr_encoded_len(self.addr)
+            + 8
+            + peer_role_encoded_len(self.role)
+            + 8
+            + slot_ranges_encoded_len(&self.slots)
     }
 }
 
-fn decode_slot_ranges(buf: &mut &[u8]) -> io::Result<Vec<SlotRange>> {
-    let count = safe_get_u16_le(buf)? as usize;
-    if count > MAX_SLOT_RANGES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("slot range count {count} exceeds limit"),
-        ));
+/// Returns the encoded byte length of a [`NodeUpdate::SlotsChanged`] carrying `slots`.
+pub(crate) fn slots_changed_encoded_len(slots: &[SlotRange]) -> usize {
+    1 + NODE_ID_LEN + 8 + 8 + slot_ranges_encoded_len(slots)
+}
+
+fn socket_addr_encoded_len(addr: SocketAddr) -> usize {
+    match addr {
+        SocketAddr::V4(_) => 1 + 4 + 2,
+        SocketAddr::V6(_) => 1 + 16 + 2,
     }
-    (0..count)
-        .map(|_| {
-            let start = safe_get_u16_le(buf)?;
-            let end = safe_get_u16_le(buf)?;
-            SlotRange::try_new(start, end)
-        })
-        .collect()
+}
+
+fn peer_role_encoded_len(role: PeerRole) -> usize {
+    match role {
+        PeerRole::Primary | PeerRole::Replica(None) => 2,
+        PeerRole::Replica(Some(_)) => 2 + NODE_ID_LEN,
+    }
+}
+
+fn slot_ranges_encoded_len(ranges: &[SlotRange]) -> usize {
+    2 + ranges.len().min(MAX_SLOT_RANGES) * 4
 }
 
 impl GossipMessage {
@@ -245,7 +278,7 @@ impl GossipMessage {
         buf.freeze()
     }
 
-    /// Serializes the message into the given buffer.
+    /// Serializes the message into `buf`.
     pub fn encode_into(&self, buf: &mut BytesMut) {
         match self {
             GossipMessage::Ping {
@@ -253,13 +286,7 @@ impl GossipMessage {
                 sender,
                 repl_offset,
                 updates,
-            } => {
-                buf.put_u8(MSG_PING);
-                buf.put_u64_le(*seq);
-                encode_node_id(buf, sender);
-                buf.put_u64_le(*repl_offset);
-                encode_updates(buf, updates);
-            }
+            } => encode_probe(buf, MSG_PING, *seq, *sender, *repl_offset, updates),
             GossipMessage::PingReq {
                 seq,
                 sender,
@@ -268,33 +295,27 @@ impl GossipMessage {
             } => {
                 buf.put_u8(MSG_PING_REQ);
                 buf.put_u64_le(*seq);
-                encode_node_id(buf, sender);
-                encode_node_id(buf, target);
-                encode_socket_addr(buf, target_addr);
+                encode_node_id(buf, *sender);
+                encode_node_id(buf, *target);
+                encode_socket_addr(buf, *target_addr);
             }
             GossipMessage::Ack {
                 seq,
                 sender,
                 repl_offset,
                 updates,
-            } => {
-                buf.put_u8(MSG_ACK);
-                buf.put_u64_le(*seq);
-                encode_node_id(buf, sender);
-                buf.put_u64_le(*repl_offset);
-                encode_updates(buf, updates);
-            }
+            } => encode_probe(buf, MSG_ACK, *seq, *sender, *repl_offset, updates),
             GossipMessage::Join {
                 sender,
                 sender_addr,
             } => {
                 buf.put_u8(MSG_JOIN);
-                encode_node_id(buf, sender);
-                encode_socket_addr(buf, sender_addr);
+                encode_node_id(buf, *sender);
+                encode_socket_addr(buf, *sender_addr);
             }
             GossipMessage::Welcome { sender, members } => {
                 buf.put_u8(MSG_WELCOME);
-                encode_node_id(buf, sender);
+                encode_node_id(buf, *sender);
                 encode_slice(buf, members, encode_member_info);
             }
             GossipMessage::SlotsAnnounce {
@@ -304,35 +325,24 @@ impl GossipMessage {
                 slots,
             } => {
                 buf.put_u8(MSG_SLOTS_ANNOUNCE);
-                encode_node_id(buf, sender);
+                encode_node_id(buf, *sender);
                 buf.put_u64_le(*incarnation);
                 buf.put_u64_le(*config_epoch);
                 encode_slot_ranges(buf, slots);
             }
-            GossipMessage::Election { sender, update } => {
+            GossipMessage::Election { sender, message } => {
                 buf.put_u8(MSG_ELECTION);
-                encode_node_id(buf, sender);
-                encode_update(buf, update);
+                encode_node_id(buf, *sender);
+                encode_election_message(buf, *message);
             }
         }
     }
 
     /// Deserializes a message from bytes.
     pub fn decode(mut buf: &[u8]) -> io::Result<Self> {
-        if buf.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "empty message",
-            ));
-        }
-
-        let msg_type = safe_get_u8(&mut buf)?;
-        match msg_type {
+        match safe_get_u8(&mut buf)? {
             MSG_PING => {
-                let seq = safe_get_u64_le(&mut buf)?;
-                let sender = decode_node_id(&mut buf)?;
-                let repl_offset = safe_get_u64_le(&mut buf)?;
-                let updates = decode_updates(&mut buf)?;
+                let (seq, sender, repl_offset, updates) = decode_probe(&mut buf)?;
                 Ok(GossipMessage::Ping {
                     seq,
                     sender,
@@ -353,10 +363,7 @@ impl GossipMessage {
                 })
             }
             MSG_ACK => {
-                let seq = safe_get_u64_le(&mut buf)?;
-                let sender = decode_node_id(&mut buf)?;
-                let repl_offset = safe_get_u64_le(&mut buf)?;
-                let updates = decode_updates(&mut buf)?;
+                let (seq, sender, repl_offset, updates) = decode_probe(&mut buf)?;
                 Ok(GossipMessage::Ack {
                     seq,
                     sender,
@@ -374,17 +381,7 @@ impl GossipMessage {
             }
             MSG_WELCOME => {
                 let sender = decode_node_id(&mut buf)?;
-                let count = safe_get_u16_le(&mut buf)? as usize;
-                if count > MAX_COLLECTION_COUNT {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("member count {count} exceeds limit"),
-                    ));
-                }
-                let mut members = Vec::with_capacity(count);
-                for _ in 0..count {
-                    members.push(decode_member_info(&mut buf)?);
-                }
+                let members = decode_slice(&mut buf, "member", decode_member_info)?;
                 Ok(GossipMessage::Welcome { sender, members })
             }
             MSG_SLOTS_ANNOUNCE => {
@@ -401,8 +398,8 @@ impl GossipMessage {
             }
             MSG_ELECTION => {
                 let sender = decode_node_id(&mut buf)?;
-                let update = decode_update(&mut buf)?;
-                Ok(GossipMessage::Election { sender, update })
+                let message = decode_election_message(&mut buf)?;
+                Ok(GossipMessage::Election { sender, message })
             }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -411,7 +408,7 @@ impl GossipMessage {
         }
     }
 
-    /// Encodes the message with the current time and a trailing
+    /// Encodes the message with the current timestamp and a trailing
     /// HMAC-SHA256 tag over both.
     pub fn encode_authenticated(&self, secret: &ClusterSecret) -> Bytes {
         self.encode_authenticated_at(secret, unix_ms())
@@ -430,7 +427,7 @@ impl GossipMessage {
     /// checking its tag and its age first.
     ///
     /// A message sent more than [`MAX_MESSAGE_AGE`] ago, or that far in the
-    /// future, is refused, so a recorded message can't be replayed later.
+    /// future, is refused so a recorded message cannot be replayed later.
     pub fn decode_authenticated(buf: &[u8], secret: &ClusterSecret) -> io::Result<Self> {
         Self::decode_authenticated_at(buf, secret, unix_ms())
     }
@@ -466,25 +463,17 @@ impl GossipMessage {
         }
         Self::decode(payload)
     }
-}
 
-/// Most bytes of member entries in one Welcome. A UDP datagram holds at
-/// most 65,507 bytes, and smaller ones are less likely to be fragmented.
-const WELCOME_MEMBER_BYTES: usize = 8 * 1024;
-
-impl GossipMessage {
-    /// Builds the Welcome messages that carry `members`, as many as it takes
-    /// to keep each one small enough for a datagram. The members keep their
-    /// order across the messages.
+    /// Splits `members` across as many Welcome messages as needed to keep each
+    /// datagram within `WELCOME_MEMBER_BYTES`, preserving member order.
     pub fn welcomes(sender: NodeId, members: Vec<MemberInfo>) -> Vec<GossipMessage> {
         let mut welcomes = Vec::new();
         let mut chunk = Vec::new();
         let mut chunk_bytes = 0;
-        let mut entry = BytesMut::new();
+
         for member in members {
-            entry.clear();
-            encode_member_info(&mut entry, &member);
-            let full = chunk_bytes + entry.len() > WELCOME_MEMBER_BYTES
+            let entry_len = member.encoded_len();
+            let full = chunk_bytes + entry_len > WELCOME_MEMBER_BYTES
                 || chunk.len() == MAX_COLLECTION_COUNT;
             if full && !chunk.is_empty() {
                 welcomes.push(GossipMessage::Welcome {
@@ -493,46 +482,184 @@ impl GossipMessage {
                 });
                 chunk_bytes = 0;
             }
-            chunk_bytes += entry.len();
+            chunk_bytes += entry_len;
             chunk.push(member);
         }
+
         if !chunk.is_empty() || welcomes.is_empty() {
             welcomes.push(GossipMessage::Welcome {
                 sender,
                 members: chunk,
             });
         }
+
         welcomes
     }
 }
 
-/// How far a signed message's send time may be from the receiver's clock.
-/// Nodes with a cluster secret need clocks that agree within this.
-pub const MAX_MESSAGE_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+// -- Safe read primitives --
+
+fn safe_get_bytes<const N: usize>(buf: &mut &[u8]) -> io::Result<[u8; N]> {
+    if buf.len() < N {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("need {N} bytes"),
+        ));
+    }
+    let mut out = [0u8; N];
+    buf.copy_to_slice(&mut out);
+    Ok(out)
+}
+
+fn safe_get_u8(buf: &mut &[u8]) -> io::Result<u8> {
+    safe_get_bytes::<1>(buf).map(|[b]| b)
+}
+
+fn safe_get_u16_le(buf: &mut &[u8]) -> io::Result<u16> {
+    safe_get_bytes::<2>(buf).map(u16::from_le_bytes)
+}
+
+fn safe_get_u64_le(buf: &mut &[u8]) -> io::Result<u64> {
+    safe_get_bytes::<8>(buf).map(u64::from_le_bytes)
+}
 
 fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn encode_node_id(buf: &mut BytesMut, id: &NodeId) {
+// -- Collection and field codecs --
+
+fn encode_slice<T, F>(buf: &mut BytesMut, items: &[T], encode_one: F)
+where
+    F: Fn(&mut BytesMut, &T),
+{
+    let count = items.len().min(MAX_COLLECTION_COUNT);
+    buf.put_u16_le(count as u16);
+    for item in &items[..count] {
+        encode_one(buf, item);
+    }
+}
+
+fn decode_slice<T, F>(buf: &mut &[u8], kind: &str, decode_one: F) -> io::Result<Vec<T>>
+where
+    F: Fn(&mut &[u8]) -> io::Result<T>,
+{
+    let count = safe_get_u16_le(buf)? as usize;
+    if count > MAX_COLLECTION_COUNT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{kind} count {count} exceeds limit"),
+        ));
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(decode_one(buf)?);
+    }
+    Ok(items)
+}
+
+fn encode_probe(
+    buf: &mut BytesMut,
+    tag: u8,
+    seq: u64,
+    sender: NodeId,
+    repl_offset: u64,
+    updates: &[NodeUpdate],
+) {
+    buf.put_u8(tag);
+    buf.put_u64_le(seq);
+    encode_node_id(buf, sender);
+    buf.put_u64_le(repl_offset);
+    encode_slice(buf, updates, encode_update);
+}
+
+fn decode_probe(buf: &mut &[u8]) -> io::Result<(u64, NodeId, u64, Vec<NodeUpdate>)> {
+    let seq = safe_get_u64_le(buf)?;
+    let sender = decode_node_id(buf)?;
+    let repl_offset = safe_get_u64_le(buf)?;
+    let updates = decode_slice(buf, "update", decode_update)?;
+    Ok((seq, sender, repl_offset, updates))
+}
+
+fn encode_slot_ranges(buf: &mut BytesMut, ranges: &[SlotRange]) {
+    debug_assert!(ranges.len() <= MAX_SLOT_RANGES);
+    let count = ranges.len().min(MAX_SLOT_RANGES);
+    buf.put_u16_le(count as u16);
+    for range in &ranges[..count] {
+        buf.put_u16_le(range.start());
+        buf.put_u16_le(range.end());
+    }
+}
+
+fn decode_slot_ranges(buf: &mut &[u8]) -> io::Result<Vec<SlotRange>> {
+    let count = safe_get_u16_le(buf)? as usize;
+    if count > MAX_SLOT_RANGES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("slot range count {count} exceeds limit"),
+        ));
+    }
+    (0..count)
+        .map(|_| {
+            let start = safe_get_u16_le(buf)?;
+            let end = safe_get_u16_le(buf)?;
+            SlotRange::try_new(start, end)
+        })
+        .collect()
+}
+
+fn encode_node_id(buf: &mut BytesMut, id: NodeId) {
     buf.put_slice(id.0.as_bytes());
 }
 
 fn decode_node_id(buf: &mut &[u8]) -> io::Result<NodeId> {
-    if buf.len() < 16 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "not enough bytes for node id",
-        ));
-    }
-    let mut bytes = [0u8; 16];
-    buf.read_exact(&mut bytes)?;
-    Ok(NodeId(uuid::Uuid::from_bytes(bytes)))
+    Ok(NodeId(uuid::Uuid::from_bytes(safe_get_bytes::<16>(buf)?)))
 }
 
-fn encode_socket_addr(buf: &mut BytesMut, addr: &SocketAddr) {
+fn encode_optional_node_id(buf: &mut BytesMut, id: Option<NodeId>) {
+    match id {
+        Some(id) => {
+            buf.put_u8(1);
+            encode_node_id(buf, id);
+        }
+        None => buf.put_u8(0),
+    }
+}
+
+fn decode_optional_node_id(buf: &mut &[u8]) -> io::Result<Option<NodeId>> {
+    if safe_get_u8(buf)? != 0 {
+        Ok(Some(decode_node_id(buf)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn encode_peer_role(buf: &mut BytesMut, role: PeerRole) {
+    match role {
+        PeerRole::Primary => {
+            buf.put_u8(1);
+            encode_optional_node_id(buf, None);
+        }
+        PeerRole::Replica(replicates) => {
+            buf.put_u8(0);
+            encode_optional_node_id(buf, replicates);
+        }
+    }
+}
+
+fn decode_peer_role(buf: &mut &[u8]) -> io::Result<PeerRole> {
+    let is_primary = safe_get_u8(buf)? != 0;
+    let replicates = decode_optional_node_id(buf)?;
+    if is_primary {
+        Ok(PeerRole::Primary)
+    } else {
+        Ok(PeerRole::Replica(replicates))
+    }
+}
+
+fn encode_socket_addr(buf: &mut BytesMut, addr: SocketAddr) {
     match addr {
         SocketAddr::V4(v4) => {
             buf.put_u8(ADDR_IPV4);
@@ -548,38 +675,15 @@ fn encode_socket_addr(buf: &mut BytesMut, addr: &SocketAddr) {
 }
 
 fn decode_socket_addr(buf: &mut &[u8]) -> io::Result<SocketAddr> {
-    if buf.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "not enough bytes for address type",
-        ));
-    }
-    let addr_type = buf.get_u8();
-    match addr_type {
+    match safe_get_u8(buf)? {
         ADDR_IPV4 => {
-            // 4 octets + 2-byte port = 6 bytes
-            if buf.len() < 6 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "not enough bytes for ipv4 address",
-                ));
-            }
-            let mut octets = [0u8; 4];
-            buf.read_exact(&mut octets)?;
-            let port = buf.get_u16_le();
+            let octets = safe_get_bytes::<4>(buf)?;
+            let port = safe_get_u16_le(buf)?;
             Ok(SocketAddr::from((octets, port)))
         }
         ADDR_IPV6 => {
-            // 16 octets + 2-byte port = 18 bytes
-            if buf.len() < 18 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "not enough bytes for ipv6 address",
-                ));
-            }
-            let mut octets = [0u8; 16];
-            buf.read_exact(&mut octets)?;
-            let port = buf.get_u16_le();
+            let octets = safe_get_bytes::<16>(buf)?;
+            let port = safe_get_u16_le(buf)?;
             Ok(SocketAddr::from((octets, port)))
         }
         other => Err(io::Error::new(
@@ -587,19 +691,6 @@ fn decode_socket_addr(buf: &mut &[u8]) -> io::Result<SocketAddr> {
             format!("unknown address type: {other}"),
         )),
     }
-}
-
-impl NodeUpdate {
-    /// Bytes the update takes in a message.
-    pub fn encoded_len(&self) -> usize {
-        let mut buf = BytesMut::new();
-        encode_update(&mut buf, self);
-        buf.len()
-    }
-}
-
-fn encode_updates(buf: &mut BytesMut, updates: &[NodeUpdate]) {
-    encode_slice(buf, updates, encode_update);
 }
 
 fn encode_update(buf: &mut BytesMut, update: &NodeUpdate) {
@@ -610,18 +701,18 @@ fn encode_update(buf: &mut BytesMut, update: &NodeUpdate) {
             incarnation,
         } => {
             buf.put_u8(UPDATE_ALIVE);
-            encode_node_id(buf, node);
-            encode_socket_addr(buf, addr);
+            encode_node_id(buf, *node);
+            encode_socket_addr(buf, *addr);
             buf.put_u64_le(*incarnation);
         }
         NodeUpdate::Suspect { node, incarnation } => {
             buf.put_u8(UPDATE_SUSPECT);
-            encode_node_id(buf, node);
+            encode_node_id(buf, *node);
             buf.put_u64_le(*incarnation);
         }
         NodeUpdate::Dead { node, incarnation } => {
             buf.put_u8(UPDATE_DEAD);
-            encode_node_id(buf, node);
+            encode_node_id(buf, *node);
             buf.put_u64_le(*incarnation);
         }
         NodeUpdate::SlotsChanged {
@@ -631,7 +722,7 @@ fn encode_update(buf: &mut BytesMut, update: &NodeUpdate) {
             slots,
         } => {
             buf.put_u8(UPDATE_SLOTS_CHANGED);
-            encode_node_id(buf, node);
+            encode_node_id(buf, *node);
             buf.put_u64_le(*incarnation);
             buf.put_u64_le(*config_epoch);
             encode_slot_ranges(buf, slots);
@@ -639,58 +730,18 @@ fn encode_update(buf: &mut BytesMut, update: &NodeUpdate) {
         NodeUpdate::RoleChanged {
             node,
             incarnation,
-            is_primary,
-            replicates,
+            role,
         } => {
             buf.put_u8(UPDATE_ROLE_CHANGED);
-            encode_node_id(buf, node);
+            encode_node_id(buf, *node);
             buf.put_u64_le(*incarnation);
-            buf.put_u8(if *is_primary { 1 } else { 0 });
-            encode_optional_node_id(buf, replicates);
-        }
-        NodeUpdate::VoteRequest {
-            candidate,
-            failed_primary,
-            epoch,
-            offset,
-        } => {
-            buf.put_u8(UPDATE_VOTE_REQUEST);
-            encode_node_id(buf, candidate);
-            encode_node_id(buf, failed_primary);
-            buf.put_u64_le(*epoch);
-            buf.put_u64_le(*offset);
-        }
-        NodeUpdate::VoteGranted {
-            from,
-            candidate,
-            epoch,
-        } => {
-            buf.put_u8(UPDATE_VOTE_GRANTED);
-            encode_node_id(buf, from);
-            encode_node_id(buf, candidate);
-            buf.put_u64_le(*epoch);
+            encode_peer_role(buf, *role);
         }
     }
-}
-
-fn decode_updates(buf: &mut &[u8]) -> io::Result<Vec<NodeUpdate>> {
-    let count = safe_get_u16_le(buf)? as usize;
-    if count > MAX_COLLECTION_COUNT {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("update count {count} exceeds limit"),
-        ));
-    }
-    let mut updates = Vec::with_capacity(count);
-    for _ in 0..count {
-        updates.push(decode_update(buf)?);
-    }
-    Ok(updates)
 }
 
 fn decode_update(buf: &mut &[u8]) -> io::Result<NodeUpdate> {
-    let update_type = safe_get_u8(buf)?;
-    match update_type {
+    match safe_get_u8(buf)? {
         UPDATE_ALIVE => {
             let node = decode_node_id(buf)?;
             let addr = decode_socket_addr(buf)?;
@@ -726,35 +777,11 @@ fn decode_update(buf: &mut &[u8]) -> io::Result<NodeUpdate> {
         UPDATE_ROLE_CHANGED => {
             let node = decode_node_id(buf)?;
             let incarnation = safe_get_u64_le(buf)?;
-            let is_primary = safe_get_u8(buf)? != 0;
-            let replicates = decode_optional_node_id(buf)?;
+            let role = decode_peer_role(buf)?;
             Ok(NodeUpdate::RoleChanged {
                 node,
                 incarnation,
-                is_primary,
-                replicates,
-            })
-        }
-        UPDATE_VOTE_REQUEST => {
-            let candidate = decode_node_id(buf)?;
-            let failed_primary = decode_node_id(buf)?;
-            let epoch = safe_get_u64_le(buf)?;
-            let offset = safe_get_u64_le(buf)?;
-            Ok(NodeUpdate::VoteRequest {
-                candidate,
-                failed_primary,
-                epoch,
-                offset,
-            })
-        }
-        UPDATE_VOTE_GRANTED => {
-            let from = decode_node_id(buf)?;
-            let candidate = decode_node_id(buf)?;
-            let epoch = safe_get_u64_le(buf)?;
-            Ok(NodeUpdate::VoteGranted {
-                from,
-                candidate,
-                epoch,
+                role,
             })
         }
         other => Err(io::Error::new(
@@ -764,30 +791,69 @@ fn decode_update(buf: &mut &[u8]) -> io::Result<NodeUpdate> {
     }
 }
 
-fn encode_optional_node_id(buf: &mut BytesMut, id: &Option<NodeId>) {
-    match id {
-        Some(id) => {
-            buf.put_u8(1);
-            encode_node_id(buf, id);
+fn encode_election_message(buf: &mut BytesMut, message: ElectionMessage) {
+    match message {
+        ElectionMessage::VoteRequest {
+            candidate,
+            failed_primary,
+            epoch,
+            offset,
+        } => {
+            buf.put_u8(ELECTION_VOTE_REQUEST);
+            encode_node_id(buf, candidate);
+            encode_node_id(buf, failed_primary);
+            buf.put_u64_le(epoch);
+            buf.put_u64_le(offset);
         }
-        None => buf.put_u8(0),
+        ElectionMessage::VoteGranted {
+            voter,
+            candidate,
+            epoch,
+        } => {
+            buf.put_u8(ELECTION_VOTE_GRANTED);
+            encode_node_id(buf, voter);
+            encode_node_id(buf, candidate);
+            buf.put_u64_le(epoch);
+        }
     }
 }
 
-fn decode_optional_node_id(buf: &mut &[u8]) -> io::Result<Option<NodeId>> {
-    if safe_get_u8(buf)? != 0 {
-        Ok(Some(decode_node_id(buf)?))
-    } else {
-        Ok(None)
+fn decode_election_message(buf: &mut &[u8]) -> io::Result<ElectionMessage> {
+    match safe_get_u8(buf)? {
+        ELECTION_VOTE_REQUEST => {
+            let candidate = decode_node_id(buf)?;
+            let failed_primary = decode_node_id(buf)?;
+            let epoch = safe_get_u64_le(buf)?;
+            let offset = safe_get_u64_le(buf)?;
+            Ok(ElectionMessage::VoteRequest {
+                candidate,
+                failed_primary,
+                epoch,
+                offset,
+            })
+        }
+        ELECTION_VOTE_GRANTED => {
+            let voter = decode_node_id(buf)?;
+            let candidate = decode_node_id(buf)?;
+            let epoch = safe_get_u64_le(buf)?;
+            Ok(ElectionMessage::VoteGranted {
+                voter,
+                candidate,
+                epoch,
+            })
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown election message type: {other}"),
+        )),
     }
 }
 
 fn encode_member_info(buf: &mut BytesMut, member: &MemberInfo) {
-    encode_node_id(buf, &member.id);
-    encode_socket_addr(buf, &member.addr);
+    encode_node_id(buf, member.id);
+    encode_socket_addr(buf, member.addr);
     buf.put_u64_le(member.incarnation);
-    buf.put_u8(if member.is_primary { 1 } else { 0 });
-    encode_optional_node_id(buf, &member.replicates);
+    encode_peer_role(buf, member.role);
     buf.put_u64_le(member.config_epoch);
     encode_slot_ranges(buf, &member.slots);
 }
@@ -796,16 +862,14 @@ fn decode_member_info(buf: &mut &[u8]) -> io::Result<MemberInfo> {
     let id = decode_node_id(buf)?;
     let addr = decode_socket_addr(buf)?;
     let incarnation = safe_get_u64_le(buf)?;
-    let is_primary = safe_get_u8(buf)? != 0;
-    let replicates = decode_optional_node_id(buf)?;
+    let role = decode_peer_role(buf)?;
     let config_epoch = safe_get_u64_le(buf)?;
     let slots = decode_slot_ranges(buf)?;
     Ok(MemberInfo {
         id,
         addr,
         incarnation,
-        is_primary,
-        replicates,
+        role,
         config_epoch,
         slots,
     })
@@ -814,6 +878,181 @@ fn decode_member_info(buf: &mut &[u8]) -> io::Result<MemberInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn test_addr() -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 6379))
+    }
+
+    fn test_addr_v6() -> SocketAddr {
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 6379))
+    }
+
+    fn sample_updates(n1: NodeId, n2: NodeId, primary: NodeId) -> Vec<NodeUpdate> {
+        vec![
+            NodeUpdate::Alive {
+                node: n2,
+                addr: test_addr(),
+                incarnation: 5,
+            },
+            NodeUpdate::Alive {
+                node: n2,
+                addr: test_addr_v6(),
+                incarnation: 6,
+            },
+            NodeUpdate::Suspect {
+                node: n1,
+                incarnation: 3,
+            },
+            NodeUpdate::Dead {
+                node: n2,
+                incarnation: 10,
+            },
+            NodeUpdate::SlotsChanged {
+                node: n1,
+                incarnation: 4,
+                config_epoch: 2,
+                slots: vec![],
+            },
+            NodeUpdate::SlotsChanged {
+                node: n1,
+                incarnation: 5,
+                config_epoch: 3,
+                slots: vec![
+                    SlotRange::new(0, 5460),
+                    SlotRange::new(5461, 10922),
+                    SlotRange::new(10923, 16383),
+                ],
+            },
+            NodeUpdate::RoleChanged {
+                node: n2,
+                incarnation: 7,
+                role: PeerRole::Replica(Some(primary)),
+            },
+            NodeUpdate::RoleChanged {
+                node: n2,
+                incarnation: 8,
+                role: PeerRole::Replica(None),
+            },
+            NodeUpdate::RoleChanged {
+                node: n2,
+                incarnation: 9,
+                role: PeerRole::Primary,
+            },
+        ]
+    }
+
+    fn sample_members(n1: NodeId, n2: NodeId, primary: NodeId) -> Vec<MemberInfo> {
+        vec![
+            MemberInfo {
+                id: n1,
+                addr: test_addr(),
+                incarnation: 1,
+                role: PeerRole::Primary,
+                config_epoch: 1,
+                slots: vec![SlotRange::new(0, 5460)],
+            },
+            MemberInfo {
+                id: n2,
+                addr: test_addr_v6(),
+                incarnation: 2,
+                role: PeerRole::Replica(Some(primary)),
+                config_epoch: 1,
+                slots: vec![],
+            },
+            MemberInfo {
+                id: n2,
+                addr: test_addr(),
+                incarnation: 3,
+                role: PeerRole::Replica(None),
+                config_epoch: 2,
+                slots: vec![SlotRange::single(42), SlotRange::new(100, 200)],
+            },
+        ]
+    }
+
+    #[test]
+    fn message_variants_roundtrip() {
+        let (n1, n2, primary) = (NodeId::new(), NodeId::new(), NodeId::new());
+        let messages = [
+            GossipMessage::Ping {
+                seq: 42,
+                sender: n1,
+                repl_offset: 77,
+                updates: sample_updates(n1, n2, primary),
+            },
+            GossipMessage::PingReq {
+                seq: 99,
+                sender: n1,
+                target: n2,
+                target_addr: test_addr(),
+            },
+            GossipMessage::Ack {
+                seq: 42,
+                sender: n2,
+                repl_offset: 123,
+                updates: vec![NodeUpdate::Dead {
+                    node: n1,
+                    incarnation: 10,
+                }],
+            },
+            GossipMessage::Join {
+                sender: n1,
+                sender_addr: test_addr(),
+            },
+            GossipMessage::Join {
+                sender: n1,
+                sender_addr: test_addr_v6(),
+            },
+            GossipMessage::Welcome {
+                sender: n1,
+                members: sample_members(n1, n2, primary),
+            },
+            GossipMessage::SlotsAnnounce {
+                sender: n1,
+                incarnation: 3,
+                config_epoch: 9,
+                slots: vec![SlotRange::new(0, 100), SlotRange::single(500)],
+            },
+            GossipMessage::Election {
+                sender: n1,
+                message: ElectionMessage::VoteRequest {
+                    candidate: n1,
+                    failed_primary: primary,
+                    epoch: 9,
+                    offset: 1234,
+                },
+            },
+            GossipMessage::Election {
+                sender: primary,
+                message: ElectionMessage::VoteGranted {
+                    voter: primary,
+                    candidate: n1,
+                    epoch: 9,
+                },
+            },
+        ];
+
+        for msg in messages {
+            let decoded = GossipMessage::decode(&msg.encode()).expect("roundtrip should succeed");
+            assert_eq!(msg, decoded);
+        }
+    }
+
+    #[test]
+    fn encoded_len_matches_actual_encoding() {
+        let (n1, n2, primary) = (NodeId::new(), NodeId::new(), NodeId::new());
+        for update in sample_updates(n1, n2, primary) {
+            let mut buf = BytesMut::new();
+            encode_update(&mut buf, &update);
+            assert_eq!(update.encoded_len(), buf.len(), "mismatch for {update:?}");
+        }
+        for member in sample_members(n1, n2, primary) {
+            let mut buf = BytesMut::new();
+            encode_member_info(&mut buf, &member);
+            assert_eq!(member.encoded_len(), buf.len(), "mismatch for {member:?}");
+        }
+    }
 
     #[test]
     fn slot_lists_longer_than_other_collections_round_trip() {
@@ -832,376 +1071,101 @@ mod tests {
             other => panic!("unexpected message {other:?}"),
         }
     }
-    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    fn test_addr() -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 6379))
-    }
-
-    fn test_addr_v6() -> SocketAddr {
-        SocketAddr::from((Ipv6Addr::LOCALHOST, 6379))
+    #[test]
+    fn empty_and_unknown_messages_rejected() {
+        assert_eq!(
+            GossipMessage::decode(&[]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            GossipMessage::decode(&[255]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
-    fn ping_roundtrip() {
-        let msg = GossipMessage::Ping {
-            seq: 42,
-            repl_offset: 0,
-            sender: NodeId::new(),
-            updates: vec![],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
+    fn election_tags_in_piggybacked_updates_are_rejected() {
+        for tag in [ELECTION_VOTE_REQUEST, ELECTION_VOTE_GRANTED] {
+            let mut buf = BytesMut::new();
+            buf.put_u8(MSG_PING);
+            buf.put_u64_le(1); // seq
+            encode_node_id(&mut buf, NodeId::new());
+            buf.put_u64_le(0); // repl_offset
+            buf.put_u16_le(1); // 1 update
+            buf.put_u8(tag);
+            let err = GossipMessage::decode(&buf).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
-    #[test]
-    fn ping_with_updates() {
-        let node1 = NodeId::new();
-        let node2 = NodeId::new();
-        let msg = GossipMessage::Ping {
-            seq: 100,
-            repl_offset: 0,
-            sender: node1,
-            updates: vec![
-                NodeUpdate::Alive {
-                    node: node2,
-                    addr: test_addr(),
-                    incarnation: 5,
-                },
-                NodeUpdate::Suspect {
-                    node: node1,
-                    incarnation: 3,
-                },
-            ],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn ping_req_roundtrip() {
-        let msg = GossipMessage::PingReq {
-            seq: 99,
-            sender: NodeId::new(),
-            target: NodeId::new(),
-            target_addr: test_addr(),
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn ack_roundtrip() {
-        let msg = GossipMessage::Ack {
-            seq: 42,
-            repl_offset: 0,
-            sender: NodeId::new(),
-            updates: vec![NodeUpdate::Dead {
-                node: NodeId::new(),
-                incarnation: 10,
-            }],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn join_roundtrip() {
-        let msg = GossipMessage::Join {
-            sender: NodeId::new(),
-            sender_addr: test_addr(),
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn welcome_roundtrip() {
-        let msg = GossipMessage::Welcome {
-            sender: NodeId::new(),
-            members: vec![
-                MemberInfo {
-                    id: NodeId::new(),
-                    addr: test_addr(),
-                    incarnation: 1,
-                    is_primary: true,
-                    replicates: None,
-                    config_epoch: 1,
-                    slots: vec![SlotRange::new(0, 5460)],
-                },
-                MemberInfo {
-                    id: NodeId::new(),
-                    addr: test_addr(),
-                    incarnation: 2,
-                    is_primary: false,
-                    replicates: Some(NodeId::new()),
-                    config_epoch: 1,
-                    slots: vec![],
-                },
-            ],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn ipv6_address() {
-        let msg = GossipMessage::Join {
-            sender: NodeId::new(),
-            sender_addr: test_addr_v6(),
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn role_changed_roundtrip() {
-        let node = NodeId::new();
-        let primary = NodeId::new();
-
-        // replica variant
-        let msg = GossipMessage::Ping {
-            seq: 1,
-            repl_offset: 0,
-            sender: node,
-            updates: vec![NodeUpdate::RoleChanged {
-                node,
-                incarnation: 7,
-                is_primary: false,
-                replicates: Some(primary),
-            }],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-
-        // primary variant (no replicates field)
-        let msg2 = GossipMessage::Ping {
-            seq: 2,
-            repl_offset: 0,
-            sender: node,
-            updates: vec![NodeUpdate::RoleChanged {
-                node,
-                incarnation: 8,
-                is_primary: true,
-                replicates: None,
-            }],
-        };
-        let encoded2 = msg2.encode();
-        let decoded2 = GossipMessage::decode(&encoded2).expect("roundtrip should succeed");
-        assert_eq!(msg2, decoded2);
-    }
-
-    #[test]
-    fn all_update_types() {
-        let node = NodeId::new();
-        let updates = vec![
-            NodeUpdate::Alive {
-                node,
-                addr: test_addr(),
-                incarnation: 1,
-            },
-            NodeUpdate::Suspect {
-                node,
-                incarnation: 2,
-            },
-            NodeUpdate::Dead {
-                node,
-                incarnation: 3,
-            },
-            NodeUpdate::SlotsChanged {
-                node,
-                incarnation: 4,
-                config_epoch: 1,
-                slots: vec![SlotRange::new(0, 5460)],
-            },
-        ];
-        let msg = GossipMessage::Ping {
-            seq: 1,
-            repl_offset: 0,
-            sender: node,
-            updates,
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn slots_changed_empty_roundtrip() {
-        let node = NodeId::new();
-        let msg = GossipMessage::Ping {
-            seq: 1,
-            repl_offset: 0,
-            sender: node,
-            updates: vec![NodeUpdate::SlotsChanged {
-                node,
-                incarnation: 1,
-                config_epoch: 1,
-                slots: vec![],
-            }],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn slots_changed_multiple_ranges_roundtrip() {
-        let node = NodeId::new();
-        let msg = GossipMessage::Ping {
-            seq: 1,
-            repl_offset: 0,
-            sender: node,
-            updates: vec![NodeUpdate::SlotsChanged {
-                node,
-                incarnation: 5,
-                config_epoch: 1,
-                slots: vec![
-                    SlotRange::new(0, 5460),
-                    SlotRange::new(5461, 10922),
-                    SlotRange::new(10923, 16383),
-                ],
-            }],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn empty_message_error() {
-        let result = GossipMessage::decode(&[]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn unknown_message_type_error() {
-        let result = GossipMessage::decode(&[255]);
-        assert!(result.is_err());
+    fn craft_welcome_with_raw_slot_range(start: u16, end: u16) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_u8(MSG_WELCOME);
+        encode_node_id(&mut buf, NodeId::new());
+        buf.put_u16_le(1); // 1 member
+        encode_node_id(&mut buf, NodeId::new());
+        encode_socket_addr(&mut buf, test_addr());
+        buf.put_u64_le(1); // incarnation
+        buf.put_u8(1); // is_primary = true
+        buf.put_u8(0); // replicates = None
+        buf.put_u64_le(1); // config_epoch
+        buf.put_u16_le(1); // 1 slot range
+        buf.put_u16_le(start);
+        buf.put_u16_le(end);
+        buf
     }
 
     #[test]
     fn invalid_slot_range_in_welcome_rejected() {
-        // craft a Welcome message with an invalid slot range (start > end)
-        let mut buf = BytesMut::new();
-        buf.put_u8(MSG_WELCOME);
-        encode_node_id(&mut buf, &NodeId::new());
-        buf.put_u16_le(1); // 1 member
-        encode_node_id(&mut buf, &NodeId::new());
-        encode_socket_addr(&mut buf, &test_addr());
-        buf.put_u64_le(1); // incarnation
-        buf.put_u8(1); // is_primary
-        buf.put_u16_le(1); // 1 slot range
-        buf.put_u16_le(5000); // start
-        buf.put_u16_le(100); // end < start — invalid
-
-        let result = GossipMessage::decode(&buf);
-        assert!(result.is_err(), "should reject inverted slot range");
-    }
-
-    #[test]
-    fn vote_request_roundtrip() {
-        let candidate = NodeId::new();
-        let msg = GossipMessage::Ping {
-            seq: 1,
-            repl_offset: 0,
-            sender: candidate,
-            updates: vec![NodeUpdate::VoteRequest {
-                candidate,
-                failed_primary: NodeId::new(),
-                epoch: 5,
-                offset: 1234,
-            }],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
-    }
-
-    #[test]
-    fn vote_granted_roundtrip() {
-        let primary = NodeId::new();
-        let candidate = NodeId::new();
-        let msg = GossipMessage::Ack {
-            seq: 2,
-            repl_offset: 0,
-            sender: primary,
-            updates: vec![NodeUpdate::VoteGranted {
-                from: primary,
-                candidate,
-                epoch: 5,
-            }],
-        };
-        let encoded = msg.encode();
-        let decoded = GossipMessage::decode(&encoded).expect("roundtrip should succeed");
-        assert_eq!(msg, decoded);
+        let buf = craft_welcome_with_raw_slot_range(5000, 100);
+        let err = GossipMessage::decode(&buf).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData for inverted range, got {err:?}"
+        );
     }
 
     #[test]
     fn out_of_range_slot_in_welcome_rejected() {
-        // craft a Welcome message with a slot >= 16384
-        let mut buf = BytesMut::new();
-        buf.put_u8(MSG_WELCOME);
-        encode_node_id(&mut buf, &NodeId::new());
-        buf.put_u16_le(1);
-        encode_node_id(&mut buf, &NodeId::new());
-        encode_socket_addr(&mut buf, &test_addr());
-        buf.put_u64_le(1);
-        buf.put_u8(1);
-        buf.put_u16_le(1); // 1 slot range
-        buf.put_u16_le(0);
-        buf.put_u16_le(16384); // out of range
-
-        let result = GossipMessage::decode(&buf);
-        assert!(result.is_err(), "should reject slot >= 16384");
+        let buf = craft_welcome_with_raw_slot_range(0, crate::SLOT_COUNT);
+        let err = GossipMessage::decode(&buf).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidData,
+            "expected InvalidData for out-of-range slot, got {err:?}"
+        );
     }
 
-    // -- authenticated encode/decode tests --
-
     #[test]
-    fn authenticated_roundtrip() {
-        let secret = ClusterSecret::from_password("cluster-pass");
+    fn authenticated_roundtrip_and_rejections() {
+        let s1 = ClusterSecret::from_password("secret-a");
+        let s2 = ClusterSecret::from_password("secret-b");
         let msg = GossipMessage::Ping {
             seq: 42,
             repl_offset: 0,
             sender: NodeId::new(),
             updates: vec![],
         };
-        let encoded = msg.encode_authenticated(&secret);
-        let decoded =
-            GossipMessage::decode_authenticated(&encoded, &secret).expect("auth roundtrip");
-        assert_eq!(msg, decoded);
-    }
 
-    #[test]
-    fn wrong_secret_rejected() {
-        let s1 = ClusterSecret::from_password("secret-a");
-        let s2 = ClusterSecret::from_password("secret-b");
-        let msg = GossipMessage::Ping {
-            seq: 1,
-            repl_offset: 0,
-            sender: NodeId::new(),
-            updates: vec![],
-        };
         let encoded = msg.encode_authenticated(&s1);
-        let result = GossipMessage::decode_authenticated(&encoded, &s2);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn truncated_auth_message_rejected() {
-        let secret = ClusterSecret::from_password("test");
-        // too short to even contain a 32-byte tag
-        let result = GossipMessage::decode_authenticated(&[0u8; 16], &secret);
-        assert!(result.is_err());
+        assert_eq!(
+            GossipMessage::decode_authenticated(&encoded, &s1).unwrap(),
+            msg
+        );
+        assert_eq!(
+            GossipMessage::decode_authenticated(&encoded, &s2)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            GossipMessage::decode_authenticated(&[0u8; 16], &s1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -1232,14 +1196,13 @@ mod tests {
     fn a_large_welcome_is_split_into_datagrams() {
         let sender = NodeId::new();
         // every other slot, so each member carries thousands of ranges
-        let slots: Vec<SlotRange> = (0..2000).map(|i| SlotRange::new(i * 2, i * 2)).collect();
+        let slots: Vec<SlotRange> = (0..2000).map(|i| SlotRange::single(i * 2)).collect();
         let members: Vec<MemberInfo> = (0..20)
             .map(|i| MemberInfo {
                 id: NodeId::new(),
                 addr: test_addr(),
                 incarnation: i,
-                is_primary: true,
-                replicates: None,
+                role: PeerRole::Primary,
                 config_epoch: i,
                 slots: slots.clone(),
             })
@@ -1258,21 +1221,6 @@ mod tests {
             }
         }
         assert_eq!(received, members);
-
         assert_eq!(GossipMessage::welcomes(sender, Vec::new()).len(), 1);
-    }
-
-    #[test]
-    fn election_message_round_trips() {
-        let msg = GossipMessage::Election {
-            sender: NodeId::new(),
-            update: NodeUpdate::VoteRequest {
-                candidate: NodeId::new(),
-                failed_primary: NodeId::new(),
-                epoch: 9,
-                offset: 1234,
-            },
-        };
-        assert_eq!(GossipMessage::decode(&msg.encode()).unwrap(), msg);
     }
 }

@@ -5,8 +5,10 @@
 //! the message in each matching inbox, as Redis does. A connection waits on
 //! its inbox alone, however many channels it listens to.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -14,11 +16,12 @@ use dashmap::DashMap;
 use ember_core::glob_match;
 use tokio::sync::mpsc;
 
-/// Maximum allowed byte length for a pub/sub pattern.
+/// Default maximum allowed byte length for a pub/sub pattern, aligned with
+/// `EmberConfig::max_pattern_len`.
 ///
 /// Longer patterns provide no real-world value and allow clients to
 /// force repeated glob-match work on every PUBLISH call.
-const MAX_PATTERN_LEN: usize = 512;
+pub(crate) const MAX_PATTERN_LEN: usize = 256;
 
 /// Messages one subscriber's inbox holds. A subscriber that falls this far
 /// behind misses the messages published until it catches up.
@@ -63,16 +66,24 @@ impl Inbox {
 }
 
 /// The inboxes subscribed to each channel or pattern, keyed by subscriber.
-type Subscribers = DashMap<String, HashMap<u64, Arc<Inbox>>>;
+type Subscribers<K> = DashMap<K, HashMap<u64, Arc<Inbox>>>;
 
 /// Manages pub/sub state: channel subscriptions, pattern subscriptions,
 /// and message broadcasting.
 ///
 /// Shared across all connection handlers via `Arc<PubSubManager>`.
 pub struct PubSubManager {
-    channels: Subscribers,
-    patterns: Subscribers,
+    channels: Subscribers<String>,
+    patterns: Subscribers<Arc<str>>,
+    channel_subs: AtomicUsize,
+    pattern_subs: AtomicUsize,
     next_id: AtomicU64,
+}
+
+impl Default for PubSubManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PubSubManager {
@@ -80,42 +91,62 @@ impl PubSubManager {
         Self {
             channels: DashMap::new(),
             patterns: DashMap::new(),
+            channel_subs: AtomicUsize::new(0),
+            pattern_subs: AtomicUsize::new(0),
             next_id: AtomicU64::new(0),
         }
+    }
+
+    /// Returns `true` if there is at least one active channel or pattern
+    /// subscription. Single atomic check — used to skip formatting and
+    /// allocation for keyspace notifications when nobody is listening.
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        self.channel_subs.load(Ordering::Relaxed) > 0
+            || self.pattern_subs.load(Ordering::Relaxed) > 0
     }
 
     /// Publish a message to a channel. Returns the number of subscribers it
     /// was delivered to, exact and pattern subscriptions both counted.
     pub fn publish(&self, channel: &str, data: Bytes) -> usize {
-        let mut count = 0;
-
-        // allocate the channel name once; all PubMessage clones share the Arc
-        let channel_arc: Arc<str> = Arc::from(channel);
-
-        if let Some(inboxes) = self.channels.get(channel) {
-            let msg = PubMessage {
-                channel: Arc::clone(&channel_arc),
-                data: data.clone(),
-                pattern: None,
-            };
-            count += inboxes
-                .values()
-                .filter(|inbox| inbox.deliver(msg.clone()))
-                .count();
+        if !self.has_subscribers() {
+            return 0;
         }
 
-        for entry in self.patterns.iter() {
-            if glob_match(entry.key(), channel) {
+        let mut count = 0;
+        // allocate the channel name lazily only if at least one subscription matches
+        let mut channel_arc: Option<Arc<str>> = None;
+
+        if self.channel_subs.load(Ordering::Relaxed) > 0 {
+            if let Some(inboxes) = self.channels.get(channel) {
+                let ch = Arc::clone(channel_arc.get_or_insert_with(|| Arc::from(channel)));
                 let msg = PubMessage {
-                    channel: Arc::clone(&channel_arc),
+                    channel: ch,
                     data: data.clone(),
-                    pattern: Some(Arc::from(entry.key().as_str())),
+                    pattern: None,
                 };
-                count += entry
-                    .value()
+                count += inboxes
                     .values()
                     .filter(|inbox| inbox.deliver(msg.clone()))
                     .count();
+            }
+        }
+
+        if self.pattern_subs.load(Ordering::Relaxed) > 0 {
+            for entry in self.patterns.iter() {
+                if glob_match(entry.key(), channel) {
+                    let ch = Arc::clone(channel_arc.get_or_insert_with(|| Arc::from(channel)));
+                    let msg = PubMessage {
+                        channel: ch,
+                        data: data.clone(),
+                        pattern: Some(Arc::clone(entry.key())),
+                    };
+                    count += entry
+                        .value()
+                        .values()
+                        .filter(|inbox| inbox.deliver(msg.clone()))
+                        .count();
+                }
             }
         }
 
@@ -154,16 +185,34 @@ impl PubSubManager {
     }
 }
 
-fn add(map: &Subscribers, key: &str, id: u64, inbox: &Arc<Inbox>) {
-    map.entry(key.to_string())
-        .or_default()
-        .insert(id, Arc::clone(inbox));
+fn add<K>(map: &Subscribers<K>, counter: &AtomicUsize, key: &str, id: u64, inbox: &Arc<Inbox>)
+where
+    K: Eq + Hash + Borrow<str> + for<'a> From<&'a str>,
+{
+    let inserted = if let Some(mut inboxes) = map.get_mut(key) {
+        inboxes.insert(id, Arc::clone(inbox)).is_none()
+    } else {
+        map.entry(K::from(key))
+            .or_default()
+            .insert(id, Arc::clone(inbox))
+            .is_none()
+    };
+    if inserted {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Removes subscriber `id` from `key`, and `key` once nobody is left on it.
-fn remove(map: &Subscribers, key: &str, id: u64) {
-    if let Some(mut inboxes) = map.get_mut(key) {
-        inboxes.remove(&id);
+fn remove<K>(map: &Subscribers<K>, counter: &AtomicUsize, key: &str, id: u64)
+where
+    K: Eq + Hash + Borrow<str>,
+{
+    let removed = map
+        .get_mut(key)
+        .and_then(|mut inboxes| inboxes.remove(&id))
+        .is_some();
+    if removed {
+        counter.fetch_sub(1, Ordering::Relaxed);
     }
     // checks and removes under the map's lock, so a concurrent subscribe
     // cannot slip in between
@@ -203,14 +252,25 @@ impl Subscriber {
     /// Subscribes to a channel. Subscribing twice is a no-op, as in Redis.
     pub fn subscribe(&mut self, channel: &str) {
         if self.channels.insert(channel.to_string()) {
-            add(&self.pubsub.channels, channel, self.id, &self.inbox);
+            add(
+                &self.pubsub.channels,
+                &self.pubsub.channel_subs,
+                channel,
+                self.id,
+                &self.inbox,
+            );
         }
     }
 
     /// Unsubscribes from a channel, if subscribed.
     pub fn unsubscribe(&mut self, channel: &str) {
         if self.channels.remove(channel) {
-            remove(&self.pubsub.channels, channel, self.id);
+            remove(
+                &self.pubsub.channels,
+                &self.pubsub.channel_subs,
+                channel,
+                self.id,
+            );
         }
     }
 
@@ -221,7 +281,13 @@ impl Subscriber {
             return false;
         }
         if self.patterns.insert(pattern.to_string()) {
-            add(&self.pubsub.patterns, pattern, self.id, &self.inbox);
+            add(
+                &self.pubsub.patterns,
+                &self.pubsub.pattern_subs,
+                pattern,
+                self.id,
+                &self.inbox,
+            );
         }
         true
     }
@@ -229,7 +295,12 @@ impl Subscriber {
     /// Unsubscribes from a pattern, if subscribed.
     pub fn punsubscribe(&mut self, pattern: &str) {
         if self.patterns.remove(pattern) {
-            remove(&self.pubsub.patterns, pattern, self.id);
+            remove(
+                &self.pubsub.patterns,
+                &self.pubsub.pattern_subs,
+                pattern,
+                self.id,
+            );
         }
     }
 
@@ -272,10 +343,20 @@ impl Subscriber {
 impl Drop for Subscriber {
     fn drop(&mut self) {
         for channel in &self.channels {
-            remove(&self.pubsub.channels, channel, self.id);
+            remove(
+                &self.pubsub.channels,
+                &self.pubsub.channel_subs,
+                channel,
+                self.id,
+            );
         }
         for pattern in &self.patterns {
-            remove(&self.pubsub.patterns, pattern, self.id);
+            remove(
+                &self.pubsub.patterns,
+                &self.pubsub.pattern_subs,
+                pattern,
+                self.id,
+            );
         }
     }
 }
@@ -285,7 +366,7 @@ mod tests {
     use super::*;
 
     fn manager() -> Arc<PubSubManager> {
-        Arc::new(PubSubManager::new())
+        Arc::new(PubSubManager::default())
     }
 
     fn data(msg: &PubMessage) -> &[u8] {
@@ -295,8 +376,10 @@ mod tests {
     #[tokio::test]
     async fn subscribe_and_publish() {
         let mgr = manager();
+        assert!(!mgr.has_subscribers());
         let mut sub = Subscriber::new(Arc::clone(&mgr));
         sub.subscribe("test");
+        assert!(mgr.has_subscribers());
 
         assert_eq!(mgr.publish("test", Bytes::from("hello")), 1);
         let msg = sub.recv().await;
@@ -361,8 +444,10 @@ mod tests {
         b.subscribe("ch");
 
         a.unsubscribe("ch");
+        assert!(mgr.has_subscribers());
         assert_eq!(mgr.publish("ch", Bytes::new()), 1);
         b.unsubscribe("ch");
+        assert!(!mgr.has_subscribers());
         assert_eq!(mgr.publish("ch", Bytes::new()), 0);
         assert!(mgr.channel_names(None).is_empty());
     }
@@ -386,10 +471,12 @@ mod tests {
         sub.subscribe("a");
         sub.subscribe("b");
         assert!(sub.psubscribe("c.*"));
+        assert!(mgr.has_subscribers());
         assert_eq!(mgr.channel_names(None).len(), 2);
         assert_eq!(mgr.active_patterns(), 1);
 
         drop(sub);
+        assert!(!mgr.has_subscribers());
         assert!(mgr.channel_names(None).is_empty());
         assert_eq!(mgr.active_patterns(), 0);
     }

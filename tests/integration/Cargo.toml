@@ -2,6 +2,7 @@
 name = "ember-integration-tests"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 autobins = false
 
@@ -15,9 +16,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-
 bytes = { workspace = true }
 ember-client = { path = "../../crates/ember-client", default-features = false }
 ember-protocol = { workspace = true }
-ember-server = { path = "../../crates/ember-server", default-features = false }
 prost-reflect = { workspace = true }
-tempfile = "3"
+tempfile = { workspace = true }
 rcgen = "0.13"
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
@@ -26,11 +26,14 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true }
 prost = { workspace = true }
 # both come with tonic; the gRPC TLS test connects through them
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { workspace = true }
 tower = "0.5"
 
 [build-dependencies]
 tonic-build = { workspace = true }
 
 [features]
-protobuf = ["ember-server/protobuf"]
+protobuf = []
+
+[lints]
+workspace = true

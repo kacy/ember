@@ -1,406 +1,358 @@
-//! Runs a request against the keyspace: the one place each shard request
-//! maps to a keyspace operation.
+//! Request dispatch: executes a [`ShardRequest`] against a [`Keyspace`] and
+//! emits any resulting [`AofRecord`]s directly when write logging is active.
 
-use super::*;
+use std::time::Duration;
 
-/// Converts an `IncrError` result into a `ShardResponse::Integer`.
-fn incr_result(result: Result<i64, IncrError>) -> ShardResponse {
-    match result {
-        Ok(val) => ShardResponse::Integer(val),
-        Err(IncrError::WrongType) => ShardResponse::WrongType,
-        Err(IncrError::OutOfMemory) => ShardResponse::OutOfMemory,
-        Err(e) => ShardResponse::Err(e.to_string()),
-    }
-}
+use bytes::Bytes;
+use ember_persistence::aof::AofRecord;
+use ember_persistence::snapshot;
 
-/// Converts a `WriteError` result into a `ShardResponse::Len`.
-fn write_result_len(result: Result<usize, WriteError>) -> ShardResponse {
-    match result {
-        Ok(len) => ShardResponse::Len(len),
-        Err(WriteError::WrongType) => ShardResponse::WrongType,
-        Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-    }
-}
+use crate::keyspace::{
+    CopyError, ExpiryUpdate, IncrError, IncrFloatError, InsertPosition, Keyspace, ListSide,
+    LsetError, RenameError, SetCondition, SetResult, SortError, TtlResult, WriteError, WrongType,
+};
+#[cfg(feature = "vector")]
+use crate::keyspace::{VectorSearchError, VectorWriteError};
+use crate::types::Value;
 
-fn store_set_response(result: Result<(usize, Vec<String>), WriteError>) -> ShardResponse {
-    match result {
-        Ok((count, members)) => ShardResponse::SetStoreResult { count, members },
-        Err(WriteError::WrongType) => ShardResponse::WrongType,
-        Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-    }
-}
+use super::request::{LInsertRequest, ScoreSide};
+#[cfg(feature = "protobuf")]
+use super::request::{ProtoFindRequest, ProtoSetRequest};
+#[cfg(feature = "vector")]
+use super::request::{VAddBatchRequest, VAddRequest};
+use super::{aof, persistence, ShardRequest, ShardResponse};
 
-/// Largest string SETRANGE and SETBIT may build: 512 MB, the same as the
-/// largest bulk string a client can send.
+/// Largest string `SETRANGE` and `SETBIT` may build: 512 MB.
 const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
 
-/// Largest reply SRANDMEMBER, ZRANDMEMBER and HRANDFIELD may return. A
-/// negative count allows repeats, so the collection size does not bound it.
+/// Largest reply `SRANDMEMBER`, `ZRANDMEMBER`, and `HRANDFIELD` may return.
 const MAX_RANDOM_COUNT: u64 = 10_000_000;
 
-/// Returns an error message for requests whose arguments would make the shard
-/// allocate without bound. Both RESP and gRPC build shard requests, so the
-/// limits live here.
-fn limit_error(req: &ShardRequest) -> Option<&'static str> {
-    let msg = match req {
-        ShardRequest::SetRange { offset, value, .. }
-            if offset.saturating_add(value.len()) > MAX_STRING_LEN =>
-        {
-            "ERR string exceeds maximum allowed size (512MB)"
-        }
-        ShardRequest::SetBit { offset, .. } if *offset >= MAX_STRING_LEN as u64 * 8 => {
-            "ERR bit offset is not an integer or out of range"
-        }
-        ShardRequest::SRandMember { count, .. }
-        | ShardRequest::ZRandMember {
-            count: Some(count), ..
-        }
-        | ShardRequest::HRandField {
-            count: Some(count), ..
-        } if count.unsigned_abs() > MAX_RANDOM_COUNT => "ERR value is out of range",
-        _ => return None,
-    };
-    Some(msg)
+impl From<WrongType> for ShardResponse {
+    fn from(_: WrongType) -> Self {
+        Self::WrongType
+    }
 }
 
-/// Routes a request to the appropriate keyspace operation and returns a response.
+impl From<WriteError> for ShardResponse {
+    fn from(err: WriteError) -> Self {
+        match err {
+            WriteError::WrongType => Self::WrongType,
+            WriteError::OutOfMemory => Self::OutOfMemory,
+        }
+    }
+}
+
+impl From<IncrError> for ShardResponse {
+    fn from(err: IncrError) -> Self {
+        match err {
+            IncrError::WrongType => Self::WrongType,
+            IncrError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<IncrFloatError> for ShardResponse {
+    fn from(err: IncrFloatError) -> Self {
+        match err {
+            IncrFloatError::WrongType => Self::WrongType,
+            IncrFloatError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<RenameError> for ShardResponse {
+    fn from(err: RenameError) -> Self {
+        Self::Err(err.to_string())
+    }
+}
+
+impl From<CopyError> for ShardResponse {
+    fn from(err: CopyError) -> Self {
+        match err {
+            CopyError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<LsetError> for ShardResponse {
+    fn from(err: LsetError) -> Self {
+        match err {
+            LsetError::WrongType => Self::WrongType,
+            LsetError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<SortError> for ShardResponse {
+    fn from(err: SortError) -> Self {
+        match err {
+            SortError::WrongType => Self::WrongType,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "vector")]
+impl From<VectorWriteError> for ShardResponse {
+    fn from(err: VectorWriteError) -> Self {
+        match err {
+            VectorWriteError::WrongType => Self::WrongType,
+            VectorWriteError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "vector")]
+impl From<VectorSearchError> for ShardResponse {
+    fn from(err: VectorSearchError) -> Self {
+        match err {
+            VectorSearchError::WrongType => Self::WrongType,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+/// Maps a keyspace `Result` into a [`ShardResponse`] via `From<E>`.
+#[inline]
+fn respond<T, E: Into<ShardResponse>>(
+    result: Result<T, E>,
+    map: impl FnOnce(T) -> ShardResponse,
+) -> ShardResponse {
+    match result {
+        Ok(val) => map(val),
+        Err(err) => err.into(),
+    }
+}
+
+/// Pushes a single AOF record when write logging is active.
+#[inline]
+fn record_aof(aof: Option<&mut aof::AofBatch>, make: impl FnOnce() -> AofRecord) {
+    if let Some(records) = aof {
+        records.push(make());
+    }
+}
+
+/// Returns `ShardResponse::Bool(ok)` and logs a single AOF record if `ok`.
+#[inline]
+fn respond_bool(
+    ok: bool,
+    aof: Option<&mut aof::AofBatch>,
+    make: impl FnOnce() -> AofRecord,
+) -> ShardResponse {
+    if ok {
+        record_aof(aof, make);
+    }
+    ShardResponse::Bool(ok)
+}
+
+/// Consumes `req`, runs it against `ks`, and appends any mutation records to
+/// `aof` when logging is enabled (`Some`).
 ///
-/// This is the hot path — every read and write goes through here.
+/// Admin control requests and blocking list pops are intercepted before
+/// reaching `dispatch`.
 pub(super) fn dispatch(
     ks: &mut Keyspace,
-    req: &mut ShardRequest,
-    #[cfg(feature = "protobuf")] schema_registry: &Option<crate::schema::SharedSchemaRegistry>,
+    req: ShardRequest,
+    aof: Option<&mut aof::AofBatch>,
+    #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
 ) -> ShardResponse {
-    if let Some(msg) = limit_error(req) {
-        return ShardResponse::Err(msg.into());
-    }
     match req {
-        ShardRequest::Get { key } => match ks.get_string(key) {
-            Ok(val) => ShardResponse::Value(val.map(Value::String)),
-            Err(_) => ShardResponse::WrongType,
-        },
+        // Hot-path string and whole-key operations
+        ShardRequest::Get { key } => respond(ks.get_string(&key), |v| {
+            ShardResponse::Value(v.map(Value::String))
+        }),
         ShardRequest::Set {
             key,
             value,
             expire,
-            nx,
-            xx,
-        } => match ks.set(key.clone(), value.clone(), *expire, *nx, *xx) {
-            SetResult::Ok => ShardResponse::Ok,
-            SetResult::Blocked => ShardResponse::Value(None),
-            SetResult::OutOfMemory => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::Incr { key } => incr_result(ks.incr(key)),
-        ShardRequest::Decr { key } => incr_result(ks.decr(key)),
-        ShardRequest::IncrBy { key, delta } => incr_result(ks.incr_by(key, *delta)),
-        ShardRequest::DecrBy { key, delta } => match delta.checked_neg() {
-            Some(neg) => incr_result(ks.incr_by(key, neg)),
-            None => ShardResponse::Err("ERR increment or decrement would overflow".into()),
-        },
-        ShardRequest::IncrByFloat { key, delta } => match ks.incr_by_float(key, *delta) {
-            Ok(val) => ShardResponse::BulkString(val),
-            Err(IncrFloatError::WrongType) => ShardResponse::WrongType,
-            Err(IncrFloatError::OutOfMemory) => ShardResponse::OutOfMemory,
-            Err(e) => ShardResponse::Err(e.to_string()),
-        },
-        ShardRequest::Append { key, value } => write_result_len(ks.append(key, value)),
-        ShardRequest::Strlen { key } => match ks.strlen(key) {
-            Ok(len) => ShardResponse::Len(len),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::GetRange { key, start, end } => match ks.getrange(key, *start, *end) {
-            Ok(data) => ShardResponse::Value(Some(Value::String(data))),
-            Err(_) => ShardResponse::WrongType,
-        },
+            condition,
+        } => dispatch_set(ks, key, value, expire, condition, aof),
+        ShardRequest::Del { key } => respond_bool(ks.del(&key), aof, || AofRecord::Del { key }),
+        ShardRequest::Exists { key } => ShardResponse::Bool(ks.exists(&key)),
+        ShardRequest::Incr { key } => respond(ks.incr(&key), |v| {
+            record_aof(aof, || AofRecord::Incr { key });
+            ShardResponse::Integer(v)
+        }),
+        ShardRequest::Decr { key } => respond(ks.decr(&key), |v| {
+            record_aof(aof, || AofRecord::Decr { key });
+            ShardResponse::Integer(v)
+        }),
+        ShardRequest::IncrBy { key, delta } => respond(ks.incr_by(&key, delta), |v| {
+            record_aof(aof, || AofRecord::IncrBy { key, delta });
+            ShardResponse::Integer(v)
+        }),
+        ShardRequest::DecrBy { key, delta } => {
+            let Some(neg) = delta.checked_neg() else {
+                return ShardResponse::Err("ERR increment or decrement would overflow".into());
+            };
+            respond(ks.incr_by(&key, neg), |v| {
+                record_aof(aof, || AofRecord::DecrBy { key, delta });
+                ShardResponse::Integer(v)
+            })
+        }
+        ShardRequest::IncrByFloat { key, delta } => dispatch_incr_by_float(ks, key, delta, aof),
+        ShardRequest::Append { key, value } => respond(ks.append(&key, &value), |len| {
+            record_aof(aof, || AofRecord::Append { key, value });
+            ShardResponse::Len(len)
+        }),
+        ShardRequest::Strlen { key } => respond(ks.strlen(&key), ShardResponse::Len),
+        ShardRequest::GetRange { key, start, end } => respond(ks.getrange(&key, start, end), |d| {
+            ShardResponse::Value(Some(Value::String(d)))
+        }),
         ShardRequest::SetRange { key, offset, value } => {
-            write_result_len(ks.setrange(key, *offset, value))
-        }
-        ShardRequest::GetBit { key, offset } => match ks.getbit(key, *offset) {
-            Ok(bit) => ShardResponse::Integer(bit as i64),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SetBit { key, offset, value } => match ks.setbit(key, *offset, *value) {
-            Ok(old_bit) => ShardResponse::Integer(old_bit as i64),
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::BitCount { key, range } => match ks.bitcount(key, *range) {
-            Ok(count) => ShardResponse::Integer(count as i64),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::BitPos { key, bit, range } => match ks.bitpos(key, *bit, *range) {
-            Ok(pos) => ShardResponse::Integer(pos),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::BitOp { op, dest, keys } => match ks.bitop(*op, dest.clone(), keys) {
-            Ok(len) => ShardResponse::Integer(len as i64),
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::Keys { pattern } => {
-            let keys = ks.keys(pattern);
-            ShardResponse::StringArray(keys)
-        }
-        ShardRequest::Rename { key, newkey } => {
-            use crate::keyspace::RenameError;
-            match ks.rename(key, newkey) {
-                Ok(()) => ShardResponse::Ok,
-                Err(RenameError::NoSuchKey) => ShardResponse::Err("ERR no such key".into()),
+            if offset.saturating_add(value.len()) > MAX_STRING_LEN {
+                return ShardResponse::Err(
+                    "ERR string exceeds maximum allowed size (512MB)".into(),
+                );
             }
+            respond(ks.setrange(&key, offset, &value), |len| {
+                record_aof(aof, || AofRecord::SetRange { key, offset, value });
+                ShardResponse::Len(len)
+            })
         }
+        ShardRequest::GetBit { key, offset } => respond(ks.getbit(&key, offset), |b| {
+            ShardResponse::Integer(b as i64)
+        }),
+        ShardRequest::SetBit { key, offset, value } => {
+            if offset >= MAX_STRING_LEN as u64 * 8 {
+                return ShardResponse::Err(
+                    "ERR bit offset is not an integer or out of range".into(),
+                );
+            }
+            respond(ks.setbit(&key, offset, value), |old| {
+                record_aof(aof, || AofRecord::SetBit { key, offset, value });
+                ShardResponse::Integer(old as i64)
+            })
+        }
+        ShardRequest::BitCount { key, range } => respond(ks.bitcount(&key, range), |n| {
+            ShardResponse::Integer(n as i64)
+        }),
+        ShardRequest::BitPos { key, bit, range } => {
+            respond(ks.bitpos(&key, bit, range), ShardResponse::Integer)
+        }
+        ShardRequest::BitOp { op, dest, keys } => {
+            let aof_dest = aof.as_ref().map(|_| dest.clone());
+            respond(ks.bitop(op, dest, &keys), |len| {
+                record_aof(aof, || AofRecord::BitOp {
+                    op: u8::from(op),
+                    dest: aof_dest.unwrap_or_default(),
+                    keys,
+                });
+                ShardResponse::Integer(len as i64)
+            })
+        }
+        ShardRequest::GetDel { key } => respond(ks.getdel(&key), |val| {
+            if val.is_some() {
+                record_aof(aof, || AofRecord::Del { key });
+            }
+            ShardResponse::Value(val.map(Value::String))
+        }),
+        ShardRequest::GetEx { key, expire } => dispatch_getex(ks, key, expire, aof),
+        ShardRequest::GetSet { key, value } => {
+            let aof_val = aof.as_ref().map(|_| value.clone());
+            respond(ks.getset(&key, value), |old| {
+                record_aof(aof, || AofRecord::Set {
+                    key,
+                    value: aof_val.unwrap_or_default(),
+                    expire_ms: -1,
+                });
+                ShardResponse::Value(old.map(Value::String))
+            })
+        }
+        ShardRequest::MSetNx { pairs } => respond(ks.msetnx(&pairs), |set| {
+            if set {
+                if let Some(records) = aof {
+                    records.extend(pairs.into_iter().map(|(key, value)| AofRecord::Set {
+                        key,
+                        value,
+                        expire_ms: -1,
+                    }));
+                }
+            }
+            ShardResponse::Bool(set)
+        }),
+
+        // Keyspace & TTL operations
+        ShardRequest::Keys { pattern } => ShardResponse::StringArray(ks.keys(&pattern)),
+        ShardRequest::Rename { key, newkey } => respond(ks.rename(&key, &newkey), |()| {
+            record_aof(aof, || AofRecord::Rename { key, newkey });
+            ShardResponse::Ok
+        }),
         ShardRequest::Copy {
             source,
             destination,
             replace,
-        } => {
-            use crate::keyspace::CopyError;
-            match ks.copy(source, destination, *replace) {
-                Ok(copied) => ShardResponse::Bool(copied),
-                Err(CopyError::NoSuchKey) => ShardResponse::Err("ERR no such key".into()),
-                Err(CopyError::OutOfMemory) => ShardResponse::OutOfMemory,
-            }
-        }
-        ShardRequest::ObjectEncoding { key } => ShardResponse::EncodingName(ks.encoding(key)),
-        ShardRequest::Del { key } => ShardResponse::Bool(ks.del(key)),
+        } => respond(ks.copy(&source, &destination, replace), |copied| {
+            respond_bool(copied, aof, || AofRecord::Copy {
+                source,
+                destination,
+                replace,
+            })
+        }),
+        ShardRequest::ObjectEncoding { key } => ShardResponse::EncodingName(ks.encoding(&key)),
         ShardRequest::DelIfVersion { key, version } => {
-            ShardResponse::Bool(ks.key_version(key) == *version && ks.del(key))
+            // `peek_version` avoids inserting untracked/expired keys into `versions`.
+            let deleted = ks.peek_version(&key) == Some(version) && ks.del(&key);
+            respond_bool(deleted, aof, || AofRecord::Del { key })
         }
-        ShardRequest::Unlink { key } => ShardResponse::Bool(ks.unlink(key)),
-        ShardRequest::Exists { key } => ShardResponse::Bool(ks.exists(key)),
-        ShardRequest::RandomKey => match ks.random_key() {
-            Some(k) => ShardResponse::StringArray(vec![k]),
-            None => ShardResponse::StringArray(vec![]),
-        },
-        ShardRequest::Touch { key } => ShardResponse::Bool(ks.touch(key)),
+        ShardRequest::Unlink { key } => {
+            respond_bool(ks.unlink(&key), aof, || AofRecord::Del { key })
+        }
+        ShardRequest::RandomKey => ShardResponse::OptionalString(ks.random_key()),
+        ShardRequest::Touch { key } => ShardResponse::Bool(ks.touch(&key)),
         ShardRequest::Sort {
             key,
             desc,
             alpha,
             limit,
-        } => match ks.sort(key, *desc, *alpha, *limit) {
-            Ok(items) => ShardResponse::Array(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::Expire { key, seconds } => ShardResponse::Bool(ks.expire(key, *seconds)),
+        } => respond(ks.sort(&key, desc, alpha, limit), ShardResponse::Array),
+        ShardRequest::Expire { key, seconds } => {
+            respond_bool(ks.expire(&key, seconds), aof, || {
+                aof::expire_at(key, Duration::from_secs(seconds))
+            })
+        }
         ShardRequest::Expireat { key, timestamp } => {
-            ShardResponse::Bool(ks.expireat(key, *timestamp))
+            respond_bool(ks.expireat(&key, timestamp), aof, || AofRecord::Pexpireat {
+                key,
+                timestamp_ms: timestamp.saturating_mul(1000),
+            })
         }
-        ShardRequest::Ttl { key } => ShardResponse::Ttl(ks.ttl(key)),
-        ShardRequest::MemoryUsage { key } => {
-            ShardResponse::Integer(ks.memory_usage(key).map(|n| n as i64).unwrap_or(-1))
-        }
-        ShardRequest::Persist { key } => ShardResponse::Bool(ks.persist(key)),
-        ShardRequest::Pttl { key } => ShardResponse::Ttl(ks.pttl(key)),
         ShardRequest::Pexpire { key, milliseconds } => {
-            ShardResponse::Bool(ks.pexpire(key, *milliseconds))
+            respond_bool(ks.pexpire(&key, milliseconds), aof, || {
+                aof::expire_at(key, Duration::from_millis(milliseconds))
+            })
         }
         ShardRequest::Pexpireat { key, timestamp_ms } => {
-            ShardResponse::Bool(ks.pexpireat(key, *timestamp_ms))
+            respond_bool(ks.pexpireat(&key, timestamp_ms), aof, || {
+                AofRecord::Pexpireat { key, timestamp_ms }
+            })
         }
-        ShardRequest::LPush { key, values } => write_result_len(ks.lpush(key, values)),
-        ShardRequest::RPush { key, values } => write_result_len(ks.rpush(key, values)),
-        ShardRequest::LPop { key } => match ks.lpop(key) {
-            Ok(val) => ShardResponse::Value(val.map(Value::String)),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::RPop { key } => match ks.rpop(key) {
-            Ok(val) => ShardResponse::Value(val.map(Value::String)),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LPopCount { key, count } => match ks.lpop_count(key, *count) {
-            Ok(Some(items)) => ShardResponse::Array(items),
-            Ok(None) => ShardResponse::Value(None),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::RPopCount { key, count } => match ks.rpop_count(key, *count) {
-            Ok(Some(items)) => ShardResponse::Array(items),
-            Ok(None) => ShardResponse::Value(None),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LRange { key, start, stop } => match ks.lrange(key, *start, *stop) {
-            Ok(items) => ShardResponse::Array(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LLen { key } => match ks.llen(key) {
-            Ok(len) => ShardResponse::Len(len),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LIndex { key, index } => match ks.lindex(key, *index) {
-            Ok(val) => ShardResponse::Value(val.map(Value::String)),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LSet { key, index, value } => match ks.lset(key, *index, value.clone()) {
-            Ok(()) => ShardResponse::Ok,
-            Err(e) => match e {
-                LsetError::WrongType => ShardResponse::WrongType,
-                LsetError::NoSuchKey => ShardResponse::Err("ERR no such key".into()),
-                LsetError::IndexOutOfRange => ShardResponse::Err("ERR index out of range".into()),
-                LsetError::OutOfMemory => ShardResponse::OutOfMemory,
-            },
-        },
-        ShardRequest::LTrim { key, start, stop } => match ks.ltrim(key, *start, *stop) {
-            Ok(()) => ShardResponse::Ok,
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LInsert {
-            key,
-            before,
-            pivot,
-            value,
-        } => match ks.linsert(key, *before, pivot, value.clone()) {
-            Ok(n) => ShardResponse::Integer(n),
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::LRem { key, count, value } => match ks.lrem(key, *count, value) {
-            Ok(n) => ShardResponse::Len(n),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LPos {
-            key,
-            element,
-            rank,
-            count,
-            maxlen,
-        } => match ks.lpos(key, element, *rank, *count, *maxlen) {
-            Ok(positions) => ShardResponse::IntegerArray(positions),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::Type { key } => ShardResponse::TypeName(ks.value_type(key)),
-        ShardRequest::ZAdd {
-            key,
-            members,
-            nx,
-            xx,
-            gt,
-            lt,
-            ch,
-        } => {
-            let flags = ZAddFlags {
-                nx: *nx,
-                xx: *xx,
-                gt: *gt,
-                lt: *lt,
-                ch: *ch,
-            };
-            match ks.zadd(key, members, &flags) {
-                Ok(result) => ShardResponse::ZAddLen {
-                    count: result.count,
-                    applied: result.applied,
-                },
-                Err(WriteError::WrongType) => ShardResponse::WrongType,
-                Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-            }
+        ShardRequest::Persist { key } => {
+            respond_bool(ks.persist(&key), aof, || AofRecord::Persist { key })
         }
-        ShardRequest::ZRem { key, members } => match ks.zrem(key, members) {
-            Ok(removed) => ShardResponse::ZRemLen {
-                count: removed.len(),
-                removed,
-            },
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZScore { key, member } => match ks.zscore(key, member) {
-            Ok(score) => ShardResponse::Score(score),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZRank { key, member } => match ks.zrank(key, member) {
-            Ok(rank) => ShardResponse::Rank(rank),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZCard { key } => match ks.zcard(key) {
-            Ok(len) => ShardResponse::Len(len),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZRevRank { key, member } => match ks.zrevrank(key, member) {
-            Ok(rank) => ShardResponse::Rank(rank),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZRange {
-            key, start, stop, ..
-        } => match ks.zrange(key, *start, *stop) {
-            Ok(items) => ShardResponse::ScoredArray(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZRevRange {
-            key, start, stop, ..
-        } => match ks.zrevrange(key, *start, *stop) {
-            Ok(items) => ShardResponse::ScoredArray(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZCount { key, min, max } => match ks.zcount(key, *min, *max) {
-            Ok(count) => ShardResponse::Len(count),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZIncrBy {
-            key,
-            increment,
-            member,
-        } => match ks.zincrby(key, *increment, member) {
-            Ok(new_score) => ShardResponse::ZIncrByResult {
-                new_score,
-                member: member.clone(),
-            },
-            Err(IncrFloatError::WrongType) => ShardResponse::WrongType,
-            Err(IncrFloatError::OutOfMemory) => ShardResponse::OutOfMemory,
-            Err(e) => ShardResponse::Err(e.to_string()),
-        },
-        ShardRequest::ZRangeByScore {
-            key,
-            min,
-            max,
-            offset,
-            count,
-        } => match ks.zrangebyscore(key, *min, *max, *offset, *count) {
-            Ok(items) => ShardResponse::ScoredArray(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZRevRangeByScore {
-            key,
-            min,
-            max,
-            offset,
-            count,
-        } => match ks.zrevrangebyscore(key, *min, *max, *offset, *count) {
-            Ok(items) => ShardResponse::ScoredArray(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZPopMin { key, count } => match ks.zpopmin(key, *count) {
-            Ok(items) => ShardResponse::ZPopResult(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZPopMax { key, count } => match ks.zpopmax(key, *count) {
-            Ok(items) => ShardResponse::ZPopResult(items),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::LmpopSingle { key, left, count } => {
-            let result = if *left {
-                ks.lpop_count(key, *count)
-            } else {
-                ks.rpop_count(key, *count)
-            };
-            match result {
-                Ok(Some(items)) => ShardResponse::Array(items),
-                Ok(None) => ShardResponse::Value(None),
-                Err(_) => ShardResponse::WrongType,
-            }
-        }
-        ShardRequest::ZmpopSingle { key, min, count } => {
-            let result = if *min {
-                ks.zpopmin(key, *count)
-            } else {
-                ks.zpopmax(key, *count)
-            };
-            match result {
-                Ok(items) if !items.is_empty() => ShardResponse::ZPopResult(items),
-                Ok(_) => ShardResponse::Value(None),
-                Err(_) => ShardResponse::WrongType,
-            }
-        }
-        ShardRequest::DbSize => ShardResponse::KeyCount(ks.len()),
-        ShardRequest::Stats => ShardResponse::Stats(ks.stats()),
-        ShardRequest::KeyVersion { ref key } => ShardResponse::Version(Some(ks.key_version(key))),
+        ShardRequest::Ttl { key } => ShardResponse::Ttl(ks.ttl(&key)),
+        ShardRequest::Pttl { key } => ShardResponse::Ttl(ks.pttl(&key)),
+        ShardRequest::Expiretime { key } => ShardResponse::Integer(ks.expiretime(&key)),
+        ShardRequest::Pexpiretime { key } => ShardResponse::Integer(ks.pexpiretime(&key)),
+        ShardRequest::MemoryUsage { key } => ShardResponse::OptionalInt(ks.memory_usage(&key)),
+        ShardRequest::Type { key } => ShardResponse::TypeName(ks.value_type(&key)),
+        ShardRequest::DbSize => ShardResponse::Len(ks.len()),
+        ShardRequest::Stats => ShardResponse::Stats(Box::new(ks.stats())),
+        ShardRequest::KeyVersion { key } => ShardResponse::Version(ks.key_version(&key)),
         ShardRequest::FlushDb => {
             ks.clear();
+            record_aof(aof, || AofRecord::FlushAll);
+            ShardResponse::Ok
+        }
+        ShardRequest::FlushDbAsync => {
+            ks.flush_async();
+            record_aof(aof, || AofRecord::FlushAll);
             ShardResponse::Ok
         }
         ShardRequest::Scan {
@@ -408,235 +360,219 @@ pub(super) fn dispatch(
             count,
             pattern,
         } => {
-            let (next_cursor, keys) = ks.scan_keys(*cursor, *count, pattern.as_deref());
-            ShardResponse::Scan {
-                cursor: next_cursor,
-                keys,
-            }
+            let (cursor, keys) = ks.scan_keys(cursor, count, pattern.as_deref());
+            ShardResponse::Scan { cursor, keys }
         }
-        ShardRequest::HSet { key, fields } => write_result_len(ks.hset(key, fields)),
-        ShardRequest::HGet { key, field } => match ks.hget(key, field) {
-            Ok(val) => ShardResponse::Value(val.map(Value::String)),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HGetAll { key } => match ks.hgetall(key) {
-            Ok(fields) => ShardResponse::HashFields(fields),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HDel { key, fields } => match ks.hdel(key, fields) {
-            Ok(removed) => ShardResponse::HDelLen {
-                count: removed.len(),
-                removed,
-            },
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HExists { key, field } => match ks.hexists(key, field) {
-            Ok(exists) => ShardResponse::Bool(exists),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HLen { key } => match ks.hlen(key) {
-            Ok(len) => ShardResponse::Len(len),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HIncrBy { key, field, delta } => incr_result(ks.hincrby(key, field, *delta)),
-        ShardRequest::HIncrByFloat { key, field, delta } => {
-            match ks.hincrbyfloat(key, field, *delta) {
-                Ok(val) => ShardResponse::BulkString(val),
-                Err(IncrFloatError::WrongType) => ShardResponse::WrongType,
-                Err(IncrFloatError::OutOfMemory) => ShardResponse::OutOfMemory,
-                Err(e) => ShardResponse::Err(e.to_string()),
-            }
+        ShardRequest::CountKeysInSlot { slot } => ShardResponse::Len(ks.count_keys_in_slot(slot)),
+        ShardRequest::GetKeysInSlot { slot, count } => {
+            ShardResponse::StringArray(ks.get_keys_in_slot(slot, count))
         }
-        ShardRequest::HKeys { key } => match ks.hkeys(key) {
-            Ok(keys) => ShardResponse::StringArray(keys),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HVals { key } => match ks.hvals(key) {
-            Ok(vals) => ShardResponse::Array(vals),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HMGet { key, fields } => match ks.hmget(key, fields) {
-            Ok(vals) => ShardResponse::OptionalArray(vals),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HRandField {
+        ShardRequest::DumpKey { key } => dispatch_dump(ks, &key),
+        ShardRequest::RestoreKey {
             key,
+            ttl_ms,
+            data,
+            replace,
+        } => dispatch_restore(ks, key, ttl_ms, data, replace, aof),
+
+        // List operations
+        ShardRequest::LPush { key, values } => respond(ks.lpush(&key, &values), |len| {
+            record_aof(aof, || AofRecord::LPush { key, values });
+            ShardResponse::Len(len)
+        }),
+        ShardRequest::RPush { key, values } => respond(ks.rpush(&key, &values), |len| {
+            record_aof(aof, || AofRecord::RPush { key, values });
+            ShardResponse::Len(len)
+        }),
+        ShardRequest::LPop { key } => respond(ks.lpop(&key), |val| {
+            if val.is_some() {
+                record_aof(aof, || AofRecord::LPop { key });
+            }
+            ShardResponse::Value(val.map(Value::String))
+        }),
+        ShardRequest::RPop { key } => respond(ks.rpop(&key), |val| {
+            if val.is_some() {
+                record_aof(aof, || AofRecord::RPop { key });
+            }
+            ShardResponse::Value(val.map(Value::String))
+        }),
+        ShardRequest::LPopCount { key, count } => {
+            dispatch_list_pop_count(ks, key, ListSide::Left, count, aof)
+        }
+        ShardRequest::RPopCount { key, count } => {
+            dispatch_list_pop_count(ks, key, ListSide::Right, count, aof)
+        }
+        ShardRequest::LmpopSingle { key, side, count } => {
+            dispatch_list_pop_count(ks, key, side, count, aof)
+        }
+        ShardRequest::LRange { key, start, stop } => {
+            respond(ks.lrange(&key, start, stop), ShardResponse::Array)
+        }
+        ShardRequest::LLen { key } => respond(ks.llen(&key), ShardResponse::Len),
+        ShardRequest::LIndex { key, index } => respond(ks.lindex(&key, index), |v| {
+            ShardResponse::Value(v.map(Value::String))
+        }),
+        ShardRequest::LSet { key, index, value } => {
+            let aof_val = aof.as_ref().map(|_| value.clone());
+            respond(ks.lset(&key, index, value), |()| {
+                record_aof(aof, || AofRecord::LSet {
+                    key,
+                    index,
+                    value: aof_val.unwrap_or_default(),
+                });
+                ShardResponse::Ok
+            })
+        }
+        ShardRequest::LTrim { key, start, stop } => respond(ks.ltrim(&key, start, stop), |()| {
+            record_aof(aof, || AofRecord::LTrim { key, start, stop });
+            ShardResponse::Ok
+        }),
+        ShardRequest::LInsert(req) => dispatch_linsert(ks, *req, aof),
+        ShardRequest::LRem { key, count, value } => {
+            respond(ks.lrem(&key, count, &value), |removed| {
+                if removed > 0 {
+                    record_aof(aof, || AofRecord::LRem { key, count, value });
+                }
+                ShardResponse::Len(removed)
+            })
+        }
+        ShardRequest::LPos {
+            key,
+            element,
+            rank,
             count,
-            with_values,
-        } => match ks.hrandfield(key, *count, *with_values) {
-            Ok(pairs) => ShardResponse::HRandFieldResult(pairs),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SAdd { key, members } => write_result_len(ks.sadd(key, members)),
-        ShardRequest::SRem { key, members } => match ks.srem(key, members) {
-            Ok(count) => ShardResponse::Len(count),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SMembers { key } => match ks.smembers(key) {
-            Ok(members) => ShardResponse::StringArray(members),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SIsMember { key, member } => match ks.sismember(key, member) {
-            Ok(exists) => ShardResponse::Bool(exists),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SCard { key } => match ks.scard(key) {
-            Ok(count) => ShardResponse::Len(count),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SUnion { keys } => match ks.sunion(keys) {
-            Ok(members) => ShardResponse::StringArray(members),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SInter { keys } => match ks.sinter(keys) {
-            Ok(members) => ShardResponse::StringArray(members),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SDiff { keys } => match ks.sdiff(keys) {
-            Ok(members) => ShardResponse::StringArray(members),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SUnionStore { dest, keys } => store_set_response(ks.sunionstore(dest, keys)),
-        ShardRequest::SInterStore { dest, keys } => store_set_response(ks.sinterstore(dest, keys)),
-        ShardRequest::SDiffStore { dest, keys } => store_set_response(ks.sdiffstore(dest, keys)),
-        ShardRequest::SRandMember { key, count } => match ks.srandmember(key, *count) {
-            Ok(members) => ShardResponse::StringArray(members),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SPop { key, count } => match ks.spop(key, *count) {
-            Ok(members) => ShardResponse::StringArray(members),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SMisMember { key, members } => match ks.smismember(key, members) {
-            Ok(results) => ShardResponse::BoolArray(results),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SMove {
-            source,
-            destination,
-            member,
-        } => match ks.smove(source, destination, member) {
-            Ok(moved) => ShardResponse::Bool(moved),
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::SInterCard { keys, limit } => match ks.sintercard(keys, *limit) {
-            Ok(n) => ShardResponse::Integer(n as i64),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::Expiretime { key } => ShardResponse::Integer(ks.expiretime(key)),
-        ShardRequest::Pexpiretime { key } => ShardResponse::Integer(ks.pexpiretime(key)),
+            maxlen,
+        } => respond(
+            ks.lpos(&key, &element, rank, count, maxlen),
+            ShardResponse::IntegerArray,
+        ),
         ShardRequest::LMove {
             source,
             destination,
-            src_left,
-            dst_left,
-        } => match ks.lmove(source, destination, *src_left, *dst_left) {
-            Ok(Some(v)) => ShardResponse::Value(Some(Value::String(v))),
-            Ok(None) => ShardResponse::Value(None),
-            Err(e) => match e {
-                WriteError::WrongType => ShardResponse::WrongType,
-                WriteError::OutOfMemory => ShardResponse::OutOfMemory,
-            },
-        },
-        ShardRequest::GetDel { key } => match ks.getdel(key) {
-            Ok(Some(v)) => ShardResponse::Value(Some(Value::String(v))),
-            Ok(None) => ShardResponse::Value(None),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::GetEx { key, expire } => {
-            let dur = expire.map(|opt| opt.map(Duration::from_millis));
-            match ks.getex(key, dur) {
-                Ok(Some(v)) => ShardResponse::Value(Some(Value::String(v))),
-                Ok(None) => ShardResponse::Value(None),
-                Err(_) => ShardResponse::WrongType,
+            src_side,
+            dst_side,
+        } => dispatch_lmove(ks, source, destination, src_side, dst_side, aof),
+
+        // Sorted set operations
+        ShardRequest::ZAdd {
+            key,
+            members,
+            flags,
+        } => respond(ks.zadd(&key, &members, &flags), |result| {
+            if !result.applied.is_empty() {
+                record_aof(aof, || AofRecord::ZAdd {
+                    key,
+                    members: result.applied,
+                });
             }
+            ShardResponse::Len(result.count)
+        }),
+        ShardRequest::ZRem { key, members } => respond(ks.zrem(&key, &members), |removed| {
+            let count = removed.len();
+            if count > 0 {
+                record_aof(aof, || AofRecord::ZRem {
+                    key,
+                    members: removed,
+                });
+            }
+            ShardResponse::Len(count)
+        }),
+        ShardRequest::ZScore { key, member } => {
+            respond(ks.zscore(&key, &member), ShardResponse::Score)
         }
-        ShardRequest::GetSet { key, value } => match ks.getset(key, value.clone()) {
-            Ok(old) => ShardResponse::Value(old.map(Value::String)),
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::MSetNx { pairs } => match ks.msetnx(pairs) {
-            Ok(set) => ShardResponse::Bool(set),
-            Err(_) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::ZDiff { keys } => match ks.zdiff(keys) {
-            Ok(pairs) => ShardResponse::ScoredArray(pairs),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZInter { keys } => match ks.zinter(keys) {
-            Ok(pairs) => ShardResponse::ScoredArray(pairs),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZUnion { keys } => match ks.zunion(keys) {
-            Ok(pairs) => ShardResponse::ScoredArray(pairs),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::ZDiffStore { dest, keys } => match ks.zdiffstore(dest, keys) {
-            Ok((count, members)) => ShardResponse::ZStoreResult { count, members },
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::ZInterStore { dest, keys } => match ks.zinterstore(dest, keys) {
-            Ok((count, members)) => ShardResponse::ZStoreResult { count, members },
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
-        ShardRequest::ZUnionStore { dest, keys } => match ks.zunionstore(dest, keys) {
-            Ok((count, members)) => ShardResponse::ZStoreResult { count, members },
-            Err(WriteError::WrongType) => ShardResponse::WrongType,
-            Err(WriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-        },
+        ShardRequest::ZRank { key, member } => {
+            respond(ks.zrank(&key, &member), ShardResponse::Rank)
+        }
+        ShardRequest::ZRevRank { key, member } => {
+            respond(ks.zrevrank(&key, &member), ShardResponse::Rank)
+        }
+        ShardRequest::ZCard { key } => respond(ks.zcard(&key), ShardResponse::Len),
+        ShardRequest::ZRange { key, start, stop } => {
+            respond(ks.zrange(&key, start, stop), ShardResponse::ScoredArray)
+        }
+        ShardRequest::ZRevRange { key, start, stop } => {
+            respond(ks.zrevrange(&key, start, stop), ShardResponse::ScoredArray)
+        }
+        ShardRequest::ZCount { key, min, max } => {
+            respond(ks.zcount(&key, min, max), ShardResponse::Len)
+        }
+        ShardRequest::ZIncrBy {
+            key,
+            increment,
+            member,
+        } => respond(ks.zincrby(&key, increment, &member), |new_score| {
+            // Persist as ZADD with the final score to avoid float drift on replay.
+            record_aof(aof, || AofRecord::ZAdd {
+                key,
+                members: vec![(new_score, member)],
+            });
+            ShardResponse::Score(Some(new_score))
+        }),
+        ShardRequest::ZRangeByScore {
+            key,
+            min,
+            max,
+            offset,
+            count,
+        } => respond(
+            ks.zrangebyscore(&key, min, max, offset, count),
+            ShardResponse::ScoredArray,
+        ),
+        ShardRequest::ZRevRangeByScore {
+            key,
+            min,
+            max,
+            offset,
+            count,
+        } => respond(
+            ks.zrevrangebyscore(&key, min, max, offset, count),
+            ShardResponse::ScoredArray,
+        ),
+        ShardRequest::ZPopMin { key, count } => {
+            dispatch_zpop(ks, key, ScoreSide::Min, count, false, aof)
+        }
+        ShardRequest::ZPopMax { key, count } => {
+            dispatch_zpop(ks, key, ScoreSide::Max, count, false, aof)
+        }
+        ShardRequest::ZmpopSingle { key, side, count } => {
+            dispatch_zpop(ks, key, side, count, true, aof)
+        }
+        ShardRequest::ZDiff { keys } => respond(ks.zdiff(&keys), ShardResponse::ScoredArray),
+        ShardRequest::ZInter { keys } => respond(ks.zinter(&keys), ShardResponse::ScoredArray),
+        ShardRequest::ZUnion { keys } => respond(ks.zunion(&keys), ShardResponse::ScoredArray),
+        ShardRequest::ZDiffStore { dest, keys } => {
+            let res = ks.zdiffstore(&dest, &keys);
+            dispatch_zstore(res, dest, aof)
+        }
+        ShardRequest::ZInterStore { dest, keys } => {
+            let res = ks.zinterstore(&dest, &keys);
+            dispatch_zstore(res, dest, aof)
+        }
+        ShardRequest::ZUnionStore { dest, keys } => {
+            let res = ks.zunionstore(&dest, &keys);
+            dispatch_zstore(res, dest, aof)
+        }
         ShardRequest::ZRandMember {
             key,
             count,
             with_scores,
-        } => match ks.zrandmember(key, *count, *with_scores) {
-            Ok(pairs) => ShardResponse::ZRandMemberResult(pairs),
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::SScan {
-            key,
-            cursor,
-            count,
-            pattern,
-        } => match ks.scan_set(key, *cursor, *count, pattern.as_deref()) {
-            Ok((next, members)) => {
-                let items = members.into_iter().map(Bytes::from).collect();
-                ShardResponse::CollectionScan {
-                    cursor: next,
-                    items,
-                }
+        } => {
+            if count.is_some_and(|c| c.unsigned_abs() > MAX_RANDOM_COUNT) {
+                return ShardResponse::Err("ERR value is out of range".into());
             }
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::HScan {
-            key,
-            cursor,
-            count,
-            pattern,
-        } => match ks.scan_hash(key, *cursor, *count, pattern.as_deref()) {
-            Ok((next, fields)) => {
-                let mut items = Vec::with_capacity(fields.len() * 2);
-                for (field, value) in fields {
-                    items.push(Bytes::from(field));
-                    items.push(value);
-                }
-                ShardResponse::CollectionScan {
-                    cursor: next,
-                    items,
-                }
-            }
-            Err(_) => ShardResponse::WrongType,
-        },
+            respond(
+                ks.zrandmember(&key, count, with_scores),
+                ShardResponse::ZRandMemberResult,
+            )
+        }
         ShardRequest::ZScan {
             key,
             cursor,
             count,
             pattern,
-        } => match ks.scan_sorted_set(key, *cursor, *count, pattern.as_deref()) {
-            Ok((next, members)) => {
+        } => respond(
+            ks.scan_sorted_set(&key, cursor, count, pattern.as_deref()),
+            |(next, members)| {
                 let mut items = Vec::with_capacity(members.len() * 2);
                 for (member, score) in members {
                     items.push(Bytes::from(member));
@@ -646,241 +582,235 @@ pub(super) fn dispatch(
                     cursor: next,
                     items,
                 }
+            },
+        ),
+
+        // Hash operations
+        ShardRequest::HSet { key, fields } => respond(ks.hset(&key, &fields), |count| {
+            record_aof(aof, || AofRecord::HSet { key, fields });
+            ShardResponse::Len(count)
+        }),
+        ShardRequest::HGet { key, field } => respond(ks.hget(&key, &field), |v| {
+            ShardResponse::Value(v.map(Value::String))
+        }),
+        ShardRequest::HGetAll { key } => respond(ks.hgetall(&key), ShardResponse::HashFields),
+        ShardRequest::HDel { key, fields } => respond(ks.hdel(&key, &fields), |removed| {
+            let count = removed.len();
+            if count > 0 {
+                record_aof(aof, || AofRecord::HDel {
+                    key,
+                    fields: removed,
+                });
             }
-            Err(_) => ShardResponse::WrongType,
-        },
-        ShardRequest::CountKeysInSlot { slot } => {
-            ShardResponse::KeyCount(ks.count_keys_in_slot(*slot))
+            ShardResponse::Len(count)
+        }),
+        ShardRequest::HExists { key, field } => {
+            respond(ks.hexists(&key, &field), ShardResponse::Bool)
         }
-        ShardRequest::GetKeysInSlot { slot, count } => {
-            ShardResponse::StringArray(ks.get_keys_in_slot(*slot, *count))
+        ShardRequest::HLen { key } => respond(ks.hlen(&key), ShardResponse::Len),
+        ShardRequest::HIncrBy { key, field, delta } => {
+            respond(ks.hincrby(&key, &field, delta), |val| {
+                record_aof(aof, || AofRecord::HIncrBy { key, field, delta });
+                ShardResponse::Integer(val)
+            })
         }
-        ShardRequest::DumpKey { key } => match ks.dump(key) {
-            Some((value, ttl_ms)) => {
-                let snap = persistence::value_to_snap(value);
-                let data = snapshot::serialize_snap_value(&snap);
-                let version = ks.key_version(key);
-                match data {
-                    Ok(data) => ShardResponse::KeyDump {
-                        data,
-                        ttl_ms,
-                        version,
-                    },
-                    Err(e) => ShardResponse::Err(format!("ERR snapshot serialization failed: {e}")),
-                }
-            }
-            None => ShardResponse::Value(None),
-        },
-        ShardRequest::RestoreKey {
+        ShardRequest::HIncrByFloat { key, field, delta } => {
+            respond(ks.hincrbyfloat(&key, &field, delta), |val| {
+                // Persist as HSET with the resulting float string to avoid replay drift.
+                record_aof(aof, || AofRecord::HSet {
+                    key,
+                    fields: vec![(field, Bytes::from(val.clone()))],
+                });
+                ShardResponse::BulkString(val)
+            })
+        }
+        ShardRequest::HKeys { key } => respond(ks.hkeys(&key), ShardResponse::StringArray),
+        ShardRequest::HVals { key } => respond(ks.hvals(&key), ShardResponse::Array),
+        ShardRequest::HMGet { key, fields } => {
+            respond(ks.hmget(&key, &fields), ShardResponse::OptionalArray)
+        }
+        ShardRequest::HRandField {
             key,
-            ttl_ms,
-            data,
-            replace,
-        } => match snapshot::deserialize_snap_value(data) {
-            Ok(snap) => {
-                let exists = ks.exists(key);
-                if exists && !*replace {
-                    ShardResponse::Err("ERR Target key name already exists".into())
-                } else {
-                    let value = persistence::snap_to_value(snap);
-                    let ttl = if *ttl_ms == 0 {
-                        None
-                    } else {
-                        Some(Duration::from_millis(*ttl_ms))
-                    };
-                    if ks.restore_within_limit(key.clone(), value, ttl) {
-                        ShardResponse::Ok
-                    } else {
-                        ShardResponse::OutOfMemory
-                    }
-                }
-            }
-            Err(e) => ShardResponse::Err(format!("ERR DUMP payload corrupted: {e}")),
-        },
-        #[cfg(feature = "vector")]
-        ShardRequest::VAdd {
-            key,
-            element,
-            vector,
-            metric,
-            quantization,
-            connectivity,
-            expansion_add,
+            count,
+            with_values,
         } => {
-            use crate::types::vector::{DistanceMetric, QuantizationType};
-            match ks.vadd(
-                key,
-                element.clone(),
-                vector.clone(),
-                DistanceMetric::from_u8(*metric),
-                QuantizationType::from_u8(*quantization),
-                *connectivity as usize,
-                *expansion_add as usize,
-            ) {
-                Ok(result) => ShardResponse::VAddResult {
-                    element: result.element,
-                    vector: result.vector,
-                    added: result.added,
-                },
-                Err(crate::keyspace::VectorWriteError::WrongType) => ShardResponse::WrongType,
-                Err(crate::keyspace::VectorWriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-                Err(crate::keyspace::VectorWriteError::IndexError(e)) => {
-                    ShardResponse::Err(format!("ERR vector index: {e}"))
-                }
+            if count.is_some_and(|c| c.unsigned_abs() > MAX_RANDOM_COUNT) {
+                return ShardResponse::Err("ERR value is out of range".into());
             }
+            respond(
+                ks.hrandfield(&key, count, with_values),
+                ShardResponse::HRandFieldResult,
+            )
         }
-        #[cfg(feature = "vector")]
-        ShardRequest::VAddBatch {
+        ShardRequest::HScan {
             key,
-            entries,
-            metric,
-            quantization,
-            connectivity,
-            expansion_add,
-            ..
-        } => {
-            use crate::types::vector::{DistanceMetric, QuantizationType};
-            // take ownership of entries to avoid cloning vectors during
-            // batch insertion. the entries vec in the request becomes empty,
-            // which is fine because to_aof_records uses response.applied
-            // instead of request.entries.
-            let owned_entries = std::mem::take(entries);
-            match ks.vadd_batch(
-                key,
-                owned_entries,
-                DistanceMetric::from_u8(*metric),
-                QuantizationType::from_u8(*quantization),
-                *connectivity as usize,
-                *expansion_add as usize,
-            ) {
-                Ok(result) => ShardResponse::VAddBatchResult {
-                    added_count: result.added_count,
-                    applied: result.applied,
-                    removed: result.removed,
-                    error: result.error,
-                },
-                Err(crate::keyspace::VectorWriteError::WrongType) => ShardResponse::WrongType,
-                Err(crate::keyspace::VectorWriteError::OutOfMemory) => ShardResponse::OutOfMemory,
-                Err(crate::keyspace::VectorWriteError::IndexError(e)) => {
-                    ShardResponse::Err(format!("ERR vector index: {e}"))
+            cursor,
+            count,
+            pattern,
+        } => respond(
+            ks.scan_hash(&key, cursor, count, pattern.as_deref()),
+            |(next, fields)| {
+                let mut items = Vec::with_capacity(fields.len() * 2);
+                for (field, value) in fields {
+                    items.push(Bytes::from(field));
+                    items.push(value);
+                }
+                ShardResponse::CollectionScan {
+                    cursor: next,
+                    items,
+                }
+            },
+        ),
+
+        // Set operations
+        ShardRequest::SAdd { key, members } => respond(ks.sadd(&key, &members), |count| {
+            if count > 0 {
+                record_aof(aof, || AofRecord::SAdd { key, members });
+            }
+            ShardResponse::Len(count)
+        }),
+        ShardRequest::SRem { key, members } => respond(ks.srem(&key, &members), |count| {
+            if count > 0 {
+                record_aof(aof, || AofRecord::SRem { key, members });
+            }
+            ShardResponse::Len(count)
+        }),
+        ShardRequest::SMembers { key } => respond(ks.smembers(&key), ShardResponse::StringArray),
+        ShardRequest::SIsMember { key, member } => {
+            respond(ks.sismember(&key, &member), ShardResponse::Bool)
+        }
+        ShardRequest::SCard { key } => respond(ks.scard(&key), ShardResponse::Len),
+        ShardRequest::SUnion { keys } => respond(ks.sunion(&keys), ShardResponse::StringArray),
+        ShardRequest::SInter { keys } => respond(ks.sinter(&keys), ShardResponse::StringArray),
+        ShardRequest::SDiff { keys } => respond(ks.sdiff(&keys), ShardResponse::StringArray),
+        ShardRequest::SUnionStore { dest, keys } => {
+            let res = ks.sunionstore(&dest, &keys);
+            dispatch_set_store(res, dest, aof)
+        }
+        ShardRequest::SInterStore { dest, keys } => {
+            let res = ks.sinterstore(&dest, &keys);
+            dispatch_set_store(res, dest, aof)
+        }
+        ShardRequest::SDiffStore { dest, keys } => {
+            let res = ks.sdiffstore(&dest, &keys);
+            dispatch_set_store(res, dest, aof)
+        }
+        ShardRequest::SRandMember { key, count } => {
+            if count.unsigned_abs() > MAX_RANDOM_COUNT {
+                return ShardResponse::Err("ERR value is out of range".into());
+            }
+            respond(ks.srandmember(&key, count), ShardResponse::StringArray)
+        }
+        ShardRequest::SPop { key, count } => respond(ks.spop(&key, count), |members| {
+            if !members.is_empty() {
+                record_aof(aof, || AofRecord::SRem {
+                    key,
+                    members: members.clone(),
+                });
+            }
+            ShardResponse::StringArray(members)
+        }),
+        ShardRequest::SMisMember { key, members } => {
+            respond(ks.smismember(&key, &members), ShardResponse::BoolArray)
+        }
+        ShardRequest::SMove {
+            source,
+            destination,
+            member,
+        } => respond(ks.smove(&source, &destination, &member), |moved| {
+            if moved {
+                if let Some(records) = aof {
+                    records.push(AofRecord::SRem {
+                        key: source,
+                        members: vec![member.clone()],
+                    });
+                    records.push(AofRecord::SAdd {
+                        key: destination,
+                        members: vec![member],
+                    });
                 }
             }
-        }
+            ShardResponse::Bool(moved)
+        }),
+        ShardRequest::SInterCard { keys, limit } => respond(ks.sintercard(&keys, limit), |n| {
+            ShardResponse::Integer(n as i64)
+        }),
+        ShardRequest::SScan {
+            key,
+            cursor,
+            count,
+            pattern,
+        } => respond(
+            ks.scan_set(&key, cursor, count, pattern.as_deref()),
+            |(next, members)| ShardResponse::CollectionScan {
+                cursor: next,
+                items: members.into_iter().map(Bytes::from).collect(),
+            },
+        ),
+
+        // Vector operations
+        #[cfg(feature = "vector")]
+        ShardRequest::VAdd(req) => dispatch_vadd(ks, *req, aof),
+        #[cfg(feature = "vector")]
+        ShardRequest::VAddBatch(req) => dispatch_vadd_batch(ks, *req, aof),
         #[cfg(feature = "vector")]
         ShardRequest::VSim {
             key,
             query,
             count,
             ef_search,
-        } => match ks.vsim(key, query, *count, *ef_search) {
-            Ok(results) => ShardResponse::VSimResult(
+        } => respond(ks.vsim(&key, &query, count, ef_search), |results| {
+            ShardResponse::VSimResult(
                 results
                     .into_iter()
                     .map(|r| (r.element, r.distance))
                     .collect(),
-            ),
-            Err(_) => ShardResponse::WrongType,
-        },
+            )
+        }),
         #[cfg(feature = "vector")]
-        ShardRequest::VRem { key, element } => match ks.vrem(key, element) {
-            Ok(removed) => ShardResponse::Bool(removed),
-            Err(_) => ShardResponse::WrongType,
-        },
+        ShardRequest::VRem { key, element } => respond(ks.vrem(&key, &element), |removed| {
+            respond_bool(removed, aof, || AofRecord::VRem { key, element })
+        }),
         #[cfg(feature = "vector")]
-        ShardRequest::VGet { key, element } => match ks.vget(key, element) {
-            Ok(data) => ShardResponse::VectorData(data),
-            Err(_) => ShardResponse::WrongType,
-        },
+        ShardRequest::VGet { key, element } => {
+            respond(ks.vget(&key, &element), ShardResponse::VectorData)
+        }
         #[cfg(feature = "vector")]
-        ShardRequest::VCard { key } => match ks.vcard(key) {
-            Ok(count) => ShardResponse::Integer(count as i64),
-            Err(_) => ShardResponse::WrongType,
-        },
+        ShardRequest::VCard { key } => {
+            respond(ks.vcard(&key), |n| ShardResponse::Integer(n as i64))
+        }
         #[cfg(feature = "vector")]
-        ShardRequest::VDim { key } => match ks.vdim(key) {
-            Ok(dim) => ShardResponse::Integer(dim as i64),
-            Err(_) => ShardResponse::WrongType,
-        },
+        ShardRequest::VDim { key } => respond(ks.vdim(&key), |d| ShardResponse::Integer(d as i64)),
         #[cfg(feature = "vector")]
-        ShardRequest::VInfo { key } => match ks.vinfo(key) {
-            Ok(Some(info)) => {
-                let fields = vec![
-                    ("dim".to_owned(), info.dim.to_string()),
-                    ("count".to_owned(), info.count.to_string()),
-                    ("metric".to_owned(), info.metric.to_string()),
-                    ("quantization".to_owned(), info.quantization.to_string()),
-                    ("connectivity".to_owned(), info.connectivity.to_string()),
-                    ("expansion_add".to_owned(), info.expansion_add.to_string()),
-                ];
-                ShardResponse::VectorInfo(Some(fields))
-            }
-            Ok(None) => ShardResponse::VectorInfo(None),
-            Err(_) => ShardResponse::WrongType,
-        },
+        ShardRequest::VInfo { key } => dispatch_vinfo(ks, &key),
+
+        // Protobuf operations
         #[cfg(feature = "protobuf")]
-        ShardRequest::ProtoSet {
-            key,
-            type_name,
-            data,
-            expire,
-            nx,
-            xx,
-        } => {
-            if *nx && ks.exists(key) {
-                return ShardResponse::Value(None);
-            }
-            if *xx && !ks.exists(key) {
-                return ShardResponse::Value(None);
-            }
-            match ks.proto_set(key.clone(), type_name.clone(), data.clone(), *expire) {
-                SetResult::Ok | SetResult::Blocked => ShardResponse::Ok,
-                SetResult::OutOfMemory => ShardResponse::OutOfMemory,
-            }
+        ShardRequest::ProtoSet(req) => dispatch_proto_set(ks, *req, aof),
+        #[cfg(feature = "protobuf")]
+        ShardRequest::ProtoGet { key } => respond(ks.proto_get(&key), |v| {
+            ShardResponse::ProtoValue(v.map(Box::new))
+        }),
+        #[cfg(feature = "protobuf")]
+        ShardRequest::ProtoType { key } => {
+            respond(ks.proto_type(&key), ShardResponse::OptionalString)
         }
         #[cfg(feature = "protobuf")]
-        ShardRequest::ProtoGet { key } => match ks.proto_get(key) {
-            Ok(val) => ShardResponse::ProtoValue(val),
-            Err(_) => ShardResponse::WrongType,
-        },
-        #[cfg(feature = "protobuf")]
-        ShardRequest::ProtoType { key } => match ks.proto_type(key) {
-            Ok(name) => ShardResponse::ProtoTypeName(name),
-            Err(_) => ShardResponse::WrongType,
-        },
-        // the primary registered the schema before sending this, which
-        // only logs it. a replica, or a replay, registers it here; a schema
-        // already registered is left as it is
-        #[cfg(feature = "protobuf")]
         ShardRequest::ProtoRegisterAof { name, descriptor } => {
-            if let Some(registry) = schema_registry {
-                if let Ok(mut registry) = registry.write() {
-                    registry.restore(name.clone(), descriptor.clone());
-                }
-            }
-            ShardResponse::Ok
+            dispatch_proto_register(name, descriptor, schema_registry, aof)
         }
         #[cfg(feature = "protobuf")]
         ShardRequest::ProtoSetField {
             key,
             field_path,
             value,
-        } => dispatch_proto_field_op(ks, schema_registry, key, |reg, type_name, data, ttl| {
-            let new_data = reg.set_field(type_name, data, field_path, value)?;
-            Ok(ShardResponse::ProtoFieldUpdated {
-                type_name: type_name.to_owned(),
-                data: new_data,
-                expire: ttl,
-            })
+        } => dispatch_proto_field_op(ks, schema_registry, key, aof, |reg, type_name, data| {
+            reg.set_field(type_name, data, &field_path, &value)
         }),
         #[cfg(feature = "protobuf")]
         ShardRequest::ProtoDelField { key, field_path } => {
-            dispatch_proto_field_op(ks, schema_registry, key, |reg, type_name, data, ttl| {
-                let new_data = reg.clear_field(type_name, data, field_path)?;
-                Ok(ShardResponse::ProtoFieldUpdated {
-                    type_name: type_name.to_owned(),
-                    data: new_data,
-                    expire: ttl,
-                })
+            dispatch_proto_field_op(ks, schema_registry, key, aof, |reg, type_name, data| {
+                reg.clear_field(type_name, data, &field_path)
             })
         }
         #[cfg(feature = "protobuf")]
@@ -890,68 +820,486 @@ pub(super) fn dispatch(
             pattern,
             type_name,
         } => {
-            let (next_cursor, keys) =
-                ks.scan_proto_keys(*cursor, *count, pattern.as_deref(), type_name.as_deref());
-            ShardResponse::Scan {
-                cursor: next_cursor,
-                keys,
-            }
+            let (cursor, keys) =
+                ks.scan_proto_keys(cursor, count, pattern.as_deref(), type_name.as_deref());
+            ShardResponse::Scan { cursor, keys }
         }
         #[cfg(feature = "protobuf")]
-        ShardRequest::ProtoFind {
-            cursor,
-            count,
-            pattern,
-            type_name,
-            field_path,
-            field_value,
-        } => {
-            let registry = match schema_registry {
-                Some(r) => r,
-                None => return ShardResponse::Err("protobuf support is not enabled".into()),
-            };
-            let reg = match registry.read() {
-                Ok(r) => r,
-                Err(_) => return ShardResponse::Err("schema registry lock poisoned".into()),
-            };
-            let (next_cursor, keys) = ks.scan_proto_find(
-                crate::keyspace::ProtoFindOpts {
-                    cursor: *cursor,
-                    count: *count,
-                    pattern: pattern.as_deref(),
-                    type_name: type_name.as_deref(),
-                    field_path,
-                    field_value,
-                },
-                &reg,
-            );
-            ShardResponse::Scan {
-                cursor: next_cursor,
-                keys,
-            }
-        }
-        // these requests are intercepted in process_message, not handled here
+        ShardRequest::ProtoFind(req) => dispatch_proto_find(ks, *req, schema_registry),
+
+        // Admin and blocking requests are handled in ShardState::process_single before dispatch.
         ShardRequest::Snapshot
         | ShardRequest::SerializeSnapshot
         | ShardRequest::RewriteAof
-        | ShardRequest::FlushDbAsync
         | ShardRequest::UpdateMemoryConfig { .. }
+        | ShardRequest::DropBlockedWaiters
         | ShardRequest::BLPop { .. }
-        | ShardRequest::BRPop { .. }
-        | ShardRequest::DropBlockedWaiters => ShardResponse::Ok,
+        | ShardRequest::BRPop { .. } => {
+            unreachable!("admin and blocking requests are handled before dispatch")
+        }
     }
 }
 
-/// Shared logic for atomic proto field operations (SETFIELD/DELFIELD).
-///
-/// Reads the proto value, acquires the schema registry, calls the
-/// provided mutation closure, then writes the result back to the keyspace
-/// — all within the single-threaded shard dispatch.
+#[inline]
+fn dispatch_set(
+    ks: &mut Keyspace,
+    key: String,
+    value: Bytes,
+    expire: Option<Duration>,
+    condition: SetCondition,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    let aof_copy = aof.as_ref().map(|_| (key.clone(), value.clone()));
+    match ks.set(key, value, expire, condition) {
+        SetResult::Ok => {
+            if let (Some(records), Some((k, v))) = (aof, aof_copy) {
+                records.push(aof::set_record(k, v, expire));
+            }
+            ShardResponse::Ok
+        }
+        SetResult::Blocked => ShardResponse::Value(None),
+        SetResult::OutOfMemory => ShardResponse::OutOfMemory,
+    }
+}
+
+fn dispatch_incr_by_float(
+    ks: &mut Keyspace,
+    key: String,
+    delta: f64,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    respond(ks.incr_by_float(&key, delta), |val| {
+        if let Some(records) = aof {
+            // Logged as SET to avoid float drift on replay; re-attach remaining TTL
+            // because SET without expiry clears any existing deadline.
+            let ttl_ms = match ks.pttl(&key) {
+                TtlResult::Milliseconds(ms) => Some(ms),
+                _ => None,
+            };
+            let expire_key = ttl_ms.map(|_| key.clone());
+            records.push(AofRecord::Set {
+                key,
+                value: Bytes::from(val.clone()),
+                expire_ms: -1,
+            });
+            if let (Some(k), Some(ms)) = (expire_key, ttl_ms) {
+                records.push(aof::expire_at(k, Duration::from_millis(ms)));
+            }
+        }
+        ShardResponse::BulkString(val)
+    })
+}
+
+fn dispatch_getex(
+    ks: &mut Keyspace,
+    key: String,
+    expire: ExpiryUpdate,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    respond(ks.getex(&key, expire), |val| {
+        if val.is_some() {
+            match expire {
+                ExpiryUpdate::Keep => {}
+                ExpiryUpdate::Persist => record_aof(aof, || AofRecord::Persist { key }),
+                ExpiryUpdate::Set(Duration::ZERO) => record_aof(aof, || AofRecord::Del { key }),
+                ExpiryUpdate::Set(ttl) => record_aof(aof, || aof::expire_at(key, ttl)),
+            }
+        }
+        ShardResponse::Value(val.map(Value::String))
+    })
+}
+
+fn dispatch_dump(ks: &mut Keyspace, key: &str) -> ShardResponse {
+    let Some((value, ttl_ms)) = ks.dump(key) else {
+        return ShardResponse::Value(None);
+    };
+    let snap = persistence::value_to_snap(value);
+    let data = snapshot::serialize_snap_value(&snap);
+    let version = ks.key_version(key);
+    match data {
+        Ok(data) => ShardResponse::KeyDump {
+            data,
+            ttl_ms,
+            version,
+        },
+        Err(e) => ShardResponse::Err(format!("ERR snapshot serialization failed: {e}")),
+    }
+}
+
+fn dispatch_restore(
+    ks: &mut Keyspace,
+    key: String,
+    ttl_ms: u64,
+    data: Bytes,
+    replace: bool,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    let snap = match snapshot::deserialize_snap_value(&data) {
+        Ok(s) => s,
+        Err(e) => return ShardResponse::Err(format!("ERR DUMP payload corrupted: {e}")),
+    };
+    if !replace && ks.exists(&key) {
+        return ShardResponse::Err("ERR Target key name already exists".into());
+    }
+    let value = match persistence::snap_to_value(snap) {
+        Ok(v) => v,
+        Err(e) => return ShardResponse::Err(format!("ERR DUMP payload corrupted: {e}")),
+    };
+    let ttl = (ttl_ms > 0).then(|| Duration::from_millis(ttl_ms));
+    let aof_key = aof.as_ref().map(|_| key.clone());
+    if !ks.restore_within_limit(key, value, ttl) {
+        return ShardResponse::OutOfMemory;
+    }
+    if let (Some(records), Some(key)) = (aof, aof_key) {
+        let expire_key = (ttl_ms > 0).then(|| key.clone());
+        records.push(AofRecord::Restore {
+            key,
+            ttl_ms: 0,
+            data,
+        });
+        if let Some(k) = expire_key {
+            records.push(aof::expire_at(k, Duration::from_millis(ttl_ms)));
+        }
+    }
+    ShardResponse::Ok
+}
+
+fn dispatch_list_pop_count(
+    ks: &mut Keyspace,
+    key: String,
+    side: ListSide,
+    count: usize,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    let res = match side {
+        ListSide::Left => ks.lpop_count(&key, count),
+        ListSide::Right => ks.rpop_count(&key, count),
+    };
+    respond(res, |items| match items {
+        Some(items) => {
+            if !items.is_empty() {
+                if let Some(records) = aof {
+                    push_n_pops(records, key, side, items.len());
+                }
+            }
+            ShardResponse::Array(items)
+        }
+        None => ShardResponse::Value(None),
+    })
+}
+
+fn push_n_pops(records: &mut aof::AofBatch, key: String, side: ListSide, count: usize) {
+    if count == 0 {
+        return;
+    }
+    records.reserve(count);
+    let make = |k| match side {
+        ListSide::Left => AofRecord::LPop { key: k },
+        ListSide::Right => AofRecord::RPop { key: k },
+    };
+    for _ in 1..count {
+        records.push(make(key.clone()));
+    }
+    records.push(make(key));
+}
+
+fn dispatch_linsert(
+    ks: &mut Keyspace,
+    req: LInsertRequest,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    let LInsertRequest {
+        key,
+        position,
+        pivot,
+        value,
+    } = req;
+    let aof_val = aof.as_ref().map(|_| value.clone());
+    respond(ks.linsert(&key, position, &pivot, value), |n| {
+        if n > 0 {
+            record_aof(aof, || AofRecord::LInsert {
+                key,
+                before: position == InsertPosition::Before,
+                pivot,
+                value: aof_val.unwrap_or_default(),
+            });
+        }
+        ShardResponse::Integer(n)
+    })
+}
+
+fn dispatch_lmove(
+    ks: &mut Keyspace,
+    source: String,
+    destination: String,
+    src_side: ListSide,
+    dst_side: ListSide,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    respond(ks.lmove(&source, &destination, src_side, dst_side), |val| {
+        if let Some(ref moved) = val {
+            if let Some(records) = aof {
+                records.push(match src_side {
+                    ListSide::Left => AofRecord::LPop { key: source },
+                    ListSide::Right => AofRecord::RPop { key: source },
+                });
+                records.push(match dst_side {
+                    ListSide::Left => AofRecord::LPush {
+                        key: destination,
+                        values: vec![moved.clone()],
+                    },
+                    ListSide::Right => AofRecord::RPush {
+                        key: destination,
+                        values: vec![moved.clone()],
+                    },
+                });
+            }
+        }
+        ShardResponse::Value(val.map(Value::String))
+    })
+}
+
+fn dispatch_zpop(
+    ks: &mut Keyspace,
+    key: String,
+    side: ScoreSide,
+    count: usize,
+    null_if_empty: bool,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    let res = match side {
+        ScoreSide::Min => ks.zpopmin(&key, count),
+        ScoreSide::Max => ks.zpopmax(&key, count),
+    };
+    respond(res, |items| {
+        if items.is_empty() && null_if_empty {
+            return ShardResponse::Value(None);
+        }
+        if !items.is_empty() {
+            record_aof(aof, || AofRecord::ZRem {
+                key,
+                members: items.iter().map(|(m, _)| m.clone()).collect(),
+            });
+        }
+        ShardResponse::ScoredArray(items)
+    })
+}
+
+fn dispatch_zstore(
+    result: Result<(usize, Vec<(f64, String)>), WriteError>,
+    dest: String,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    respond(result, |(count, members)| {
+        if let Some(records) = aof {
+            let add_key = (count > 0).then(|| dest.clone());
+            records.push(AofRecord::Del { key: dest });
+            if let Some(key) = add_key {
+                records.push(AofRecord::ZAdd { key, members });
+            }
+        }
+        ShardResponse::Len(count)
+    })
+}
+
+fn dispatch_set_store(
+    result: Result<(usize, Vec<String>), WriteError>,
+    dest: String,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    respond(result, |(count, members)| {
+        if let Some(records) = aof {
+            let add_key = (count > 0).then(|| dest.clone());
+            records.push(AofRecord::Del { key: dest });
+            if let Some(key) = add_key {
+                records.push(AofRecord::SAdd { key, members });
+            }
+        }
+        ShardResponse::Len(count)
+    })
+}
+
+#[cfg(feature = "vector")]
+fn dispatch_vadd(
+    ks: &mut Keyspace,
+    req: VAddRequest,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    use crate::types::vector::{DistanceMetric, QuantizationType, VectorIndexConfig};
+
+    let VAddRequest {
+        key,
+        element,
+        vector,
+        metric,
+        quantization,
+        connectivity,
+        expansion_add,
+    } = req;
+    let config = VectorIndexConfig {
+        metric: DistanceMetric::from_u8(metric),
+        quantization: QuantizationType::from_u8(quantization),
+        connectivity: connectivity as usize,
+        expansion_add: expansion_add as usize,
+    };
+    respond(ks.vadd(&key, element, vector, config), |result| {
+        record_aof(aof, || AofRecord::VAdd {
+            key,
+            element: result.element,
+            vector: result.vector,
+            metric,
+            quantization,
+            connectivity,
+            expansion_add,
+        });
+        ShardResponse::Bool(result.added)
+    })
+}
+
+#[cfg(feature = "vector")]
+fn dispatch_vadd_batch(
+    ks: &mut Keyspace,
+    req: VAddBatchRequest,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    use crate::types::vector::{DistanceMetric, QuantizationType, VectorIndexConfig};
+
+    let VAddBatchRequest {
+        key,
+        entries,
+        metric,
+        quantization,
+        connectivity,
+        expansion_add,
+    } = req;
+    let config = VectorIndexConfig {
+        metric: DistanceMetric::from_u8(metric),
+        quantization: QuantizationType::from_u8(quantization),
+        connectivity: connectivity as usize,
+        expansion_add: expansion_add as usize,
+    };
+    respond(ks.vadd_batch(&key, entries, config), |result| {
+        if let Some(records) = aof {
+            records.reserve(result.applied.len() + result.removed.len());
+            for (element, vector) in result.applied {
+                records.push(AofRecord::VAdd {
+                    key: key.clone(),
+                    element,
+                    vector,
+                    metric,
+                    quantization,
+                    connectivity,
+                    expansion_add,
+                });
+            }
+            for element in result.removed {
+                records.push(AofRecord::VRem {
+                    key: key.clone(),
+                    element,
+                });
+            }
+        }
+        match result.error {
+            Some(err) => ShardResponse::Err(format!("ERR vector index: {err}")),
+            None => ShardResponse::Len(result.added_count),
+        }
+    })
+}
+
+#[cfg(feature = "vector")]
+fn dispatch_vinfo(ks: &mut Keyspace, key: &str) -> ShardResponse {
+    respond(ks.vinfo(key), |info| {
+        ShardResponse::VectorInfo(info.map(|info| {
+            vec![
+                ("dim".to_owned(), info.dim.to_string()),
+                ("count".to_owned(), info.count.to_string()),
+                ("metric".to_owned(), info.metric.to_string()),
+                ("quantization".to_owned(), info.quantization.to_string()),
+                ("connectivity".to_owned(), info.connectivity.to_string()),
+                ("expansion_add".to_owned(), info.expansion_add.to_string()),
+            ]
+        }))
+    })
+}
+
+#[cfg(feature = "protobuf")]
+fn push_proto_set(
+    records: &mut aof::AofBatch,
+    key: String,
+    type_name: String,
+    data: Bytes,
+    expire: Option<Duration>,
+) {
+    let expire_key = expire.map(|_| key.clone());
+    records.push(AofRecord::ProtoSet {
+        key,
+        type_name,
+        data,
+        expire_ms: -1,
+    });
+    if let (Some(k), Some(ttl)) = (expire_key, expire) {
+        records.push(aof::expire_at(k, ttl));
+    }
+}
+
+#[cfg(feature = "protobuf")]
+fn dispatch_proto_set(
+    ks: &mut Keyspace,
+    req: ProtoSetRequest,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    let ProtoSetRequest {
+        key,
+        type_name,
+        data,
+        expire,
+        condition,
+    } = req;
+    let aof_copy = aof
+        .as_ref()
+        .map(|_| (key.clone(), type_name.clone(), data.clone()));
+    match ks.proto_set(key, type_name, data, expire, condition) {
+        SetResult::Ok => {
+            if let (Some(records), Some((k, t, d))) = (aof, aof_copy) {
+                push_proto_set(records, k, t, d, expire);
+            }
+            ShardResponse::Ok
+        }
+        SetResult::Blocked => ShardResponse::Value(None),
+        SetResult::OutOfMemory => ShardResponse::OutOfMemory,
+    }
+}
+
+#[cfg(feature = "protobuf")]
+fn dispatch_proto_register(
+    name: String,
+    descriptor: Bytes,
+    schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
+    aof: Option<&mut aof::AofBatch>,
+) -> ShardResponse {
+    if let Some(registry) = schema_registry {
+        let mut reg = match registry.write() {
+            Ok(r) => r,
+            Err(_) => return ShardResponse::Err("ERR schema registry lock poisoned".into()),
+        };
+        record_aof(aof, || AofRecord::ProtoRegister {
+            name: name.clone(),
+            descriptor: descriptor.clone(),
+        });
+        reg.restore(name, descriptor);
+    } else {
+        record_aof(aof, || AofRecord::ProtoRegister { name, descriptor });
+    }
+    ShardResponse::Ok
+}
+
+/// Shared logic for atomic proto field operations (`PROTO.SETFIELD` / `PROTO.DELFIELD`).
 #[cfg(feature = "protobuf")]
 fn dispatch_proto_field_op<F>(
     ks: &mut Keyspace,
-    schema_registry: &Option<crate::schema::SharedSchemaRegistry>,
-    key: &str,
+    schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
+    key: String,
+    aof: Option<&mut aof::AofBatch>,
     mutate: F,
 ) -> ShardResponse
 where
@@ -959,43 +1307,812 @@ where
         &crate::schema::SchemaRegistry,
         &str,
         &[u8],
-        Option<Duration>,
-    ) -> Result<ShardResponse, crate::schema::SchemaError>,
+    ) -> Result<Bytes, crate::schema::SchemaError>,
 {
-    let registry = match schema_registry {
-        Some(r) => r,
-        None => return ShardResponse::Err("protobuf support is not enabled".into()),
+    let Some(registry) = schema_registry else {
+        return ShardResponse::Err("ERR protobuf support is not enabled".into());
     };
 
-    let (type_name, data, remaining_ttl) = match ks.proto_get(key) {
+    let (type_name, data, remaining_ttl) = match ks.proto_get(&key) {
         Ok(Some(tuple)) => tuple,
         Ok(None) => return ShardResponse::Value(None),
-        Err(_) => return ShardResponse::WrongType,
+        Err(WrongType) => return ShardResponse::WrongType,
     };
 
     let reg = match registry.read() {
         Ok(r) => r,
-        Err(_) => return ShardResponse::Err("schema registry lock poisoned".into()),
+        Err(_) => return ShardResponse::Err("ERR schema registry lock poisoned".into()),
     };
 
-    let resp = match mutate(&reg, &type_name, &data, remaining_ttl) {
-        Ok(r) => r,
-        Err(e) => return ShardResponse::Err(e.to_string()),
+    let new_data = match mutate(&reg, &type_name, &data) {
+        Ok(d) => d,
+        Err(e) => return ShardResponse::Err(format!("ERR {e}")),
     };
+    drop(reg);
 
-    // write the updated value back, preserving the original TTL
-    if let ShardResponse::ProtoFieldUpdated {
-        ref type_name,
-        ref data,
-        expire,
-    } = resp
+    let aof_copy = aof
+        .as_ref()
+        .map(|_| (key.clone(), type_name.clone(), new_data.clone()));
+
+    if ks.proto_set(
+        key,
+        type_name,
+        new_data,
+        remaining_ttl,
+        SetCondition::Always,
+    ) == SetResult::OutOfMemory
     {
-        if ks.proto_set(key.to_owned(), type_name.clone(), data.clone(), expire)
-            == SetResult::OutOfMemory
-        {
-            return ShardResponse::OutOfMemory;
+        return ShardResponse::OutOfMemory;
+    }
+
+    if let (Some(records), Some((k, t, d))) = (aof, aof_copy) {
+        push_proto_set(records, k, t, d, remaining_ttl);
+    }
+
+    ShardResponse::Ok
+}
+
+#[cfg(feature = "protobuf")]
+fn dispatch_proto_find(
+    ks: &Keyspace,
+    req: ProtoFindRequest,
+    schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
+) -> ShardResponse {
+    let Some(registry) = schema_registry else {
+        return ShardResponse::Err("ERR protobuf support is not enabled".into());
+    };
+    let reg = match registry.read() {
+        Ok(r) => r,
+        Err(_) => return ShardResponse::Err("ERR schema registry lock poisoned".into()),
+    };
+    let (cursor, keys) = ks.scan_proto_find(
+        crate::keyspace::ProtoFindOpts {
+            cursor: req.cursor,
+            count: req.count,
+            pattern: req.pattern.as_deref(),
+            type_name: req.type_name.as_deref(),
+            field_path: &req.field_path,
+            field_value: &req.field_value,
+        },
+        &reg,
+    );
+    ShardResponse::Scan { cursor, keys }
+}
+
+#[cfg(test)]
+mod tests {
+    use ember_persistence::snapshot::SnapValue;
+
+    use super::*;
+
+    fn test_dispatch(ks: &mut Keyspace, req: ShardRequest) -> ShardResponse {
+        dispatch(
+            ks,
+            req,
+            None,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+    }
+
+    fn test_dispatch_logged(
+        ks: &mut Keyspace,
+        req: ShardRequest,
+    ) -> (ShardResponse, aof::AofBatch) {
+        let mut records = aof::AofBatch::new();
+        let resp = dispatch(
+            ks,
+            req,
+            Some(&mut records),
+            #[cfg(feature = "protobuf")]
+            None,
+        );
+        (resp, records)
+    }
+
+    fn set_req(key: &str, value: &str) -> ShardRequest {
+        ShardRequest::Set {
+            key: key.into(),
+            value: Bytes::from(value.to_owned()),
+            expire: None,
+            condition: SetCondition::Always,
         }
     }
 
-    resp
+    #[test]
+    fn dispatch_rejects_arguments_that_would_allocate_without_bound() {
+        let mut ks = Keyspace::new();
+        let requests = [
+            ShardRequest::SetRange {
+                key: "s".into(),
+                offset: usize::MAX,
+                value: Bytes::from("x"),
+            },
+            ShardRequest::SetBit {
+                key: "b".into(),
+                offset: u64::MAX,
+                value: 1,
+            },
+            ShardRequest::SRandMember {
+                key: "set".into(),
+                count: i64::MIN,
+            },
+            ShardRequest::ZRandMember {
+                key: "z".into(),
+                count: Some(i64::MIN),
+                with_scores: false,
+            },
+            ShardRequest::HRandField {
+                key: "h".into(),
+                count: Some(i64::MIN),
+                with_values: false,
+            },
+        ];
+        for req in requests {
+            assert!(matches!(
+                test_dispatch(&mut ks, req),
+                ShardResponse::Err(msg) if msg.starts_with("ERR ")
+            ));
+        }
+        assert_eq!(ks.len(), 0);
+    }
+
+    #[test]
+    fn dispatch_set_and_get() {
+        let mut ks = Keyspace::new();
+        assert!(matches!(
+            test_dispatch(&mut ks, set_req("k", "v")),
+            ShardResponse::Ok
+        ));
+        match test_dispatch(&mut ks, ShardRequest::Get { key: "k".into() }) {
+            ShardResponse::Value(Some(Value::String(data))) => assert_eq!(data, Bytes::from("v")),
+            other => panic!("expected Value(Some(String)), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_get_missing() {
+        let mut ks = Keyspace::new();
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Get { key: "nope".into() }),
+            ShardResponse::Value(None)
+        ));
+    }
+
+    #[test]
+    fn dispatch_del_and_exists() {
+        let mut ks = Keyspace::new();
+        ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
+
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Exists { key: "key".into() }),
+            ShardResponse::Bool(true)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Del { key: "key".into() }),
+            ShardResponse::Bool(true)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Del { key: "key".into() }),
+            ShardResponse::Bool(false)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Exists { key: "key".into() }),
+            ShardResponse::Bool(false)
+        ));
+    }
+
+    #[test]
+    fn dispatch_expire_persist_and_ttl() {
+        let mut ks = Keyspace::new();
+        ks.set("key".into(), Bytes::from("val"), None, SetCondition::Always);
+
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::Expire {
+                    key: "key".into(),
+                    seconds: 60,
+                },
+            ),
+            ShardResponse::Bool(true)
+        ));
+        match test_dispatch(&mut ks, ShardRequest::Ttl { key: "key".into() }) {
+            ShardResponse::Ttl(TtlResult::Seconds(s)) => assert!((58..=60).contains(&s)),
+            other => panic!("expected Ttl(Seconds), got {other:?}"),
+        }
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Persist { key: "key".into() }),
+            ShardResponse::Bool(true)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Ttl { key: "key".into() }),
+            ShardResponse::Ttl(TtlResult::NoExpiry)
+        ));
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::Pexpire {
+                    key: "key".into(),
+                    milliseconds: 5000,
+                },
+            ),
+            ShardResponse::Bool(true)
+        ));
+        match test_dispatch(&mut ks, ShardRequest::Pttl { key: "key".into() }) {
+            ShardResponse::Ttl(TtlResult::Milliseconds(ms)) => assert!(ms > 4000 && ms <= 5000),
+            other => panic!("expected Ttl(Milliseconds), got {other:?}"),
+        }
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Ttl { key: "gone".into() }),
+            ShardResponse::Ttl(TtlResult::NotFound)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Pttl { key: "gone".into() }),
+            ShardResponse::Ttl(TtlResult::NotFound)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Persist { key: "gone".into() }),
+            ShardResponse::Bool(false)
+        ));
+    }
+
+    #[test]
+    fn dispatch_counters_and_strings() {
+        let mut ks = Keyspace::new();
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Incr { key: "c".into() }),
+            ShardResponse::Integer(1)
+        ));
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::IncrBy {
+                    key: "c".into(),
+                    delta: 9,
+                },
+            ),
+            ShardResponse::Integer(10)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Decr { key: "c".into() }),
+            ShardResponse::Integer(9)
+        ));
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::DecrBy {
+                    key: "c".into(),
+                    delta: 3,
+                },
+            ),
+            ShardResponse::Integer(6)
+        ));
+
+        ks.set("s".into(), Bytes::from("hello"), None, SetCondition::Always);
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Incr { key: "s".into() }),
+            ShardResponse::Err(msg) if msg.starts_with("ERR ")
+        ));
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::Append {
+                    key: "s".into(),
+                    value: Bytes::from(" world"),
+                },
+            ),
+            ShardResponse::Len(11)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Strlen { key: "s".into() }),
+            ShardResponse::Len(11)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::Strlen { key: "nope".into() }),
+            ShardResponse::Len(0)
+        ));
+
+        match test_dispatch(
+            &mut ks,
+            ShardRequest::IncrByFloat {
+                key: "f".into(),
+                delta: 2.72,
+            },
+        ) {
+            ShardResponse::BulkString(val) => {
+                assert!((val.parse::<f64>().unwrap() - 2.72).abs() < 0.001);
+            }
+            other => panic!("expected BulkString, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_set_conditions() {
+        let mut ks = Keyspace::new();
+        let req = |condition, val: &str| ShardRequest::Set {
+            key: "k".into(),
+            value: Bytes::from(val.to_owned()),
+            expire: None,
+            condition,
+        };
+
+        assert!(matches!(
+            test_dispatch(&mut ks, req(SetCondition::Xx, "v")),
+            ShardResponse::Value(None)
+        ));
+        assert!(!ks.exists("k"));
+
+        assert!(matches!(
+            test_dispatch(&mut ks, req(SetCondition::Nx, "v1")),
+            ShardResponse::Ok
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, req(SetCondition::Nx, "v2")),
+            ShardResponse::Value(None)
+        ));
+        assert_eq!(ks.get("k").unwrap(), Some(Value::String(Bytes::from("v1"))));
+
+        assert!(matches!(
+            test_dispatch(&mut ks, req(SetCondition::Xx, "v3")),
+            ShardResponse::Ok
+        ));
+        assert_eq!(ks.get("k").unwrap(), Some(Value::String(Bytes::from("v3"))));
+    }
+
+    #[test]
+    fn dispatch_flushdb_scan_keys_and_rename() {
+        let mut ks = Keyspace::new();
+        for (k, v) in [("user:1", "a"), ("user:2", "b"), ("item:1", "c")] {
+            ks.set(k.into(), Bytes::from(v), None, SetCondition::Always);
+        }
+
+        match test_dispatch(
+            &mut ks,
+            ShardRequest::Scan {
+                cursor: 0,
+                count: 10,
+                pattern: Some("user:*".into()),
+            },
+        ) {
+            ShardResponse::Scan { cursor, keys } => {
+                assert_eq!(cursor, 0);
+                assert_eq!(keys.len(), 2);
+            }
+            other => panic!("expected Scan, got {other:?}"),
+        }
+
+        match test_dispatch(
+            &mut ks,
+            ShardRequest::Keys {
+                pattern: "user:*".into(),
+            },
+        ) {
+            ShardResponse::StringArray(mut keys) => {
+                keys.sort();
+                assert_eq!(keys, vec!["user:1", "user:2"]);
+            }
+            other => panic!("expected StringArray, got {other:?}"),
+        }
+
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::Rename {
+                    key: "item:1".into(),
+                    newkey: "item:2".into(),
+                },
+            ),
+            ShardResponse::Ok
+        ));
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::Rename {
+                    key: "missing".into(),
+                    newkey: "x".into(),
+                },
+            ),
+            ShardResponse::Err(msg) if msg.starts_with("ERR ")
+        ));
+
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::FlushDb),
+            ShardResponse::Ok
+        ));
+        assert_eq!(ks.len(), 0);
+    }
+
+    #[test]
+    fn del_if_version_checks_without_leaking_untracked_keys() {
+        let mut ks = Keyspace::new();
+        ks.set("k".into(), Bytes::from("v1"), None, SetCondition::Always);
+
+        // Untracked key must NOT be deleted and must NOT start being tracked.
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::DelIfVersion {
+                    key: "k".into(),
+                    version: 0,
+                },
+            ),
+            ShardResponse::Bool(false)
+        ));
+        assert!(ks.exists("k"));
+        assert_eq!(ks.peek_version("k"), None);
+
+        let ShardResponse::KeyDump { version, .. } =
+            test_dispatch(&mut ks, ShardRequest::DumpKey { key: "k".into() })
+        else {
+            panic!("expected KeyDump");
+        };
+        ks.set("k".into(), Bytes::from("v2"), None, SetCondition::Always);
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::DelIfVersion {
+                    key: "k".into(),
+                    version,
+                },
+            ),
+            ShardResponse::Bool(false)
+        ));
+        assert!(ks.exists("k"));
+
+        let ShardResponse::KeyDump { version, .. } =
+            test_dispatch(&mut ks, ShardRequest::DumpKey { key: "k".into() })
+        else {
+            panic!("expected KeyDump");
+        };
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::DelIfVersion {
+                    key: "k".into(),
+                    version,
+                },
+            ),
+            ShardResponse::Bool(true)
+        ));
+        assert!(!ks.exists("k"));
+        assert_eq!(ks.peek_version("k"), None);
+    }
+
+    #[test]
+    fn dump_and_restore_roundtrip() {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "greeting".into(),
+            Bytes::from("hello"),
+            Some(Duration::from_secs(60)),
+            SetCondition::Always,
+        );
+
+        let ShardResponse::KeyDump { data, ttl_ms, .. } = test_dispatch(
+            &mut ks,
+            ShardRequest::DumpKey {
+                key: "greeting".into(),
+            },
+        ) else {
+            panic!("expected KeyDump");
+        };
+        assert!(!data.is_empty());
+        assert!(ttl_ms > 0);
+        assert!(matches!(
+            snapshot::deserialize_snap_value(&data).unwrap(),
+            SnapValue::String(ref b) if b == &Bytes::from("hello")
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, ShardRequest::DumpKey { key: "nope".into() }),
+            ShardResponse::Value(None)
+        ));
+
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::RestoreKey {
+                    key: "greeting".into(),
+                    ttl_ms: 0,
+                    data: Bytes::from(data.clone()),
+                    replace: false,
+                },
+            ),
+            ShardResponse::Err(_)
+        ));
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::RestoreKey {
+                    key: "restored".into(),
+                    ttl_ms: 30_000,
+                    data: Bytes::from(data),
+                    replace: false,
+                },
+            ),
+            ShardResponse::Ok
+        ));
+        assert_eq!(
+            ks.get("restored").unwrap(),
+            Some(Value::String(Bytes::from("hello")))
+        );
+        match ks.pttl("restored") {
+            TtlResult::Milliseconds(ms) => assert!(ms > 29_000 && ms <= 30_000),
+            other => panic!("expected Milliseconds, got {other:?}"),
+        }
+
+        ks.hset(
+            "myhash",
+            &[
+                ("f1".into(), Bytes::from("v1")),
+                ("f2".into(), Bytes::from("v2")),
+            ],
+        )
+        .unwrap();
+        let ShardResponse::KeyDump { data, .. } = test_dispatch(
+            &mut ks,
+            ShardRequest::DumpKey {
+                key: "myhash".into(),
+            },
+        ) else {
+            panic!("expected KeyDump");
+        };
+        assert!(matches!(
+            test_dispatch(
+                &mut ks,
+                ShardRequest::RestoreKey {
+                    key: "myhash2".into(),
+                    ttl_ms: 0,
+                    data: Bytes::from(data),
+                    replace: false,
+                },
+            ),
+            ShardResponse::Ok
+        ));
+        assert_eq!(ks.hget("myhash2", "f1").unwrap(), Some(Bytes::from("v1")));
+        assert_eq!(ks.hget("myhash2", "f2").unwrap(), Some(Bytes::from("v2")));
+    }
+
+    #[test]
+    fn aof_logging_emits_expected_records_and_skips_noops() {
+        let mut ks = Keyspace::new();
+
+        // SET with TTL -> SetExpireAt with absolute deadline.
+        let before = ember_persistence::aof::unix_now_ms();
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::Set {
+                key: "k".into(),
+                value: Bytes::from("1.5"),
+                expire: Some(Duration::from_secs(60)),
+                condition: SetCondition::Always,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Ok));
+        let after = ember_persistence::aof::unix_now_ms();
+        match &records[..] {
+            [AofRecord::SetExpireAt {
+                key, timestamp_ms, ..
+            }] => {
+                assert_eq!(key, "k");
+                assert!((before + 60_000..=after + 60_000).contains(timestamp_ms));
+            }
+            other => panic!("expected [SetExpireAt], got {other:?}"),
+        }
+
+        // Blocked NX set emits no AOF records.
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::Set {
+                key: "k".into(),
+                value: Bytes::from("blocked"),
+                expire: None,
+                condition: SetCondition::Nx,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Value(None)));
+        assert!(records.is_empty());
+
+        // INCRBYFLOAT on key with TTL emits Set + Pexpireat to preserve TTL.
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::IncrByFloat {
+                key: "k".into(),
+                delta: 1.0,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::BulkString(_)));
+        assert!(matches!(
+            &records[..],
+            [AofRecord::Set { .. }, AofRecord::Pexpireat { .. }]
+        ));
+
+        // GETEX variants: Set(ttl) -> Pexpireat, Persist -> Persist, Set(0) -> Del.
+        let (_, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::GetEx {
+                key: "k".into(),
+                expire: ExpiryUpdate::Set(Duration::from_secs(5)),
+            },
+        );
+        assert!(matches!(&records[..], [AofRecord::Pexpireat { .. }]));
+
+        let (_, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::GetEx {
+                key: "k".into(),
+                expire: ExpiryUpdate::Persist,
+            },
+        );
+        assert!(matches!(&records[..], [AofRecord::Persist { .. }]));
+
+        let (_, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::GetEx {
+                key: "k".into(),
+                expire: ExpiryUpdate::Set(Duration::ZERO),
+            },
+        );
+        assert!(matches!(&records[..], [AofRecord::Del { .. }]));
+
+        // DEL on missing key emits nothing.
+        let (resp, records) = test_dispatch_logged(&mut ks, ShardRequest::Del { key: "k".into() });
+        assert!(matches!(resp, ShardResponse::Bool(false)));
+        assert!(records.is_empty());
+
+        // HSET / HDEL / SADD / COPY no-op filtering.
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::HSet {
+                key: "h".into(),
+                fields: vec![("f1".into(), Bytes::from("v1"))],
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Len(1)));
+        assert!(matches!(&records[..], [AofRecord::HSet { .. }]));
+
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::HDel {
+                key: "h".into(),
+                fields: vec!["missing".into()],
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Len(0)));
+        assert!(records.is_empty());
+
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::HDel {
+                key: "h".into(),
+                fields: vec!["f1".into(), "missing".into()],
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Len(1)));
+        assert!(matches!(&records[..], [AofRecord::HDel { fields, .. }] if fields == &["f1"]));
+
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::SAdd {
+                key: "s".into(),
+                members: vec!["m1".into()],
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Len(1)));
+        assert!(matches!(&records[..], [AofRecord::SAdd { .. }]));
+
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::SAdd {
+                key: "s".into(),
+                members: vec!["m1".into()],
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Len(0)));
+        assert!(records.is_empty());
+
+        ks.set("dst".into(), Bytes::from("x"), None, SetCondition::Always);
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::Copy {
+                source: "s".into(),
+                destination: "dst".into(),
+                replace: false,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Bool(false)));
+        assert!(records.is_empty());
+    }
+
+    #[cfg(feature = "vector")]
+    #[test]
+    fn aof_logging_for_vadd_and_vadd_batch() {
+        let mut ks = Keyspace::new();
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::VAdd(Box::new(VAddRequest {
+                key: "v".into(),
+                element: "a".into(),
+                vector: vec![1.0, 2.0],
+                metric: 0,
+                quantization: 0,
+                connectivity: 16,
+                expansion_add: 64,
+            })),
+        );
+        assert!(matches!(resp, ShardResponse::Bool(true)));
+        assert!(matches!(
+            &records[..],
+            [AofRecord::VAdd { element, .. }] if element == "a"
+        ));
+
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::VAddBatch(Box::new(VAddBatchRequest {
+                key: "v".into(),
+                entries: vec![("b".into(), vec![3.0, 4.0]), ("c".into(), vec![5.0, 6.0])],
+                metric: 0,
+                quantization: 0,
+                connectivity: 16,
+                expansion_add: 64,
+            })),
+        );
+        assert!(matches!(resp, ShardResponse::Len(2)));
+        assert_eq!(records.len(), 2);
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn proto_set_conditions_and_poisoned_register_error() {
+        use std::sync::{Arc, RwLock};
+
+        let mut ks = Keyspace::new();
+        let make_proto_set = |condition, data: &'static [u8]| {
+            ShardRequest::ProtoSet(Box::new(ProtoSetRequest {
+                key: "p".into(),
+                type_name: "pkg.Msg".into(),
+                data: Bytes::from_static(data),
+                expire: None,
+                condition,
+            }))
+        };
+
+        assert!(matches!(
+            test_dispatch(&mut ks, make_proto_set(SetCondition::Xx, b"1")),
+            ShardResponse::Value(None)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, make_proto_set(SetCondition::Nx, b"1")),
+            ShardResponse::Ok
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, make_proto_set(SetCondition::Nx, b"2")),
+            ShardResponse::Value(None)
+        ));
+        assert!(matches!(
+            test_dispatch(&mut ks, make_proto_set(SetCondition::Xx, b"3")),
+            ShardResponse::Ok
+        ));
+
+        // Poison the schema registry lock and confirm ProtoRegisterAof propagates Err.
+        let registry = Arc::new(RwLock::new(crate::schema::SchemaRegistry::new()));
+        let r2 = Arc::clone(&registry);
+        let _ = std::thread::spawn(move || {
+            let _guard = r2.write().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let mut records = aof::AofBatch::new();
+        let resp = dispatch(
+            &mut ks,
+            ShardRequest::ProtoRegisterAof {
+                name: "s".into(),
+                descriptor: Bytes::from_static(b"x"),
+            },
+            Some(&mut records),
+            Some(&registry),
+        );
+        assert!(matches!(resp, ShardResponse::Err(msg) if msg.starts_with("ERR ")));
+        assert!(records.is_empty());
+    }
 }

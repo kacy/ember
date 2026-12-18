@@ -3,16 +3,31 @@
 //! A `VecDeque` of elements that keeps a running count of element bytes,
 //! so its memory estimate is O(1).
 
-use std::collections::VecDeque;
-use std::ops::Deref;
+use std::collections::{vec_deque, VecDeque};
 
 use bytes::Bytes;
 
 use crate::memory::{VECDEQUE_BASE_OVERHEAD, VECDEQUE_ELEMENT_OVERHEAD};
 
-/// A list of binary-safe elements. Reads go through `Deref` to the
-/// `VecDeque`; writes go through the methods here so the byte count stays
-/// right.
+/// End of a list to push onto or pop from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListSide {
+    /// Head of the list (`LPUSH`, `LPOP`).
+    Left,
+    /// Tail of the list (`RPUSH`, `RPOP`).
+    Right,
+}
+
+/// Placement relative to a pivot element in `LINSERT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertPosition {
+    /// Insert immediately before the pivot.
+    Before,
+    /// Insert immediately after the pivot.
+    After,
+}
+
+/// A list of binary-safe elements with O(1) memory accounting.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ListValue {
     items: VecDeque<Bytes>,
@@ -21,6 +36,46 @@ pub struct ListValue {
 }
 
 impl ListValue {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&Bytes> {
+        self.items.get(index)
+    }
+
+    #[inline]
+    pub fn iter(&self) -> vec_deque::Iter<'_, Bytes> {
+        self.items.iter()
+    }
+
+    /// Returns a borrowed view of the underlying deque (for snapshot serialization).
+    #[inline]
+    pub(crate) fn as_deque(&self) -> &VecDeque<Bytes> {
+        &self.items
+    }
+
+    pub fn push(&mut self, side: ListSide, value: Bytes) {
+        match side {
+            ListSide::Left => self.push_front(value),
+            ListSide::Right => self.push_back(value),
+        }
+    }
+
+    pub fn pop(&mut self, side: ListSide) -> Option<Bytes> {
+        match side {
+            ListSide::Left => self.pop_front(),
+            ListSide::Right => self.pop_back(),
+        }
+    }
+
     pub fn push_front(&mut self, value: Bytes) {
         self.data_bytes += value.len();
         self.items.push_front(value);
@@ -56,6 +111,64 @@ impl ListValue {
         Some(value)
     }
 
+    /// Removes elements equal to `value` in O(N) time with no auxiliary allocation.
+    ///
+    /// - `count > 0`: remove the first `count` matches from the head.
+    /// - `count < 0`: remove the last `|count|` matches from the tail.
+    /// - `count == 0`: remove all matches.
+    pub fn remove_matching(&mut self, count: i64, value: &[u8]) -> usize {
+        let mut removed = 0usize;
+        let mut removed_bytes = 0usize;
+
+        if count == 0 {
+            self.items.retain(|e| {
+                if e.as_ref() == value {
+                    removed += 1;
+                    removed_bytes += e.len();
+                    false
+                } else {
+                    true
+                }
+            });
+        } else if count > 0 {
+            let mut remaining = count as usize;
+            self.items.retain(|e| {
+                if remaining > 0 && e.as_ref() == value {
+                    remaining -= 1;
+                    removed += 1;
+                    removed_bytes += e.len();
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            let limit = count.unsigned_abs() as usize;
+            let total_matches = self.items.iter().filter(|e| e.as_ref() == value).count();
+            if total_matches == 0 {
+                return 0;
+            }
+            let mut skip = total_matches.saturating_sub(limit);
+            self.items.retain(|e| {
+                if e.as_ref() == value {
+                    if skip > 0 {
+                        skip -= 1;
+                        true
+                    } else {
+                        removed += 1;
+                        removed_bytes += e.len();
+                        false
+                    }
+                } else {
+                    true
+                }
+            });
+        }
+
+        self.data_bytes -= removed_bytes;
+        removed
+    }
+
     /// Replaces the element at `index`. Returns `false` if `index` is out
     /// of range.
     pub fn set(&mut self, index: usize, value: Bytes) -> bool {
@@ -84,16 +197,9 @@ impl ListValue {
     }
 
     /// Estimated memory used by the list, excluding the keyspace entry.
+    #[inline]
     pub fn memory_usage(&self) -> usize {
         VECDEQUE_BASE_OVERHEAD + self.items.len() * VECDEQUE_ELEMENT_OVERHEAD + self.data_bytes
-    }
-}
-
-impl Deref for ListValue {
-    type Target = VecDeque<Bytes>;
-
-    fn deref(&self) -> &VecDeque<Bytes> {
-        &self.items
     }
 }
 
@@ -149,5 +255,23 @@ mod tests {
         l.keep_range(1, 0);
         assert!(l.is_empty());
         assert_eq!(l.data_bytes, 0);
+    }
+
+    #[test]
+    fn remove_matching_tracks_bytes_for_all_directions() {
+        let mut l = list(&["aa", "b", "aa", "ccc", "aa"]);
+        assert_eq!(l.remove_matching(2, b"aa"), 2);
+        assert_eq!(l, list(&["b", "ccc", "aa"]));
+        assert_eq!(l.data_bytes, data_bytes(&l));
+
+        let mut l = list(&["aa", "b", "aa", "ccc", "aa"]);
+        assert_eq!(l.remove_matching(-2, b"aa"), 2);
+        assert_eq!(l, list(&["aa", "b", "ccc"]));
+        assert_eq!(l.data_bytes, data_bytes(&l));
+
+        let mut l = list(&["aa", "b", "aa"]);
+        assert_eq!(l.remove_matching(0, b"aa"), 2);
+        assert_eq!(l, list(&["b"]));
+        assert_eq!(l.data_bytes, data_bytes(&l));
     }
 }

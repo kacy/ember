@@ -1,13 +1,10 @@
 //! Sorted set command handlers for the gRPC service.
 
-use ember_protocol::command::ZAddFlags;
+use ember_protocol::command::{ScoreBound, ZAddFlags};
 use ember_protocol::{Command, Frame};
 use tonic::{Request, Response, Status};
 
-use super::keyspace::scan_count;
-use super::proto::*;
-use super::strings::int_response;
-use super::{non_empty, parse_score_bound, reply, EmberService};
+use super::{non_empty, proto, reply, EmberService};
 
 /// Rejects NaN and infinite scores, as the RESP parser does.
 fn finite(score: f64) -> Result<f64, Status> {
@@ -18,10 +15,17 @@ fn finite(score: f64) -> Result<f64, Status> {
     }
 }
 
+/// Parses a Redis-style score bound using `ember_protocol::command::ScoreBound`'s
+/// `FromStr` implementation (rejects `NaN`, accepts case-insensitive `±inf`).
+fn score_bound(s: &str) -> Result<ScoreBound, Status> {
+    s.parse::<ScoreBound>()
+        .map_err(|_| Status::invalid_argument(format!("invalid score bound: {s}")))
+}
+
 pub(super) async fn z_add(
     svc: &EmberService,
-    request: Request<ZAddRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::ZAddRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             let members = r
@@ -42,75 +46,75 @@ pub(super) async fn z_add(
             })
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn z_rem(
     svc: &EmberService,
-    request: Request<ZRemRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::ZRemRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::ZRem {
             key: r.key,
             members: r.members,
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn z_score(
     svc: &EmberService,
-    request: Request<ZScoreRequest>,
-) -> Result<Response<OptionalFloatResponse>, Status> {
+    request: Request<proto::ZScoreRequest>,
+) -> Result<Response<proto::OptionalFloatResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::ZScore {
             key: r.key,
             member: r.member,
         })
         .await?;
-    Ok(Response::new(OptionalFloatResponse {
+    Ok(Response::new(proto::OptionalFloatResponse {
         value: reply::opt_float(frame)?,
     }))
 }
 
 pub(super) async fn z_rank(
     svc: &EmberService,
-    request: Request<ZRankRequest>,
-) -> Result<Response<OptionalIntResponse>, Status> {
+    request: Request<proto::ZRankRequest>,
+) -> Result<Response<proto::OptionalIntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::ZRank {
             key: r.key,
             member: r.member,
         })
         .await?;
-    opt_int_response(frame)
+    reply::opt_int_response(frame)
 }
 
 pub(super) async fn z_rev_rank(
     svc: &EmberService,
-    request: Request<ZRevRankRequest>,
-) -> Result<Response<OptionalIntResponse>, Status> {
+    request: Request<proto::ZRevRankRequest>,
+) -> Result<Response<proto::OptionalIntResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::ZRevRank {
             key: r.key,
             member: r.member,
         })
         .await?;
-    opt_int_response(frame)
+    reply::opt_int_response(frame)
 }
 
 pub(super) async fn z_card(
     svc: &EmberService,
-    request: Request<ZCardRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::ZCardRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |r| Command::ZCard { key: r.key }).await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn z_range(
     svc: &EmberService,
-    request: Request<ZRangeRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZRangeRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let with_scores = request.get_ref().with_scores;
     let frame = svc
         .call(request, |r| Command::ZRange {
@@ -125,8 +129,8 @@ pub(super) async fn z_range(
 
 pub(super) async fn z_rev_range(
     svc: &EmberService,
-    request: Request<ZRevRangeRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZRevRangeRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let with_scores = request.get_ref().with_scores;
     let frame = svc
         .call(request, |r| Command::ZRevRange {
@@ -141,24 +145,24 @@ pub(super) async fn z_rev_range(
 
 pub(super) async fn z_count(
     svc: &EmberService,
-    request: Request<ZCountRequest>,
-) -> Result<Response<IntResponse>, Status> {
+    request: Request<proto::ZCountRequest>,
+) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             Ok(Command::ZCount {
-                min: parse_score_bound(&r.min)?,
-                max: parse_score_bound(&r.max)?,
+                min: score_bound(&r.min)?,
+                max: score_bound(&r.max)?,
                 key: r.key,
             })
         })
         .await?;
-    int_response(frame)
+    reply::int_response(frame)
 }
 
 pub(super) async fn z_incr_by(
     svc: &EmberService,
-    request: Request<ZIncrByRequest>,
-) -> Result<Response<FloatResponse>, Status> {
+    request: Request<proto::ZIncrByRequest>,
+) -> Result<Response<proto::FloatResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             Ok(Command::ZIncrBy {
@@ -168,25 +172,28 @@ pub(super) async fn z_incr_by(
             })
         })
         .await?;
-    Ok(Response::new(FloatResponse {
+    Ok(Response::new(proto::FloatResponse {
         value: reply::string(frame)?,
     }))
 }
 
 pub(super) async fn z_range_by_score(
     svc: &EmberService,
-    request: Request<ZRangeByScoreRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZRangeByScoreRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let with_scores = request.get_ref().with_scores;
     let frame = svc
         .try_call(request, |r| {
             Ok(Command::ZRangeByScore {
-                min: parse_score_bound(&r.min)?,
-                max: parse_score_bound(&r.max)?,
+                min: score_bound(&r.min)?,
+                max: score_bound(&r.max)?,
                 key: r.key,
                 with_scores,
-                offset: r.offset.unwrap_or(0).max(0) as usize,
-                count: r.count.map(|c| c.max(0) as usize),
+                offset: reply::to_usize(r.offset.unwrap_or(0).max(0), "offset")?,
+                count: r
+                    .count
+                    .map(|c| reply::to_usize(c.max(0), "count"))
+                    .transpose()?,
             })
         })
         .await?;
@@ -195,18 +202,21 @@ pub(super) async fn z_range_by_score(
 
 pub(super) async fn z_rev_range_by_score(
     svc: &EmberService,
-    request: Request<ZRevRangeByScoreRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZRevRangeByScoreRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let with_scores = request.get_ref().with_scores;
     let frame = svc
         .try_call(request, |r| {
             Ok(Command::ZRevRangeByScore {
-                min: parse_score_bound(&r.min)?,
-                max: parse_score_bound(&r.max)?,
+                min: score_bound(&r.min)?,
+                max: score_bound(&r.max)?,
                 key: r.key,
                 with_scores,
-                offset: r.offset.unwrap_or(0).max(0) as usize,
-                count: r.count.map(|c| c.max(0) as usize),
+                offset: reply::to_usize(r.offset.unwrap_or(0).max(0), "offset")?,
+                count: r
+                    .count
+                    .map(|c| reply::to_usize(c.max(0), "count"))
+                    .transpose()?,
             })
         })
         .await?;
@@ -215,12 +225,14 @@ pub(super) async fn z_rev_range_by_score(
 
 pub(super) async fn z_pop_min(
     svc: &EmberService,
-    request: Request<ZPopMinRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZPopMinRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::ZPopMin {
-            key: r.key,
-            count: r.count as usize,
+        .try_call(request, |r| {
+            Ok(Command::ZPopMin {
+                key: r.key,
+                count: reply::to_usize(r.count, "count")?,
+            })
         })
         .await?;
     zrange_response(frame, true)
@@ -228,12 +240,14 @@ pub(super) async fn z_pop_min(
 
 pub(super) async fn z_pop_max(
     svc: &EmberService,
-    request: Request<ZPopMaxRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZPopMaxRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::ZPopMax {
-            key: r.key,
-            count: r.count as usize,
+        .try_call(request, |r| {
+            Ok(Command::ZPopMax {
+                key: r.key,
+                count: reply::to_usize(r.count, "count")?,
+            })
         })
         .await?;
     zrange_response(frame, true)
@@ -241,8 +255,8 @@ pub(super) async fn z_pop_max(
 
 pub(super) async fn z_diff(
     svc: &EmberService,
-    request: Request<ZDiffRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZDiffRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let with_scores = request.get_ref().with_scores;
     let frame = svc
         .try_call(request, |r| {
@@ -257,8 +271,8 @@ pub(super) async fn z_diff(
 
 pub(super) async fn z_inter(
     svc: &EmberService,
-    request: Request<ZInterRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZInterRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let with_scores = request.get_ref().with_scores;
     let frame = svc
         .try_call(request, |r| {
@@ -273,8 +287,8 @@ pub(super) async fn z_inter(
 
 pub(super) async fn z_union(
     svc: &EmberService,
-    request: Request<ZUnionRequest>,
-) -> Result<Response<ZRangeResponse>, Status> {
+    request: Request<proto::ZUnionRequest>,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
     let with_scores = request.get_ref().with_scores;
     let frame = svc
         .try_call(request, |r| {
@@ -289,18 +303,20 @@ pub(super) async fn z_union(
 
 pub(super) async fn z_scan(
     svc: &EmberService,
-    request: Request<ZScanRequest>,
-) -> Result<Response<ZScanResponse>, Status> {
+    request: Request<proto::ZScanRequest>,
+) -> Result<Response<proto::ZScanResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::ZScan {
-            key: r.key,
-            cursor: r.cursor,
-            pattern: r.pattern,
-            count: scan_count(r.count),
+        .try_call(request, |r| {
+            Ok(Command::ZScan {
+                key: r.key,
+                cursor: r.cursor,
+                pattern: r.pattern,
+                count: reply::scan_count(r.count)?,
+            })
         })
         .await?;
     let (cursor, page) = reply::scan(frame)?;
-    Ok(Response::new(ZScanResponse {
+    Ok(Response::new(proto::ZScanResponse {
         cursor,
         members: reply::score_members(page, true)?,
     }))
@@ -308,24 +324,24 @@ pub(super) async fn z_scan(
 
 pub(super) async fn zmpop(
     svc: &EmberService,
-    request: Request<ZmpopRequest>,
-) -> Result<Response<ZmpopResponse>, Status> {
+    request: Request<proto::ZmpopRequest>,
+) -> Result<Response<proto::ZmpopResponse>, Status> {
     let frame = svc
         .try_call(request, |r| {
             Ok(Command::Zmpop {
                 keys: non_empty(r.keys)?,
                 min: r.min,
-                count: r.count.max(1) as usize,
+                count: reply::to_usize(r.count.max(1), "count")?,
             })
         })
         .await?;
     let response = match reply::keyed(frame)? {
-        Some((key, members)) => ZmpopResponse {
+        Some((key, members)) => proto::ZmpopResponse {
             found: true,
             key,
             members: reply::score_members(members, true)?,
         },
-        None => ZmpopResponse::default(),
+        None => proto::ZmpopResponse::default(),
     };
     Ok(Response::new(response))
 }
@@ -333,8 +349,8 @@ pub(super) async fn zmpop(
 /// With scores, the array alternates member and score.
 pub(super) async fn zrandmember(
     svc: &EmberService,
-    request: Request<ZrandmemberRequest>,
-) -> Result<Response<ArrayResponse>, Status> {
+    request: Request<proto::ZrandmemberRequest>,
+) -> Result<Response<proto::ArrayResponse>, Status> {
     let frame = svc
         .call(request, |r| Command::ZRandMember {
             key: r.key,
@@ -342,19 +358,16 @@ pub(super) async fn zrandmember(
             with_scores: r.with_scores,
         })
         .await?;
-    Ok(Response::new(ArrayResponse {
+    Ok(Response::new(proto::ArrayResponse {
         values: reply::one_or_many(frame)?,
     }))
 }
 
-fn zrange_response(frame: Frame, with_scores: bool) -> Result<Response<ZRangeResponse>, Status> {
-    Ok(Response::new(ZRangeResponse {
+fn zrange_response(
+    frame: Frame,
+    with_scores: bool,
+) -> Result<Response<proto::ZRangeResponse>, Status> {
+    Ok(Response::new(proto::ZRangeResponse {
         members: reply::score_members(frame, with_scores)?,
-    }))
-}
-
-fn opt_int_response(frame: Frame) -> Result<Response<OptionalIntResponse>, Status> {
-    Ok(Response::new(OptionalIntResponse {
-        value: reply::opt_int(frame)?,
     }))
 }

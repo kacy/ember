@@ -1,11 +1,13 @@
 //! Specialized connection handlers — transactions, blocking ops, monitor, pub/sub.
 
+use std::fmt::Write as _;
+use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use ember_core::{Engine, PopWaiter, ShardRequest, ShardResponse};
+use ember_core::{Engine, ListSide, PopWaiter, ShardRequest, ShardResponse};
 use ember_protocol::{parse_request, Command, Frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
@@ -15,7 +17,8 @@ use crate::connection_common::{
 };
 use crate::pubsub::{PubMessage, PubSubManager, Subscriber};
 use crate::server::ServerContext;
-use crate::slowlog::SlowLog;
+
+use super::ConnDeps;
 
 /// Handles a single frame with transaction awareness.
 ///
@@ -23,18 +26,12 @@ use crate::slowlog::SlowLog;
 /// serial execution since transactions break the pipeline model). When
 /// queuing, most frames are buffered and `+QUEUED` is returned. EXEC replays
 /// the queue through the normal dispatch path and returns an array of results.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_frame_with_tx(
     frame: Frame,
     tx_state: &mut TransactionState,
-    watched_keys: &mut Vec<(String, Option<u64>)>,
-    engine: &Engine,
-    ctx: &Arc<ServerContext>,
-    slow_log: &Arc<SlowLog>,
-    pubsub: &Arc<PubSubManager>,
+    watched_keys: &mut Vec<(String, u64)>,
+    deps: &ConnDeps<'_>,
     asking: &mut bool,
-    peer_addr: &str,
-    client_id: u64,
     session: &Session,
 ) -> Frame {
     // peek at the command name without consuming the frame
@@ -51,71 +48,56 @@ pub(super) async fn handle_frame_with_tx(
         *asking = false;
     }
 
-    // the transaction commands below don't go through dispatch, so check
-    // the user's permissions here. As in Redis, a rejected command inside
-    // MULTI makes EXEC abort.
-    if cmd_name.is_some() {
-        if let Some(err) = session.check_frame(&frame) {
-            if let TransactionState::Queuing { error, .. } = tx_state {
-                *error = true;
-            }
-            return err;
-        }
-    }
-
     match tx_state {
         TransactionState::None => {
-            if cmd_name == Some("MULTI") {
-                // validate the frame parses correctly
-                match Command::from_frame(frame) {
-                    Ok(Command::Multi) => {
-                        *tx_state = TransactionState::Queuing {
-                            queue: Vec::new(),
-                            bytes: watched_keys.iter().map(|(key, _)| watch_size(key)).sum(),
-                            error: false,
-                        };
-                        Frame::Simple("OK".into())
-                    }
-                    Ok(_) => unreachable!(),
-                    Err(e) => Frame::Error(format!("ERR {e}")),
+            let Some(name) = cmd_name else {
+                return super::dispatch::process(frame, deps, asking, session).await;
+            };
+            let cmd = match session.parse_and_check(frame) {
+                Ok(cmd) => cmd,
+                Err(err) => return err,
+            };
+            match (name, cmd) {
+                ("MULTI", Command::Multi) => {
+                    *tx_state = TransactionState::Queuing {
+                        queue: Vec::new(),
+                        bytes: watched_bytes(watched_keys),
+                        error: false,
+                    };
+                    Frame::Simple("OK".into())
                 }
-            } else if cmd_name == Some("EXEC") {
-                Frame::Error("ERR EXEC without MULTI".into())
-            } else if cmd_name == Some("DISCARD") {
-                Frame::Error("ERR DISCARD without MULTI".into())
-            } else if cmd_name == Some("WATCH") {
-                match Command::from_frame(frame) {
-                    Ok(Command::Watch { keys }) => {
-                        let watched: usize = watched_keys.iter().map(|(k, _)| watch_size(k)).sum();
-                        let adding: usize = keys.iter().map(|k| watch_size(k)).sum();
-                        if watched + adding > ctx.limits.max_command_memory {
-                            return Frame::Error("ERR too many keys watched".into());
-                        }
-                        // query current version for each key
-                        for key in keys {
-                            let ver = match engine
-                                .route(&key, ShardRequest::KeyVersion { key: key.clone() })
-                                .await
-                            {
-                                Ok(ShardResponse::Version(v)) => v,
-                                _ => None,
-                            };
-                            watched_keys.push((key, ver));
-                        }
-                        Frame::Simple("OK".into())
+                ("EXEC", Command::Exec) => Frame::Error("ERR EXEC without MULTI".into()),
+                ("DISCARD", Command::Discard) => Frame::Error("ERR DISCARD without MULTI".into()),
+                ("WATCH", Command::Watch { keys }) => {
+                    let watched = watched_bytes(watched_keys);
+                    let adding = keys
+                        .iter()
+                        .fold(0usize, |acc, k| acc.saturating_add(watch_size(k)));
+                    if watched.saturating_add(adding) > deps.ctx.limits.max_command_memory {
+                        return Frame::Error("ERR too many keys watched".into());
                     }
-                    Err(e) => Frame::Error(format!("ERR {e}")),
-                    _ => Frame::Error("ERR unexpected parse result".into()),
+                    for key in keys {
+                        match deps
+                            .engine
+                            .route(&key, ShardRequest::KeyVersion { key: key.clone() })
+                            .await
+                        {
+                            Ok(ShardResponse::Version(ver)) => watched_keys.push((key, ver)),
+                            Ok(other) => {
+                                return Frame::Error(format!(
+                                    "ERR unexpected shard response: {other:?}"
+                                ));
+                            }
+                            Err(e) => return Frame::Error(format!("ERR {e}")),
+                        }
+                    }
+                    Frame::Simple("OK".into())
                 }
-            } else if cmd_name == Some("UNWATCH") {
-                watched_keys.clear();
-                Frame::Simple("OK".into())
-            } else {
-                // normal dispatch path (process() increments commands_processed)
-                super::dispatch::process(
-                    frame, engine, ctx, slow_log, pubsub, asking, peer_addr, client_id, session,
-                )
-                .await
+                ("UNWATCH", Command::Unwatch) => {
+                    watched_keys.clear();
+                    Frame::Simple("OK".into())
+                }
+                _ => Frame::Error("ERR unexpected parse result".into()),
             }
         }
         TransactionState::Queuing {
@@ -123,93 +105,82 @@ pub(super) async fn handle_frame_with_tx(
             bytes,
             error,
         } => {
-            match cmd_name {
-                Some("MULTI") => Frame::Error("ERR MULTI calls can not be nested".into()),
-                Some("WATCH") => Frame::Error("ERR WATCH inside MULTI is not allowed".into()),
-                Some("EXEC") => {
-                    if *error {
-                        let q = std::mem::take(queue);
+            if matches!(cmd_name, Some("MULTI" | "WATCH" | "EXEC" | "DISCARD")) {
+                let cmd = match session.parse_and_check(frame) {
+                    Ok(cmd) => cmd,
+                    Err(err) => {
+                        *error = true;
+                        return err;
+                    }
+                };
+                return match cmd {
+                    Command::Multi => Frame::Error("ERR MULTI calls can not be nested".into()),
+                    Command::Watch { .. } => {
+                        Frame::Error("ERR WATCH inside MULTI is not allowed".into())
+                    }
+                    Command::Discard => {
                         *tx_state = TransactionState::None;
                         watched_keys.clear();
-                        drop(q);
-                        Frame::Error(
-                            "EXECABORT Transaction discarded because of previous errors.".into(),
-                        )
-                    } else if ctx.cluster.as_ref().is_some_and(|c| c.is_writes_paused()) {
-                        // a failover pause refuses the whole transaction,
-                        // rather than only the writes inside it
-                        *tx_state = TransactionState::None;
-                        watched_keys.clear();
-                        Frame::Error(
-                            "READONLY Failover in progress; writes are temporarily paused.".into(),
-                        )
-                    } else {
-                        // check watched keys before executing
-                        let watches_ok = check_watched_keys(watched_keys, engine).await;
-                        watched_keys.clear();
-
-                        if !watches_ok {
-                            let q = std::mem::take(queue);
+                        Frame::Simple("OK".into())
+                    }
+                    Command::Exec => {
+                        if *error {
                             *tx_state = TransactionState::None;
-                            drop(q);
+                            watched_keys.clear();
+                            return Frame::Error(
+                                "EXECABORT Transaction discarded because of previous errors."
+                                    .into(),
+                            );
+                        }
+                        let watches_ok = check_watched_keys(watched_keys, deps.engine).await;
+                        watched_keys.clear();
+                        if !watches_ok {
+                            *tx_state = TransactionState::None;
                             return Frame::Null;
                         }
 
                         let q = std::mem::take(queue);
                         *tx_state = TransactionState::None;
-                        // replay queued commands serially (process() handles metrics)
                         let mut results = Vec::with_capacity(q.len());
                         for queued_frame in q {
-                            let response = super::dispatch::process(
-                                queued_frame,
-                                engine,
-                                ctx,
-                                slow_log,
-                                pubsub,
-                                asking,
-                                peer_addr,
-                                client_id,
-                                session,
-                            )
-                            .await;
+                            let response =
+                                super::dispatch::process(queued_frame, deps, asking, session).await;
                             results.push(response);
                         }
                         Frame::Array(results)
                     }
-                }
-                Some("DISCARD") => {
-                    let q = std::mem::take(queue);
-                    *tx_state = TransactionState::None;
-                    watched_keys.clear();
-                    drop(q);
-                    Frame::Simple("OK".into())
-                }
-                _ if *bytes + request_size(&frame) > ctx.limits.max_command_memory => {
-                    *error = true;
-                    Frame::Error("ERR transaction too large; it will be discarded".into())
-                }
-                _ => {
-                    // validate the command parses correctly before queuing
-                    match Command::from_frame(frame.clone()) {
-                        Ok(cmd) => {
-                            // AUTH and QUIT execute immediately, not queued
-                            if matches!(cmd, Command::Auth { .. } | Command::Quit) {
-                                super::dispatch::process(
-                                    frame, engine, ctx, slow_log, pubsub, asking, peer_addr,
-                                    client_id, session,
-                                )
-                                .await
-                            } else {
-                                *bytes += request_size(&frame);
-                                queue.push(frame);
-                                Frame::Simple("QUEUED".into())
-                            }
-                        }
-                        Err(e) => {
+                    _ => Frame::Error("ERR unexpected parse result".into()),
+                };
+            }
+
+            let req_size = request_size(&frame);
+            if bytes.saturating_add(req_size) > deps.ctx.limits.max_command_memory {
+                *error = true;
+                return Frame::Error("ERR transaction too large; it will be discarded".into());
+            }
+
+            // validate the command parses correctly before queuing
+            match Command::from_frame(frame.clone()) {
+                Ok(cmd) => {
+                    // UNWATCH is a transaction command: check ACL at queue time, as Redis does
+                    if matches!(cmd, Command::Unwatch) {
+                        if let Some(err) = session.check(&cmd) {
                             *error = true;
-                            Frame::Error(format!("ERR {e}"))
+                            return err;
                         }
                     }
+                    // AUTH and QUIT execute immediately, not queued
+                    if matches!(cmd, Command::Auth { .. } | Command::Quit) {
+                        super::dispatch::process(frame, deps, asking, session).await
+                    } else {
+                        *bytes = bytes.saturating_add(req_size);
+                        queue.push(frame);
+                        Frame::Simple("QUEUED".into())
+                    }
+                }
+                Err(e) => {
+                    *error = true;
+                    Frame::Error(format!("ERR {e}"))
                 }
             }
         }
@@ -218,85 +189,76 @@ pub(super) async fn handle_frame_with_tx(
 
 /// The memory a watched key takes, counting its entry.
 fn watch_size(key: &str) -> usize {
-    key.len() + 32
+    key.len().saturating_add(32)
 }
 
-/// The memory a queued request takes: its arguments, plus the overhead of
-/// each.
+fn watched_bytes(watched_keys: &[(String, u64)]) -> usize {
+    watched_keys
+        .iter()
+        .fold(0usize, |acc, (key, _)| acc.saturating_add(watch_size(key)))
+}
+
+/// The memory a queued request takes: its arguments, plus the overhead of each.
 fn request_size(frame: &Frame) -> usize {
     match frame {
-        Frame::Array(args) => args
-            .iter()
-            .map(|arg| match arg {
-                Frame::Bulk(b) => b.len() + 32,
+        Frame::Array(args) => args.iter().fold(0usize, |acc, arg| {
+            let item = match arg {
+                Frame::Bulk(b) => b.len().saturating_add(32),
                 _ => 32,
-            })
-            .sum(),
+            };
+            acc.saturating_add(item)
+        }),
         _ => 32,
     }
 }
 
 /// Re-queries all watched key versions and returns true if none have changed.
-async fn check_watched_keys(watched: &[(String, Option<u64>)], engine: &Engine) -> bool {
+async fn check_watched_keys(watched: &[(String, u64)], engine: &Engine) -> bool {
     for (key, original_ver) in watched {
-        let current = match engine
+        match engine
             .route(key, ShardRequest::KeyVersion { key: key.clone() })
             .await
         {
-            Ok(ShardResponse::Version(v)) => v,
-            _ => None,
-        };
-        if current != *original_ver {
-            return false;
+            Ok(ShardResponse::Version(current)) if current == *original_ver => {}
+            _ => return false,
         }
     }
     true
 }
 
-/// Handles a BLPOP or BRPOP command.
+/// Handles a parsed BLPOP or BRPOP command.
 ///
 /// Blocking list pops break the pipeline model, since the connection may need
 /// to wait for data to arrive. Each key's shard gets the same [`PopWaiter`],
 /// and the client takes one element in total.
 pub(super) async fn handle_blocking_pop_cmd(
-    frame: Frame,
-    engine: &Engine,
-    ctx: &Arc<ServerContext>,
-    slow_log: &Arc<SlowLog>,
+    cmd: Command,
+    deps: &ConnDeps<'_>,
     asking: &mut bool,
 ) -> Frame {
-    let cmd = match Command::from_frame(frame) {
-        Ok(cmd) => cmd,
-        Err(e) => return Frame::Error(format!("ERR {e}")),
-    };
-
     if let Some(err) = validate_command_sizes(
         &cmd,
-        ctx.limits.max_key_len,
-        ctx.limits.max_value_len,
-        ctx.limits.max_command_memory,
+        deps.ctx.limits.max_key_len,
+        deps.ctx.limits.max_value_len,
+        deps.ctx.limits.max_command_memory,
     ) {
         return err;
     }
 
     let was_asking = std::mem::take(asking);
-    if let Some(redirect) = super::dispatch::cluster_slot_check(ctx, engine, &cmd, was_asking).await
+    if let Some(redirect) =
+        super::dispatch::cluster_slot_check(deps.ctx, deps.engine, &cmd, was_asking).await
     {
         return redirect;
     }
 
-    let (keys, timeout_secs, is_left) = match cmd {
-        Command::BLPop { keys, timeout_secs } => (keys, timeout_secs, true),
-        Command::BRPop { keys, timeout_secs } => (keys, timeout_secs, false),
+    let (keys, timeout_secs, side) = match cmd {
+        Command::BLPop { keys, timeout_secs } => (keys, timeout_secs, ListSide::Left),
+        Command::BRPop { keys, timeout_secs } => (keys, timeout_secs, ListSide::Right),
         _ => return Frame::Error("ERR expected BLPOP or BRPOP".into()),
     };
 
-    let needs_timing = ctx.metrics_enabled || slow_log.is_enabled();
-    let start = if needs_timing {
-        Some(Instant::now())
-    } else {
-        None
-    };
+    let start = super::dispatch::start_timer(deps.ctx, deps.slow_log);
 
     // every shard gets the same waiter, and the first claim takes it. keys
     // are tried in order and each shard replies before the next is asked,
@@ -305,26 +267,34 @@ pub(super) async fn handle_blocking_pop_cmd(
     let (waiter, mut rx) = PopWaiter::new();
     let mut stop_with = None;
     for key in &keys {
-        let idx = engine.shard_for_key(key);
-        let req = if is_left {
-            ShardRequest::BLPop {
+        let idx = deps.engine.shard_for_key(key);
+        let req = match side {
+            ListSide::Left => ShardRequest::BLPop {
                 key: key.clone(),
                 waiter: waiter.clone(),
-            }
-        } else {
-            ShardRequest::BRPop {
+            },
+            ListSide::Right => ShardRequest::BRPop {
                 key: key.clone(),
                 waiter: waiter.clone(),
-            }
+            },
         };
         // the shard drops the reply when it registers the waiter
-        match engine.dispatch_to_shard(idx, req).await {
-            Ok(reply) => {
-                if let Ok(ShardResponse::WrongType) = reply.await {
+        match deps.engine.dispatch_to_shard(idx, req).await {
+            Ok(reply) => match reply.await {
+                Ok(ShardResponse::WrongType) => {
                     stop_with = Some(super::exec::wrongtype_error());
                     break;
                 }
-            }
+                Ok(ShardResponse::Err(msg)) => {
+                    stop_with = Some(Frame::Error(msg));
+                    break;
+                }
+                Ok(ShardResponse::OutOfMemory) => {
+                    stop_with = Some(super::exec::oom_error());
+                    break;
+                }
+                _ => {}
+            },
             Err(e) => {
                 stop_with = Some(Frame::Error(format!("ERR {e}")));
                 break;
@@ -359,7 +329,10 @@ pub(super) async fn handle_blocking_pop_cmd(
         None => rx.recv().await,
     };
 
-    let cmd_name = if is_left { "blpop" } else { "brpop" };
+    let cmd_name = match side {
+        ListSide::Left => "blpop",
+        ListSide::Right => "brpop",
+    };
 
     let response = match popped {
         Some((key, data)) => Frame::Array(vec![
@@ -369,43 +342,30 @@ pub(super) async fn handle_blocking_pop_cmd(
         None => stop_with.unwrap_or(Frame::Null),
     };
 
-    if let Some(start) = start {
-        let elapsed = start.elapsed();
-        slow_log.maybe_record(elapsed, cmd_name);
-        if ctx.metrics_enabled {
-            let is_error = matches!(&response, Frame::Error(_));
-            crate::metrics::record_command(cmd_name, elapsed, is_error);
-        }
-    }
-    ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
+    super::dispatch::record_telemetry(deps.ctx, deps.slow_log, cmd_name, start, &response);
+    deps.ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
 
     response
 }
 
-/// Subscriber mode: listens for both broadcast messages and client commands.
-///
-/// Streams all commands processed by the server to this connection.
-///
-/// Subscribes to the `monitor_tx` broadcast channel and writes each
-/// until the client disconnects.
+/// Monitor mode: streams every command processed by the server to this
+/// connection until the client disconnects or loses MONITOR permission.
 pub(super) async fn handle_monitor_mode<S>(
     stream: &mut S,
     buf: &mut BytesMut,
-    ctx: &Arc<ServerContext>,
+    ctx: &ServerContext,
     session: &mut Session,
-    peer_addr: &str,
-) -> Result<(), Box<dyn std::error::Error>>
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut rx = ctx.monitor_tx.subscribe();
     let mut out = BytesMut::with_capacity(4096);
-    let _ = peer_addr; // available for future per-client filtering
 
     loop {
         tokio::select! {
             event = rx.recv() => {
-                // stop streaming to a user that was deleted, switched off
+                // stop streaming to a user that was deleted, switched off,
                 // or lost MONITOR
                 if !session.still_allowed(ctx, &Command::Monitor) {
                     return Ok(());
@@ -452,9 +412,11 @@ pub(super) enum SubscriberExit {
     Close,
 }
 
+/// Subscriber mode: listens for both pub/sub push messages and client commands.
+///
 /// In this mode the connection can only process SUBSCRIBE, UNSUBSCRIBE,
 /// PSUBSCRIBE, PUNSUBSCRIBE, and PING. All other commands return an error.
-/// `first` is the command that entered the mode.
+/// `first` is the already-authorized command that entered the mode.
 ///
 /// Returns when the last subscription is removed, leaving any later frames
 /// in `buf` for normal mode, or when the connection should close.
@@ -462,18 +424,17 @@ pub(super) async fn handle_subscriber_mode<S>(
     stream: &mut S,
     buf: &mut BytesMut,
     out: &mut BytesMut,
-    ctx: &Arc<ServerContext>,
+    ctx: &ServerContext,
     pubsub: &Arc<PubSubManager>,
     session: &mut Session,
-    first: Frame,
-) -> Result<SubscriberExit, Box<dyn std::error::Error>>
+    first: Command,
+) -> io::Result<SubscriberExit>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // dropping the subscriber releases its subscriptions on every return
-    // path below
+    // dropping the subscriber releases its subscriptions on every return path
     let mut subs = Subscriber::new(Arc::clone(pubsub));
-    handle_subscriber_frame(first, ctx, session, &mut subs, out);
+    handle_sub_command(first, ctx, &mut subs, out);
 
     loop {
         // the client may have pipelined more commands behind the first one
@@ -489,23 +450,9 @@ where
 
         tokio::select! {
             msg = subs.recv() => {
-                // stop delivering to a user that was deleted, switched off,
-                // or lost SUBSCRIBE or a channel it listens to. the
-                // subscriptions are checked only when the users changed
-                let subscribe = Command::Subscribe { channels: Vec::new() };
-                if !session.still_allowed(ctx, &subscribe) {
+                // Only recheck subscriptions when the ACL users actually changed.
+                if !session.check_subscriptions(ctx, &subs) {
                     return Ok(SubscriberExit::Close);
-                }
-                if session.users_changed_since_check() {
-                    let channels = Command::Subscribe {
-                        channels: subs.channels().iter().cloned().collect(),
-                    };
-                    let patterns = Command::PSubscribe {
-                        patterns: subs.patterns().iter().cloned().collect(),
-                    };
-                    if session.check(&channels).is_some() || session.check(&patterns).is_some() {
-                        return Ok(SubscriberExit::Close);
-                    }
                 }
                 serialize_push_message(&msg, out);
             }
@@ -518,7 +465,7 @@ where
                         return Ok(SubscriberExit::Close);
                     }
                     Ok(_) => {}
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -531,7 +478,7 @@ where
 fn run_buffered_frames(
     buf: &mut BytesMut,
     out: &mut BytesMut,
-    ctx: &Arc<ServerContext>,
+    ctx: &ServerContext,
     session: &Session,
     subs: &mut Subscriber,
 ) -> Option<SubscriberExit> {
@@ -557,7 +504,7 @@ fn run_buffered_frames(
 /// Runs one command in subscriber mode.
 fn handle_subscriber_frame(
     frame: Frame,
-    ctx: &Arc<ServerContext>,
+    ctx: &ServerContext,
     session: &Session,
     subs: &mut Subscriber,
     out: &mut BytesMut,
@@ -589,7 +536,7 @@ fn handle_subscriber_frame(
 /// and writing RESP3 responses.
 fn handle_sub_command(
     cmd: Command,
-    ctx: &Arc<ServerContext>,
+    ctx: &ServerContext,
     subs: &mut Subscriber,
     out: &mut BytesMut,
 ) {
@@ -658,36 +605,36 @@ fn handle_sub_command(
     }
 }
 
-/// Serializes a subscribe/unsubscribe response: ["type", channel, count]
-fn serialize_sub_response(kind: &'static [u8], channel: &str, count: usize, out: &mut BytesMut) {
-    Frame::Array(vec![
-        Frame::Bulk(Bytes::from_static(kind)),
-        Frame::Bulk(Bytes::copy_from_slice(channel.as_bytes())),
-        Frame::Integer(count as i64),
-    ])
-    .serialize(out);
+/// Writes a single RESP bulk string directly into `out` without intermediate allocations.
+#[inline]
+fn put_bulk(data: &[u8], out: &mut BytesMut) {
+    let _ = write!(out, "${}\r\n", data.len());
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
 }
 
-/// Serializes a pushed message for subscribers.
+/// Serializes a subscribe/unsubscribe response directly: `["type", channel, count]`.
+fn serialize_sub_response(kind: &'static [u8], channel: &str, count: usize, out: &mut BytesMut) {
+    out.extend_from_slice(b"*3\r\n");
+    put_bulk(kind, out);
+    put_bulk(channel.as_bytes(), out);
+    let _ = write!(out, ":{count}\r\n");
+}
+
+/// Serializes a pushed pub/sub message directly into `out` with zero intermediate
+/// `Vec<Frame>` or `Bytes` allocations.
 ///
-/// For exact subscriptions: ["message", channel, data]
-/// For pattern subscriptions: ["pmessage", pattern, channel, data]
+/// Exact subscriptions: `["message", channel, data]`
+/// Pattern subscriptions: `["pmessage", pattern, channel, data]`
 fn serialize_push_message(msg: &PubMessage, out: &mut BytesMut) {
-    let frame = if let Some(ref pattern) = msg.pattern {
-        Frame::Array(vec![
-            Frame::Bulk(Bytes::from_static(b"pmessage")),
-            Frame::Bulk(Bytes::copy_from_slice(pattern.as_bytes())),
-            Frame::Bulk(Bytes::copy_from_slice(msg.channel.as_bytes())),
-            Frame::Bulk(msg.data.clone()),
-        ])
+    if let Some(ref pattern) = msg.pattern {
+        out.extend_from_slice(b"*4\r\n$8\r\npmessage\r\n");
+        put_bulk(pattern.as_bytes(), out);
     } else {
-        Frame::Array(vec![
-            Frame::Bulk(Bytes::from_static(b"message")),
-            Frame::Bulk(Bytes::copy_from_slice(msg.channel.as_bytes())),
-            Frame::Bulk(msg.data.clone()),
-        ])
-    };
-    frame.serialize(out);
+        out.extend_from_slice(b"*3\r\n$7\r\nmessage\r\n");
+    }
+    put_bulk(msg.channel.as_bytes(), out);
+    put_bulk(&msg.data, out);
 }
 
 /// Handles UNSUBSCRIBE and PUNSUBSCRIBE for `names`, the subscriptions of
@@ -708,5 +655,60 @@ fn unsubscribe(
     for name in names {
         release(subs, &name);
         serialize_sub_response(kind, &name, subs.count(), out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_push_serialization_matches_frame_serialize() {
+        let exact = PubMessage {
+            channel: Arc::from("events"),
+            data: Bytes::from_static(b"hello\x00world"),
+            pattern: None,
+        };
+        let mut direct = BytesMut::new();
+        serialize_push_message(&exact, &mut direct);
+        let mut via_frame = BytesMut::new();
+        Frame::Array(vec![
+            Frame::Bulk(Bytes::from_static(b"message")),
+            Frame::Bulk(Bytes::from_static(b"events")),
+            Frame::Bulk(Bytes::from_static(b"hello\x00world")),
+        ])
+        .serialize(&mut via_frame);
+        assert_eq!(direct, via_frame);
+
+        let pat = PubMessage {
+            channel: Arc::from("news.tech"),
+            data: Bytes::from_static(b"payload"),
+            pattern: Some(Arc::from("news.*")),
+        };
+        direct.clear();
+        via_frame.clear();
+        serialize_push_message(&pat, &mut direct);
+        Frame::Array(vec![
+            Frame::Bulk(Bytes::from_static(b"pmessage")),
+            Frame::Bulk(Bytes::from_static(b"news.*")),
+            Frame::Bulk(Bytes::from_static(b"news.tech")),
+            Frame::Bulk(Bytes::from_static(b"payload")),
+        ])
+        .serialize(&mut via_frame);
+        assert_eq!(direct, via_frame);
+    }
+
+    #[test]
+    fn direct_sub_response_matches_frame_serialize() {
+        let mut direct = BytesMut::new();
+        serialize_sub_response(b"subscribe", "ch", 2, &mut direct);
+        let mut via_frame = BytesMut::new();
+        Frame::Array(vec![
+            Frame::Bulk(Bytes::from_static(b"subscribe")),
+            Frame::Bulk(Bytes::from_static(b"ch")),
+            Frame::Integer(2),
+        ])
+        .serialize(&mut via_frame);
+        assert_eq!(direct, via_frame);
     }
 }

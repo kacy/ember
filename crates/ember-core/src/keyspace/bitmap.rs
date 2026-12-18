@@ -6,9 +6,13 @@
 
 use std::ops::RangeInclusive;
 
+use bytes::Bytes;
 use ember_protocol::command::{BitOpKind, BitRange, BitRangeUnit};
 
-use super::*;
+use crate::memory;
+use crate::types::Value;
+
+use super::{Keyspace, SetCondition, SetResult, WriteError, WrongType};
 
 impl Keyspace {
     /// Returns the bit at `offset` in the string stored at `key`.
@@ -17,61 +21,68 @@ impl Keyspace {
     /// `7 - (offset % 8)`. Returns 0 for missing keys or offsets
     /// beyond the string's length.
     pub fn getbit(&mut self, key: &str, offset: u64) -> Result<u8, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-        match self.entries.get(key) {
-            None => Ok(0),
-            Some(e) => match &e.value {
-                Value::String(data) => {
-                    let byte_idx = (offset / 8) as usize;
-                    if byte_idx >= data.len() {
-                        return Ok(0);
-                    }
-                    let bit_pos = 7 - (offset % 8) as u32;
-                    Ok((data[byte_idx] >> bit_pos) & 1)
+        Ok(self
+            .read_typed(key, Value::as_string, |data| {
+                let byte_idx = (offset / 8) as usize;
+                if byte_idx >= data.len() {
+                    return 0;
                 }
-                _ => Err(WrongType),
-            },
-        }
+                let bit_pos = 7 - (offset % 8) as u32;
+                (data[byte_idx] >> bit_pos) & 1
+            })?
+            .unwrap_or(0))
     }
 
     /// Sets the bit at `offset` to `value` (0 or 1).
     ///
     /// Extends the string with zero bytes when `offset` reaches beyond the
-    /// current string length. Returns the old bit value.
-    ///
-    /// Follows the same memory-tracking pattern as `setrange`.
+    /// current string length. Preserves any existing TTL in place. Returns
+    /// the old bit value.
     pub fn setbit(&mut self, key: &str, offset: u64, value: u8) -> Result<u8, WriteError> {
-        self.remove_if_expired(key);
-
+        let existing_idx = self.live_index(key);
         let byte_idx = (offset / 8) as usize;
         let bit_pos = 7 - (offset % 8) as u32;
         let mask = 1u8 << bit_pos;
 
-        let (existing, expire) = match self.entries.get(key) {
-            Some(entry) => match &entry.value {
+        let (old_len, old_bit) = match existing_idx {
+            Some(idx) => match &self.entries[idx].value {
                 Value::String(data) => {
-                    let expire = time::remaining_ms(entry.expires_at_ms).map(Duration::from_millis);
-                    (data.clone(), expire)
+                    let bit = if byte_idx < data.len() {
+                        (data[byte_idx] >> bit_pos) & 1
+                    } else {
+                        0
+                    };
+                    (data.len(), bit)
                 }
                 _ => return Err(WriteError::WrongType),
             },
-            None => (Bytes::new(), None),
+            None => (0, 0),
         };
 
-        let old_bit = if byte_idx < existing.len() {
-            (existing[byte_idx] >> bit_pos) & 1
-        } else {
-            0
-        };
-
-        // build the new buffer: existing data + zero-padding if needed
-        let new_len = existing.len().max(byte_idx + 1);
-        if !self.reserve_string_growth(key, existing.len(), new_len) {
+        let needed = byte_idx.checked_add(1).ok_or(WriteError::OutOfMemory)?;
+        let new_len = old_len.max(needed);
+        let evicted_before = self.evicted_total;
+        if !self.reserve_string_growth(key, existing_idx.is_some(), old_len, new_len) {
             return Err(WriteError::OutOfMemory);
         }
-        let mut buf = existing.to_vec();
+
+        let resolved_idx = match existing_idx {
+            Some(idx) if self.evicted_total == evicted_before => Some(idx),
+            Some(_) => self.entries.get_index_of(key),
+            None => None,
+        };
+
+        let mut buf = match resolved_idx {
+            Some(idx) => match &self.entries[idx].value {
+                Value::String(data) => {
+                    let mut v = Vec::with_capacity(new_len);
+                    v.extend_from_slice(data);
+                    v
+                }
+                _ => return Err(WriteError::WrongType),
+            },
+            None => Vec::with_capacity(new_len),
+        };
         buf.resize(new_len, 0);
 
         if value == 1 {
@@ -80,10 +91,8 @@ impl Keyspace {
             buf[byte_idx] &= !mask;
         }
 
-        match self.set(key.to_owned(), Bytes::from(buf), expire, false, false) {
-            SetResult::Ok | SetResult::Blocked => Ok(old_bit),
-            SetResult::OutOfMemory => Err(WriteError::OutOfMemory),
-        }
+        self.apply_string_in_place(key, resolved_idx, Bytes::from(buf));
+        Ok(old_bit)
     }
 
     /// Counts set bits in the string at `key`.
@@ -94,40 +103,30 @@ impl Keyspace {
     ///
     /// Returns 0 for missing keys.
     pub fn bitcount(&mut self, key: &str, range: Option<BitRange>) -> Result<u64, WrongType> {
-        if self.remove_if_expired(key) {
-            return Ok(0);
-        }
-        let data = match self.entries.get(key) {
-            None => return Ok(0),
-            Some(e) => match &e.value {
-                Value::String(b) => b.clone(),
-                _ => return Err(WrongType),
-            },
-        };
-
-        match range {
-            None => Ok(data.iter().map(|b| b.count_ones() as u64).sum()),
-            Some(r) if r.unit == BitRangeUnit::Bit => {
-                // bit-granularity: count each individual bit in [start_bit, end_bit]
-                let len_bits = data.len() as i64 * 8;
-                let start = normalize_bit_index(r.start, len_bits).min(len_bits);
-                let end = normalize_bit_index(r.end, len_bits).min(len_bits - 1);
-                if start > end {
-                    return Ok(0);
+        Ok(self
+            .read_typed(key, Value::as_string, |data| match range {
+                None => data.iter().map(|b| u64::from(b.count_ones())).sum(),
+                Some(r) if r.unit == BitRangeUnit::Bit => {
+                    let len_bits = data.len() as i64 * 8;
+                    let start = normalize_bit_index(r.start, len_bits).min(len_bits);
+                    let end = normalize_bit_index(r.end, len_bits).min(len_bits - 1);
+                    if start > end {
+                        return 0;
+                    }
+                    let mut count = 0u64;
+                    for bit_idx in start..=end {
+                        let byte_idx = (bit_idx / 8) as usize;
+                        let bit_pos = 7 - (bit_idx % 8) as u32;
+                        count += u64::from((data[byte_idx] >> bit_pos) & 1);
+                    }
+                    count
                 }
-                let mut count = 0u64;
-                for bit_idx in start..=end {
-                    let byte_idx = (bit_idx / 8) as usize;
-                    let bit_pos = 7 - (bit_idx % 8) as u32;
-                    count += ((data[byte_idx] >> bit_pos) & 1) as u64;
-                }
-                Ok(count)
-            }
-            Some(r) => {
-                let slice = bit_range_slice(&data, r);
-                Ok(slice.iter().map(|b| b.count_ones() as u64).sum())
-            }
-        }
+                Some(r) => match byte_range(r.start, r.end, data.len()) {
+                    Some(bytes) => data[bytes].iter().map(|b| u64::from(b.count_ones())).sum(),
+                    None => 0,
+                },
+            })?
+            .unwrap_or(0))
     }
 
     /// Returns the position of the first bit equal to `bit` (0 or 1).
@@ -144,69 +143,55 @@ impl Keyspace {
         bit: u8,
         range: Option<BitRange>,
     ) -> Result<i64, WrongType> {
-        if self.remove_if_expired(key) {
-            // missing key: BITPOS 0 → 0, BITPOS 1 → -1
-            return Ok(if bit == 0 { 0 } else { -1 });
-        }
-        let data = match self.entries.get(key) {
-            None => {
-                return Ok(if bit == 0 { 0 } else { -1 });
-            }
-            Some(e) => match &e.value {
-                Value::String(b) => b.clone(),
-                _ => return Err(WrongType),
-            },
-        };
+        let missing_default = if bit == 0 { 0 } else { -1 };
+        Ok(self
+            .read_typed(key, Value::as_string, |data| {
+                let has_explicit_end = range.is_some_and(|r| r.end != -1);
 
-        // determine whether the caller constrained the end boundary
-        let has_explicit_end = range.map(|r| r.end != -1).unwrap_or(false);
+                let (slice, bit_offset) = match range {
+                    None => (&data[..], 0i64),
+                    Some(r) if r.unit == BitRangeUnit::Bit => {
+                        let len_bits = data.len() as i64 * 8;
+                        let start = normalize_bit_index(r.start, len_bits).min(len_bits);
+                        let end = normalize_bit_index(r.end, len_bits).min(len_bits - 1);
+                        if start > end {
+                            return -1;
+                        }
+                        for bit_idx in start..=end {
+                            let byte_idx = (bit_idx / 8) as usize;
+                            let bit_pos = 7 - (bit_idx % 8) as u32;
+                            if (data[byte_idx] >> bit_pos) & 1 == bit {
+                                return bit_idx;
+                            }
+                        }
+                        return -1;
+                    }
+                    Some(r) => {
+                        let Some(bytes) = byte_range(r.start, r.end, data.len()) else {
+                            return -1;
+                        };
+                        let bit_offset = *bytes.start() as i64 * 8;
+                        (&data[bytes], bit_offset)
+                    }
+                };
 
-        let (slice, bit_offset) = match range {
-            None => (&data[..], 0i64),
-            Some(r) if r.unit == BitRangeUnit::Bit => {
-                // bit-granularity range: resolve to an inclusive bit range
-                let len_bits = data.len() as i64 * 8;
-                let start = normalize_bit_index(r.start, len_bits).min(len_bits);
-                let end = normalize_bit_index(r.end, len_bits).min(len_bits - 1);
-                if start > end {
-                    return Ok(-1);
-                }
-                // search bit-by-bit within the resolved range
-                for bit_idx in start..=end {
-                    let byte_idx = (bit_idx / 8) as usize;
-                    let bit_pos = 7 - (bit_idx % 8) as u32;
-                    let found = (data[byte_idx] >> bit_pos) & 1;
-                    if found == bit {
-                        return Ok(bit_idx);
+                for (i, &byte) in slice.iter().enumerate() {
+                    let b = if bit == 1 { byte } else { !byte };
+                    if b != 0 {
+                        let bit_in_byte = i64::from(b.leading_zeros());
+                        return bit_offset + (i as i64) * 8 + bit_in_byte;
                     }
                 }
-                return Ok(-1);
-            }
-            Some(r) => {
-                let Some(bytes) = byte_range(r.start, r.end, data.len()) else {
-                    return Ok(-1);
-                };
-                let bit_offset = *bytes.start() as i64 * 8;
-                (&data[bytes], bit_offset)
-            }
-        };
 
-        // scan bytes for the first matching bit
-        for (i, &byte) in slice.iter().enumerate() {
-            let b = if bit == 1 { byte } else { !byte };
-            if b != 0 {
-                let bit_in_byte = b.leading_zeros() as i64;
-                return Ok(bit_offset + (i as i64) * 8 + bit_in_byte);
-            }
-        }
-
-        // not found — for BITPOS 0 without an explicit end, the answer is the
-        // first virtual bit past the end of the string.
-        if bit == 0 && !has_explicit_end {
-            Ok((data.len() as i64) * 8)
-        } else {
-            Ok(-1)
-        }
+                // For BITPOS 0 without an explicit end, return the first virtual
+                // zero bit past the end of the string.
+                if bit == 0 && !has_explicit_end {
+                    (data.len() as i64) * 8
+                } else {
+                    -1
+                }
+            })?
+            .unwrap_or(missing_default))
     }
 
     /// Performs a bitwise operation across `keys` and stores the result in `dest`.
@@ -220,73 +205,74 @@ impl Keyspace {
         dest: String,
         keys: &[String],
     ) -> Result<usize, WriteError> {
-        // collect source bytes — type-check each before mutating anything
         let mut sources: Vec<Bytes> = Vec::with_capacity(keys.len());
         for key in keys {
-            self.remove_if_expired(key);
-            match self.entries.get(key.as_str()) {
+            match self.live_index(key) {
                 None => sources.push(Bytes::new()),
-                Some(e) => match &e.value {
+                Some(idx) => match &self.entries[idx].value {
                     Value::String(b) => sources.push(b.clone()),
                     _ => return Err(WriteError::WrongType),
                 },
             }
         }
 
-        let result_len = sources.iter().map(|s| s.len()).max().unwrap_or(0);
-        let mut result = vec![0u8; result_len];
+        let result_len = sources.iter().map(Bytes::len).max().unwrap_or(0);
+        if result_len == 0 {
+            self.del(&dest);
+            return Ok(0);
+        }
 
+        // Enforce memory limits before allocating the result buffer.
+        self.remove_if_expired(&dest);
+        let old_dest_size = self
+            .entries
+            .get(dest.as_str())
+            .map_or(0, |e| e.entry_size(&dest));
+        let new_dest_size = dest
+            .len()
+            .saturating_add(result_len)
+            .saturating_add(memory::ENTRY_OVERHEAD);
+        if !self.enforce_memory_limit(&dest, new_dest_size.saturating_sub(old_dest_size)) {
+            return Err(WriteError::OutOfMemory);
+        }
+
+        let mut result = vec![0u8; result_len];
         match op {
             BitOpKind::Not => {
-                // NOT of the single source; bytes beyond the source length → 0xFF
-                let src = sources.first().map(|b| b.as_ref()).unwrap_or(&[]);
-                for (i, b) in result.iter_mut().enumerate() {
-                    *b = if i < src.len() { !src[i] } else { 0xFF };
+                if let Some(src) = sources.first() {
+                    for (dst, &s) in result.iter_mut().zip(src.iter()) {
+                        *dst = !s;
+                    }
                 }
             }
             BitOpKind::And => {
-                // initialize from first source; bytes beyond any source → AND with 0
                 if let Some(first) = sources.first() {
-                    for (i, b) in result.iter_mut().enumerate() {
-                        *b = if i < first.len() { first[i] } else { 0 };
-                    }
+                    result[..first.len()].copy_from_slice(first);
                 }
                 for src in sources.iter().skip(1) {
-                    for (i, b) in result.iter_mut().enumerate() {
-                        let s = if i < src.len() { src[i] } else { 0 };
-                        *b &= s;
+                    for (dst, &s) in result.iter_mut().zip(src.iter()) {
+                        *dst &= s;
                     }
+                    result[src.len()..].fill(0);
                 }
             }
             BitOpKind::Or => {
                 for src in &sources {
-                    for (i, b) in result.iter_mut().enumerate() {
-                        if i < src.len() {
-                            *b |= src[i];
-                        }
+                    for (dst, &s) in result.iter_mut().zip(src.iter()) {
+                        *dst |= s;
                     }
                 }
             }
             BitOpKind::Xor => {
                 for src in &sources {
-                    for (i, b) in result.iter_mut().enumerate() {
-                        if i < src.len() {
-                            *b ^= src[i];
-                        }
+                    for (dst, &s) in result.iter_mut().zip(src.iter()) {
+                        *dst ^= s;
                     }
                 }
             }
         }
 
-        // an empty result deletes dest, as in Redis, rather than storing ""
-        if result.is_empty() {
-            self.del(&dest);
-            return Ok(0);
-        }
-
-        // store the result — set() handles memory accounting and version bumping.
-        // it also implicitly removes any prior value at dest (including wrong-type keys).
-        match self.set(dest, Bytes::from(result), None, false, false) {
+        match self.set(dest, Bytes::from(result), None, SetCondition::Always) {
             SetResult::Ok | SetResult::Blocked => Ok(result_len),
             SetResult::OutOfMemory => Err(WriteError::OutOfMemory),
         }
@@ -311,36 +297,15 @@ fn normalize_bit_index(idx: i64, len_bits: i64) -> i64 {
     }
 }
 
-/// Returns the sub-slice of `data` described by `range`.
-///
-/// Handles both byte and bit-unit ranges. For bit-unit ranges, the slice is
-/// rounded to the containing bytes (bit searches happen inside the caller).
-fn bit_range_slice(data: &[u8], range: BitRange) -> &[u8] {
-    match range.unit {
-        BitRangeUnit::Byte => match byte_range(range.start, range.end, data.len()) {
-            Some(bytes) => &data[bytes],
-            None => &[],
-        },
-        BitRangeUnit::Bit => {
-            // for BITCOUNT with BIT range, convert to byte boundaries (inclusive)
-            let len_bits = data.len() as i64 * 8;
-            let start_bit = normalize_bit_index(range.start, len_bits).min(len_bits);
-            let end_bit = normalize_bit_index(range.end, len_bits).min(len_bits - 1);
-            if start_bit > end_bit || data.is_empty() {
-                return &[];
-            }
-            // return the byte slice containing all bits in [start_bit, end_bit]
-            // (individual bit masking happens in the caller for bitcount)
-            let start_byte = (start_bit / 8) as usize;
-            let end_byte = (end_bit / 8) as usize;
-            &data[start_byte..=end_byte.min(data.len() - 1)]
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use ember_protocol::command::{BitOpKind, BitRange, BitRangeUnit};
+
+    use crate::keyspace::{Keyspace, SetCondition, TtlResult};
+    use crate::types::Value;
 
     // --- getbit ---
 
@@ -354,13 +319,21 @@ mod tests {
     #[test]
     fn getbit_reads_msb_first() {
         let mut ks = Keyspace::new();
-        // byte 0xFF: all bits set
-        ks.set("k".into(), Bytes::from(vec![0xFF]), None, false, false);
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0xFF]),
+            None,
+            SetCondition::Always,
+        );
         for offset in 0..8 {
             assert_eq!(ks.getbit("k", offset).unwrap(), 1, "offset {offset}");
         }
-        // byte 0x00: no bits set
-        ks.set("k".into(), Bytes::from(vec![0x00]), None, false, false);
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0x00]),
+            None,
+            SetCondition::Always,
+        );
         for offset in 0..8 {
             assert_eq!(ks.getbit("k", offset).unwrap(), 0, "offset {offset}");
         }
@@ -369,12 +342,20 @@ mod tests {
     #[test]
     fn getbit_big_endian_ordering() {
         let mut ks = Keyspace::new();
-        // 0x80 = 0b10000000: only bit 0 (MSB) is set
-        ks.set("k".into(), Bytes::from(vec![0x80]), None, false, false);
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0x80]),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(ks.getbit("k", 0).unwrap(), 1);
         assert_eq!(ks.getbit("k", 1).unwrap(), 0);
-        // 0x01 = 0b00000001: only bit 7 (LSB) is set
-        ks.set("k".into(), Bytes::from(vec![0x01]), None, false, false);
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0x01]),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(ks.getbit("k", 7).unwrap(), 1);
         assert_eq!(ks.getbit("k", 0).unwrap(), 0);
     }
@@ -382,8 +363,12 @@ mod tests {
     #[test]
     fn getbit_beyond_string_returns_zero() {
         let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from(vec![0xFF]), None, false, false);
-        // bit 8 is byte 1, which doesn't exist
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0xFF]),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(ks.getbit("k", 8).unwrap(), 0);
     }
 
@@ -399,13 +384,9 @@ mod tests {
     #[test]
     fn setbit_returns_old_bit() {
         let mut ks = Keyspace::new();
-        // new key: old bit is 0
         assert_eq!(ks.setbit("k", 7, 1).unwrap(), 0);
-        // now bit 7 is set, returns 1
         assert_eq!(ks.setbit("k", 7, 1).unwrap(), 1);
-        // clear it: returns 1
         assert_eq!(ks.setbit("k", 7, 0).unwrap(), 1);
-        // now it's 0 again
         assert_eq!(ks.setbit("k", 7, 0).unwrap(), 0);
     }
 
@@ -420,7 +401,6 @@ mod tests {
     #[test]
     fn setbit_extends_string() {
         let mut ks = Keyspace::new();
-        // setting bit 15 requires 2 bytes
         ks.setbit("k", 15, 1).unwrap();
         let val = match ks.get("k").unwrap() {
             Some(Value::String(b)) => b,
@@ -437,8 +417,7 @@ mod tests {
             "k".into(),
             Bytes::from(vec![0u8]),
             Some(Duration::from_secs(60)),
-            false,
-            false,
+            SetCondition::Always,
         );
         ks.setbit("k", 0, 1).unwrap();
         assert!(matches!(ks.ttl("k"), TtlResult::Seconds(_)));
@@ -462,13 +441,11 @@ mod tests {
     #[test]
     fn bitcount_full_string() {
         let mut ks = Keyspace::new();
-        // 0xFF has 8 set bits, 0x0F has 4
         ks.set(
             "k".into(),
             Bytes::from(vec![0xFF, 0x0F]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         assert_eq!(ks.bitcount("k", None).unwrap(), 12);
     }
@@ -480,10 +457,8 @@ mod tests {
             "k".into(),
             Bytes::from(vec![0xFF, 0x00, 0xFF]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
-        // only byte 0
         assert_eq!(
             ks.bitcount(
                 "k",
@@ -496,7 +471,6 @@ mod tests {
             .unwrap(),
             8
         );
-        // bytes 0 and 1
         assert_eq!(
             ks.bitcount(
                 "k",
@@ -514,8 +488,12 @@ mod tests {
     #[test]
     fn bitcount_bit_range() {
         let mut ks = Keyspace::new();
-        // 0xFF: bits 0-7 all set
-        ks.set("k".into(), Bytes::from(vec![0xFF]), None, false, false);
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0xFF]),
+            None,
+            SetCondition::Always,
+        );
         assert_eq!(
             ks.bitcount(
                 "k",
@@ -566,13 +544,11 @@ mod tests {
     #[test]
     fn bitpos_find_first_set_bit() {
         let mut ks = Keyspace::new();
-        // 0x00 0x01: first set bit is at position 15 (LSB of byte 1)
         ks.set(
             "k".into(),
             Bytes::from(vec![0x00, 0x01]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         assert_eq!(ks.bitpos("k", 1, None).unwrap(), 15);
     }
@@ -580,13 +556,11 @@ mod tests {
     #[test]
     fn bitpos_find_first_clear_bit_in_all_ones() {
         let mut ks = Keyspace::new();
-        // all bytes 0xFF: first clear bit is at position 16 (past end)
         ks.set(
             "k".into(),
             Bytes::from(vec![0xFF, 0xFF]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         assert_eq!(ks.bitpos("k", 0, None).unwrap(), 16);
     }
@@ -594,7 +568,12 @@ mod tests {
     #[test]
     fn reversed_byte_range_is_empty() {
         let mut ks = Keyspace::new();
-        ks.set("k".into(), Bytes::from("abcdefgh"), None, false, false);
+        ks.set(
+            "k".into(),
+            Bytes::from("abcdefgh"),
+            None,
+            SetCondition::Always,
+        );
         let range = |start, end| {
             Some(BitRange {
                 start,
@@ -625,15 +604,13 @@ mod tests {
             "a".into(),
             Bytes::from(vec![0xFF, 0x0F]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         ks.set(
             "b".into(),
             Bytes::from(vec![0x0F, 0xFF]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         let len = ks
             .bitop(BitOpKind::And, "dest".into(), &["a".into(), "b".into()])
@@ -648,10 +625,45 @@ mod tests {
     }
 
     #[test]
+    fn bitop_and_shorter_second_source_zeroes_tail() {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "a".into(),
+            Bytes::from(vec![0xFF, 0xFF]),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "b".into(),
+            Bytes::from(vec![0x0F]),
+            None,
+            SetCondition::Always,
+        );
+        let len = ks
+            .bitop(BitOpKind::And, "dest".into(), &["a".into(), "b".into()])
+            .unwrap();
+        assert_eq!(len, 2);
+        assert_eq!(
+            ks.get_string("dest").unwrap(),
+            Some(Bytes::from(vec![0x0F, 0x00]))
+        );
+    }
+
+    #[test]
     fn bitop_or() {
         let mut ks = Keyspace::new();
-        ks.set("a".into(), Bytes::from(vec![0xF0]), None, false, false);
-        ks.set("b".into(), Bytes::from(vec![0x0F]), None, false, false);
+        ks.set(
+            "a".into(),
+            Bytes::from(vec![0xF0]),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "b".into(),
+            Bytes::from(vec![0x0F]),
+            None,
+            SetCondition::Always,
+        );
         ks.bitop(BitOpKind::Or, "dest".into(), &["a".into(), "b".into()])
             .unwrap();
         let val = match ks.get("dest").unwrap() {
@@ -664,8 +676,18 @@ mod tests {
     #[test]
     fn bitop_xor() {
         let mut ks = Keyspace::new();
-        ks.set("a".into(), Bytes::from(vec![0xFF]), None, false, false);
-        ks.set("b".into(), Bytes::from(vec![0xFF]), None, false, false);
+        ks.set(
+            "a".into(),
+            Bytes::from(vec![0xFF]),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "b".into(),
+            Bytes::from(vec![0xFF]),
+            None,
+            SetCondition::Always,
+        );
         ks.bitop(BitOpKind::Xor, "dest".into(), &["a".into(), "b".into()])
             .unwrap();
         let val = match ks.get("dest").unwrap() {
@@ -682,8 +704,7 @@ mod tests {
             "src".into(),
             Bytes::from(vec![0xF0, 0x0F]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
         let len = ks
             .bitop(BitOpKind::Not, "dest".into(), &["src".into()])
@@ -713,10 +734,14 @@ mod tests {
             "a".into(),
             Bytes::from(vec![0xFF, 0xFF, 0xFF]),
             None,
-            false,
-            false,
+            SetCondition::Always,
         );
-        ks.set("b".into(), Bytes::from(vec![0xFF]), None, false, false);
+        ks.set(
+            "b".into(),
+            Bytes::from(vec![0xFF]),
+            None,
+            SetCondition::Always,
+        );
         let len = ks
             .bitop(BitOpKind::Or, "dest".into(), &["a".into(), "b".into()])
             .unwrap();

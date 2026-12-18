@@ -5,7 +5,7 @@
 //! lexicographically, matching Redis semantics.
 //!
 //! Members are kept in order in a [`BlockList`] of `(score, member)` pairs,
-//! plus a `HashMap<Arc<str>, OrderedFloat<f64>>` for O(1) member→score
+//! plus an `AHashMap<Arc<str>, OrderedFloat<f64>>` for O(1) member→score
 //! lookups. Member strings are shared via `Arc<str>` between both
 //! structures, so each string is stored once on the heap.
 //!
@@ -14,9 +14,9 @@
 //! entries instead of every later member. Finding a rank sums block
 //! lengths, which is O(n / 1024).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use ahash::AHashMap;
 use ordered_float::OrderedFloat;
 
 use super::block_list::BlockList;
@@ -24,7 +24,7 @@ use super::block_list::BlockList;
 pub use ember_protocol::command::ScoreBound;
 
 /// Flags that control ZADD behavior.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZAddFlags {
     /// Only add new members, don't update existing scores.
     pub nx: bool,
@@ -38,21 +38,15 @@ pub struct ZAddFlags {
     pub ch: bool,
 }
 
-/// Result of a single ZADD member operation.
-#[derive(Debug, Clone, Copy)]
-pub struct AddResult {
-    /// Whether a new member was added.
-    pub added: bool,
-    /// Whether an existing member's score was changed.
-    pub updated: bool,
-}
-
-impl AddResult {
-    /// No change: member was neither added nor updated.
-    pub const UNCHANGED: Self = Self {
-        added: false,
-        updated: false,
-    };
+/// Outcome of adding or updating a single sorted-set member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddOutcome {
+    /// A new member was inserted.
+    Added,
+    /// An existing member's score was changed.
+    Updated,
+    /// No change (blocked by flags or score was identical).
+    Unchanged,
 }
 
 /// A sorted set of unique string members, each with a floating-point score.
@@ -68,7 +62,7 @@ pub struct SortedSet {
     /// Kept sorted by `(score, member_name)` at all times.
     sorted: BlockList<(OrderedFloat<f64>, Arc<str>)>,
     /// Member→score index for O(1) lookups.
-    scores: HashMap<Arc<str>, OrderedFloat<f64>>,
+    scores: AHashMap<Arc<str>, OrderedFloat<f64>>,
     /// Cached sum of member string lengths for O(1) `memory_usage()`.
     data_bytes: usize,
 }
@@ -78,61 +72,39 @@ impl SortedSet {
     pub fn new() -> Self {
         Self {
             sorted: BlockList::default(),
-            scores: HashMap::new(),
+            scores: AHashMap::new(),
             data_bytes: 0,
         }
     }
 
-    /// Adds or updates a member with the given score. Returns whether the
-    /// member was newly added and/or updated.
-    pub fn add(&mut self, member: &str, score: f64) -> AddResult {
+    /// Adds or updates a member with the given score.
+    pub fn add(&mut self, member: &str, score: f64) -> AddOutcome {
         self.add_with_flags(member, score, &ZAddFlags::default())
     }
 
     /// Adds or updates a member with ZADD flag semantics.
-    pub fn add_with_flags(&mut self, member: &str, score: f64, flags: &ZAddFlags) -> AddResult {
-        // the unwraps below rely on the score map and sorted vec staying in
-        // lockstep; catch any desync early in debug/test builds
+    pub fn add_with_flags(&mut self, member: &str, score: f64, flags: &ZAddFlags) -> AddOutcome {
         debug_assert_eq!(self.scores.len(), self.sorted.len());
         let new_score = OrderedFloat(score);
 
-        if let Some(&old_score) = self.scores.get(member) {
-            // member exists — skip if any flag condition prevents the update
+        if let Some(old_score_ref) = self.scores.get_mut(member) {
+            let old_score = *old_score_ref;
             if flags.nx
                 || (flags.gt && new_score <= old_score)
                 || (flags.lt && new_score >= old_score)
                 || new_score == old_score
             {
-                return AddResult::UNCHANGED;
+                return AddOutcome::Unchanged;
             }
-            // reuse the existing Arc from scores to avoid a new heap allocation
-            let name: Arc<str> = self.scores.get_key_value(member).unwrap().0.clone();
-            // remove old position in sorted vec
-            let old_idx = self.search_idx(old_score, &name).unwrap();
-            self.sorted.remove(old_idx);
-            // update score and insert at new sorted position
-            self.scores.insert(name.clone(), new_score);
-            let new_idx = self.search_idx(new_score, &name).unwrap_err();
-            self.sorted.insert(new_idx, (new_score, name));
-            // data_bytes unchanged — member string stays the same
-            AddResult {
-                added: false,
-                updated: true,
-            }
+            *old_score_ref = new_score;
+            self.reposition_sorted(old_score, new_score, member);
+            AddOutcome::Updated
         } else {
-            // new member — XX means only update existing, so skip
             if flags.xx {
-                return AddResult::UNCHANGED;
+                return AddOutcome::Unchanged;
             }
-            let name: Arc<str> = Arc::from(member);
-            self.data_bytes += member.len();
-            self.scores.insert(name.clone(), new_score);
-            let idx = self.search_idx(new_score, &name).unwrap_err();
-            self.sorted.insert(idx, (new_score, name));
-            AddResult {
-                added: true,
-                updated: false,
-            }
+            self.insert_new(member, new_score);
+            AddOutcome::Added
         }
     }
 
@@ -140,8 +112,9 @@ impl SortedSet {
     pub fn remove(&mut self, member: &str) -> bool {
         debug_assert_eq!(self.scores.len(), self.sorted.len());
         if let Some((name, score)) = self.scores.remove_entry(member) {
-            let idx = self.search_idx(score, &name).unwrap();
-            self.sorted.remove(idx);
+            if let Ok(idx) = self.search_idx(score, &name) {
+                self.sorted.remove(idx);
+            }
             self.data_bytes -= name.len();
             true
         } else {
@@ -150,6 +123,7 @@ impl SortedSet {
     }
 
     /// Returns the score for a member, or `None` if not present.
+    #[inline]
     pub fn score(&self, member: &str) -> Option<f64> {
         self.scores.get(member).map(|s| s.0)
     }
@@ -159,16 +133,34 @@ impl SortedSet {
     ///
     /// O(n / 1024): see [`BlockList`].
     pub fn rank(&self, member: &str) -> Option<usize> {
-        let (name, &score) = self.scores.get_key_value(member)?;
-        Some(self.search_idx(score, name).unwrap())
+        let &score = self.scores.get(member)?;
+        self.search_idx(score, member).ok()
     }
 
     /// Returns the reverse rank of a member (highest score = rank 0).
     /// Returns `None` if the member is not present.
-    ///
     pub fn rev_rank(&self, member: &str) -> Option<usize> {
         let rank = self.rank(member)?;
         Some(self.sorted.len() - 1 - rank)
+    }
+
+    /// Returns the `(member, score)` at 0-based ascending rank `index`,
+    /// or `None` if out of bounds. O(n / 1024).
+    pub fn get_by_rank(&self, index: usize) -> Option<(&str, f64)> {
+        self.sorted
+            .get(index)
+            .map(|(score, member)| (&**member, score.0))
+    }
+
+    /// Iterates over `(member, score)` pairs in ascending rank range `start..end`.
+    pub fn range_iter(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl DoubleEndedIterator<Item = (&str, f64)> {
+        self.sorted
+            .range(start, end)
+            .map(|(score, member)| (&**member, score.0))
     }
 
     /// Returns members in the given rank range, inclusive on both ends.
@@ -179,13 +171,7 @@ impl SortedSet {
         if s > e {
             return Vec::new();
         }
-        let s = s as usize;
-        let e = e as usize;
-
-        self.sorted
-            .range(s, e + 1)
-            .map(|(score, member)| (&**member, score.0))
-            .collect()
+        self.range_iter(s as usize, e as usize + 1).collect()
     }
 
     /// Returns members in the given reverse rank range, highest first. Rank 0
@@ -197,23 +183,15 @@ impl SortedSet {
         if s > e {
             return Vec::new();
         }
-        // reverse rank r is ascending position len - 1 - r
+        // Reverse rank r is ascending position len - 1 - r.
         let lo = (len - 1 - e) as usize;
         let hi = (len - 1 - s) as usize;
-
-        self.sorted
-            .range(lo, hi + 1)
-            .rev()
-            .map(|(score, member)| (&**member, score.0))
-            .collect()
+        self.range_iter(lo, hi + 1).rev().collect()
     }
 
-    /// Returns members whose scores fall within `[min, max]`.
+    /// Returns members whose scores fall within `[min, max]` in ascending score order.
     ///
-    /// Both bounds are inclusive. Use `ScoreBound` variants for exclusive
-    /// bounds or infinity via the `range_by_score_bounds` method.
-    /// Results are returned in ascending score order.
-    ///
+    /// Supports inclusive, exclusive, and infinity bounds via [`ScoreBound`].
     /// If `offset` and `count` are provided (LIMIT), skips `offset` results
     /// and returns at most `count`.
     pub fn range_by_score(
@@ -223,22 +201,8 @@ impl SortedSet {
         offset: usize,
         count: Option<usize>,
     ) -> Vec<(&str, f64)> {
-        let start = self.lower_bound_idx(&min);
-        let end = self.upper_bound_idx(&max);
-        if start > end || end >= self.sorted.len() {
-            return Vec::new();
-        }
-
-        let iter = self
-            .sorted
-            .range(start, end + 1)
-            .skip(offset)
-            .map(|(score, member)| (&**member, score.0));
-
-        match count {
-            Some(n) => iter.take(n).collect(),
-            None => iter.collect(),
-        }
+        let (start, end) = self.score_range(&min, &max);
+        collect_limited(self.range_iter(start, end), offset, count)
     }
 
     /// Returns members whose scores fall within the given bounds, in
@@ -250,34 +214,14 @@ impl SortedSet {
         offset: usize,
         count: Option<usize>,
     ) -> Vec<(&str, f64)> {
-        let start = self.lower_bound_idx(&min);
-        let end = self.upper_bound_idx(&max);
-        if start > end || end >= self.sorted.len() {
-            return Vec::new();
-        }
-
-        let iter = self
-            .sorted
-            .range(start, end + 1)
-            .rev()
-            .skip(offset)
-            .map(|(score, member)| (&**member, score.0));
-
-        match count {
-            Some(n) => iter.take(n).collect(),
-            None => iter.collect(),
-        }
+        let (start, end) = self.score_range(&min, &max);
+        collect_limited(self.range_iter(start, end).rev(), offset, count)
     }
 
     /// Counts members whose scores fall within the given bounds.
     pub fn count_by_score(&self, min: ScoreBound, max: ScoreBound) -> usize {
-        let start = self.lower_bound_idx(&min);
-        let end = self.upper_bound_idx(&max);
-        // end >= sorted.len() catches the usize::MAX sentinel (no matching elements)
-        if start > end || end >= self.sorted.len() {
-            return 0;
-        }
-        end - start + 1
+        let (start, end) = self.score_range(&min, &max);
+        end - start
     }
 
     /// Increments the score of a member by `delta`. If the member doesn't
@@ -285,36 +229,42 @@ impl SortedSet {
     ///
     /// Returns the new score.
     pub fn incr(&mut self, member: &str, delta: f64) -> f64 {
-        let new_score = match self.scores.get(member) {
-            Some(&old_score) => old_score.0 + delta,
-            None => delta,
-        };
-        // reuse add() which handles both insert and update
-        self.add(member, new_score);
-        new_score
+        debug_assert_eq!(self.scores.len(), self.sorted.len());
+        if let Some(score_ref) = self.scores.get_mut(member) {
+            let old_score = *score_ref;
+            let new_score = OrderedFloat(old_score.0 + delta);
+            if new_score != old_score {
+                *score_ref = new_score;
+                self.reposition_sorted(old_score, new_score, member);
+            }
+            new_score.0
+        } else {
+            self.insert_new(member, OrderedFloat(delta));
+            delta
+        }
     }
 
-    /// Removes and returns up to `count` members with the lowest scores.
-    ///
-    /// Returns (member, score) pairs in ascending score order.
+    /// Removes and returns up to `count` members with the lowest scores
+    /// in ascending score order.
     pub fn pop_min(&mut self, count: usize) -> Vec<(String, f64)> {
         let drained = self.sorted.drain_front(count);
-        let mut result = Vec::with_capacity(drained.len());
-        for (score, member) in drained {
-            self.scores.remove(&*member);
-            self.data_bytes -= member.len();
-            result.push((member.to_string(), score.0));
-        }
-        result
+        self.untrack_popped(drained.into_iter())
     }
 
-    /// Removes and returns up to `count` members with the highest scores.
-    ///
-    /// Returns (member, score) pairs in descending score order.
+    /// Removes and returns up to `count` members with the highest scores
+    /// in descending score order.
     pub fn pop_max(&mut self, count: usize) -> Vec<(String, f64)> {
-        let tail = self.sorted.drain_back(count);
-        let mut result = Vec::with_capacity(tail.len());
-        for (score, member) in tail.into_iter().rev() {
+        let drained = self.sorted.drain_back(count);
+        self.untrack_popped(drained.into_iter().rev())
+    }
+
+    /// Removes drained entries from the score index and updates `data_bytes`.
+    fn untrack_popped(
+        &mut self,
+        iter: impl ExactSizeIterator<Item = (OrderedFloat<f64>, Arc<str>)>,
+    ) -> Vec<(String, f64)> {
+        let mut result = Vec::with_capacity(iter.len());
+        for (score, member) in iter {
             self.scores.remove(&*member);
             self.data_bytes -= member.len();
             result.push((member.to_string(), score.0));
@@ -323,16 +273,18 @@ impl SortedSet {
     }
 
     /// Returns the number of members.
+    #[inline]
     pub fn len(&self) -> usize {
         self.scores.len()
     }
 
     /// Returns `true` if the sorted set has no members.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.scores.is_empty()
     }
 
-    /// Returns an iterator over (member, score) pairs in sorted order.
+    /// Returns an iterator over `(member, score)` pairs in ascending score order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, f64)> {
         self.sorted
             .iter()
@@ -342,17 +294,18 @@ impl SortedSet {
     /// Estimates memory usage in bytes.
     ///
     /// O(1) — uses the cached `data_bytes` sum plus a fixed overhead per member.
+    #[inline]
     pub fn memory_usage(&self) -> usize {
         Self::BASE_OVERHEAD + self.scores.len() * Self::MEMBER_FIXED_OVERHEAD + self.data_bytes
     }
 
-    /// Base overhead of an empty sorted set (Vec shell + HashMap shell + usize).
-    pub const BASE_OVERHEAD: usize = 24 + 48 + 8; // VEC_BASE + HASHMAP_BASE + data_bytes field
+    /// Base overhead of an empty sorted set (BlockList shell + HashMap shell + usize).
+    pub const BASE_OVERHEAD: usize = 24 + 48 + 8;
 
     /// Fixed per-member overhead, excluding the variable-length string data.
     ///
     /// Accounts for:
-    /// - Vec entry: `(OrderedFloat<f64>, Arc<str>)` = 8 + 16 = 24 bytes
+    /// - BlockList entry: `(OrderedFloat<f64>, Arc<str>)` = 8 + 16 = 24 bytes
     /// - HashMap entry: Arc<str> key + OrderedFloat value + bucket overhead = 56 bytes
     /// - Arc heap header: 16 bytes (strong + weak counts, stored once)
     /// - Second Arc pointer: 8 bytes (Arc<str> clone shared between sorted and scores)
@@ -362,24 +315,56 @@ impl SortedSet {
     ///
     /// Includes fixed structural overhead plus the variable string length.
     /// Used for worst-case memory reservation during ZADD.
+    #[inline]
     pub fn estimated_member_cost(member: &str) -> usize {
         Self::MEMBER_FIXED_OVERHEAD + member.len()
+    }
+
+    /// Moves an existing member from `old_score` to `new_score` in the block list,
+    /// reusing the `Arc<str>` removed from the old position without extra allocation.
+    fn reposition_sorted(
+        &mut self,
+        old_score: OrderedFloat<f64>,
+        new_score: OrderedFloat<f64>,
+        member: &str,
+    ) {
+        if let Ok(old_idx) = self.search_idx(old_score, member) {
+            let (_, name) = self.sorted.remove(old_idx);
+            let new_idx = self.search_idx(new_score, &name).unwrap_or_else(|i| i);
+            self.sorted.insert(new_idx, (new_score, name));
+        }
+    }
+
+    /// Inserts a brand-new member into both indexes.
+    fn insert_new(&mut self, member: &str, score: OrderedFloat<f64>) {
+        let name: Arc<str> = Arc::from(member);
+        self.data_bytes += member.len();
+        self.scores.insert(Arc::clone(&name), score);
+        let idx = self.search_idx(score, &name).unwrap_or_else(|i| i);
+        self.sorted.insert(idx, (score, name));
     }
 
     /// Finds the position of `(score, name)` in the sorted order.
     ///
     /// Returns `Ok(idx)` if found, `Err(insertion_point)` if not found.
-    /// The sort key is `(score, member_name)` — same ordering as the set itself.
-    fn search_idx(&self, score: OrderedFloat<f64>, name: &Arc<str>) -> Result<usize, usize> {
+    fn search_idx(&self, score: OrderedFloat<f64>, name: &str) -> Result<usize, usize> {
         self.sorted
-            .binary_search_by(|(s, m)| s.cmp(&score).then_with(|| (**m).cmp(&**name)))
+            .binary_search_by(|(s, m)| s.cmp(&score).then_with(|| (**m).cmp(name)))
+    }
+
+    /// Returns the half-open rank range `start..end` of entries matching `[min, max]`.
+    /// Returns `(0, 0)` when no elements fall within the bounds.
+    fn score_range(&self, min: &ScoreBound, max: &ScoreBound) -> (usize, usize) {
+        let start = self.lower_bound_idx(min);
+        let end = self.upper_bound_end(max);
+        if start >= end {
+            (0, 0)
+        } else {
+            (start, end)
+        }
     }
 
     /// Returns the first index whose score satisfies the lower bound.
-    ///
-    /// For `Inclusive(v)`, returns the first index with score >= v.
-    /// For `Exclusive(v)`, returns the first index with score > v.
-    /// For `NegInf`, returns 0. For `PosInf`, returns len (empty range).
     fn lower_bound_idx(&self, bound: &ScoreBound) -> usize {
         match *bound {
             ScoreBound::NegInf => 0,
@@ -395,33 +380,32 @@ impl SortedSet {
         }
     }
 
-    /// Returns the last index whose score satisfies the upper bound,
-    /// or `usize::MAX` (sentinel for empty range) if no element qualifies.
-    ///
-    /// For `Inclusive(v)`, returns the last index with score <= v.
-    /// For `Exclusive(v)`, returns the last index with score < v.
-    /// For `PosInf`, returns len - 1. For `NegInf`, returns sentinel.
-    fn upper_bound_idx(&self, bound: &ScoreBound) -> usize {
+    /// Returns the exclusive end index (`0..=len`) for the upper bound.
+    fn upper_bound_end(&self, bound: &ScoreBound) -> usize {
         match *bound {
-            ScoreBound::NegInf => usize::MAX, // sentinel: no valid range
-            ScoreBound::PosInf => {
-                if self.sorted.is_empty() {
-                    usize::MAX
-                } else {
-                    self.sorted.len() - 1
-                }
-            }
+            ScoreBound::NegInf => 0,
+            ScoreBound::PosInf => self.sorted.len(),
             ScoreBound::Inclusive(v) => {
                 let target = OrderedFloat(v);
-                let past = self.sorted.partition_point(|(s, _)| *s <= target);
-                past.wrapping_sub(1) // wraps to usize::MAX if past == 0
+                self.sorted.partition_point(|(s, _)| *s <= target)
             }
             ScoreBound::Exclusive(v) => {
                 let target = OrderedFloat(v);
-                let past = self.sorted.partition_point(|(s, _)| *s < target);
-                past.wrapping_sub(1) // wraps to usize::MAX if past == 0
+                self.sorted.partition_point(|(s, _)| *s < target)
             }
         }
+    }
+}
+
+fn collect_limited<'a>(
+    iter: impl Iterator<Item = (&'a str, f64)>,
+    offset: usize,
+    count: Option<usize>,
+) -> Vec<(&'a str, f64)> {
+    let iter = iter.skip(offset);
+    match count {
+        Some(n) => iter.take(n).collect(),
+        None => iter.collect(),
     }
 }
 
@@ -439,8 +423,7 @@ mod tests {
     fn add_and_score() {
         let mut ss = SortedSet::new();
         let result = ss.add("alice", 100.0);
-        assert!(result.added);
-        assert!(!result.updated);
+        assert_eq!(result, AddOutcome::Added);
         assert_eq!(ss.score("alice"), Some(100.0));
         assert_eq!(ss.len(), 1);
     }
@@ -450,8 +433,7 @@ mod tests {
         let mut ss = SortedSet::new();
         ss.add("alice", 100.0);
         let result = ss.add("alice", 200.0);
-        assert!(!result.added);
-        assert!(result.updated);
+        assert_eq!(result, AddOutcome::Updated);
         assert_eq!(ss.score("alice"), Some(200.0));
         assert_eq!(ss.len(), 1);
     }
@@ -461,8 +443,7 @@ mod tests {
         let mut ss = SortedSet::new();
         ss.add("alice", 100.0);
         let result = ss.add("alice", 100.0);
-        assert!(!result.added);
-        assert!(!result.updated);
+        assert_eq!(result, AddOutcome::Unchanged);
     }
 
     #[test]
@@ -547,13 +528,12 @@ mod tests {
             ..Default::default()
         };
         let result = ss.add_with_flags("alice", 999.0, &flags);
-        assert!(!result.added);
-        assert!(!result.updated);
+        assert_eq!(result, AddOutcome::Unchanged);
         assert_eq!(ss.score("alice"), Some(100.0));
 
         // but adding a new member works
         let result = ss.add_with_flags("bob", 50.0, &flags);
-        assert!(result.added);
+        assert_eq!(result, AddOutcome::Added);
     }
 
     #[test]
@@ -565,13 +545,13 @@ mod tests {
         };
 
         let result = ss.add_with_flags("alice", 100.0, &flags);
-        assert!(!result.added);
+        assert_eq!(result, AddOutcome::Unchanged);
         assert!(ss.is_empty());
 
         // but updating an existing member works
         ss.add("bob", 50.0);
         let result = ss.add_with_flags("bob", 75.0, &flags);
-        assert!(result.updated);
+        assert_eq!(result, AddOutcome::Updated);
         assert_eq!(ss.score("bob"), Some(75.0));
     }
 
@@ -587,12 +567,12 @@ mod tests {
 
         // lower score — skip
         let result = ss.add_with_flags("alice", 50.0, &flags);
-        assert!(!result.updated);
+        assert_eq!(result, AddOutcome::Unchanged);
         assert_eq!(ss.score("alice"), Some(100.0));
 
         // higher score — update
         let result = ss.add_with_flags("alice", 200.0, &flags);
-        assert!(result.updated);
+        assert_eq!(result, AddOutcome::Updated);
         assert_eq!(ss.score("alice"), Some(200.0));
     }
 
@@ -608,12 +588,12 @@ mod tests {
 
         // higher score — skip
         let result = ss.add_with_flags("alice", 200.0, &flags);
-        assert!(!result.updated);
+        assert_eq!(result, AddOutcome::Unchanged);
         assert_eq!(ss.score("alice"), Some(100.0));
 
         // lower score — update
         let result = ss.add_with_flags("alice", 50.0, &flags);
-        assert!(result.updated);
+        assert_eq!(result, AddOutcome::Updated);
         assert_eq!(ss.score("alice"), Some(50.0));
     }
 

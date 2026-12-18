@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Seek, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use crate::format::{self, FormatError};
@@ -44,6 +44,9 @@ pub struct AofWriter {
     key: Option<Key>,
     /// Encoded records not yet written to the file.
     pending: Vec<u8>,
+    /// Reusable plaintext staging buffer for encrypted writes.
+    #[cfg(feature = "encryption")]
+    scratch: Vec<u8>,
     /// Length of the file up to the end of the last whole record.
     written_len: u64,
     /// A failed write left bytes past `written_len` that could not be cut
@@ -68,36 +71,36 @@ impl AofWriter {
     }
 
     fn open_with(path: PathBuf, key: Option<Key>) -> Result<Self, FormatError> {
-        let existing = fs::metadata(&path).is_ok_and(|m| m.len() > 0);
-        let mut file = open_persistence_file(&path)?;
+        let mut file = format::open_private_file(
+            &path,
+            OpenOptions::new().read(true).create(true).append(true),
+        )?;
+        let file_len = file.metadata()?.len();
 
-        // an existing file is appended to with its own codec. one this
-        // writer can't append to, encrypted the other way or unreadable,
-        // must be rewritten first, which starts a new file with a new
-        // header; until then any codec will do
-        let mut header = Vec::new();
-        let (codec, needs_rewrite) = if existing {
-            let found = File::open(&path).map_err(FormatError::from).and_then(|f| {
-                let mut reader = BufReader::new(f);
-                let mut codec = frame::read_header(&mut reader, format::AOF_MAGIC, key.as_ref())?;
-                codec.skip_frames(&mut reader)?;
-                Ok(codec)
-            });
+        // An existing file is appended to with its own codec. One this writer
+        // cannot append to (encryption mismatch or corrupt/old layout) must be
+        // rewritten via `truncate` first; until then a no-op Plain codec avoids
+        // wasting RNG/HKDF work on a discarded header.
+        let (codec, needs_rewrite, written_len) = if file_len > 0 {
+            let mut reader = BufReader::new(&file);
+            let found = frame::read_header(&mut reader, format::AOF_MAGIC, key.as_ref()).and_then(
+                |(mut codec, _)| {
+                    codec.skip_frames(&mut reader)?;
+                    Ok(codec)
+                },
+            );
             match found {
-                Ok(codec) if codec.is_encrypted() == key.is_some() => (codec, false),
-                _ => (
-                    frame::write_header(&mut header, format::AOF_MAGIC, key.as_ref())?,
-                    true,
-                ),
+                Ok(codec) => (codec, false, file_len),
+                Err(_) => (Codec::Plain, true, file_len),
             }
         } else {
+            let mut header = Vec::with_capacity(frame::HEADER_LEN + 16);
             let codec = frame::write_header(&mut header, format::AOF_MAGIC, key.as_ref())?;
             file.write_all(&header)?;
             file.sync_all()?;
-            sync_parent_dir(&path);
-            (codec, false)
+            format::sync_parent_dir(&path);
+            (codec, false, header.len() as u64)
         };
-        let written_len = file.metadata()?.len();
 
         Ok(Self {
             file,
@@ -105,6 +108,8 @@ impl AofWriter {
             codec,
             key,
             pending: Vec::new(),
+            #[cfg(feature = "encryption")]
+            scratch: Vec::new(),
             written_len,
             torn: false,
             needs_rewrite,
@@ -122,7 +127,13 @@ impl AofWriter {
     /// Queues a record. It reaches the file on the next
     /// [`flush`](Self::flush) or [`sync`](Self::sync).
     pub fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {
-        encode_record(&mut self.codec, record, &mut self.pending)
+        encode_record(
+            &mut self.codec,
+            record,
+            &mut self.pending,
+            #[cfg(feature = "encryption")]
+            &mut self.scratch,
+        )
     }
 
     /// Writes the queued records to the OS. On failure the file is cut
@@ -171,13 +182,16 @@ impl AofWriter {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        let mut tmp_file = open_persistence_file(&tmp_path)?;
+        let mut tmp_file =
+            format::open_private_file(&tmp_path, OpenOptions::new().create(true).append(true))?;
         let mut contents = Vec::new();
         let mut codec = frame::write_header(&mut contents, format::AOF_MAGIC, self.key.as_ref())?;
         encode_record(
             &mut codec,
             &AofRecord::Checkpoint { snapshot_crc },
             &mut contents,
+            #[cfg(feature = "encryption")]
+            &mut self.scratch,
         )?;
         tmp_file.write_all(&contents)?;
         tmp_file.sync_all()?;
@@ -186,7 +200,7 @@ impl AofWriter {
         // the open handle follows the file to its new name, so there is
         // nothing to reopen
         fs::rename(&tmp_path, &self.path)?;
-        sync_parent_dir(&self.path);
+        format::sync_parent_dir(&self.path);
         self.file = tmp_file;
         self.codec = codec;
         self.pending.clear();
@@ -202,10 +216,17 @@ fn encode_record(
     codec: &mut Codec,
     record: &AofRecord,
     out: &mut Vec<u8>,
+    #[cfg(feature = "encryption")] scratch: &mut Vec<u8>,
 ) -> Result<(), FormatError> {
-    let plain = record.to_bytes()?;
-    frame::write_frame(out, &codec.seal(&plain)?)?;
-    Ok(())
+    match codec {
+        Codec::Plain => frame::write_frame_with(out, |buf| record.encode_into(buf)),
+        #[cfg(feature = "encryption")]
+        Codec::Encrypted { .. } => {
+            scratch.clear();
+            record.encode_into(scratch)?;
+            frame::write_frame_with(out, |buf| codec.seal_append(scratch, buf))
+        }
+    }
 }
 
 /// A file that records are appended to. A trait so tests can make writes
@@ -257,20 +278,14 @@ impl Drop for AofWriter {
     }
 }
 
-/// Fsyncs the directory holding `path`, so a rename into it survives a
-/// crash. Best effort: some platforms can't open a directory for this.
-pub(crate) fn sync_parent_dir(path: &Path) {
-    if let Some(dir) = path.parent().and_then(|p| File::open(p).ok()) {
-        let _ = dir.sync_all();
-    }
-}
-
 /// Reader for iterating over AOF records.
 pub struct AofReader {
     reader: BufReader<File>,
     codec: Codec,
     /// End offset of the last whole record read. See [`AofReader::valid_len`].
     valid_len: u64,
+    /// Reusable buffer for reading and decrypting frame bodies.
+    buf: Vec<u8>,
 }
 
 impl fmt::Debug for AofReader {
@@ -289,18 +304,18 @@ impl AofReader {
 
     /// Opens an AOF file encrypted with `key`.
     #[cfg(feature = "encryption")]
-    pub fn open_encrypted(path: impl AsRef<Path>, key: Key) -> Result<Self, FormatError> {
-        Self::open_with(path.as_ref(), Some(&key))
+    pub fn open_encrypted(path: impl AsRef<Path>, key: &Key) -> Result<Self, FormatError> {
+        Self::open_with(path.as_ref(), Some(key))
     }
 
     pub(crate) fn open_with(path: &Path, key: Option<&Key>) -> Result<Self, FormatError> {
         let mut reader = BufReader::new(File::open(path)?);
-        let codec = frame::read_header(&mut reader, format::AOF_MAGIC, key)?;
-        let valid_len = reader.stream_position()?;
+        let (codec, header_len) = frame::read_header(&mut reader, format::AOF_MAGIC, key)?;
         Ok(Self {
             reader,
             codec,
-            valid_len,
+            valid_len: header_len as u64,
+            buf: Vec::new(),
         })
     }
 
@@ -310,11 +325,12 @@ impl AofReader {
     /// mid-write also returns `Ok(None)`; [`valid_len`](Self::valid_len)
     /// then tells the caller where the whole records end.
     pub fn read_record(&mut self) -> Result<Option<AofRecord>, FormatError> {
-        match frame::read_frame(&mut self.reader)? {
-            Frame::End | Frame::Torn => Ok(None),
-            Frame::Body(body) => {
-                let record = AofRecord::from_bytes(&self.codec.open(body)?)?;
-                self.valid_len = self.reader.stream_position()?;
+        match frame::read_frame(&mut self.reader, &mut self.buf)? {
+            (Frame::End | Frame::Torn, _) => Ok(None),
+            (Frame::Body, consumed) => {
+                let plain = self.codec.open(&mut self.buf)?;
+                let record = AofRecord::from_bytes(plain)?;
+                self.valid_len += consumed as u64;
                 Ok(Some(record))
             }
         }
@@ -326,18 +342,6 @@ impl AofReader {
     pub fn valid_len(&self) -> u64 {
         self.valid_len
     }
-}
-
-/// Opens a persistence file with create+append and restrictive permissions.
-fn open_persistence_file(path: &Path) -> Result<File, FormatError> {
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    Ok(opts.open(path)?)
 }
 
 /// Returns the current unix time in milliseconds.

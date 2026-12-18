@@ -1,15 +1,29 @@
-use super::*;
+//! Shard snapshot writing, serialization, and startup recovery.
 
-/// Loads the shard's snapshot and replays its AOF into `keyspace`. Returns
-/// whether the AOF was older than the snapshot and has to be rewritten.
+use std::path::Path;
+use std::time::Duration;
+
+use ember_persistence::aof::AofRecord;
+use ember_persistence::format::FormatError;
+use ember_persistence::recovery::{self, RecoveryError, RecoveryResult};
+use ember_persistence::snapshot::{self, SnapEntry, SnapValue, SnapshotWriter};
+use tracing::{info, warn};
+
+use crate::keyspace::{EvictionPolicy, Keyspace};
+use crate::types::Value;
+
+use super::{aof, dispatch, ShardPersistenceConfig, ShardResponse};
+
+/// Loads the shard's snapshot and replays its AOF into `keyspace`, returning
+/// the recovery summary or the first fatal format/I/O error encountered.
 pub(super) fn recover(
     keyspace: &mut Keyspace,
     pcfg: &ShardPersistenceConfig,
     shard_id: u16,
-    #[cfg(feature = "protobuf")] schema_registry: &Option<crate::schema::SharedSchemaRegistry>,
-) -> Result<recovery::RecoveryResult, recovery::RecoveryError> {
-    // everything recovered was stored once already, so it must neither be
-    // refused for memory nor evict other recovered keys
+    #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
+) -> Result<RecoveryResult, RecoveryError> {
+    // Everything recovered was stored once already, so it must neither be
+    // refused for memory nor evict other recovered keys.
     let (max_memory, eviction_policy) = keyspace.memory_config();
     keyspace.update_memory_config(None, EvictionPolicy::NoEviction);
 
@@ -18,6 +32,7 @@ pub(super) fn recover(
         keyspace: &mut *keyspace,
         #[cfg(feature = "protobuf")]
         schema_registry,
+        restore_error: None,
     };
     #[cfg(feature = "encryption")]
     let result = match pcfg.encryption_key {
@@ -29,9 +44,18 @@ pub(super) fn recover(
     #[cfg(not(feature = "encryption"))]
     let result = recovery::recover_shard(&pcfg.data_dir, shard_id, &mut target);
 
+    let restore_error = target.restore_error;
     keyspace.update_memory_config(max_memory, eviction_policy);
     drop(hold);
     keyspace.remove_expired();
+
+    if let Some(source) = restore_error {
+        return Err(RecoveryError::Snapshot {
+            path: snapshot::snapshot_path(&pcfg.data_dir, shard_id),
+            source,
+        });
+    }
+
     let result = result?;
     if result.loaded_snapshot || result.replayed_aof {
         info!(
@@ -45,62 +69,60 @@ pub(super) fn recover(
     Ok(result)
 }
 
-/// Recovers into the keyspace. An AOF record becomes the request that
-/// wrote it and runs through [`dispatch`], the same code as the original
-/// write, so replay can't drift from how commands behave.
+/// Recovery target that feeds snapshot entries and AOF records into a
+/// [`Keyspace`]. AOF records are converted into [`ShardRequest`](super::ShardRequest)
+/// and run through [`dispatch`] so replay matches live command semantics.
 struct KeyspaceRecovery<'a> {
     keyspace: &'a mut Keyspace,
     #[cfg(feature = "protobuf")]
-    schema_registry: &'a Option<crate::schema::SharedSchemaRegistry>,
+    schema_registry: Option<&'a crate::schema::SharedSchemaRegistry>,
+    restore_error: Option<FormatError>,
 }
 
 impl recovery::Recover for KeyspaceRecovery<'_> {
     fn restore(&mut self, key: String, value: SnapValue, ttl: Option<Duration>) {
-        self.keyspace.restore(key, snap_to_value(value), ttl);
+        if self.restore_error.is_some() {
+            return;
+        }
+        match snap_to_value(value) {
+            Ok(val) => self.keyspace.restore(key, val, ttl),
+            Err(e) => self.restore_error = Some(e),
+        }
     }
 
     fn apply(&mut self, record: AofRecord) {
-        #[cfg(feature = "protobuf")]
-        if let AofRecord::ProtoRegister { name, descriptor } = record {
-            if let Some(registry) = self.schema_registry {
-                if let Ok(mut registry) = registry.write() {
-                    registry.restore(name, descriptor);
-                }
-            }
+        if self.restore_error.is_some() {
             return;
         }
-        let Some(mut request) = aof::from_aof_record(&record) else {
+        let Some(request) = aof::from_aof_record(record) else {
             return;
         };
         let response = dispatch(
             self.keyspace,
-            &mut request,
+            request,
+            None,
             #[cfg(feature = "protobuf")]
             self.schema_registry,
         );
-        if let ShardResponse::Err(e) = response {
-            warn!("aof replay: a record failed to apply: {e}");
+        match response {
+            ShardResponse::Err(e) => warn!("aof replay: record failed to apply: {e}"),
+            ShardResponse::WrongType => warn!("aof replay: record failed with WRONGTYPE"),
+            ShardResponse::OutOfMemory => warn!("aof replay: record failed with OOM"),
+            _ => {}
         }
     }
 }
 
-/// Serializes the current shard state to bytes without filesystem I/O.
-///
-/// Used by the replication server to capture a snapshot for transmission
-/// to a new replica. The format matches the file-based snapshot and can
-/// be loaded via [`ember_persistence::snapshot::read_snapshot_from_bytes`].
+/// Serializes the current shard state to bytes in memory for replication.
 pub(super) fn handle_serialize_snapshot(
     keyspace: &Keyspace,
     shard_id: u16,
     offset: u64,
 ) -> ShardResponse {
+    let now_ms = ember_persistence::aof::unix_now_ms();
     let entries: Vec<SnapEntry> = keyspace
         .iter_entries()
-        .map(|(key, value, ttl_ms)| SnapEntry {
-            key: key.to_owned(),
-            value: value_to_snap(value),
-            expires_at_ms: expires_at(ttl_ms),
-        })
+        .map(|(key, value, ttl_ms)| to_snap_entry(key, value, ttl_ms, now_ms))
         .collect();
 
     match snapshot::write_snapshot_bytes(shard_id, &entries) {
@@ -111,32 +133,52 @@ pub(super) fn handle_serialize_snapshot(
         },
         Err(e) => {
             warn!(shard_id, "snapshot serialization failed: {e}");
-            ShardResponse::Err(format!("snapshot failed: {e}"))
+            ShardResponse::Err(format!("ERR snapshot failed: {e}"))
         }
     }
 }
 
-/// Writes a snapshot, then truncates the AOF.
+/// Writes a snapshot to disk, then truncates and re-anchors the AOF when AOF
+/// persistence is active.
 ///
-/// BGSAVE, BGREWRITEAOF and the periodic save all come here. The snapshot
-/// holds every write the AOF recorded, so the AOF must be emptied once the
-/// snapshot is on disk. Otherwise recovery loads the snapshot and replays
-/// the same writes on top of it, applying INCR, APPEND, LPUSH and similar
-/// records twice.
-///
-/// When protobuf is enabled, re-persists all registered schemas to the
-/// AOF after truncation so they survive the next restart.
+/// When protobuf is enabled and an AOF is active, registered schemas are
+/// re-persisted into the fresh AOF before syncing so they survive restarts.
 pub(super) fn handle_snapshot(
     keyspace: &Keyspace,
-    persistence: &Option<ShardPersistenceConfig>,
-    aof_writer: Option<&mut AofWriter>,
+    persistence: Option<&ShardPersistenceConfig>,
+    aof: Option<&mut aof::AofLog>,
     shard_id: u16,
-    #[cfg(feature = "protobuf")] schema_registry: &Option<crate::schema::SharedSchemaRegistry>,
+    #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
 ) -> ShardResponse {
-    let pcfg = match persistence {
-        Some(p) => p,
-        None => return ShardResponse::Err("persistence not configured".into()),
+    let Some(pcfg) = persistence else {
+        return ShardResponse::Err("ERR persistence not configured".into());
     };
+
+    // Collect schemas before writing/truncating so a poisoned registry lock
+    // fails cleanly instead of leaving an AOF without its schema records.
+    #[cfg(feature = "protobuf")]
+    let schema_records: Vec<AofRecord> = if aof.is_some() {
+        match schema_registry {
+            Some(registry) => match registry.read() {
+                Ok(reg) => reg
+                    .iter_schemas()
+                    .map(|(name, descriptor)| AofRecord::ProtoRegister {
+                        name: name.to_owned(),
+                        descriptor: descriptor.clone(),
+                    })
+                    .collect(),
+                Err(_) => {
+                    warn!(shard_id, "schema registry lock poisoned during snapshot");
+                    return ShardResponse::Err("ERR schema registry lock poisoned".into());
+                }
+            },
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "protobuf"))]
+    let schema_records: [AofRecord; 0] = [];
 
     let path = snapshot::snapshot_path(&pcfg.data_dir, shard_id);
     let result = write_snapshot(
@@ -146,44 +188,13 @@ pub(super) fn handle_snapshot(
         #[cfg(feature = "encryption")]
         pcfg.encryption_key.as_ref(),
     );
+
     match result {
         Ok((count, snapshot_crc)) => {
-            if let Some(writer) = aof_writer {
-                if let Err(e) = writer.truncate(snapshot_crc) {
-                    // the old AOF stays in use. mark where the snapshot
-                    // takes over, so recovery skips the records before it
-                    // and replays the ones after.
-                    let checkpoint = AofRecord::Checkpoint { snapshot_crc };
-                    if let Err(e) = writer
-                        .write_record(&checkpoint)
-                        .and_then(|()| writer.sync())
-                    {
-                        warn!(shard_id, "aof checkpoint after snapshot failed: {e}");
-                    }
-                    warn!(shard_id, "aof truncate after snapshot failed: {e}");
-                    return ShardResponse::Err(format!("aof truncate failed: {e}"));
-                }
-
-                // re-persist schemas so they survive the next recovery
-                #[cfg(feature = "protobuf")]
-                if let Some(ref registry) = schema_registry {
-                    if let Ok(reg) = registry.read() {
-                        for (name, descriptor) in reg.iter_schemas() {
-                            let record = AofRecord::ProtoRegister {
-                                name: name.to_owned(),
-                                descriptor: descriptor.clone(),
-                            };
-                            if let Err(e) = writer.write_record(&record) {
-                                warn!(shard_id, "failed to re-persist schema after rewrite: {e}");
-                            }
-                        }
-                    }
-                }
-
-                // flush so schemas are durable before we report success
-                if let Err(e) = writer.sync() {
-                    warn!(shard_id, "aof sync after snapshot failed: {e}");
-                    return ShardResponse::Err(format!("aof sync failed: {e}"));
+            if let Some(aof) = aof {
+                if let Err(e) = aof.reset_after_snapshot(snapshot_crc, &schema_records) {
+                    warn!(shard_id, "{e}");
+                    return ShardResponse::Err(format!("ERR {e}"));
                 }
             }
             info!(shard_id, entries = count, "snapshot written");
@@ -191,24 +202,25 @@ pub(super) fn handle_snapshot(
         }
         Err(e) => {
             warn!(shard_id, "snapshot failed: {e}");
-            ShardResponse::Err(format!("snapshot failed: {e}"))
+            ShardResponse::Err(format!("ERR snapshot failed: {e}"))
         }
     }
 }
 
-/// Turns the TTL left, or -1 for none, into the unix ms time a snapshot
-/// stores, or 0 for none.
-fn expires_at(ttl_ms: i64) -> u64 {
-    u64::try_from(ttl_ms).map_or(0, |ms| {
-        ember_persistence::aof::unix_now_ms().saturating_add(ms)
-    })
+/// Builds a [`SnapEntry`] from a live keyspace entry relative to `now_ms`.
+fn to_snap_entry(key: &str, value: &Value, ttl_ms: i64, now_ms: u64) -> SnapEntry {
+    SnapEntry {
+        key: key.to_owned(),
+        value: value_to_snap(value),
+        expires_at_ms: u64::try_from(ttl_ms).map_or(0, |ms| now_ms.saturating_add(ms)),
+    }
 }
 
-/// Converts a `Value` reference to a `SnapValue` for serialization.
+/// Converts a [`Value`] reference to a [`SnapValue`] for serialization.
 pub(super) fn value_to_snap(value: &Value) -> SnapValue {
     match value {
         Value::String(data) => SnapValue::String(data.clone()),
-        Value::List(list) => SnapValue::List((**list).clone()),
+        Value::List(list) => SnapValue::List(list.as_deque().clone()),
         Value::SortedSet(ss) => {
             let members: Vec<(f64, String)> = ss
                 .iter()
@@ -243,9 +255,12 @@ pub(super) fn value_to_snap(value: &Value) -> SnapValue {
     }
 }
 
-/// Converts a `SnapValue` into a `Value` for insertion into the keyspace.
-pub(super) fn snap_to_value(snap: SnapValue) -> Value {
-    match snap {
+/// Converts a [`SnapValue`] into a [`Value`] for insertion into the keyspace.
+///
+/// Propagates errors (such as corrupted vector dimensions or index failures)
+/// instead of silently dropping elements or substituting empty values.
+pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
+    Ok(match snap {
         SnapValue::String(data) => Value::String(data),
         SnapValue::List(deque) => Value::List(deque.into_iter().collect()),
         SnapValue::SortedSet(members) => {
@@ -263,54 +278,61 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Value {
             quantization,
             connectivity,
             expansion_add,
+            dim,
             elements,
-            ..
         } => {
-            use crate::types::vector::{DistanceMetric, QuantizationType, VectorSet};
-            let dim = elements.first().map(|(_, v)| v.len()).unwrap_or(0);
-            let dm = DistanceMetric::from_u8(metric);
-            let qt = QuantizationType::from_u8(quantization);
-            match VectorSet::new(dim, dm, qt, connectivity as usize, expansion_add as usize) {
-                Ok(mut vs) => {
-                    for (name, vec) in elements {
-                        let _ = vs.add(name, &vec);
-                    }
-                    Value::Vector(Box::new(vs))
-                }
-                Err(_) => Value::String(Bytes::new()),
+            use crate::types::vector::{
+                DistanceMetric, QuantizationType, VectorIndexConfig, VectorSet,
+            };
+            if dim == 0 {
+                return Err(FormatError::InvalidData(
+                    "vector dimension must be non-zero".into(),
+                ));
             }
+            let config = VectorIndexConfig {
+                metric: DistanceMetric::from_u8(metric),
+                quantization: QuantizationType::from_u8(quantization),
+                connectivity: connectivity as usize,
+                expansion_add: expansion_add as usize,
+            };
+            let mut vs = VectorSet::new(dim as usize, config).map_err(|e| {
+                FormatError::InvalidData(format!("failed to create vector set: {e}"))
+            })?;
+            for (name, vec) in elements {
+                vs.add(&name, &vec).map_err(|e| {
+                    FormatError::InvalidData(format!("failed to restore vector '{name}': {e}"))
+                })?;
+            }
+            Value::Vector(Box::new(vs))
         }
         #[cfg(feature = "protobuf")]
         SnapValue::Proto { type_name, data } => Value::Proto { type_name, data },
-    }
+    })
 }
 
 /// Iterates the keyspace and writes all live entries to a snapshot file.
-/// Returns the number of entries and the snapshot's footer CRC.
+/// Returns the number of entries written and the snapshot's footer CRC.
 pub(super) fn write_snapshot(
     keyspace: &Keyspace,
-    path: &std::path::Path,
+    path: &Path,
     shard_id: u16,
     #[cfg(feature = "encryption")] encryption_key: Option<
         &ember_persistence::encryption::EncryptionKey,
     >,
-) -> Result<(u32, u32), ember_persistence::format::FormatError> {
+) -> Result<(u32, u32), FormatError> {
     #[cfg(feature = "encryption")]
     let mut writer = if let Some(key) = encryption_key {
-        SnapshotWriter::create_encrypted(path, shard_id, key.clone())?
+        SnapshotWriter::create_encrypted(path, shard_id, key)?
     } else {
         SnapshotWriter::create(path, shard_id)?
     };
     #[cfg(not(feature = "encryption"))]
     let mut writer = SnapshotWriter::create(path, shard_id)?;
-    let mut count = 0u32;
 
+    let now_ms = ember_persistence::aof::unix_now_ms();
+    let mut count = 0u32;
     for (key, value, ttl_ms) in keyspace.iter_entries() {
-        writer.write_entry(&SnapEntry {
-            key: key.to_owned(),
-            value: value_to_snap(value),
-            expires_at_ms: expires_at(ttl_ms),
-        })?;
+        writer.write_entry(&to_snap_entry(key, value, ttl_ms, now_ms))?;
         count += 1;
     }
 
@@ -320,15 +342,52 @@ pub(super) fn write_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use bytes::Bytes;
+    use ember_persistence::aof::{AofWriter, FsyncPolicy};
+    use tokio::task::JoinHandle;
 
-    /// Writes `records` as shard 0's AOF in `dir` and recovers a keyspace
-    /// from it. Returns the keyspace and whether the AOF was stale.
-    fn recover_from(
-        dir: &std::path::Path,
-        records: &[AofRecord],
-        ks: Keyspace,
-    ) -> (Keyspace, bool) {
+    use super::*;
+    use crate::error::ShardError;
+    use crate::keyspace::{SetCondition, ShardConfig};
+    use crate::shard::{
+        prepare_shard, run_prepared, PopWaiter, ShardHandle, ShardInit, ShardRequest,
+    };
+
+    /// A spawned shard paired with its task handle so shutdown waits
+    /// deterministically for the final AOF sync without arbitrary sleeps.
+    struct RunningShard {
+        handle: ShardHandle,
+        task: JoinHandle<()>,
+    }
+
+    impl RunningShard {
+        fn start(config: ShardConfig, pcfg: ShardPersistenceConfig) -> Self {
+            let mut init = ShardInit::for_test(16, config);
+            init.persistence = Some(pcfg);
+            let (handle, prepared) = prepare_shard(init);
+            let task = tokio::spawn(run_prepared(prepared));
+            Self { handle, task }
+        }
+
+        fn start_persistent(dir: &Path, config: ShardConfig) -> Self {
+            let pcfg = ShardPersistenceConfig {
+                data_dir: dir.to_owned(),
+                append_only: true,
+                fsync_policy: FsyncPolicy::Always,
+                #[cfg(feature = "encryption")]
+                encryption_key: None,
+            };
+            Self::start(config, pcfg)
+        }
+
+        async fn shutdown(self) {
+            drop(self.handle);
+            self.task.await.unwrap();
+        }
+    }
+
+    /// Writes `records` as shard 0's AOF in `dir` and recovers a keyspace from it.
+    fn recover_from(dir: &Path, records: &[AofRecord], mut ks: Keyspace) -> (Keyspace, bool) {
         let mut writer = AofWriter::open(ember_persistence::aof::aof_path(dir, 0)).unwrap();
         for record in records {
             writer.write_record(record).unwrap();
@@ -341,13 +400,12 @@ mod tests {
             #[cfg(feature = "encryption")]
             encryption_key: None,
         };
-        let mut ks = ks;
         let stale = recover(
             &mut ks,
             &pcfg,
             0,
             #[cfg(feature = "protobuf")]
-            &None,
+            None,
         )
         .unwrap()
         .stale_aof;
@@ -367,6 +425,36 @@ mod tests {
             Some(Value::String(data)) => Some(data),
             _ => None,
         }
+    }
+
+    async fn get(handle: &ShardHandle, key: &str) -> Option<Bytes> {
+        match handle
+            .send(ShardRequest::Get { key: key.into() })
+            .await
+            .unwrap()
+        {
+            ShardResponse::Value(Some(Value::String(data))) => Some(data),
+            ShardResponse::Value(None) => None,
+            other => panic!("unexpected GET response {other:?}"),
+        }
+    }
+
+    async fn restart(dir: &Path, shard: RunningShard) -> RunningShard {
+        shard.shutdown().await;
+        RunningShard::start_persistent(dir, ShardConfig::default())
+    }
+
+    fn read_files(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        files.sort();
+        files
     }
 
     #[test]
@@ -448,7 +536,6 @@ mod tests {
 
     #[test]
     fn replay_skips_records_over_the_size_limits() {
-        // a corrupt or crafted AOF must not make startup allocate without bound
         let dir = tempfile::tempdir().unwrap();
         let records = [
             AofRecord::SetRange {
@@ -470,8 +557,6 @@ mod tests {
 
     #[test]
     fn replay_ignores_the_memory_limit_and_restores_it() {
-        // every recovered key was stored once already; evicting or
-        // refusing some of them at startup would lose data
         let dir = tempfile::tempdir().unwrap();
         let records: Vec<AofRecord> = (0..100).map(|i| set(&format!("k{i}"), "value")).collect();
         let config = ShardConfig {
@@ -484,136 +569,44 @@ mod tests {
         assert_eq!(ks.memory_config(), (Some(1024), EvictionPolicy::AllKeysLru));
     }
 
-    #[tokio::test]
-    async fn shard_round_trip() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
+    #[cfg(feature = "vector")]
+    #[test]
+    fn snap_to_value_respects_serialized_dim_and_rejects_corrupt_vectors() {
+        // Mismatched element vector length vs serialized dim must error, not silently drop.
+        let bad_elem = SnapValue::Vector {
+            metric: 0,
+            quantization: 0,
+            connectivity: 16,
+            expansion_add: 64,
+            dim: 3,
+            elements: vec![("a".into(), vec![1.0, 2.0])],
+        };
+        assert!(snap_to_value(bad_elem).is_err());
 
-        let resp = handle
-            .send(ShardRequest::Set {
-                key: "hello".into(),
-                value: Bytes::from("world"),
-                expire: None,
-                nx: false,
-                xx: false,
-            })
-            .await
-            .unwrap();
-        assert!(matches!(resp, ShardResponse::Ok));
+        // Zero dim with empty elements must error instead of substituting Value::String("").
+        let bad_dim = SnapValue::Vector {
+            metric: 0,
+            quantization: 0,
+            connectivity: 16,
+            expansion_add: 64,
+            dim: 0,
+            elements: vec![],
+        };
+        assert!(snap_to_value(bad_dim).is_err());
 
-        let resp = handle
-            .send(ShardRequest::Get {
-                key: "hello".into(),
-            })
-            .await
-            .unwrap();
-        match resp {
-            ShardResponse::Value(Some(Value::String(data))) => {
-                assert_eq!(data, Bytes::from("world"));
-            }
-            other => panic!("expected Value(Some(String)), got {other:?}"),
+        // Empty vector set with valid dim preserves its serialized dim.
+        let empty_valid = SnapValue::Vector {
+            metric: 0,
+            quantization: 0,
+            connectivity: 16,
+            expansion_add: 64,
+            dim: 4,
+            elements: vec![],
+        };
+        match snap_to_value(empty_valid).unwrap() {
+            Value::Vector(vs) => assert_eq!(vs.dim(), 4),
+            other => panic!("expected Value::Vector, got {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn expired_key_through_shard() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
-
-        handle
-            .send(ShardRequest::Set {
-                key: "temp".into(),
-                value: Bytes::from("gone"),
-                expire: Some(Duration::from_millis(10)),
-                nx: false,
-                xx: false,
-            })
-            .await
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        let resp = handle
-            .send(ShardRequest::Get { key: "temp".into() })
-            .await
-            .unwrap();
-        assert!(matches!(resp, ShardResponse::Value(None)));
-    }
-
-    #[tokio::test]
-    async fn active_expiration_cleans_up_without_access() {
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            None,
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
-
-        // set a key with a short TTL
-        handle
-            .send(ShardRequest::Set {
-                key: "ephemeral".into(),
-                value: Bytes::from("temp"),
-                expire: Some(Duration::from_millis(10)),
-                nx: false,
-                xx: false,
-            })
-            .await
-            .unwrap();
-
-        // also set a persistent key
-        handle
-            .send(ShardRequest::Set {
-                key: "persistent".into(),
-                value: Bytes::from("stays"),
-                expire: None,
-                nx: false,
-                xx: false,
-            })
-            .await
-            .unwrap();
-
-        // wait long enough for the TTL to expire AND for the background
-        // tick to fire (100ms interval + some slack)
-        tokio::time::sleep(Duration::from_millis(250)).await;
-
-        // the ephemeral key should be gone even though we never accessed it
-        let resp = handle
-            .send(ShardRequest::Exists {
-                key: "ephemeral".into(),
-            })
-            .await
-            .unwrap();
-        assert!(matches!(resp, ShardResponse::Bool(false)));
-
-        // the persistent key should still be there
-        let resp = handle
-            .send(ShardRequest::Exists {
-                key: "persistent".into(),
-            })
-            .await
-            .unwrap();
-        assert!(matches!(resp, ShardResponse::Bool(true)));
     }
 
     #[cfg(unix)]
@@ -621,11 +614,10 @@ mod tests {
     async fn a_shard_whose_aof_cannot_open_does_not_start() {
         use std::os::unix::fs::PermissionsExt;
 
-        // recovery finds no files, then creating the AOF fails
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         if std::fs::write(dir.path().join("probe"), b"").is_ok() {
-            return; // running as root, which ignores the permissions
+            return; // running as root, which ignores permissions
         }
         let pcfg = ShardPersistenceConfig {
             data_dir: dir.path().to_owned(),
@@ -634,229 +626,125 @@ mod tests {
             #[cfg(feature = "encryption")]
             encryption_key: None,
         };
-        let handle = spawn_shard(
-            16,
-            ShardConfig::default(),
-            Some(pcfg),
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        );
-        assert!(handle.send(ShardRequest::DbSize).await.is_err());
+        let shard = RunningShard::start(ShardConfig::default(), pcfg);
+        assert!(shard.handle.send(ShardRequest::DbSize).await.is_err());
+        shard.shutdown().await;
     }
 
     #[tokio::test]
     async fn shard_with_persistence_snapshot_and_recovery() {
         let dir = tempfile::tempdir().unwrap();
-        let pcfg = ShardPersistenceConfig {
-            data_dir: dir.path().to_owned(),
-            append_only: true,
-            fsync_policy: FsyncPolicy::Always,
-            #[cfg(feature = "encryption")]
-            encryption_key: None,
-        };
-        let config = ShardConfig {
-            shard_id: 0,
-            ..ShardConfig::default()
-        };
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
 
-        // write some keys then trigger a snapshot
-        {
-            let handle = spawn_shard(
-                16,
-                config.clone(),
-                Some(pcfg.clone()),
-                None,
-                None,
-                None,
-                #[cfg(feature = "protobuf")]
-                None,
-            );
-            handle
-                .send(ShardRequest::Set {
-                    key: "a".into(),
-                    value: Bytes::from("1"),
-                    expire: None,
-                    nx: false,
-                    xx: false,
-                })
-                .await
-                .unwrap();
-            handle
-                .send(ShardRequest::Set {
-                    key: "b".into(),
-                    value: Bytes::from("2"),
-                    expire: Some(Duration::from_secs(300)),
-                    nx: false,
-                    xx: false,
-                })
-                .await
-                .unwrap();
-            handle.send(ShardRequest::Snapshot).await.unwrap();
-            // write one more key that goes only to AOF
-            handle
-                .send(ShardRequest::Set {
-                    key: "c".into(),
-                    value: Bytes::from("3"),
-                    expire: None,
-                    nx: false,
-                    xx: false,
-                })
-                .await
-                .unwrap();
-            // drop handle to shut down shard
-        }
+        shard
+            .handle
+            .send(ShardRequest::Set {
+                key: "a".into(),
+                value: Bytes::from("1"),
+                expire: None,
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
+        shard
+            .handle
+            .send(ShardRequest::Set {
+                key: "b".into(),
+                value: Bytes::from("2"),
+                expire: Some(Duration::from_secs(300)),
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
+        shard.handle.send(ShardRequest::Snapshot).await.unwrap();
+        shard
+            .handle
+            .send(ShardRequest::Set {
+                key: "c".into(),
+                value: Bytes::from("3"),
+                expire: None,
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
 
-        // the final AOF sync runs in the shard task after the handle drops;
-        // wait generously so a loaded runner can't observe a partial flush
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        // start a new shard with the same config — should recover
-        {
-            let handle = spawn_shard(
-                16,
-                config,
-                Some(pcfg),
-                None,
-                None,
-                None,
-                #[cfg(feature = "protobuf")]
-                None,
-            );
-            // give it a moment to recover
-            tokio::time::sleep(Duration::from_millis(50)).await;
-
-            let resp = handle
-                .send(ShardRequest::Get { key: "a".into() })
-                .await
-                .unwrap();
-            match resp {
-                ShardResponse::Value(Some(Value::String(data))) => {
-                    assert_eq!(data, Bytes::from("1"));
-                }
-                other => panic!("expected a=1, got {other:?}"),
-            }
-
-            let resp = handle
+        let shard = restart(dir.path(), shard).await;
+        assert_eq!(get(&shard.handle, "a").await, Some(Bytes::from("1")));
+        assert!(matches!(
+            shard
+                .handle
                 .send(ShardRequest::Get { key: "b".into() })
                 .await
-                .unwrap();
-            assert!(matches!(resp, ShardResponse::Value(Some(_))));
-
-            let resp = handle
-                .send(ShardRequest::Get { key: "c".into() })
-                .await
-                .unwrap();
-            match resp {
-                ShardResponse::Value(Some(Value::String(data))) => {
-                    assert_eq!(data, Bytes::from("3"));
-                }
-                other => panic!("expected c=3, got {other:?}"),
-            }
-        }
-    }
-
-    /// Starts shard 0 with an AOF (fsync always) in `dir`.
-    fn spawn_persistent_shard(dir: &std::path::Path) -> ShardHandle {
-        spawn_persistent_shard_with(dir, ShardConfig::default())
-    }
-
-    fn spawn_persistent_shard_with(dir: &std::path::Path, config: ShardConfig) -> ShardHandle {
-        let pcfg = ShardPersistenceConfig {
-            data_dir: dir.to_owned(),
-            append_only: true,
-            fsync_policy: FsyncPolicy::Always,
-            #[cfg(feature = "encryption")]
-            encryption_key: None,
-        };
-        spawn_shard(
-            16,
-            config,
-            Some(pcfg),
-            None,
-            None,
-            None,
-            #[cfg(feature = "protobuf")]
-            None,
-        )
-    }
-
-    /// Stops the shard, waits for its final AOF sync, and starts it again
-    /// from the same directory.
-    async fn restart(dir: &std::path::Path, handle: ShardHandle) -> ShardHandle {
-        drop(handle);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        spawn_persistent_shard(dir)
-    }
-
-    async fn get(handle: &ShardHandle, key: &str) -> Option<Bytes> {
-        match handle
-            .send(ShardRequest::Get { key: key.into() })
-            .await
-            .unwrap()
-        {
-            ShardResponse::Value(Some(Value::String(data))) => Some(data),
-            ShardResponse::Value(None) => None,
-            other => panic!("unexpected GET response {other:?}"),
-        }
+                .unwrap(),
+            ShardResponse::Value(Some(_))
+        ));
+        assert_eq!(get(&shard.handle, "c").await, Some(Bytes::from("3")));
+        shard.shutdown().await;
     }
 
     #[tokio::test]
     async fn snapshot_truncates_the_aof_so_recovery_does_not_apply_writes_twice() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = spawn_persistent_shard(dir.path());
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
         for _ in 0..3 {
-            handle
+            shard
+                .handle
                 .send(ShardRequest::Incr { key: "n".into() })
                 .await
                 .unwrap();
         }
-        let resp = handle.send(ShardRequest::Snapshot).await.unwrap();
+        let resp = shard.handle.send(ShardRequest::Snapshot).await.unwrap();
         assert!(matches!(resp, ShardResponse::Ok));
-        handle
+        shard
+            .handle
             .send(ShardRequest::Incr { key: "n".into() })
             .await
             .unwrap();
 
-        let handle = restart(dir.path(), handle).await;
-        assert_eq!(get(&handle, "n").await, Some(Bytes::from("4")));
+        let shard = restart(dir.path(), shard).await;
+        assert_eq!(get(&shard.handle, "n").await, Some(Bytes::from("4")));
+        shard.shutdown().await;
     }
 
     #[tokio::test]
     async fn flushdb_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = spawn_persistent_shard(dir.path());
-        handle
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
+        shard
+            .handle
             .send(ShardRequest::Set {
                 key: "a".into(),
                 value: Bytes::from("1"),
                 expire: None,
-                nx: false,
-                xx: false,
+                condition: SetCondition::Always,
             })
             .await
             .unwrap();
-        handle.send(ShardRequest::FlushDb).await.unwrap();
+        shard.handle.send(ShardRequest::FlushDb).await.unwrap();
 
-        let handle = restart(dir.path(), handle).await;
-        assert_eq!(get(&handle, "a").await, None);
+        let shard = restart(dir.path(), shard).await;
+        assert_eq!(get(&shard.handle, "a").await, None);
+        shard.shutdown().await;
     }
 
     #[tokio::test]
     async fn pop_by_a_woken_blpop_is_logged_after_the_push() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = spawn_persistent_shard(dir.path());
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
 
-        let (tx, mut rx) = PopWaiter::new();
-        let _ = handle
+        let (waiter, mut rx) = PopWaiter::new();
+        let reg = shard
+            .handle
             .dispatch(ShardRequest::BLPop {
                 key: "q".into(),
-                waiter: tx,
+                waiter,
             })
-            .await;
-        handle
+            .await
+            .unwrap();
+        assert!(reg.await.is_err());
+
+        shard
+            .handle
             .send(ShardRequest::LPush {
                 key: "q".into(),
                 values: vec![Bytes::from("job")],
@@ -869,54 +757,74 @@ mod tests {
             .unwrap();
         assert_eq!(popped.1, Bytes::from("job"));
 
-        // replaying LPOP before LPUSH would leave "job" in the list
-        let handle = restart(dir.path(), handle).await;
-        let resp = handle
+        let shard = restart(dir.path(), shard).await;
+        let resp = shard
+            .handle
             .send(ShardRequest::Exists { key: "q".into() })
             .await
             .unwrap();
         assert!(matches!(resp, ShardResponse::Bool(false)));
-    }
-
-    /// Reads every file in `dir`, sorted by name.
-    fn read_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
-        let mut files: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| {
-                let path = entry.unwrap().path();
-                let bytes = std::fs::read(&path).unwrap();
-                (path, bytes)
-            })
-            .collect();
-        files.sort();
-        files
+        shard.shutdown().await;
     }
 
     #[tokio::test]
     async fn an_aof_left_untruncated_after_a_snapshot_is_not_replayed_twice() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = spawn_persistent_shard(dir.path());
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
         let incr = || ShardRequest::Incr { key: "n".into() };
         assert!(matches!(
-            handle.send(incr()).await.unwrap(),
+            shard.handle.send(incr()).await.unwrap(),
             ShardResponse::Integer(1)
         ));
 
-        // save a snapshot, then put back the AOF from before it, as if the
-        // server stopped after the snapshot was written and before the AOF
-        // was truncated
-        let aof = ember_persistence::aof::aof_path(dir.path(), 0);
-        let before = std::fs::read(&aof).unwrap();
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let before = std::fs::read(&aof_path).unwrap();
         assert!(matches!(
-            handle.send(ShardRequest::Snapshot).await.unwrap(),
+            shard.handle.send(ShardRequest::Snapshot).await.unwrap(),
             ShardResponse::Ok
         ));
-        drop(handle);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        std::fs::write(&aof, before).unwrap();
+        shard.shutdown().await;
+        std::fs::write(&aof_path, before).unwrap();
 
-        let handle = spawn_persistent_shard(dir.path());
-        assert_eq!(get(&handle, "n").await, Some(Bytes::from("1")));
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
+        assert_eq!(get(&shard.handle, "n").await, Some(Bytes::from("1")));
+        shard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_aof_does_not_rewrite_when_append_only_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
+        shard
+            .handle
+            .send(ShardRequest::Incr { key: "n".into() })
+            .await
+            .unwrap();
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let before_aof = std::fs::read(&aof_path).unwrap();
+        shard.handle.send(ShardRequest::Snapshot).await.unwrap();
+        shard.shutdown().await;
+
+        // Restore stale pre-snapshot AOF and record snapshot bytes before restarting
+        // with append_only = false.
+        std::fs::write(&aof_path, &before_aof).unwrap();
+        let snap_path = ember_persistence::snapshot::snapshot_path(dir.path(), 0);
+        let snap_before = std::fs::read(&snap_path).unwrap();
+
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: false,
+            fsync_policy: FsyncPolicy::No,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let shard = RunningShard::start(ShardConfig::default(), pcfg);
+        assert_eq!(get(&shard.handle, "n").await, Some(Bytes::from("1")));
+        shard.shutdown().await;
+
+        // Neither the snapshot nor the AOF should have been rewritten.
+        assert_eq!(std::fs::read(&snap_path).unwrap(), snap_before);
+        assert_eq!(std::fs::read(&aof_path).unwrap(), before_aof);
     }
 
     #[tokio::test]
@@ -927,52 +835,55 @@ mod tests {
             eviction_policy: EvictionPolicy::AllKeysLru,
             ..ShardConfig::default()
         };
-        let handle = spawn_persistent_shard_with(dir.path(), config.clone());
+        let shard = RunningShard::start_persistent(dir.path(), config.clone());
         for i in 0..20 {
-            let resp = handle
+            let resp = shard
+                .handle
                 .send(ShardRequest::Set {
                     key: format!("k{i}"),
                     value: Bytes::from(vec![b'x'; 1024]),
                     expire: None,
-                    nx: false,
-                    xx: false,
+                    condition: SetCondition::Always,
                 })
                 .await
                 .unwrap();
             assert!(matches!(resp, ShardResponse::Ok), "{resp:?}");
         }
-        let ShardResponse::KeyCount(kept) = handle.send(ShardRequest::DbSize).await.unwrap() else {
-            panic!("expected a key count");
+        let ShardResponse::Len(kept) = shard.handle.send(ShardRequest::DbSize).await.unwrap()
+        else {
+            panic!("expected Len");
         };
         assert!(kept < 20, "nothing was evicted");
 
-        drop(handle);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let handle = spawn_persistent_shard_with(dir.path(), config);
-        let resp = handle.send(ShardRequest::DbSize).await.unwrap();
+        shard.shutdown().await;
+        let shard = RunningShard::start_persistent(dir.path(), config);
+        let resp = shard.handle.send(ShardRequest::DbSize).await.unwrap();
         assert!(
-            matches!(resp, ShardResponse::KeyCount(n) if n == kept),
+            matches!(resp, ShardResponse::Len(n) if n == kept),
             "{resp:?}"
         );
+        shard.shutdown().await;
     }
 
     #[tokio::test]
     async fn unreadable_snapshot_stops_the_shard_and_leaves_the_files() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = spawn_persistent_shard(dir.path());
-        handle
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
+        shard
+            .handle
             .send(ShardRequest::Incr { key: "n".into() })
             .await
             .unwrap();
-        drop(handle);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        shard.shutdown().await;
+
         let snap = ember_persistence::snapshot::snapshot_path(dir.path(), 0);
         std::fs::write(&snap, b"garbage").unwrap();
         let before = read_files(dir.path());
 
-        let handle = spawn_persistent_shard(dir.path());
-        let resp = handle.send(ShardRequest::DbSize).await;
+        let shard = RunningShard::start_persistent(dir.path(), ShardConfig::default());
+        let resp = shard.handle.send(ShardRequest::DbSize).await;
         assert!(matches!(resp, Err(ShardError::Unavailable)), "{resp:?}");
+        shard.shutdown().await;
         assert_eq!(read_files(dir.path()), before);
     }
 
@@ -982,56 +893,48 @@ mod tests {
         use ember_persistence::encryption::EncryptionKey;
 
         let dir = tempfile::tempdir().unwrap();
-        let spawn = |encryption_key: Option<EncryptionKey>| {
+        let start = |encryption_key: Option<EncryptionKey>| {
             let pcfg = ShardPersistenceConfig {
                 data_dir: dir.path().to_owned(),
                 append_only: true,
                 fsync_policy: FsyncPolicy::Always,
                 encryption_key,
             };
-            spawn_shard(
-                16,
-                ShardConfig::default(),
-                Some(pcfg),
-                None,
-                None,
-                None,
-                #[cfg(feature = "protobuf")]
-                None,
-            )
+            RunningShard::start(ShardConfig::default(), pcfg)
         };
         let key = EncryptionKey::from_bytes([7; 32]);
 
-        let handle = spawn(Some(key.clone()));
-        handle
+        let shard = start(Some(key.clone()));
+        shard
+            .handle
             .send(ShardRequest::Incr {
                 key: "saved".into(),
             })
             .await
             .unwrap();
-        handle.send(ShardRequest::Snapshot).await.unwrap();
-        handle
+        shard.handle.send(ShardRequest::Snapshot).await.unwrap();
+        shard
+            .handle
             .send(ShardRequest::Incr {
                 key: "logged".into(),
             })
             .await
             .unwrap();
-        drop(handle);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        shard.shutdown().await;
         let before = read_files(dir.path());
 
         for wrong in [None, Some(EncryptionKey::from_bytes([8; 32]))] {
-            let handle = spawn(wrong);
-            let resp = handle.send(ShardRequest::DbSize).await;
+            let shard = start(wrong);
+            let resp = shard.handle.send(ShardRequest::DbSize).await;
             assert!(matches!(resp, Err(ShardError::Unavailable)), "{resp:?}");
-            drop(handle);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            shard.shutdown().await;
             assert_eq!(read_files(dir.path()), before);
         }
 
-        let handle = spawn(Some(key));
-        assert_eq!(get(&handle, "saved").await, Some(Bytes::from("1")));
-        assert_eq!(get(&handle, "logged").await, Some(Bytes::from("1")));
+        let shard = start(Some(key));
+        assert_eq!(get(&shard.handle, "saved").await, Some(Bytes::from("1")));
+        assert_eq!(get(&shard.handle, "logged").await, Some(Bytes::from("1")));
+        shard.shutdown().await;
     }
 
     #[cfg(feature = "encryption")]
@@ -1040,46 +943,35 @@ mod tests {
         use ember_persistence::encryption::EncryptionKey;
 
         let dir = tempfile::tempdir().unwrap();
-        let spawn = |encryption_key: Option<EncryptionKey>| {
+        let start = |encryption_key: Option<EncryptionKey>| {
             let pcfg = ShardPersistenceConfig {
                 data_dir: dir.path().to_owned(),
                 append_only: true,
                 fsync_policy: FsyncPolicy::Always,
                 encryption_key,
             };
-            spawn_shard(
-                16,
-                ShardConfig::default(),
-                Some(pcfg),
-                None,
-                None,
-                None,
-                #[cfg(feature = "protobuf")]
-                None,
-            )
-        };
-        let set = |key: &str| ShardRequest::Set {
-            key: key.into(),
-            value: Bytes::from("v"),
-            expire: None,
-            nx: false,
-            xx: false,
+            RunningShard::start(ShardConfig::default(), pcfg)
         };
         let key = EncryptionKey::from_bytes([7; 32]);
 
-        let handle = spawn(None);
-        handle.send(set("plain")).await.unwrap();
-        drop(handle);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let shard = start(None);
+        shard
+            .handle
+            .send(ShardRequest::Set {
+                key: "plain".into(),
+                value: Bytes::from("v"),
+                expire: None,
+                condition: SetCondition::Always,
+            })
+            .await
+            .unwrap();
+        shard.shutdown().await;
         let before = read_files(dir.path());
 
-        // a plaintext file could have been swapped in, so the shard stops
-        // without touching it
-        let handle = spawn(Some(key));
-        let resp = handle.send(ShardRequest::DbSize).await;
+        let shard = start(Some(key));
+        let resp = shard.handle.send(ShardRequest::DbSize).await;
         assert!(matches!(resp, Err(ShardError::Unavailable)), "{resp:?}");
-        drop(handle);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        shard.shutdown().await;
         assert_eq!(read_files(dir.path()), before);
     }
 }

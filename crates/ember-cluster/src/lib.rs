@@ -1,23 +1,18 @@
-//! ember-cluster: distributed coordination for ember.
+//! `ember-cluster`: distributed coordination for ember.
 //!
-//! This crate provides the building blocks for running ember as a distributed
-//! cluster with automatic failover and horizontal scaling.
+//! Provides the pure-synchronous building blocks for running ember as a
+//! distributed cluster with automatic failover and horizontal scaling:
 //!
-//! # Architecture
-//!
-//! The cluster layer sits between the protocol layer and the storage engine,
-//! handling:
-//!
-//! - **Slot management**: 16384 hash slots distributed across nodes
-//! - **Topology tracking**: Node membership and health monitoring
+//! - **Slot management**: 16,384 hash slots distributed across nodes
+//! - **Topology tracking**: Node membership, roles, health monitoring, and `nodes.conf` persistence
 //! - **Failure detection**: SWIM gossip protocol for quick detection
-//! - **Configuration**: slot ownership by config epoch, spread over gossip
-//! - **Migration**: Live slot resharding without downtime
+//! - **Configuration**: Slot ownership resolved by config epoch over gossip
+//! - **Migration**: Live slot resharding state tracking without downtime
 //!
 //! # Quick Start
 //!
-//! ```rust,no_run
-//! use ember_cluster::{ClusterState, ClusterNode, NodeId, key_slot};
+//! ```rust
+//! use ember_cluster::{ClusterNode, ClusterState, NodeId, key_slot};
 //!
 //! // Create a single-node cluster
 //! let node_id = NodeId::new();
@@ -35,22 +30,21 @@ mod error;
 mod gossip;
 mod message;
 mod migration;
+mod nodes_conf;
 mod slots;
 mod topology;
 
 pub use auth::{ClusterSecret, TAG_LEN};
 pub use election::Election;
 pub use error::ClusterError;
-pub use gossip::{
-    GossipConfig, GossipEngine, GossipEvent, MemberState, MemberStatus, PendingEvents,
+pub use gossip::{GossipConfig, GossipEngine, GossipEvent, MemberState, MemberStatus};
+pub use message::{
+    ElectionMessage, GossipMessage, MemberInfo, NodeUpdate, PeerRole, MAX_MESSAGE_AGE,
 };
-pub use message::{GossipMessage, MemberInfo, NodeUpdate};
-pub use migration::{
-    Migration, MigrationBatch, MigrationConfig, MigrationEntry, MigrationError, MigrationId,
-    MigrationManager, MigrationRedirect, MigrationState,
-};
+pub use migration::{Migration, MigrationError, MigrationManager};
+pub use nodes_conf::ConfigParseError;
 pub use slots::{key_slot, SlotMap, SlotRange, SLOT_COUNT};
 pub use topology::{
-    ClusterHealth, ClusterNode, ClusterState, ConfigParseError, NodeFlags, NodeId, NodeRole,
-    SlotClaimResult,
+    gossip_port, ClusterHealth, ClusterNode, ClusterState, NodeFlags, NodeId, NodeRole,
+    SlotClaimResult, DEFAULT_BUS_PORT_OFFSET, MAX_CONFIG_EPOCH,
 };

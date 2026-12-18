@@ -4,7 +4,10 @@
 //! [`Command`] enum. This keeps protocol-level concerns separate from
 //! the engine that actually executes commands.
 
+use std::str::FromStr;
+
 use bytes::Bytes;
+use thiserror::Error;
 
 /// Expiration option for the SET and GETEX commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +23,7 @@ pub enum SetExpire {
 }
 
 /// Credentials MIGRATE sends to the target with AUTH.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrateAuth {
     /// Set by AUTH2. AUTH uses the default user.
     pub username: Option<String>,
@@ -169,7 +172,7 @@ pub enum Command {
     /// DBSIZE. Returns the number of keys in the database.
     DbSize,
 
-    /// INFO \[section\]. Returns server info. Currently only supports "keyspace".
+    /// INFO \[section\]. Returns server information and statistics.
     Info { section: Option<String> },
 
     /// BGSAVE. Triggers a background snapshot.
@@ -970,12 +973,43 @@ pub struct BitRange {
 
 /// Operation kind for BITOP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum BitOpKind {
-    And,
-    Or,
-    Xor,
-    Not,
+    And = 0,
+    Or = 1,
+    Xor = 2,
+    Not = 3,
 }
+
+impl From<BitOpKind> for u8 {
+    fn from(op: BitOpKind) -> Self {
+        op as u8
+    }
+}
+
+/// Error returned when converting an unknown byte into [`BitOpKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("invalid bitop kind: {0}")]
+pub struct InvalidBitOp(pub u8);
+
+impl TryFrom<u8> for BitOpKind {
+    type Error = InvalidBitOp;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::And),
+            1 => Ok(Self::Or),
+            2 => Ok(Self::Xor),
+            3 => Ok(Self::Not),
+            other => Err(InvalidBitOp(other)),
+        }
+    }
+}
+
+/// Error returned when parsing a [`ScoreBound`] from a string fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("invalid score bound")]
+pub struct ParseScoreBoundError;
 
 /// A score bound for sorted set range queries (ZRANGEBYSCORE, ZCOUNT, etc.).
 ///
@@ -993,8 +1027,34 @@ pub enum ScoreBound {
     Exclusive(f64),
 }
 
+impl FromStr for ScoreBound {
+    type Err = ParseScoreBoundError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("-inf") {
+            return Ok(Self::NegInf);
+        }
+        if s.eq_ignore_ascii_case("+inf") || s.eq_ignore_ascii_case("inf") {
+            return Ok(Self::PosInf);
+        }
+
+        // NaN has no place in a score range, so reject it with parse errors.
+        let parse_val = |raw: &str| {
+            raw.parse::<f64>()
+                .ok()
+                .filter(|v| !v.is_nan())
+                .ok_or(ParseScoreBoundError)
+        };
+
+        match s.strip_prefix('(') {
+            Some(rest) => parse_val(rest).map(Self::Exclusive),
+            None => parse_val(s).map(Self::Inclusive),
+        }
+    }
+}
+
 /// Flags for the ZADD command.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZAddFlags {
     /// Only add new members, don't update existing scores.
     pub nx: bool,
@@ -1007,8 +1067,6 @@ pub struct ZAddFlags {
     /// Return count of changed members (added + updated) instead of just added.
     pub ch: bool,
 }
-
-impl Eq for ZAddFlags {}
 
 mod attributes;
 pub use attributes::{category, CommandKeys};

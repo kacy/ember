@@ -47,15 +47,17 @@
 
 mod commands;
 mod connection;
+mod decode;
+mod frame_builder;
 mod pipeline;
-pub mod subscriber;
+mod subscriber;
 #[cfg(feature = "tls")]
-pub mod tls;
+mod tls;
 #[cfg(feature = "vector")]
-pub mod vector;
+mod vector;
 
-pub use commands::{ScanPage, SlowlogEntry};
-pub use connection::{Client, ClientError};
+pub use commands::{BitOp, BitUnit, ListDirection, PopOrder, ScanPage, SlowlogEntry};
+pub use connection::{Client, ClientConfig, ClientError};
 pub use ember_protocol::types::Frame;
 pub use pipeline::Pipeline;
 pub use subscriber::{Message, Subscriber};

@@ -1,5 +1,6 @@
 //! Cluster command handlers.
 
+use std::future::Future;
 use std::io;
 use std::time::Duration;
 
@@ -7,102 +8,118 @@ use bytes::{Bytes, BytesMut};
 use ember_core::{ShardRequest, ShardResponse};
 use ember_protocol::{parse_frame, Frame, MigrateAuth};
 
+use crate::cluster::{ClusterCoordinator, FailoverMode};
+
 use super::ExecCtx;
 
+const SLOT_COUNT: usize = ember_cluster::SLOT_COUNT as usize;
+
+fn cluster_disabled() -> Frame {
+    Frame::Error("ERR This instance has cluster support disabled".into())
+}
+
+fn with_cluster(cx: &ExecCtx<'_>, f: impl FnOnce(&ClusterCoordinator) -> Frame) -> Frame {
+    match &cx.ctx.cluster {
+        Some(c) => f(c),
+        None => cluster_disabled(),
+    }
+}
+
+async fn with_cluster_async<'a, F, Fut>(cx: &'a ExecCtx<'_>, f: F) -> Frame
+where
+    F: FnOnce(&'a ClusterCoordinator) -> Fut,
+    Fut: Future<Output = Frame>,
+{
+    match &cx.ctx.cluster {
+        Some(c) => f(c).await,
+        None => cluster_disabled(),
+    }
+}
+
 pub(in crate::connection) fn cluster_keyslot(key: String) -> Frame {
-    let slot = ember_cluster::key_slot(key.as_bytes());
-    Frame::Integer(slot as i64)
+    Frame::Integer(ember_cluster::key_slot(key.as_bytes()) as i64)
 }
 
-pub(in crate::connection) async fn cluster_info(cx: &ExecCtx<'_>) -> Frame {
+pub(in crate::connection) fn cluster_info(cx: &ExecCtx<'_>) -> Frame {
     match &cx.ctx.cluster {
-        Some(c) => c.cluster_info().await,
-        None => Frame::Bulk(Bytes::from("cluster_enabled:0\r\n")),
+        Some(c) => c.cluster_info(),
+        None => Frame::Bulk(Bytes::from_static(b"cluster_enabled:0\r\n")),
     }
 }
 
-pub(in crate::connection) async fn cluster_nodes(cx: &ExecCtx<'_>) -> Frame {
+pub(in crate::connection) fn cluster_nodes(cx: &ExecCtx<'_>) -> Frame {
     match &cx.ctx.cluster {
-        Some(c) => c.cluster_nodes().await,
-        None => Frame::Bulk(Bytes::from("")),
+        Some(c) => c.cluster_nodes(),
+        None => Frame::Bulk(Bytes::new()),
     }
 }
 
-pub(in crate::connection) async fn cluster_slots(cx: &ExecCtx<'_>) -> Frame {
+pub(in crate::connection) fn cluster_slots(cx: &ExecCtx<'_>) -> Frame {
     match &cx.ctx.cluster {
-        Some(c) => c.cluster_slots().await,
+        Some(c) => c.cluster_slots(),
         None => Frame::Array(vec![]),
     }
 }
 
 pub(in crate::connection) fn cluster_myid(cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_myid(),
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster(cx, ClusterCoordinator::cluster_myid)
 }
 
 pub(in crate::connection) async fn cluster_meet(ip: String, port: u16, cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_meet(&ip, port).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster_async(cx, |c| async move { c.cluster_meet(&ip, port).await }).await
 }
 
 pub(in crate::connection) async fn cluster_addslots(slots: Vec<u16>, cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_addslots(&slots).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster_async(cx, |c| async move { c.cluster_addslots(&slots).await }).await
 }
 
 pub(in crate::connection) async fn cluster_addslots_range(
     ranges: Vec<(u16, u16)>,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => {
-            let slots: Vec<u16> = ranges.iter().flat_map(|&(s, e)| s..=e).collect();
-            c.cluster_addslots(&slots).await
+    with_cluster_async(cx, |c| async move {
+        // Deduplicate and bound expansion to at most SLOT_COUNT (16,384) slots.
+        let mut seen = [false; SLOT_COUNT];
+        for &(start, end) in &ranges {
+            if start > end || usize::from(end) >= SLOT_COUNT {
+                return Frame::Error(format!("ERR invalid slot range {start}..={end}"));
+            }
+            for slot in start..=end {
+                seen[usize::from(slot)] = true;
+            }
         }
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+        let slots: Vec<u16> = seen
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &present)| present.then_some(i as u16))
+            .collect();
+        c.cluster_addslots(&slots).await
+    })
+    .await
 }
 
 pub(in crate::connection) async fn cluster_delslots(slots: Vec<u16>, cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_delslots(&slots).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster_async(cx, |c| async move { c.cluster_delslots(&slots).await }).await
 }
 
 pub(in crate::connection) async fn cluster_forget(node_id: String, cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_forget(&node_id).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster_async(cx, |c| async move { c.cluster_forget(&node_id).await }).await
 }
 
-pub(in crate::connection) async fn cluster_setslot_importing(
+pub(in crate::connection) fn cluster_setslot_importing(
     slot: u16,
     node_id: String,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_setslot_importing(slot, &node_id).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster(cx, |c| c.cluster_setslot_importing(slot, &node_id))
 }
 
-pub(in crate::connection) async fn cluster_setslot_migrating(
+pub(in crate::connection) fn cluster_setslot_migrating(
     slot: u16,
     node_id: String,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_setslot_migrating(slot, &node_id).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster(cx, |c| c.cluster_setslot_migrating(slot, &node_id))
 }
 
 pub(in crate::connection) async fn cluster_setslot_node(
@@ -110,17 +127,14 @@ pub(in crate::connection) async fn cluster_setslot_node(
     node_id: String,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_setslot_node(slot, &node_id).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster_async(cx, |c| async move {
+        c.cluster_setslot_node(slot, &node_id).await
+    })
+    .await
 }
 
-pub(in crate::connection) async fn cluster_setslot_stable(slot: u16, cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_setslot_stable(slot).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+pub(in crate::connection) fn cluster_setslot_stable(slot: u16, cx: &ExecCtx<'_>) -> Frame {
+    with_cluster(cx, |c| c.cluster_setslot_stable(slot))
 }
 
 pub(in crate::connection) async fn cluster_count_keys_in_slot(
@@ -136,7 +150,7 @@ pub(in crate::connection) async fn cluster_count_keys_in_slot(
             let total: usize = responses
                 .iter()
                 .map(|r| match r {
-                    ShardResponse::KeyCount(n) => *n,
+                    ShardResponse::Len(n) => *n,
                     _ => 0,
                 })
                 .sum();
@@ -177,10 +191,7 @@ pub(in crate::connection) async fn cluster_get_keys_in_slot(
 }
 
 pub(in crate::connection) async fn cluster_replicate(node_id: String, cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_replicate(&node_id).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    with_cluster_async(cx, |c| async move { c.cluster_replicate(&node_id).await }).await
 }
 
 pub(in crate::connection) async fn cluster_failover(
@@ -188,10 +199,14 @@ pub(in crate::connection) async fn cluster_failover(
     takeover: bool,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    match &cx.ctx.cluster {
-        Some(c) => c.cluster_failover(force, takeover).await,
-        None => Frame::Error("ERR This instance has cluster support disabled".into()),
-    }
+    let mode = if takeover {
+        FailoverMode::Takeover
+    } else if force {
+        FailoverMode::Force
+    } else {
+        FailoverMode::Default
+    };
+    with_cluster_async(cx, |c| async move { c.cluster_failover(mode).await }).await
 }
 
 /// What MIGRATE was asked to do with one key.
@@ -212,7 +227,7 @@ pub(in crate::connection) async fn migrate(req: MigrateRequest, cx: &ExecCtx<'_>
     // would let a client make the server connect wherever it likes and
     // hand over data and the credentials given with AUTH
     let Some(cluster) = cx.ctx.cluster.as_ref() else {
-        return Frame::Error("ERR This instance has cluster support disabled".into());
+        return cluster_disabled();
     };
     let target = match cluster_target(cluster, &req.host, req.port).await {
         Ok(addr) => addr,
@@ -221,11 +236,11 @@ pub(in crate::connection) async fn migrate(req: MigrateRequest, cx: &ExecCtx<'_>
 
     // other clients must not change the key between the dump and the local
     // delete, or their write is lost. hold it until the move is complete.
-    if !cluster.begin_key_transfer(req.key.as_bytes()).await {
+    if !cluster.begin_key_transfer(req.key.as_bytes()) {
         return Frame::Error("ERR the key is already being migrated".into());
     }
     let reply = transfer_key(&req, target, cx).await;
-    cluster.end_key_transfer(req.key.as_bytes()).await;
+    cluster.end_key_transfer(req.key.as_bytes());
     reply
 }
 
@@ -233,7 +248,7 @@ pub(in crate::connection) async fn migrate(req: MigrateRequest, cx: &ExecCtx<'_>
 /// The address checked is the one connected to, so a DNS answer can't
 /// change between the two.
 async fn cluster_target(
-    cluster: &crate::cluster::ClusterCoordinator,
+    cluster: &ClusterCoordinator,
     host: &str,
     port: u16,
 ) -> Result<std::net::SocketAddr, Frame> {
@@ -241,7 +256,7 @@ async fn cluster_target(
         .await
         .map_err(|e| Frame::Error(format!("IOERR can't resolve the target: {e}")))?;
     for addr in addrs {
-        if cluster.is_node_addr(addr).await {
+        if cluster.is_node_addr(addr) {
             return Ok(addr);
         }
     }
@@ -276,6 +291,7 @@ async fn transfer_key(
                 version,
             }) => Some((data, ttl_ms, version)),
             Ok(ShardResponse::Value(None)) => None,
+            Ok(ShardResponse::Err(msg)) => return Frame::Error(msg),
             Ok(_) => return Frame::Error("ERR internal error".into()),
             Err(e) => return Frame::Error(format!("ERR {e}")),
         };
@@ -318,13 +334,7 @@ async fn transfer_key(
             version,
         };
         match cx.engine.send_to_shard(idx, del).await {
-            Ok(ShardResponse::Bool(true)) => {
-                if let Some(c) = &cx.ctx.cluster {
-                    c.mark_key_migrated(ember_cluster::key_slot(key.as_bytes()))
-                        .await;
-                }
-                return Frame::Simple("OK".into());
-            }
+            Ok(ShardResponse::Bool(true)) => return Frame::Simple("OK".into()),
             // changed since the dump: copy it again
             Ok(ShardResponse::Bool(false)) => {}
             Ok(ShardResponse::Err(e)) => return copied_not_deleted(&e),
@@ -422,26 +432,4 @@ async fn send_commands(addr: std::net::SocketAddr, commands: &[Frame]) -> io::Re
         }
     }
     Ok(replies)
-}
-
-pub(in crate::connection) async fn restore(
-    key: String,
-    ttl_ms: u64,
-    data: Bytes,
-    replace: bool,
-    cx: &ExecCtx<'_>,
-) -> Frame {
-    let idx = cx.engine.shard_for_key(&key);
-    let req = ShardRequest::RestoreKey {
-        key,
-        ttl_ms,
-        data,
-        replace,
-    };
-    match cx.engine.send_to_shard(idx, req).await {
-        Ok(ShardResponse::Ok) => Frame::Simple("OK".into()),
-        Ok(ShardResponse::Err(e)) => Frame::Error(e),
-        Ok(_) => Frame::Error("ERR internal error".into()),
-        Err(e) => Frame::Error(format!("ERR {e}")),
-    }
 }

@@ -1,10 +1,11 @@
-//! Server management command handlers (INFO, CONFIG, BGSAVE, FLUSHDB, etc.).
+//! Server management command handlers (`INFO`, `CONFIG`, `BGSAVE`, `FLUSHDB`, `WAIT`, `SLOWLOG`, etc.).
 
+use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use ember_core::{Engine, KeyspaceStats, ShardRequest, ShardResponse};
+use ember_core::{BroadcastError, Engine, ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
 use crate::connection_common::{get_rss_bytes, human_bytes};
@@ -12,20 +13,18 @@ use crate::server::ServerContext;
 
 use super::ExecCtx;
 
-pub(in crate::connection) fn dbsize_from_responses(responses: Vec<ShardResponse>) -> Frame {
-    let total: usize = responses
-        .iter()
-        .map(|r| match r {
-            ShardResponse::KeyCount(n) => *n,
-            _ => 0,
-        })
-        .sum();
-    Frame::Integer(total as i64)
-}
-
 pub(in crate::connection) async fn dbsize(cx: &ExecCtx<'_>) -> Frame {
     match cx.engine.broadcast(|| ShardRequest::DbSize).await {
-        Ok(responses) => dbsize_from_responses(responses),
+        Ok(responses) => {
+            let total: usize = responses
+                .iter()
+                .map(|r| match r {
+                    ShardResponse::Len(n) => *n,
+                    _ => 0,
+                })
+                .sum();
+            Frame::Integer(total as i64)
+        }
         Err(e) => Frame::Error(format!("ERR {e}")),
     }
 }
@@ -34,7 +33,7 @@ pub(in crate::connection) async fn info(cx: &ExecCtx<'_>, section: Option<&str>)
     render_info(cx.engine, cx.ctx, section).await
 }
 
-pub(in crate::connection) async fn config_get(pattern: String, cx: &ExecCtx<'_>) -> Frame {
+pub(in crate::connection) fn config_get(pattern: String, cx: &ExecCtx<'_>) -> Frame {
     let pairs = cx.ctx.config.get_matching(&pattern);
     let mut frames = Vec::with_capacity(pairs.len() * 2);
     for (key, value) in pairs {
@@ -45,35 +44,37 @@ pub(in crate::connection) async fn config_get(pattern: String, cx: &ExecCtx<'_>)
 }
 
 pub(in crate::connection) async fn config_rewrite(cx: &ExecCtx<'_>) -> Frame {
-    match &cx.ctx.config_path {
-        Some(path) => match cx.ctx.config.rewrite(path) {
-            Ok(()) => Frame::Simple("OK".into()),
-            Err(e) => Frame::Error(e),
-        },
-        None => Frame::Error("ERR The server is running without a config file".into()),
+    let Some(path) = cx.ctx.config_path.clone() else {
+        return Frame::Error("ERR The server is running without a config file".into());
+    };
+    let snapshot =
+        crate::config::ConfigRegistry::new(cx.ctx.config.get_matching("*").into_iter().collect());
+    // Offload synchronous file I/O + fsync so it never stalls the worker's shard.
+    match tokio::task::spawn_blocking(move || snapshot.rewrite(&path)).await {
+        Ok(Ok(())) => Frame::Simple("OK".into()),
+        Ok(Err(e)) => Frame::Error(e),
+        Err(e) => Frame::Error(format!("ERR CONFIG REWRITE task failed: {e}")),
     }
 }
 
-/// The error frame for a failed broadcast.
-fn broadcast_error(e: String) -> Frame {
-    if e.starts_with("ERR ") {
-        Frame::Error(e)
-    } else {
-        Frame::Error(format!("ERR {e}"))
+/// Converts a failed `Engine::broadcast_ok` into a RESP error frame.
+fn broadcast_error(e: BroadcastError) -> Frame {
+    match e {
+        BroadcastError::Shard(e) => Frame::Error(format!("ERR {e}")),
+        BroadcastError::Command(msg) => Frame::Error(msg),
+        BroadcastError::OutOfMemory => super::oom_error(),
+        BroadcastError::WrongType => super::wrongtype_error(),
     }
 }
 
 pub(in crate::connection) async fn bgsave(cx: &ExecCtx<'_>) -> Frame {
     match cx.engine.broadcast_ok(|| ShardRequest::Snapshot).await {
         Ok(()) => {
-            use std::time::{SystemTime, UNIX_EPOCH};
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            cx.ctx
-                .last_save_timestamp
-                .store(ts, std::sync::atomic::Ordering::Relaxed);
+            cx.ctx.last_save_timestamp.store(ts, Ordering::Relaxed);
             Frame::Simple("Background saving started".into())
         }
         Err(e) => broadcast_error(e),
@@ -88,7 +89,6 @@ pub(in crate::connection) async fn bgrewriteaof(cx: &ExecCtx<'_>) -> Frame {
 }
 
 pub(in crate::connection) fn time() -> Frame {
-    use std::time::{SystemTime, UNIX_EPOCH};
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -99,40 +99,36 @@ pub(in crate::connection) fn time() -> Frame {
 }
 
 pub(in crate::connection) fn lastsave(cx: &ExecCtx<'_>) -> Frame {
-    let ts = cx
-        .ctx
-        .last_save_timestamp
-        .load(std::sync::atomic::Ordering::Relaxed);
-    Frame::Integer(ts as i64)
+    Frame::Integer(cx.ctx.last_save_timestamp.load(Ordering::Relaxed) as i64)
 }
 
-pub(in crate::connection) async fn role(cx: &ExecCtx<'_>) -> Frame {
+pub(in crate::connection) fn role(cx: &ExecCtx<'_>) -> Frame {
     if let Some(ref cluster) = cx.ctx.cluster {
         use ember_cluster::NodeRole;
-        let info = cluster.replication_info().await;
+        let info = cluster.replication_info();
         match info.role {
             NodeRole::Primary => Frame::Array(vec![
-                Frame::Bulk(Bytes::from("master")),
+                Frame::Bulk(Bytes::from_static(b"master")),
                 Frame::Integer(0),
                 Frame::Array(vec![]),
             ]),
             NodeRole::Replica => {
                 let (host, port) = match info.primary_addr {
-                    Some(addr) => (addr.ip().to_string(), addr.port() as i64),
+                    Some(addr) => (addr.ip().to_string(), i64::from(addr.port())),
                     None => (String::new(), 0),
                 };
                 Frame::Array(vec![
-                    Frame::Bulk(Bytes::from("slave")),
+                    Frame::Bulk(Bytes::from_static(b"slave")),
                     Frame::Bulk(Bytes::from(host)),
                     Frame::Integer(port),
-                    Frame::Bulk(Bytes::from("connected")),
+                    Frame::Bulk(Bytes::from_static(b"connected")),
                     Frame::Integer(0),
                 ])
             }
         }
     } else {
         Frame::Array(vec![
-            Frame::Bulk(Bytes::from("master")),
+            Frame::Bulk(Bytes::from_static(b"master")),
             Frame::Integer(0),
             Frame::Array(vec![]),
         ])
@@ -163,13 +159,13 @@ pub(in crate::connection) fn slowlog_get(count: Option<usize>, cx: &ExecCtx<'_>)
         .map(|e| {
             let ts = e
                 .timestamp
-                .duration_since(std::time::UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             Frame::Array(vec![
-                Frame::Integer(e.id.min(i64::MAX as u64) as i64),
-                Frame::Integer(ts.min(i64::MAX as u64) as i64),
-                Frame::Integer(e.duration.as_micros().min(i64::MAX as u128) as i64),
+                Frame::Integer(i64::try_from(e.id).unwrap_or(i64::MAX)),
+                Frame::Integer(i64::try_from(ts).unwrap_or(i64::MAX)),
+                Frame::Integer(i64::try_from(e.duration.as_micros()).unwrap_or(i64::MAX)),
                 Frame::Array(vec![Frame::Bulk(Bytes::from(e.command))]),
             ])
         })
@@ -194,14 +190,12 @@ pub(in crate::connection) fn slowlog_reset(cx: &ExecCtx<'_>) -> Frame {
 /// Returns the count of replicas that acknowledged in time as a
 /// RESP integer. With no replicas connected, returns 0 at once.
 pub(in crate::connection) async fn handle_wait(
-    ctx: &Arc<ServerContext>,
+    ctx: &ServerContext,
     engine: &Engine,
     numreplicas: u64,
     timeout_ms: u64,
 ) -> Frame {
-    use std::time::Duration;
-
-    let needed = numreplicas as usize;
+    let needed = usize::try_from(numreplicas).unwrap_or(usize::MAX);
     let tracker = &ctx.replica_tracker;
 
     // fast path: no replicas connected
@@ -212,19 +206,27 @@ pub(in crate::connection) async fn handle_wait(
     // every write this client has had a reply for is already counted in
     // the shards' offsets, so reaching them means those writes arrived
     let target = engine.replication_offsets();
-
-    let count = tracker.count_caught_up(&target);
-    if count >= needed {
-        return Frame::Integer(count as i64);
-    }
-
-    // poll until enough replicas have caught up or the deadline passes
     let deadline = wait_deadline(tokio::time::Instant::now(), timeout_ms);
+
     loop {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let c = tracker.count_caught_up(&target);
-        if c >= needed || deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-            return Frame::Integer(c as i64);
+        // Register the waiter BEFORE checking offsets so a concurrent replica
+        // ack cannot slip between the check and the await.
+        let notified = tracker.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let count = tracker.count_caught_up(&target);
+        if count >= needed {
+            return Frame::Integer(count as i64);
+        }
+
+        match deadline {
+            Some(d) => {
+                if tokio::time::timeout_at(d, notified).await.is_err() {
+                    return Frame::Integer(tracker.count_caught_up(&target) as i64);
+                }
+            }
+            None => notified.await,
         }
     }
 }
@@ -244,43 +246,15 @@ fn wait_deadline(now: tokio::time::Instant, timeout_ms: u64) -> Option<tokio::ti
 /// With no argument, returns all sections. With a section name,
 /// returns only that section. Matches Redis convention of `#` headers
 /// followed by `key:value` pairs separated by `\r\n`.
-async fn render_info(
-    engine: &ember_core::Engine,
-    ctx: &Arc<ServerContext>,
-    section: Option<&str>,
-) -> Frame {
-    let section_upper = section.map(|s| s.to_ascii_uppercase());
+async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>) -> Frame {
+    let section_upper = section.map(str::to_ascii_uppercase);
     let want_all = section_upper.is_none();
     let want = |name: &str| want_all || section_upper.as_deref() == Some(name);
 
     // only broadcast to shards if we need keyspace/memory/persistence sections
     let stats = if want("KEYSPACE") || want("MEMORY") || want("PERSISTENCE") || want("STATS") {
         match engine.broadcast(|| ShardRequest::Stats).await {
-            Ok(responses) => {
-                let mut total = KeyspaceStats {
-                    key_count: 0,
-                    used_bytes: 0,
-                    keys_with_expiry: 0,
-                    keys_expired: 0,
-                    keys_evicted: 0,
-                    oom_rejections: 0,
-                    keyspace_hits: 0,
-                    keyspace_misses: 0,
-                };
-                for r in &responses {
-                    if let ShardResponse::Stats(s) = r {
-                        total.key_count += s.key_count;
-                        total.used_bytes += s.used_bytes;
-                        total.keys_with_expiry += s.keys_with_expiry;
-                        total.keys_expired += s.keys_expired;
-                        total.keys_evicted += s.keys_evicted;
-                        total.oom_rejections += s.oom_rejections;
-                        total.keyspace_hits += s.keyspace_hits;
-                        total.keyspace_misses += s.keyspace_misses;
-                    }
-                }
-                Some(total)
-            }
+            Ok(responses) => Some(crate::metrics::aggregate_keyspace_stats(&responses)),
             Err(e) => return Frame::Error(format!("ERR {e}")),
         }
     } else {
@@ -291,87 +265,112 @@ async fn render_info(
 
     if want("SERVER") {
         let uptime = ctx.start_time.elapsed().as_secs();
-        out.push_str("# Server\r\n");
-        out.push_str(&format!("ember_version:{}\r\n", ctx.version));
-        out.push_str(&format!("process_id:{}\r\n", std::process::id()));
-        out.push_str(&format!("uptime_in_seconds:{uptime}\r\n"));
-        out.push_str(&format!("shard_count:{}\r\n", ctx.shard_count));
-        out.push_str(&format!("tcp_port:{}\r\n", ctx.bind_addr.port()));
-        out.push_str("hz:10\r\n");
-        if let Some(ref path) = ctx.config_path {
-            out.push_str(&format!("config_file:{}\r\n", path.display()));
-        } else {
-            out.push_str("config_file:\r\n");
+        let _ = write!(
+            out,
+            "# Server\r\n\
+             ember_version:{}\r\n\
+             process_id:{}\r\n\
+             uptime_in_seconds:{uptime}\r\n\
+             shard_count:{}\r\n\
+             tcp_port:{}\r\n\
+             hz:10\r\n",
+            ctx.version,
+            std::process::id(),
+            ctx.shard_count,
+            ctx.bind_addr.port(),
+        );
+        match &ctx.config_path {
+            Some(path) => {
+                let _ = write!(out, "config_file:{}\r\n", path.display());
+            }
+            None => out.push_str("config_file:\r\n"),
         }
         out.push_str("\r\n");
     }
 
     if want("CLIENTS") {
         let connected = ctx.connections_active.load(Ordering::Relaxed);
-        out.push_str("# Clients\r\n");
-        out.push_str(&format!("connected_clients:{connected}\r\n"));
-        out.push_str(&format!("max_clients:{}\r\n", ctx.max_connections));
-        out.push_str("\r\n");
+        let _ = write!(
+            out,
+            "# Clients\r\n\
+             connected_clients:{connected}\r\n\
+             max_clients:{}\r\n\r\n",
+            ctx.max_connections,
+        );
     }
 
     if want("MEMORY") {
         if let Some(ref stats) = stats {
-            out.push_str("# Memory\r\n");
-            out.push_str(&format!("used_memory:{}\r\n", stats.used_bytes));
-            out.push_str(&format!(
-                "used_memory_human:{}\r\n",
-                human_bytes(stats.used_bytes)
-            ));
+            let _ = write!(
+                out,
+                "# Memory\r\n\
+                 used_memory:{}\r\n\
+                 used_memory_human:{}\r\n",
+                stats.used_bytes,
+                human_bytes(stats.used_bytes),
+            );
             if let Some(rss) = get_rss_bytes() {
-                out.push_str(&format!("used_memory_rss:{rss}\r\n"));
-                out.push_str(&format!("used_memory_rss_human:{}\r\n", human_bytes(rss)));
+                let _ = write!(
+                    out,
+                    "used_memory_rss:{rss}\r\n\
+                     used_memory_rss_human:{}\r\n",
+                    human_bytes(rss),
+                );
             }
-            let max_bytes = ctx
-                .max_memory_limit
-                .load(std::sync::atomic::Ordering::Relaxed) as usize;
+            let max_bytes = ctx.max_memory_limit.load(Ordering::Relaxed) as usize;
             if max_bytes > 0 {
                 let effective = ember_core::memory::effective_limit(max_bytes);
-                out.push_str(&format!("max_memory:{max_bytes}\r\n"));
-                out.push_str(&format!("max_memory_human:{}\r\n", human_bytes(max_bytes)));
-                out.push_str(&format!("max_memory_effective:{effective}\r\n"));
-                out.push_str(&format!(
-                    "max_memory_effective_human:{}\r\n",
-                    human_bytes(effective)
-                ));
+                let _ = write!(
+                    out,
+                    "max_memory:{max_bytes}\r\n\
+                     max_memory_human:{}\r\n\
+                     max_memory_effective:{effective}\r\n\
+                     max_memory_effective_human:{}\r\n",
+                    human_bytes(max_bytes),
+                    human_bytes(effective),
+                );
             } else {
-                out.push_str("max_memory:0\r\n");
-                out.push_str("max_memory_human:unlimited\r\n");
+                out.push_str("max_memory:0\r\nmax_memory_human:unlimited\r\n");
             }
             out.push_str("\r\n");
         }
     }
 
     if want("PERSISTENCE") {
-        let last_save = ctx
-            .last_save_timestamp
-            .load(std::sync::atomic::Ordering::Relaxed);
-        out.push_str("# Persistence\r\n");
-        out.push_str(&format!(
-            "aof_enabled:{}\r\n",
-            if ctx.aof_enabled { 1 } else { 0 }
-        ));
-        out.push_str("aof_last_bgrewrite_status:ok\r\n");
-        out.push_str(&format!("rdb_last_save_time:{last_save}\r\n"));
-        out.push_str("\r\n");
+        let last_save = ctx.last_save_timestamp.load(Ordering::Relaxed);
+        let _ = write!(
+            out,
+            "# Persistence\r\n\
+             aof_enabled:{}\r\n\
+             aof_last_bgrewrite_status:ok\r\n\
+             rdb_last_save_time:{last_save}\r\n\r\n",
+            u8::from(ctx.aof_enabled),
+        );
     }
 
     if want("STATS") {
         let total_conns = ctx.connections_accepted.load(Ordering::Relaxed);
         let total_cmds = ctx.commands_processed.load(Ordering::Relaxed);
-        out.push_str("# Stats\r\n");
-        out.push_str(&format!("total_connections_received:{total_conns}\r\n"));
-        out.push_str(&format!("total_commands_processed:{total_cmds}\r\n"));
+        let _ = write!(
+            out,
+            "# Stats\r\n\
+             total_connections_received:{total_conns}\r\n\
+             total_commands_processed:{total_cmds}\r\n",
+        );
         if let Some(ref stats) = stats {
-            out.push_str(&format!("expired_keys:{}\r\n", stats.keys_expired));
-            out.push_str(&format!("evicted_keys:{}\r\n", stats.keys_evicted));
-            out.push_str(&format!("oom_rejections:{}\r\n", stats.oom_rejections));
-            out.push_str(&format!("keyspace_hits:{}\r\n", stats.keyspace_hits));
-            out.push_str(&format!("keyspace_misses:{}\r\n", stats.keyspace_misses));
+            let _ = write!(
+                out,
+                "expired_keys:{}\r\n\
+                 evicted_keys:{}\r\n\
+                 oom_rejections:{}\r\n\
+                 keyspace_hits:{}\r\n\
+                 keyspace_misses:{}\r\n",
+                stats.keys_expired,
+                stats.keys_evicted,
+                stats.oom_rejections,
+                stats.keyspace_hits,
+                stats.keyspace_misses,
+            );
         }
         out.push_str("\r\n");
     }
@@ -380,10 +379,11 @@ async fn render_info(
         if let Some(ref stats) = stats {
             out.push_str("# Keyspace\r\n");
             if stats.key_count > 0 {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "db0:keys={},expires={},used_bytes={}\r\n",
-                    stats.key_count, stats.keys_with_expiry, stats.used_bytes
-                ));
+                    stats.key_count, stats.keys_with_expiry, stats.used_bytes,
+                );
             }
             out.push_str("\r\n");
         }
@@ -392,34 +392,37 @@ async fn render_info(
     if want("REPLICATION") {
         out.push_str("# Replication\r\n");
         if let Some(ref cluster) = ctx.cluster {
-            let info = cluster.replication_info().await;
+            let info = cluster.replication_info();
             use ember_cluster::NodeRole;
             match info.role {
                 NodeRole::Primary => {
-                    out.push_str("role:primary\r\n");
-                    out.push_str(&format!(
-                        "connected_replicas:{}\r\n",
-                        ctx.replica_tracker.connected_count()
-                    ));
-                    out.push_str(&format!(
-                        "sync_full:{}\r\n",
-                        ctx.replica_tracker.full_syncs()
-                    ));
+                    let _ = write!(
+                        out,
+                        "role:primary\r\n\
+                         connected_replicas:{}\r\n\
+                         sync_full:{}\r\n",
+                        ctx.replica_tracker.connected_count(),
+                        ctx.replica_tracker.full_syncs(),
+                    );
                 }
                 NodeRole::Replica => {
                     out.push_str("role:replica\r\n");
                     if let Some(addr) = info.primary_addr {
-                        out.push_str(&format!("master_host:{}\r\n", addr.ip()));
-                        out.push_str(&format!("master_port:{}\r\n", addr.port()));
-                        out.push_str("master_link_status:up\r\n");
+                        let _ = write!(
+                            out,
+                            "master_host:{}\r\n\
+                             master_port:{}\r\n\
+                             master_link_status:up\r\n",
+                            addr.ip(),
+                            addr.port(),
+                        );
                     } else {
                         out.push_str("master_link_status:down\r\n");
                     }
                 }
             }
         } else {
-            out.push_str("role:primary\r\n");
-            out.push_str("connected_replicas:0\r\n");
+            out.push_str("role:primary\r\nconnected_replicas:0\r\n");
         }
         out.push_str("\r\n");
     }

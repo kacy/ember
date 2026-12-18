@@ -1,7 +1,19 @@
 //! Whole-key commands: delete, exists, rename, copy, sort, dump and
 //! restore, and listing keys.
 
-use super::*;
+use std::time::Duration;
+
+use bytes::Bytes;
+use compact_str::CompactString;
+use rand::Rng;
+use tracing::warn;
+
+use crate::glob::glob_match;
+use crate::memory;
+use crate::time;
+use crate::types::Value;
+
+use super::{CopyError, Entry, Keyspace, RenameError, SortError};
 
 impl Keyspace {
     /// Removes a key. Returns `true` if the key existed (and wasn't expired).
@@ -9,49 +21,42 @@ impl Keyspace {
     /// When a drop handle is set, large values are dropped on the
     /// background thread instead of inline.
     pub fn del(&mut self, key: &str) -> bool {
-        if self.remove_if_expired(key) {
+        let Some(idx) = self.live_index(key) else {
             return false;
-        }
-        if let Some(entry) = self.entries.swap_remove(key) {
-            self.memory.remove(key, &entry.value);
-            self.untrack_expiry(key, &entry);
-            self.remove_version(key);
-            self.defer_drop(entry.value);
-            true
-        } else {
-            false
-        }
+        };
+        let Some((_, entry)) = self.entries.swap_remove_index(idx) else {
+            return false;
+        };
+        self.memory.remove(key, &entry.value);
+        self.untrack_expiry(key, &entry);
+        self.remove_version(key);
+        self.defer_drop(entry.value);
+        true
     }
 
     /// Removes a key like `del`, but always defers the value's destructor
-    /// to the background drop thread (when available). Semantically
-    /// identical to DEL — the key is gone immediately, memory is
-    /// accounted for immediately, but the actual deallocation happens
-    /// off the hot path.
+    /// to the background drop thread (when a drop handle is configured).
+    /// Semantically identical to DEL — the key is gone immediately, memory is
+    /// accounted for immediately, and deallocation runs off the shard thread.
     pub fn unlink(&mut self, key: &str) -> bool {
-        if self.remove_if_expired(key) {
+        let Some(idx) = self.live_index(key) else {
             return false;
+        };
+        let Some((_, entry)) = self.entries.swap_remove_index(idx) else {
+            return false;
+        };
+        self.memory.remove(key, &entry.value);
+        self.untrack_expiry(key, &entry);
+        self.remove_version(key);
+        if let Some(ref handle) = self.drop_handle {
+            handle.defer_value_always(entry.value);
         }
-        if let Some(entry) = self.entries.swap_remove(key) {
-            self.memory.remove(key, &entry.value);
-            self.untrack_expiry(key, &entry);
-            self.remove_version(key);
-            // always defer for UNLINK, regardless of value size
-            if let Some(ref handle) = self.drop_handle {
-                handle.defer_value(entry.value);
-            }
-            true
-        } else {
-            false
-        }
+        true
     }
 
     /// Returns `true` if the key exists and hasn't expired.
     pub fn exists(&mut self, key: &str) -> bool {
-        if self.remove_if_expired(key) {
-            return false;
-        }
-        self.entries.contains_key(key)
+        self.live_index(key).is_some()
     }
 
     /// Returns a random key from the keyspace, or `None` if empty.
@@ -65,8 +70,10 @@ impl Keyspace {
             if len == 0 {
                 return None;
             }
-            let key = self.entries.get_index(rng.random_range(0..len))?.0.clone();
-            if self.remove_if_expired(&key) {
+            let idx = rng.random_range(0..len);
+            let (key, entry) = self.entries.get_index(idx)?;
+            if entry.is_expired() {
+                self.remove_expired_index(idx);
                 continue;
             }
             return Some(key.to_string());
@@ -76,67 +83,49 @@ impl Keyspace {
 
     /// Updates the last access time for a key. Returns `true` if the key exists.
     pub fn touch(&mut self, key: &str) -> bool {
-        if self.remove_if_expired(key) {
-            return false;
-        }
-        match self.entries.get_mut(key) {
-            Some(entry) => {
-                entry.touch(self.track_access);
-                true
-            }
-            None => false,
-        }
+        self.get_live_entry(key).is_some()
     }
 
     /// Sorts elements from a list, set, or sorted set.
     ///
-    /// Returns the sorted elements as byte strings, or an error if the
-    /// key holds the wrong type or numeric parsing fails.
+    /// Returns the sorted elements as byte strings, or a [`SortError`] if the
+    /// key holds an unsortable type or numeric parsing fails.
     pub fn sort(
         &mut self,
         key: &str,
         desc: bool,
         alpha: bool,
         limit: Option<(i64, i64)>,
-    ) -> Result<Vec<Bytes>, &'static str> {
-        if self.remove_if_expired(key) {
+    ) -> Result<Vec<Bytes>, SortError> {
+        let Some(entry) = self.get_live_entry(key) else {
             return Ok(Vec::new());
-        }
-        let entry = match self.entries.get_mut(key) {
-            Some(e) => {
-                e.touch(self.track_access);
-                e
-            }
-            None => return Ok(Vec::new()),
         };
 
-        // collect elements from the appropriate type
         let mut items: Vec<Bytes> = match &entry.value {
-            Value::List(deq) => deq.iter().cloned().collect(),
+            Value::List(list) => list.iter().cloned().collect(),
             Value::Set(set) => set.iter().map(|s| Bytes::from(s.clone())).collect(),
             Value::SortedSet(zset) => zset
                 .iter()
                 .map(|(m, _)| Bytes::from(m.to_owned()))
                 .collect(),
-            _ => return Err(WRONGTYPE_MSG),
+            _ => return Err(SortError::WrongType),
         };
 
-        // sort
         if alpha {
             items.sort();
             if desc {
                 items.reverse();
             }
         } else {
-            // numeric sort: parse every element first, so the comparison
-            // is a total order and NaN can't reach it
+            // Parse every element upfront so comparison is a total order and
+            // NaN can never reach sort_by.
             let mut keyed = Vec::with_capacity(items.len());
             for item in items {
                 let score = std::str::from_utf8(&item)
                     .ok()
                     .and_then(|s| s.parse::<f64>().ok())
                     .filter(|v| !v.is_nan())
-                    .ok_or("ERR One or more scores can't be converted into double")?;
+                    .ok_or(SortError::NotANumber)?;
                 keyed.push((score, item));
             }
             if desc {
@@ -147,15 +136,15 @@ impl Keyspace {
             items = keyed.into_iter().map(|(_, item)| item).collect();
         }
 
-        // apply limit
         if let Some((offset, count)) = limit {
             let offset = offset.max(0) as usize;
             let count = count.max(0) as usize;
-            let end = offset.saturating_add(count).min(items.len());
-            if offset < items.len() {
-                items = items[offset..end].to_vec();
-            } else {
+            if offset >= items.len() || count == 0 {
                 items.clear();
+            } else {
+                let end = offset.saturating_add(count).min(items.len());
+                items.truncate(end);
+                items.drain(..offset);
             }
         }
 
@@ -165,14 +154,11 @@ impl Keyspace {
     /// Returns the estimated memory usage in bytes for the given key,
     /// or `None` if the key does not exist or is expired.
     ///
-    /// O(1), since every value type counts its own size. The estimate covers the
-    /// key string, the serialized value, and the per-entry overhead.
+    /// O(1), since every value type counts its own size. The estimate covers
+    /// the key string, the value, and the per-entry overhead.
     pub fn memory_usage(&mut self, key: &str) -> Option<usize> {
-        if self.remove_if_expired(key) {
-            return None;
-        }
-        let entry = self.entries.get(key)?;
-        Some(entry.entry_size(key))
+        let idx = self.live_index(key)?;
+        Some(self.entries[idx].entry_size(key))
     }
 
     /// Returns all keys matching a glob pattern.
@@ -222,28 +208,29 @@ impl Keyspace {
     /// Renames a key to a new name. Returns an error if the source key
     /// doesn't exist. If the destination key already exists, it is overwritten.
     pub fn rename(&mut self, key: &str, newkey: &str) -> Result<(), RenameError> {
-        self.remove_if_expired(key);
-        self.remove_if_expired(newkey);
-
-        let entry = match self.entries.swap_remove(key) {
-            Some(entry) => entry,
-            None => return Err(RenameError::NoSuchKey),
+        let Some(src_idx) = self.live_index(key) else {
+            return Err(RenameError::NoSuchKey);
         };
+        if key == newkey {
+            return Ok(());
+        }
 
-        // update memory tracking for old key removal
+        let Some((_, entry)) = self.entries.swap_remove_index(src_idx) else {
+            return Err(RenameError::NoSuchKey);
+        };
         self.memory.remove(key, &entry.value);
         self.untrack_expiry(key, &entry);
+        self.remove_version(key);
 
-        // remove destination if it exists
+        self.remove_if_expired(newkey);
         if let Some(old_dest) = self.entries.swap_remove(newkey) {
             self.memory.remove(newkey, &old_dest.value);
             self.untrack_expiry(newkey, &old_dest);
+            self.defer_drop(old_dest.value);
         }
 
-        // re-insert with the new key name, preserving value and expiry
         self.memory.add(newkey, &entry.value);
-        self.track_expiry(newkey, false, entry.expires_at_ms != 0);
-        self.remove_version(key);
+        self.track_expiry(newkey, false, entry.expires_at_ms != time::NO_EXPIRY);
         self.entries.insert(CompactString::from(newkey), entry);
         self.bump_version(newkey);
         Ok(())
@@ -253,59 +240,48 @@ impl Keyspace {
     /// the destination already exists, returns `Ok(false)`. Returns `Ok(true)` on
     /// success.
     pub fn copy(&mut self, source: &str, dest: &str, replace: bool) -> Result<bool, CopyError> {
-        self.remove_if_expired(source);
-        self.remove_if_expired(dest);
-
-        let src_entry = match self.entries.get(source) {
-            Some(e) => e,
-            None => return Err(CopyError::NoSuchKey),
+        let Some(src_idx) = self.live_index(source) else {
+            return Err(CopyError::NoSuchKey);
         };
+        let dest_idx = self.live_index(dest);
 
-        // if destination exists and replace not set, return 0
-        if !replace && self.entries.contains_key(dest) {
+        if !replace && dest_idx.is_some() {
             return Ok(false);
         }
 
-        // clone value and expiry from source
-        let cloned_value = src_entry.value.clone();
-        let cloned_expire = if src_entry.expires_at_ms != 0 {
-            Some(src_entry.expires_at_ms)
-        } else {
-            None
-        };
+        // Compute sizes before cloning so OOM rejects without wasting an allocation.
+        let src_entry = &self.entries[src_idx];
+        let new_size = memory::entry_size(dest, &src_entry.value);
+        let src_expires_at_ms = src_entry.expires_at_ms;
+        let old_dest_size = dest_idx.map_or(0, |i| self.entries[i].entry_size(dest));
 
-        // estimate memory for the new entry
-        let new_size = memory::entry_size(dest, &cloned_value);
-
-        // if replacing, account for the old destination's size
-        let old_dest_size = self
-            .entries
-            .get(dest)
-            .map(|e| e.entry_size(dest))
-            .unwrap_or(0);
-        // the source is read, so eviction must keep it too: the AOF logs
-        // the copy as a COPY from the source
+        // The source is read (and logged as COPY in AOF), so eviction must protect both.
         let net_increase = new_size.saturating_sub(old_dest_size);
+        let evicted_before = self.evicted_total;
         if !self.enforce_memory_limit_for(&[source, dest], net_increase) {
             return Err(CopyError::OutOfMemory);
         }
 
-        // remove old destination if replacing
+        let src_entry = if self.evicted_total == evicted_before {
+            &self.entries[src_idx]
+        } else {
+            self.entries.get(source).ok_or(CopyError::NoSuchKey)?
+        };
+        let cloned_value = src_entry
+            .value
+            .try_clone()
+            .map_err(|_| CopyError::OutOfMemory)?;
+
         if let Some(old_dest) = self.entries.swap_remove(dest) {
             self.memory.remove(dest, &old_dest.value);
             self.untrack_expiry(dest, &old_dest);
             self.defer_drop(old_dest.value);
         }
 
-        // insert the clone
         self.memory.add(dest, &cloned_value);
-        let has_expiry = cloned_expire.is_some();
+        let has_expiry = src_expires_at_ms != time::NO_EXPIRY;
         self.track_expiry(dest, false, has_expiry);
-        let mut entry = Entry::new(cloned_value, None);
-        // preserve the source's absolute expiry timestamp
-        if let Some(ts) = cloned_expire {
-            entry.expires_at_ms = ts;
-        }
+        let entry = Entry::new_tracked(cloned_value, src_expires_at_ms, self.track_access);
         self.entries.insert(CompactString::from(dest), entry);
         self.bump_version(dest);
         Ok(true)
@@ -317,13 +293,11 @@ impl Keyspace {
     /// entries with no expiration. Used by MIGRATE/DUMP to serialize a key
     /// for transfer to another node.
     pub fn dump(&mut self, key: &str) -> Option<(&Value, i64)> {
-        if self.remove_if_expired(key) {
-            return None;
-        }
-        let entry = self.entries.get(key)?;
+        let idx = self.live_index(key)?;
+        let entry = &self.entries[idx];
         let ttl_ms = match time::remaining_ms(entry.expires_at_ms) {
-            // a key due to expire this millisecond still has a TTL: 0 would
-            // tell RESTORE to keep it forever
+            // A key due to expire this millisecond still has a TTL: 0 would
+            // tell RESTORE to keep it forever.
             Some(ms) => ms.clamp(1, i64::MAX as u64) as i64,
             None => -1,
         };
@@ -339,6 +313,7 @@ impl Keyspace {
         value: Value,
         ttl: Option<Duration>,
     ) -> bool {
+        self.remove_if_expired(&key);
         let old = self
             .entries
             .get(key.as_str())
@@ -357,19 +332,28 @@ impl Keyspace {
     /// This is used only during shard startup when loading from
     /// snapshot/AOF — normal writes should go through `set()`.
     pub fn restore(&mut self, key: String, value: Value, ttl: Option<Duration>) {
-        let has_expiry = ttl.is_some();
+        let expires_at_ms = time::expiry_from_duration(ttl);
+        let has_expiry = expires_at_ms != time::NO_EXPIRY;
 
-        // if replacing an existing entry, adjust memory tracking
-        if let Some(old) = self.entries.get(key.as_str()) {
-            self.memory.replace(&key, &old.value, &value);
-            self.track_expiry(&key, old.expires_at_ms != 0, has_expiry);
-        } else {
-            self.memory.add(&key, &value);
-            self.track_expiry(&key, false, has_expiry);
+        if let Some(idx) = self.entries.get_index_of(key.as_str()) {
+            let entry = &mut self.entries[idx];
+            let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
+            let old_size = entry.entry_size(&key);
+            let new_size = memory::entry_size(&key, &value);
+            let old_value = std::mem::replace(&mut entry.value, value);
+            entry.expires_at_ms = expires_at_ms;
+            entry.touch(self.track_access);
+            self.memory.adjust(old_size, new_size);
+            self.track_expiry(&key, had_expiry, has_expiry);
+            self.bump_version(&key);
+            self.defer_drop(old_value);
+            return;
         }
 
-        let entry = Entry::new(value, ttl);
-        self.entries.insert(CompactString::from(key.clone()), entry);
+        self.memory.add(&key, &value);
+        self.track_expiry(&key, false, has_expiry);
         self.bump_version(&key);
+        let entry = Entry::new_tracked(value, expires_at_ms, self.track_access);
+        self.entries.insert(CompactString::from(key), entry);
     }
 }

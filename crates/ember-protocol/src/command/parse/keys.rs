@@ -1,168 +1,42 @@
 //! Parsers for key and expiry commands.
 
-use super::*;
+use crate::command::Command;
+use crate::error::ProtocolError;
+use crate::types::Frame;
 
-pub(super) fn parse_keys(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("KEYS"));
-    }
-    let pattern = extract_string(&args[0])?;
-    Ok(Command::Keys { pattern })
-}
+use super::{
+    extract_bytes, extract_string, parse_i64, parse_key_only, parse_positive_expire, parse_u64,
+    uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+};
 
-pub(super) fn parse_rename(args: &[Frame]) -> Result<Command, ProtocolError> {
+/// EXPIRE / PEXPIRE: `key ttl` (rejecting zero).
+pub(super) fn parse_expire(
+    args: &[Frame],
+    cmd: &'static str,
+    make: impl FnOnce(String, u64) -> Command,
+) -> Result<Command, ProtocolError> {
     if args.len() != 2 {
-        return Err(wrong_arity("RENAME"));
+        return Err(wrong_arity(cmd));
     }
     let key = extract_string(&args[0])?;
-    let newkey = extract_string(&args[1])?;
-    Ok(Command::Rename { key, newkey })
-}
-
-pub(super) fn parse_del(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Err(wrong_arity("DEL"));
-    }
-    let keys = extract_strings(args)?;
-    Ok(Command::Del { keys })
-}
-
-pub(super) fn parse_exists(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Err(wrong_arity("EXISTS"));
-    }
-    let keys = extract_strings(args)?;
-    Ok(Command::Exists { keys })
-}
-
-pub(super) fn parse_expire(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 2 {
-        return Err(wrong_arity("EXPIRE"));
-    }
-    let key = extract_string(&args[0])?;
-    let seconds = parse_u64(&args[1], "EXPIRE")?;
-
-    if seconds == 0 {
-        return Err(ProtocolError::InvalidCommandFrame(
-            "invalid expire time in 'EXPIRE' command".into(),
-        ));
-    }
-
-    Ok(Command::Expire { key, seconds })
-}
-
-pub(super) fn parse_ttl(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("TTL"));
-    }
-    let key = extract_string(&args[0])?;
-    Ok(Command::Ttl { key })
-}
-
-pub(super) fn parse_persist(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("PERSIST"));
-    }
-    let key = extract_string(&args[0])?;
-    Ok(Command::Persist { key })
-}
-
-pub(super) fn parse_pttl(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("PTTL"));
-    }
-    let key = extract_string(&args[0])?;
-    Ok(Command::Pttl { key })
-}
-
-pub(super) fn parse_pexpire(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 2 {
-        return Err(wrong_arity("PEXPIRE"));
-    }
-    let key = extract_string(&args[0])?;
-    let milliseconds = parse_u64(&args[1], "PEXPIRE")?;
-
-    if milliseconds == 0 {
-        return Err(ProtocolError::InvalidCommandFrame(
-            "invalid expire time in 'PEXPIRE' command".into(),
-        ));
-    }
-
-    Ok(Command::Pexpire { key, milliseconds })
-}
-
-pub(super) fn parse_expireat(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 2 {
-        return Err(wrong_arity("EXPIREAT"));
-    }
-    let key = extract_string(&args[0])?;
-    let timestamp = parse_u64(&args[1], "EXPIREAT")?;
-    Ok(Command::Expireat { key, timestamp })
-}
-
-pub(super) fn parse_pexpireat_cmd(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 2 {
-        return Err(wrong_arity("PEXPIREAT"));
-    }
-    let key = extract_string(&args[0])?;
-    let timestamp_ms = parse_u64(&args[1], "PEXPIREAT")?;
-    Ok(Command::Pexpireat { key, timestamp_ms })
-}
-
-pub(super) fn parse_expiretime(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("EXPIRETIME"));
-    }
-    let key = extract_string(&args[0])?;
-    Ok(Command::Expiretime { key })
-}
-
-pub(super) fn parse_pexpiretime(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("PEXPIRETIME"));
-    }
-    let key = extract_string(&args[0])?;
-    Ok(Command::Pexpiretime { key })
-}
-
-pub(super) fn parse_unlink(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Err(wrong_arity("UNLINK"));
-    }
-    let keys = extract_strings(args)?;
-    Ok(Command::Unlink { keys })
-}
-
-pub(super) fn parse_type(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("TYPE"));
-    }
-    let key = extract_string(&args[0])?;
-    Ok(Command::Type { key })
+    let ttl = parse_positive_expire(&args[1], cmd)?;
+    Ok(make(key, ttl))
 }
 
 pub(super) fn parse_object(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
+    let Some((subcmd_frame, rest)) = args.split_first() else {
         return Err(wrong_arity("OBJECT"));
-    }
+    };
 
     let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(&args[0], &mut kw)?;
+    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
     match subcmd {
-        "ENCODING" => {
-            if args.len() != 2 {
-                return Err(wrong_arity("OBJECT|ENCODING"));
-            }
-            let key = extract_string(&args[1])?;
-            Ok(Command::ObjectEncoding { key })
-        }
-        "REFCOUNT" => {
-            if args.len() != 2 {
-                return Err(wrong_arity("OBJECT|REFCOUNT"));
-            }
-            let key = extract_string(&args[1])?;
-            Ok(Command::ObjectRefcount { key })
-        }
+        "ENCODING" => parse_key_only("OBJECT|ENCODING", rest, |key| Command::ObjectEncoding {
+            key,
+        }),
+        "REFCOUNT" => parse_key_only("OBJECT|REFCOUNT", rest, |key| Command::ObjectRefcount {
+            key,
+        }),
         other => Err(ProtocolError::InvalidCommandFrame(format!(
             "unknown OBJECT subcommand '{other}'"
         ))),
@@ -237,14 +111,6 @@ pub(super) fn parse_restore(args: &[Frame]) -> Result<Command, ProtocolError> {
     })
 }
 
-pub(super) fn parse_touch(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Err(wrong_arity("TOUCH"));
-    }
-    let keys = extract_strings(args)?;
-    Ok(Command::Touch { keys })
-}
-
 pub(super) fn parse_sort(args: &[Frame]) -> Result<Command, ProtocolError> {
     if args.is_empty() {
         return Err(wrong_arity("SORT"));
@@ -256,8 +122,9 @@ pub(super) fn parse_sort(args: &[Frame]) -> Result<Command, ProtocolError> {
     let mut store = None;
     let mut i = 1;
     while i < args.len() {
-        let flag = extract_string(&args[i])?.to_uppercase();
-        match flag.as_str() {
+        let mut kw = [0u8; MAX_KEYWORD_LEN];
+        let flag = uppercase_arg(&args[i], &mut kw)?;
+        match flag {
             "ASC" => {
                 desc = false;
                 i += 1;
@@ -276,16 +143,8 @@ pub(super) fn parse_sort(args: &[Frame]) -> Result<Command, ProtocolError> {
                         "SORT LIMIT requires offset and count".into(),
                     ));
                 }
-                let offset = extract_string(&args[i + 1])?.parse::<i64>().map_err(|_| {
-                    ProtocolError::InvalidCommandFrame(
-                        "SORT LIMIT offset is not a valid integer".into(),
-                    )
-                })?;
-                let count = extract_string(&args[i + 2])?.parse::<i64>().map_err(|_| {
-                    ProtocolError::InvalidCommandFrame(
-                        "SORT LIMIT count is not a valid integer".into(),
-                    )
-                })?;
+                let offset = parse_i64(&args[i + 1], "SORT")?;
+                let count = parse_i64(&args[i + 2], "SORT")?;
                 limit = Some((offset, count));
                 i += 3;
             }

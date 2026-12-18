@@ -3,6 +3,7 @@ name = "ember-cluster"
 description = "Distributed clustering for ember: gossip, failover, slot management"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -12,16 +13,15 @@ readme = "README.md"
 [dependencies]
 ember-protocol = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 bytes = { workspace = true }
 rand = { workspace = true }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
-crc32fast = "1"
 hmac = "0.12"
-sha2 = "0.10"
-subtle = "2"
+sha2 = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
-tokio = { workspace = true, features = ["test-util", "macros"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

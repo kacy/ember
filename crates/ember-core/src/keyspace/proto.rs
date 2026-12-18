@@ -1,10 +1,19 @@
-#[cfg(feature = "protobuf")]
-use super::*;
-#[cfg(feature = "protobuf")]
+//! Protobuf value storage and field-level scanning.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use compact_str::CompactString;
+
+use crate::glob::glob_match;
+use crate::memory;
 use crate::schema::SchemaRegistry;
+use crate::time;
+use crate::types::Value;
+
+use super::{Entry, Keyspace, SetCondition, SetResult, WrongType};
 
 /// Parameters for [`Keyspace::scan_proto_find`].
-#[cfg(feature = "protobuf")]
 pub struct ProtoFindOpts<'a> {
     pub cursor: u64,
     pub count: usize,
@@ -14,44 +23,62 @@ pub struct ProtoFindOpts<'a> {
     pub field_value: &'a str,
 }
 
-#[cfg(feature = "protobuf")]
 impl Keyspace {
     /// Stores a protobuf value. No schema validation here — that's the
-    /// server's responsibility. Follows the same pattern as `set()`.
+    /// server's responsibility. Follows the same pattern as `set()`, checking
+    /// `condition` (`NX`/`XX`) in the same single hash lookup.
     pub fn proto_set(
         &mut self,
         key: String,
         type_name: String,
         data: Bytes,
         expire: Option<Duration>,
+        condition: SetCondition,
     ) -> SetResult {
-        let has_expiry = expire.is_some();
-        let new_value = Value::Proto { type_name, data };
+        let existing_idx = self.live_index(&key);
+        match condition {
+            SetCondition::Nx if existing_idx.is_some() => return SetResult::Blocked,
+            SetCondition::Xx if existing_idx.is_none() => return SetResult::Blocked,
+            _ => {}
+        }
 
+        let expires_at_ms = time::expiry_from_duration(expire);
+        let has_expiry = expires_at_ms != time::NO_EXPIRY;
+        let new_value = Value::Proto { type_name, data };
         let new_size = memory::entry_size(&key, &new_value);
-        let old_size = self
-            .entries
-            .get(key.as_str())
-            .map(|e| e.entry_size(&key))
-            .unwrap_or(0);
+
+        let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(&key));
         let net_increase = new_size.saturating_sub(old_size);
 
+        let evicted_before = self.evicted_total;
         if !self.enforce_memory_limit(&key, net_increase) {
             return SetResult::OutOfMemory;
         }
 
-        if let Some(old_entry) = self.entries.get(key.as_str()) {
-            self.memory.replace(&key, &old_entry.value, &new_value);
-            self.track_expiry(&key, old_entry.expires_at_ms != 0, has_expiry);
-        } else {
-            self.memory.add(&key, &new_value);
-            self.track_expiry(&key, false, has_expiry);
+        if let Some(idx) = existing_idx {
+            let entry_opt = if self.evicted_total == evicted_before {
+                self.entries.get_index_mut(idx).map(|(_, e)| e)
+            } else {
+                self.entries.get_mut(key.as_str())
+            };
+            if let Some(entry) = entry_opt {
+                let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
+                let old_value = std::mem::replace(&mut entry.value, new_value);
+                entry.expires_at_ms = expires_at_ms;
+                entry.touch(self.track_access);
+                self.memory.adjust(old_size, new_size);
+                self.track_expiry(&key, had_expiry, has_expiry);
+                self.bump_version(&key);
+                self.defer_drop(old_value);
+                return SetResult::Ok;
+            }
         }
 
-        let entry = Entry::new(new_value, expire);
-        self.entries
-            .insert(CompactString::from(key.as_str()), entry);
+        self.memory.add(&key, &new_value);
+        self.track_expiry(&key, false, has_expiry);
         self.bump_version(&key);
+        let entry = Entry::new_tracked(new_value, expires_at_ms, self.track_access);
+        self.entries.insert(CompactString::from(key), entry);
         SetResult::Ok
     }
 
@@ -67,106 +94,37 @@ impl Keyspace {
         &mut self,
         key: &str,
     ) -> Result<Option<(String, Bytes, Option<Duration>)>, WrongType> {
-        if self.remove_if_expired(key) {
+        let Some(idx) = self.live_index(key) else {
             return Ok(None);
-        }
-        match self.entries.get_mut(key) {
-            Some(e) => {
-                if let Value::Proto { type_name, data } = &e.value {
-                    let remaining = if e.expires_at_ms == 0 {
-                        None
-                    } else {
-                        let now = time::now_ms();
-                        Some(Duration::from_millis(e.expires_at_ms.saturating_sub(now)))
-                    };
-                    let result = (type_name.clone(), data.clone(), remaining);
-                    e.touch(self.track_access);
-                    Ok(Some(result))
-                } else {
-                    Err(WrongType)
-                }
-            }
-            None => Ok(None),
-        }
+        };
+        let entry = &mut self.entries[idx];
+        let Value::Proto { type_name, data } = &entry.value else {
+            return Err(WrongType);
+        };
+        let remaining = time::remaining_ms(entry.expires_at_ms).map(Duration::from_millis);
+        let result = (type_name.clone(), data.clone(), remaining);
+        entry.touch(self.track_access);
+        Ok(Some(result))
     }
 
-    /// Scans all proto keys, returning those where the given field equals the
-    /// given value. Walks the keyspace using the same position-cursor logic as
-    /// `scan_proto_keys`. Skips keys where field decoding fails (e.g. wrong
-    /// type, nested/repeated field) rather than returning an error.
-    ///
-    /// `opts.field_value` is compared against the field's string representation:
-    /// booleans as `"true"/"false"`, integers and floats as their decimal
-    /// string, strings verbatim.
+    /// Scans proto keys, returning those where `opts.field_path` equals
+    /// `opts.field_value`. Delegates to [`Keyspace::scan_entries`] for O(count)
+    /// backward-cursor iteration. Skips keys where field decoding fails.
     pub fn scan_proto_find(
         &self,
         opts: ProtoFindOpts<'_>,
         registry: &SchemaRegistry,
     ) -> (u64, Vec<String>) {
-        let ProtoFindOpts {
-            cursor,
-            count,
-            pattern,
-            type_name,
-            field_path,
-            field_value,
-        } = opts;
-        let mut keys = Vec::with_capacity(count.min(self.entries.len()));
-        let mut position = 0u64;
-        let target_count = if count == 0 { 10 } else { count };
-
-        for (key, entry) in self.entries.iter() {
-            if entry.is_expired() {
-                continue;
-            }
-
-            if position < cursor {
-                position += 1;
-                continue;
-            }
-
-            let (entry_type, data) = match &entry.value {
-                Value::Proto { type_name: t, data } => (t.as_str(), data.as_ref()),
-                _ => {
-                    position += 1;
-                    continue;
-                }
+        self.scan_entries(opts.cursor, opts.count, |key, entry| {
+            let Value::Proto { type_name, data } = &entry.value else {
+                return false;
             };
-
-            // optional type filter
-            if let Some(wanted) = type_name {
-                if entry_type != wanted {
-                    position += 1;
-                    continue;
-                }
-            }
-
-            // optional key pattern
-            if let Some(pat) = pattern {
-                if !glob_match(pat, key) {
-                    position += 1;
-                    continue;
-                }
-            }
-
-            // field value comparison — skip on any error (wrong type,
-            // non-scalar field, field not found, decode error, etc.)
-            let matches = registry
-                .get_field_str(entry_type, data, field_path)
-                .map(|v| v == field_value)
-                .unwrap_or(false);
-
-            if matches {
-                keys.push(String::from(&**key));
-            }
-            position += 1;
-
-            if keys.len() >= target_count {
-                return (position, keys);
-            }
-        }
-
-        (0, keys)
+            opts.type_name.is_none_or(|wanted| type_name == wanted)
+                && opts.pattern.is_none_or(|pat| glob_match(pat, key))
+                && registry
+                    .get_field_str(type_name, data, opts.field_path)
+                    .is_ok_and(|v| v == opts.field_value)
+        })
     }
 
     /// Returns the protobuf message type name for a key, or `None` if
@@ -174,15 +132,15 @@ impl Keyspace {
     ///
     /// Returns `Err(WrongType)` if the key holds a non-proto value.
     pub fn proto_type(&mut self, key: &str) -> Result<Option<String>, WrongType> {
-        if self.remove_if_expired(key) {
+        let Some(idx) = self.live_index(key) else {
             return Ok(None);
-        }
-        match self.entries.get(key) {
-            Some(e) => match &e.value {
-                Value::Proto { type_name, .. } => Ok(Some(type_name.clone())),
-                _ => Err(WrongType),
-            },
-            None => Ok(None),
-        }
+        };
+        let entry = &mut self.entries[idx];
+        let Value::Proto { type_name, .. } = &entry.value else {
+            return Err(WrongType);
+        };
+        let name = type_name.clone();
+        entry.touch(self.track_access);
+        Ok(Some(name))
     }
 }

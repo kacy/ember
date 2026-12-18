@@ -1,10 +1,18 @@
-//! List command handlers.
+//! Multi-key list command handlers (`LMOVE`, `LMPOP`).
 
 use bytes::Bytes;
-use ember_core::{ShardRequest, ShardResponse};
+use ember_core::{ListSide, ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
 use super::ExecCtx;
+
+fn list_side(left: bool) -> ListSide {
+    if left {
+        ListSide::Left
+    } else {
+        ListSide::Right
+    }
+}
 
 pub(in crate::connection) async fn lmove(
     source: String,
@@ -13,6 +21,8 @@ pub(in crate::connection) async fn lmove(
     dst_left: bool,
     cx: &ExecCtx<'_>,
 ) -> Frame {
+    let src_side = list_side(src_left);
+    let dst_side = list_side(dst_left);
     let src_idx = cx.engine.shard_for_key(&source);
     let dst_idx = cx.engine.shard_for_key(&destination);
     if src_idx == dst_idx {
@@ -20,8 +30,8 @@ pub(in crate::connection) async fn lmove(
         let req = ShardRequest::LMove {
             source,
             destination,
-            src_left,
-            dst_left,
+            src_side,
+            dst_side,
         };
         return super::route_to_shard(cx, src_idx, req, super::resp_string_value).await;
     }
@@ -31,35 +41,33 @@ pub(in crate::connection) async fn lmove(
     if let Err(frame) = super::check_type(cx, dst_idx, &destination, "list").await {
         return frame;
     }
-    let pop = if src_left {
-        ShardRequest::LPop {
+    let pop = match src_side {
+        ListSide::Left => ShardRequest::LPop {
             key: source.clone(),
-        }
-    } else {
-        ShardRequest::RPop {
+        },
+        ListSide::Right => ShardRequest::RPop {
             key: source.clone(),
-        }
+        },
     };
     let value = match super::route_to_shard(cx, src_idx, pop, super::resp_string_value).await {
         Frame::Bulk(value) => value,
         other => return other,
     };
-    let push = |key: String, left: bool| {
+    let push = |key: String, side: ListSide| {
         let values = vec![value.clone()];
-        if left {
-            ShardRequest::LPush { key, values }
-        } else {
-            ShardRequest::RPush { key, values }
+        match side {
+            ListSide::Left => ShardRequest::LPush { key, values },
+            ListSide::Right => ShardRequest::RPush { key, values },
         }
     };
-    let pushed = super::route_to_shard(cx, dst_idx, push(destination, dst_left), |_| {
+    let pushed = super::route_to_shard(cx, dst_idx, push(destination, dst_side), |_| {
         Frame::Bulk(value.clone())
     })
     .await;
     if matches!(pushed, Frame::Error(_)) {
         let _ = cx
             .engine
-            .send_to_shard(src_idx, push(source, src_left))
+            .send_to_shard(src_idx, push(source, src_side))
             .await;
     }
     pushed
@@ -71,11 +79,12 @@ pub(in crate::connection) async fn lmpop(
     count: usize,
     cx: &ExecCtx<'_>,
 ) -> Frame {
+    let side = list_side(left);
     for key in &keys {
         let idx = cx.engine.shard_for_key(key);
         let req = ShardRequest::LmpopSingle {
             key: key.clone(),
-            left,
+            side,
             count,
         };
         match cx.engine.send_to_shard(idx, req).await {
@@ -85,6 +94,7 @@ pub(in crate::connection) async fn lmpop(
             }
             Ok(ShardResponse::Array(_)) | Ok(ShardResponse::Value(None)) => continue,
             Ok(ShardResponse::WrongType) => return super::wrongtype_error(),
+            Ok(ShardResponse::Err(msg)) => return Frame::Error(msg),
             Ok(other) => return Frame::Error(format!("ERR unexpected shard response: {other:?}")),
             Err(e) => return Frame::Error(format!("ERR {e}")),
         }
@@ -92,12 +102,8 @@ pub(in crate::connection) async fn lmpop(
     Frame::Null
 }
 
-/// blocking list ops are handled by handle_blocking_pop_cmd in the
-/// main loop; reaching here means they're inside a transaction.
-pub(in crate::connection) fn blpop_in_tx() -> Frame {
-    Frame::Error("ERR blocking commands are not allowed inside transactions".into())
-}
-
-pub(in crate::connection) fn brpop_in_tx() -> Frame {
+/// Blocking list ops are handled by `handle_blocking_pop_cmd` in the main loop;
+/// reaching here means they were queued inside a transaction.
+pub(in crate::connection) fn blocking_in_tx() -> Frame {
     Frame::Error("ERR blocking commands are not allowed inside transactions".into())
 }

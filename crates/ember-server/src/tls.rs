@@ -5,7 +5,7 @@
 //! client certificate verification (mTLS).
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,16 +42,16 @@ pub enum TlsError {
     CaCertFileNotFound(String),
 
     #[error("failed to read certificate file: {0}")]
-    CertReadError(#[source] std::io::Error),
+    CertReadError(#[source] io::Error),
 
     #[error("failed to parse PEM certificate: {0}")]
     PemError(String),
 
     #[error("failed to read private key file: {0}")]
-    KeyReadError(#[source] std::io::Error),
+    KeyReadError(#[source] io::Error),
 
     #[error("failed to read CA certificate file: {0}")]
-    CaCertReadError(#[source] std::io::Error),
+    CaCertReadError(#[source] io::Error),
 
     #[error("no certificates found in file: {0}")]
     NoCertsFound(String),
@@ -63,16 +63,38 @@ pub enum TlsError {
     VerifierError(String),
 }
 
-/// Returns `Err` if `path` does not exist on disk.
-///
-/// The `make_err` closure maps the path string to the appropriate error variant,
-/// keeping the three existence checks in `load_tls_acceptor` as one-liners.
-fn require_file(path: &Path, make_err: impl FnOnce(String) -> TlsError) -> Result<(), TlsError> {
-    if path.exists() {
-        Ok(())
-    } else {
-        Err(make_err(path.to_string_lossy().into_owned()))
+/// Opens a PEM file without a racy pre-open `exists()` check, mapping
+/// `NotFound` to the caller's dedicated error variant.
+fn open_pem_file(
+    path: &str,
+    not_found: fn(String) -> TlsError,
+    read_err: fn(io::Error) -> TlsError,
+) -> Result<BufReader<File>, TlsError> {
+    File::open(Path::new(path))
+        .map(BufReader::new)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                not_found(path.to_owned())
+            } else {
+                read_err(e)
+            }
+        })
+}
+
+/// Loads all PEM-encoded certificates from `path`.
+fn load_pem_certs(
+    path: &str,
+    not_found: fn(String) -> TlsError,
+    read_err: fn(io::Error) -> TlsError,
+) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    let reader = open_pem_file(path, not_found, read_err)?;
+    let certs = CertificateDer::pem_reader_iter(reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TlsError::PemError(e.to_string()))?;
+    if certs.is_empty() {
+        return Err(TlsError::NoCertsFound(path.to_owned()));
     }
+    Ok(certs)
 }
 
 /// Loads TLS configuration and creates a `TlsAcceptor` for RESP clients.
@@ -95,40 +117,26 @@ pub fn load_grpc_acceptor(config: &TlsConfig) -> Result<TlsAcceptor, TlsError> {
 /// specified, sets up client certificate verification. When `auth_clients`
 /// is true, clients must present valid certificates signed by the CA.
 fn load_server_config(config: &TlsConfig) -> Result<rustls::ServerConfig, TlsError> {
-    // load server certificates
-    let cert_path = Path::new(&config.cert_file);
-    require_file(cert_path, TlsError::CertFileNotFound)?;
+    let certs = load_pem_certs(
+        &config.cert_file,
+        TlsError::CertFileNotFound,
+        TlsError::CertReadError,
+    )?;
 
-    let cert_file = File::open(cert_path).map_err(TlsError::CertReadError)?;
-    let cert_reader = BufReader::new(cert_file);
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(cert_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| TlsError::PemError(e.to_string()))?;
-
-    if certs.is_empty() {
-        return Err(TlsError::NoCertsFound(config.cert_file.clone()));
-    }
-
-    // load private key
-    let key_path = Path::new(&config.key_file);
-    require_file(key_path, TlsError::KeyFileNotFound)?;
-
-    let key_file = File::open(key_path).map_err(TlsError::KeyReadError)?;
-    let key_reader = BufReader::new(key_file);
+    let key_reader = open_pem_file(
+        &config.key_file,
+        TlsError::KeyFileNotFound,
+        TlsError::KeyReadError,
+    )?;
     let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_reader(key_reader)
         .map_err(|e| TlsError::PemError(e.to_string()))?;
 
-    // build server config
     let server_config = if let Some(ref ca_path) = config.ca_cert_file {
-        // load CA cert for client verification
-        let ca_cert_path = Path::new(ca_path);
-        require_file(ca_cert_path, TlsError::CaCertFileNotFound)?;
-
-        let ca_file = File::open(ca_cert_path).map_err(TlsError::CaCertReadError)?;
-        let ca_reader = BufReader::new(ca_file);
-        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(ca_reader)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| TlsError::PemError(e.to_string()))?;
+        let ca_certs = load_pem_certs(
+            ca_path,
+            TlsError::CaCertFileNotFound,
+            TlsError::CaCertReadError,
+        )?;
 
         let mut root_store = RootCertStore::empty();
         for cert in ca_certs {
@@ -137,24 +145,19 @@ fn load_server_config(config: &TlsConfig) -> Result<rustls::ServerConfig, TlsErr
                 .map_err(|e| TlsError::VerifierError(e.to_string()))?;
         }
 
-        let verifier = if config.auth_clients {
-            // require client certs
-            WebPkiClientVerifier::builder(Arc::new(root_store))
-                .build()
-                .map_err(|e| TlsError::VerifierError(e.to_string()))?
-        } else {
+        let mut builder = WebPkiClientVerifier::builder(Arc::new(root_store));
+        if !config.auth_clients {
             // allow but don't require client certs
-            WebPkiClientVerifier::builder(Arc::new(root_store))
-                .allow_unauthenticated()
-                .build()
-                .map_err(|e| TlsError::VerifierError(e.to_string()))?
-        };
+            builder = builder.allow_unauthenticated();
+        }
+        let verifier = builder
+            .build()
+            .map_err(|e| TlsError::VerifierError(e.to_string()))?;
 
         rustls::ServerConfig::builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)?
     } else {
-        // no client verification
         rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(certs, key)?
@@ -184,16 +187,16 @@ mod tests {
 
     #[test]
     fn test_missing_key_file() {
-        // create temp cert file
-        let tmp = std::env::temp_dir().join("test_cert.pem");
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("test_cert.pem");
         std::fs::write(
-            &tmp,
+            &cert_path,
             "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
 
         let config = TlsConfig {
-            cert_file: tmp.to_string_lossy().into(),
+            cert_file: cert_path.to_string_lossy().into(),
             key_file: "/nonexistent/key.pem".into(),
             ca_cert_file: None,
             auth_clients: false,
@@ -203,7 +206,5 @@ mod tests {
             Err(e) => panic!("expected KeyFileNotFound, got: {e}"),
             Ok(_) => panic!("expected error, got Ok"),
         }
-
-        std::fs::remove_file(tmp).ok();
     }
 }

@@ -1,51 +1,69 @@
 //! The CLUSTER subcommands and the per-command slot checks.
 
-use super::*;
-use ember_protocol::Command;
+use std::net::SocketAddr;
+
+use bytes::Bytes;
+use ember_cluster::{
+    gossip_port, key_slot, ClusterNode, ClusterState, MigrationManager, NodeId, NodeRole, PeerRole,
+    SLOT_COUNT,
+};
+use ember_protocol::{Command, Frame};
+use tracing::warn;
+
+use super::{ClusterCoordinator, SlotCheck};
+
+/// Operation applied to a list of local slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotOp {
+    Add,
+    Remove,
+}
 
 impl ClusterCoordinator {
     /// CLUSTER INFO
-    pub async fn cluster_info(&self) -> Frame {
-        let state = self.state.read().await;
+    pub fn cluster_info(&self) -> Frame {
+        let state = self.read_state();
         Frame::Bulk(Bytes::from(state.cluster_info()))
     }
 
     /// CLUSTER NODES
-    pub async fn cluster_nodes(&self) -> Frame {
-        let state = self.state.read().await;
+    pub fn cluster_nodes(&self) -> Frame {
+        let state = self.read_state();
         Frame::Bulk(Bytes::from(state.cluster_nodes()))
     }
 
     /// CLUSTER MYID
     pub fn cluster_myid(&self) -> Frame {
-        Frame::Bulk(Bytes::from(self.local_id.0.to_string()))
+        Frame::Bulk(Bytes::from(self.local_id.to_string()))
     }
 
     /// CLUSTER SLOTS — returns slot ranges in the Redis array format.
-    pub async fn cluster_slots(&self) -> Frame {
-        let state = self.state.read().await;
+    pub fn cluster_slots(&self) -> Frame {
+        let state = self.read_state();
+        let slots_by_node = state.slot_map.slots_by_node();
 
         let mut result = Vec::new();
         for node in state.primaries() {
-            let ranges = state.slot_map.slots_for_node(node.id);
+            let Some(ranges) = slots_by_node.get(&node.id) else {
+                continue;
+            };
+            let replicas: Vec<_> = state.replicas_of(node.id).collect();
             for range in ranges {
-                let mut entry = vec![
-                    Frame::Integer(range.start as i64),
-                    Frame::Integer(range.end as i64),
-                    // node info: [ip, port, id]
-                    Frame::Array(vec![
-                        Frame::Bulk(Bytes::from(node.addr.ip().to_string())),
-                        Frame::Integer(node.addr.port() as i64),
-                        Frame::Bulk(Bytes::from(node.id.0.to_string())),
-                    ]),
-                ];
+                let mut entry = Vec::with_capacity(3 + replicas.len());
+                entry.push(Frame::Integer(i64::from(range.start())));
+                entry.push(Frame::Integer(i64::from(range.end())));
+                // node info: [ip, port, id]
+                entry.push(Frame::Array(vec![
+                    Frame::Bulk(Bytes::from(node.addr.ip().to_string())),
+                    Frame::Integer(i64::from(node.addr.port())),
+                    Frame::Bulk(Bytes::from(node.id.to_string())),
+                ]));
 
-                // add replicas
-                for replica in state.replicas_of(node.id) {
+                for replica in &replicas {
                     entry.push(Frame::Array(vec![
                         Frame::Bulk(Bytes::from(replica.addr.ip().to_string())),
-                        Frame::Integer(replica.addr.port() as i64),
-                        Frame::Bulk(Bytes::from(replica.id.0.to_string())),
+                        Frame::Integer(i64::from(replica.addr.port())),
+                        Frame::Bulk(Bytes::from(replica.id.to_string())),
                     ]));
                 }
 
@@ -63,65 +81,55 @@ impl ClusterCoordinator {
             Err(e) => return Frame::Error(format!("ERR invalid address: {e}")),
         };
 
-        let new_id = NodeId::new();
-        let gossip_port = match port.checked_add(self.gossip_port_offset) {
-            Some(p) => p,
-            None => {
-                return Frame::Error(format!(
-                    "ERR port {port} + offset {} overflows",
-                    self.gossip_port_offset
-                ))
-            }
+        let Some(sock) = self.udp_socket.get() else {
+            return Frame::Error("ERR gossip socket not ready".into());
         };
-        let gossip_addr = SocketAddr::new(addr.ip(), gossip_port);
 
-        // build the join message, then release the gossip lock before any awaits
+        let Some(bus_port) = gossip_port(port, self.gossip_port_offset) else {
+            return Frame::Error(format!(
+                "ERR port {port} + offset {} overflows",
+                self.gossip_port_offset
+            ));
+        };
+        let gossip_addr = SocketAddr::new(addr.ip(), bus_port);
+        let new_id = NodeId::new();
+
+        // Insert the handshake placeholder into state BEFORE registering the
+        // seed in gossip so that neither a tick probe nor a fast Welcome reply
+        // can emit MemberJoined before the placeholder exists.
+        {
+            let mut state = self.write_state();
+            let mut node =
+                ClusterNode::new(new_id, addr, PeerRole::Primary, self.gossip_port_offset);
+            node.flags.handshake = true;
+            state.add_node(node);
+        }
+
         let encoded = {
-            let mut gossip = self.gossip.lock().await;
+            let mut gossip = self.lock_gossip();
             gossip.add_seed(new_id, gossip_addr);
             let msg = gossip.create_join_message();
             self.encode_gossip(&msg)
         };
 
-        // Insert placeholder before sending UDP so the gossip receive task always
-        // finds an entry during MemberJoined resolution. Without this, the Welcome
-        // reply can arrive and be processed before we add the placeholder, leaving
-        // both a real entry and a stale placeholder in state.nodes.
-        {
-            let mut state = self.state.write().await;
-            let mut node =
-                ClusterNode::new_primary_with_offset(new_id, addr, self.gossip_port_offset);
-            // a placeholder until the node answers with its real id
-            node.flags.handshake = true;
-            state.add_node(node);
+        if let Err(e) = sock.send_to(&encoded, gossip_addr).await {
+            warn!("failed to send join to {gossip_addr}: {e}");
+            return Frame::Error(format!("ERR failed to send join: {e}"));
         }
 
-        // send join message via UDP
-        {
-            let socket = self.udp_socket.lock().await;
-            if let Some(ref sock) = *socket {
-                if let Err(e) = sock.send_to(&encoded, gossip_addr).await {
-                    warn!("failed to send join to {gossip_addr}: {e}");
-                    return Frame::Error(format!("ERR failed to send join: {e}"));
-                }
-            } else {
-                return Frame::Error("ERR gossip socket not ready".into());
-            }
-        }
-
-        self.save_config().await;
+        let _ = self.save_config().await;
 
         Frame::Simple("OK".into())
     }
 
     /// CLUSTER ADDSLOTS slot [slot ...]
     pub async fn cluster_addslots(&self, slots: &[u16]) -> Frame {
-        self.change_local_slots(slots, true).await
+        self.change_local_slots(slots, SlotOp::Add).await
     }
 
     /// CLUSTER DELSLOTS slot [slot ...]
     pub async fn cluster_delslots(&self, slots: &[u16]) -> Frame {
-        self.change_local_slots(slots, false).await
+        self.change_local_slots(slots, SlotOp::Remove).await
     }
 
     /// Adds `slots` to this node, or removes them from it. They are checked
@@ -129,31 +137,30 @@ impl ClusterCoordinator {
     /// slip in. Every change takes a new config epoch: peers accept slot
     /// claims only at an epoch no older than the last they saw, so an old
     /// claim replayed later can't undo this one.
-    async fn change_local_slots(&self, slots: &[u16], add: bool) -> Frame {
+    async fn change_local_slots(&self, slots: &[u16], op: SlotOp) -> Frame {
         let (new_slots, epoch) = {
-            let mut state = self.state.write().await;
+            let mut state = self.write_state();
             for &slot in slots {
                 if slot >= SLOT_COUNT {
                     return Frame::Error(format!("ERR Invalid or out of range slot {slot}"));
                 }
-                match (add, state.slot_map.owner(slot)) {
-                    (true, Some(_)) => {
+                match (op, state.slot_map.owner(slot)) {
+                    (SlotOp::Add, Some(_)) => {
                         return Frame::Error(format!("ERR Slot {slot} is already busy"));
                     }
-                    (false, None) => {
+                    (SlotOp::Remove, None) => {
                         return Frame::Error(format!("ERR Slot {slot} is already unassigned"));
                     }
-                    (false, Some(owner)) if owner != self.local_id => {
+                    (SlotOp::Remove, Some(owner)) if owner != self.local_id => {
                         return Frame::Error(format!("ERR Slot {slot} is not owned by this node"));
                     }
                     _ => {}
                 }
             }
             for &slot in slots {
-                if add {
-                    state.slot_map.assign(slot, self.local_id);
-                } else {
-                    state.slot_map.unassign(slot);
+                match op {
+                    SlotOp::Add => state.slot_map.assign(slot, self.local_id),
+                    SlotOp::Remove => state.slot_map.unassign(slot),
                 }
             }
             let epoch = state.bump_local_epoch();
@@ -162,7 +169,7 @@ impl ClusterCoordinator {
             (state.slot_map.slots_for_node(self.local_id), epoch)
         };
         self.broadcast_local_slots(new_slots, epoch).await;
-        self.save_config().await;
+        let _ = self.save_config().await;
         Frame::Simple("OK".into())
     }
 
@@ -177,33 +184,19 @@ impl ClusterCoordinator {
             return Frame::Error("ERR I tried hard but I can't forget myself...".into());
         }
 
-        // verify the node exists before proposing
+        // Remove the node and its slots under a single write lock, then drop
+        // it from gossip so we stop probing it.
         {
-            let state = self.state.read().await;
-            if !state.nodes.contains_key(&node_id) {
+            let mut state = self.write_state();
+            if state.remove_node(node_id).is_none() {
                 return Frame::Error("ERR Unknown node ID".into());
             }
+            state.slot_map.unassign_node(node_id);
+            state.rebuild_slot_lists();
+            state.update_health();
         }
-
-        // the node goes from the cluster state with its slots, and from
-        // gossip, which would otherwise keep probing it
-        {
-            let mut state = self.state.write().await;
-            if state.remove_node(node_id).is_some() {
-                for slot in state
-                    .slot_map
-                    .slots_for_node(node_id)
-                    .iter()
-                    .flat_map(|r| r.iter())
-                {
-                    state.slot_map.unassign(slot);
-                }
-                state.rebuild_slot_lists();
-                state.update_health();
-            }
-        }
-        self.gossip.lock().await.remove_member(node_id);
-        self.save_config().await;
+        self.lock_gossip().remove_member(node_id);
+        let _ = self.save_config().await;
         Frame::Simple("OK".into())
     }
 
@@ -211,7 +204,7 @@ impl ClusterCoordinator {
     ///
     /// Marks a slot as importing from the given source node. The local node
     /// becomes the target of the migration.
-    pub async fn cluster_setslot_importing(&self, slot: u16, node_id_str: &str) -> Frame {
+    pub fn cluster_setslot_importing(&self, slot: u16, node_id_str: &str) -> Frame {
         if slot >= SLOT_COUNT {
             return Frame::Error(format!("ERR Invalid or out of range slot {slot}"));
         }
@@ -223,7 +216,7 @@ impl ClusterCoordinator {
             return Frame::Error("ERR can't import from myself".into());
         }
 
-        let mut migration = self.migration.write().unwrap();
+        let mut migration = self.write_migration();
         match migration.start_import(slot, source_id, self.local_id) {
             Ok(_) => Frame::Simple("OK".into()),
             Err(e) => Frame::Error(format!("ERR {e}")),
@@ -234,7 +227,7 @@ impl ClusterCoordinator {
     ///
     /// Marks a slot as migrating to the given target node. The local node
     /// must currently own the slot.
-    pub async fn cluster_setslot_migrating(&self, slot: u16, node_id_str: &str) -> Frame {
+    pub fn cluster_setslot_migrating(&self, slot: u16, node_id_str: &str) -> Frame {
         if slot >= SLOT_COUNT {
             return Frame::Error(format!("ERR Invalid or out of range slot {slot}"));
         }
@@ -246,20 +239,16 @@ impl ClusterCoordinator {
             return Frame::Error("ERR can't migrate to myself".into());
         }
 
-        // verify we own the slot before allowing migration
-        {
-            let state = self.state.read().await;
-            if !state.owns_slot(slot) {
-                return Frame::Error(format!("ERR I'm not the owner of hash slot {slot}"));
-            }
+        // Hold state read lock while recording migration (preserving the
+        // `state -> migration` lock order used by `check_command`) so ownership
+        // cannot change between the check and starting the migration.
+        let state = self.read_state();
+        if !state.owns_slot(slot) {
+            return Frame::Error(format!("ERR I'm not the owner of hash slot {slot}"));
         }
-
-        // record in-node migration state so ASK redirects work during transfer
-        {
-            let mut migration = self.migration.write().unwrap();
-            if let Err(e) = migration.start_migrate(slot, self.local_id, target_id) {
-                return Frame::Error(format!("ERR {e}"));
-            }
+        let mut migration = self.write_migration();
+        if let Err(e) = migration.start_migrate(slot, self.local_id, target_id) {
+            return Frame::Error(format!("ERR {e}"));
         }
 
         Frame::Simple("OK".into())
@@ -277,39 +266,38 @@ impl ClusterCoordinator {
             Ok(id) => id,
             Err(_) => return Frame::Error("ERR Invalid node ID".into()),
         };
-        // a slot given to an unknown node or a replica would be served by
-        // nobody
-        match self.state.read().await.nodes.get(&node_id) {
-            None => return Frame::Error(format!("ERR I don't know about node {node_id}")),
-            Some(node) if node.role != NodeRole::Primary => {
-                return Frame::Error("ERR Target node is not a master".into())
-            }
-            Some(_) => {}
-        }
-
-        {
-            let mut migration = self.migration.write().unwrap();
-            migration.complete_migration(slot);
-        }
 
         let (local_slots, epoch) = {
-            let mut state = self.state.write().await;
+            let mut state = self.write_state();
+            // A slot given to an unknown node or a replica would be served by nobody.
+            match state.nodes.get(&node_id) {
+                None => return Frame::Error(format!("ERR I don't know about node {node_id}")),
+                Some(node) if node.role != NodeRole::Primary => {
+                    return Frame::Error("ERR Target node is not a master".into());
+                }
+                Some(_) => {}
+            }
+
             state.slot_map.assign(slot, node_id);
-            // the previous owner still claims the slot at its epoch
-            // until it hears of this, so claim it at a newer one
+            // The previous owner still claims the slot at its epoch until it
+            // hears of this, so claim it at a newer one.
             if node_id == self.local_id {
                 state.bump_local_epoch();
             }
-            // the previous owner, which may be a third node, lost the slot
+            // The previous owner, which may be a third node, lost the slot.
             state.rebuild_slot_lists();
             let local_slots = state.slot_map.slots_for_node(self.local_id);
-
             state.update_health();
+
+            // Clear migration state under the same state lock (preserving
+            // `state -> migration` lock order).
+            self.write_migration().complete_migration(slot);
+
             (local_slots, state.local_epoch())
         };
 
         self.broadcast_local_slots(local_slots, epoch).await;
-        self.save_config().await;
+        let _ = self.save_config().await;
         Frame::Simple("OK".into())
     }
 
@@ -317,22 +305,21 @@ impl ClusterCoordinator {
     ///
     /// Aborts any in-progress migration for the slot, clearing
     /// importing/migrating state without changing slot ownership.
-    pub async fn cluster_setslot_stable(&self, slot: u16) -> Frame {
+    pub fn cluster_setslot_stable(&self, slot: u16) -> Frame {
         if slot >= SLOT_COUNT {
             return Frame::Error(format!("ERR Invalid or out of range slot {slot}"));
         }
 
-        let mut migration = self.migration.write().unwrap();
-        migration.abort_migration(slot);
+        self.write_migration().abort_migration(slot);
         Frame::Simple("OK".into())
     }
 
     /// Decides whether this node may run `cmd`, from one read of the
     /// cluster state. The connection calls it for every command, so it
-    /// takes each lock once.
+    /// avoids locking altogether for keyless read-only commands and takes
+    /// each lock at most once otherwise.
     ///
     /// In order, it replies with:
-    /// - READONLY for a write while failover has paused writes
     /// - MOVED to the slot's primary for a write on a replica, or READONLY
     ///   if that primary is unknown. Replicas serve reads of their own
     ///   primary's slots, and send other reads to the slot's primary
@@ -340,21 +327,20 @@ impl ClusterCoordinator {
     ///   of the primaries
     /// - CROSSSLOT when the keys hash to different slots
     /// - the result of [`slot_check`] for the first key
-    pub async fn check_command(&self, cmd: &Command, asking: bool) -> SlotCheck {
+    pub fn check_command(&self, cmd: &Command, asking: bool) -> SlotCheck {
         let keys = cmd.keys();
-        let first = keys.iter().next();
-        let state = self.state.read().await;
+        let mut key_iter = keys.iter();
+        let first = key_iter.next();
+        if first.is_none() && !cmd.is_write() {
+            return SlotCheck::Local;
+        }
+
+        let state = self.read_state();
         let is_replica = state
-            .nodes
-            .get(&self.local_id)
+            .local_node()
             .is_some_and(|n| n.role == NodeRole::Replica);
 
         if cmd.is_write() {
-            if self.is_writes_paused() {
-                return SlotCheck::Reply(Frame::Error(
-                    "READONLY Failover in progress; writes are temporarily paused.".into(),
-                ));
-            }
             if is_replica {
                 let slot = first.map(|key| key_slot(key.as_bytes()));
                 return SlotCheck::Reply(Frame::Error(
@@ -375,7 +361,7 @@ impl ClusterCoordinator {
             return SlotCheck::Local;
         };
         let slot = key_slot(first.as_bytes());
-        if keys.iter().any(|key| key_slot(key.as_bytes()) != slot) {
+        if key_iter.any(|key| key_slot(key.as_bytes()) != slot) {
             return SlotCheck::Reply(Frame::Error(
                 "CROSSSLOT Keys in request don't hash to the same slot".into(),
             ));
@@ -384,7 +370,7 @@ impl ClusterCoordinator {
             // a replica holds its primary's data only, so reads of slots
             // another primary owns go to it. a slot with no known owner,
             // as before gossip has told this node about it, is served here
-            let primary = state.nodes.get(&self.local_id).and_then(|n| n.replicates);
+            let primary = state.local_node().and_then(|n| n.replicates);
             let owner = state.slot_map.owner(slot);
             if owner.is_none() || owner == primary {
                 return SlotCheck::Local;
@@ -394,7 +380,7 @@ impl ClusterCoordinator {
                 None => SlotCheck::Local,
             };
         }
-        let migration = self.migration.read().unwrap_or_else(|e| e.into_inner());
+        let migration = self.read_migration();
         slot_check(&state, &migration, first.as_bytes(), slot, asking)
     }
 
@@ -416,93 +402,90 @@ impl ClusterCoordinator {
         reachable * 2 > total
     }
 
-    /// Counts a key MIGRATE moved out of `slot`, for the migration's
-    /// progress.
-    pub async fn mark_key_migrated(&self, slot: u16) {
-        self.migration.write().unwrap().key_migrated(slot);
-    }
-
     /// Marks a key as being copied by MIGRATE, so commands for it get
     /// TRYAGAIN until [`end_key_transfer`](Self::end_key_transfer). Returns
     /// `false` if another MIGRATE is already copying it.
-    pub async fn begin_key_transfer(&self, key: &[u8]) -> bool {
-        self.migration.write().unwrap().begin_key_transfer(key)
+    pub fn begin_key_transfer(&self, key: &[u8]) -> bool {
+        self.write_migration().begin_key_transfer(key)
     }
 
-    pub async fn end_key_transfer(&self, key: &[u8]) {
-        self.migration.write().unwrap().end_key_transfer(key);
+    /// Clears the in-flight transfer marker set by [`begin_key_transfer`](Self::begin_key_transfer).
+    pub fn end_key_transfer(&self, key: &[u8]) {
+        self.write_migration().end_key_transfer(key);
     }
 
     /// CLUSTER REPLICATE node-id
     ///
     /// Makes this node a replica of the given primary. Updates local topology,
-    /// queues a role-change gossip announcement, and persists nodes.conf.
+    /// queues a role-change gossip announcement, and persists `nodes.conf`.
     pub async fn cluster_replicate(&self, primary_id_str: &str) -> Frame {
         let primary_id = match NodeId::parse(primary_id_str) {
             Ok(id) => id,
             Err(_) => return Frame::Error("ERR Invalid node ID".into()),
         };
 
+        match self.replicate_primary(primary_id).await {
+            Ok(()) => Frame::Simple("OK".into()),
+            Err(msg) => Frame::Error(msg),
+        }
+    }
+
+    /// Configures this node to replicate `primary_id`, updating local topology,
+    /// announcing the role change over gossip, saving `nodes.conf`, and
+    /// starting the replication client.
+    pub(super) async fn replicate_primary(&self, primary_id: NodeId) -> Result<(), String> {
         if primary_id == self.local_id {
-            return Frame::Error("ERR Cannot replicate self".into());
+            return Err("ERR Cannot replicate self".into());
         }
 
-        // verify the target exists and is a primary, and that this node
-        // serves no slots, which would be left without a primary
+        // Validate and update local cluster state under a single write lock.
         {
-            let state = self.state.read().await;
+            let mut state = self.write_state();
             match state.nodes.get(&primary_id) {
-                None => return Frame::Error("ERR Unknown node ID".into()),
+                None => return Err("ERR Unknown node ID".into()),
                 Some(node) if node.role != NodeRole::Primary => {
-                    return Frame::Error("ERR Target node is not a primary".into())
+                    return Err("ERR Target node is not a primary".into());
                 }
                 _ => {}
             }
             if !state.slot_map.slots_for_node(self.local_id).is_empty() {
-                return Frame::Error(
+                return Err(
                     "ERR To set a master the node must be empty and without assigned slots.".into(),
                 );
             }
-        }
-
-        // update local cluster state
-        {
-            let mut state = self.state.write().await;
             if let Some(node) = state.nodes.get_mut(&self.local_id) {
                 node.role = NodeRole::Replica;
                 node.replicates = Some(primary_id);
             }
-            // register ourselves in the primary's replica list
-            if let Some(primary) = state.nodes.get_mut(&primary_id) {
-                if !primary.replicas.contains(&self.local_id) {
-                    primary.replicas.push(self.local_id);
-                }
-            }
             state.update_health();
         }
 
-        // queue the role change for gossip, under a new incarnation so
-        // peers do not discard it as already seen
+        // Queue the role change for gossip under a new incarnation so peers
+        // do not discard it as already seen.
         {
-            let mut gossip = self.gossip.lock().await;
+            let mut gossip = self.lock_gossip();
             let incarnation = gossip.bump_incarnation();
-            gossip.queue_role_update(self.local_id, incarnation, false, Some(primary_id));
+            gossip.queue_role_update(
+                self.local_id,
+                incarnation,
+                PeerRole::Replica(Some(primary_id)),
+            );
         }
 
-        self.save_config().await;
+        let _ = self.save_config().await;
 
-        // the lists now change only through the primary's stream, so no
-        // client may stay blocked to pop from them here
+        // Lists now change only through the primary's stream, so no client
+        // may stay blocked waiting to pop from them here.
         if let Some(engine) = self.engine.get() {
             let _ = engine
                 .broadcast(|| ember_core::ShardRequest::DropBlockedWaiters)
                 .await;
         }
 
-        // connect to the primary's replication port and start streaming
-        self.start_replication_client(primary_id).await;
+        // Connect to the primary's replication port and start streaming.
+        self.start_replication_client(primary_id);
 
-        Frame::Simple("OK".into())
+        Ok(())
     }
 }
 
@@ -554,7 +537,7 @@ fn slot_check(
 
 /// The address of the primary that owns `slot`, if that owner is a known
 /// primary.
-fn primary_for_slot(state: &ClusterState, slot: u16) -> Option<std::net::SocketAddr> {
+fn primary_for_slot(state: &ClusterState, slot: u16) -> Option<SocketAddr> {
     let node = state.nodes.get(&state.slot_map.owner(slot)?)?;
     (node.role == NodeRole::Primary).then_some(node.addr)
 }

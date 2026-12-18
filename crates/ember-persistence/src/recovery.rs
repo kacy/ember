@@ -69,8 +69,10 @@ pub struct RecoveryResult {
 /// A file recovery couldn't read. Nothing was changed on disk.
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
+    /// Failed to open, decode, or verify the shard's snapshot file.
     #[error("failed to load snapshot {}: {source}", path.display())]
     Snapshot { path: PathBuf, source: FormatError },
+    /// Failed to open, scan, or replay the shard's AOF file.
     #[error("failed to read aof {}: {source}", path.display())]
     Aof { path: PathBuf, source: FormatError },
 }
@@ -106,30 +108,49 @@ fn recover_shard_impl(
 
     let snap_path = snapshot::snapshot_path(data_dir, shard_id);
     let mut snapshot_crc = None;
-    if snap_path.exists() {
-        let (entries, crc) =
-            load_snapshot(&snap_path, shard_id, key).map_err(|source| RecoveryError::Snapshot {
-                path: snap_path.clone(),
-                source,
+    match std::fs::metadata(&snap_path) {
+        Ok(_) => {
+            let (entries, crc) = load_snapshot(&snap_path, shard_id, key).map_err(|source| {
+                RecoveryError::Snapshot {
+                    path: snap_path.clone(),
+                    source,
+                }
             })?;
-        for (key, value, ttl) in entries {
-            target.restore(key, value, ttl);
+            for (key, value, ttl) in entries {
+                target.restore(key, value, ttl);
+            }
+            result.loaded_snapshot = true;
+            snapshot_crc = Some(crc);
         }
-        result.loaded_snapshot = true;
-        snapshot_crc = Some(crc);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(RecoveryError::Snapshot {
+                path: snap_path,
+                source: FormatError::Io(e),
+            });
+        }
     }
 
-    // an empty AOF is one whose header never reached the disk, as a power
-    // loss right after creating it leaves. the writer starts it over
+    // An empty AOF is one whose header never reached disk, as a power loss
+    // right after creating it leaves; the writer starts it over. Real I/O
+    // errors (e.g. permission denied) must fail recovery rather than look empty.
     let aof_path = aof::aof_path(data_dir, shard_id);
-    if std::fs::metadata(&aof_path).map_or(true, |m| m.len() == 0) {
-        result.unanchored_aof = true;
-        return Ok(result);
-    }
     let aof_error = |source| RecoveryError::Aof {
         path: aof_path.clone(),
         source,
     };
+    match std::fs::metadata(&aof_path) {
+        Ok(m) if m.len() == 0 => {
+            result.unanchored_aof = true;
+            return Ok(result);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            result.unanchored_aof = true;
+            return Ok(result);
+        }
+        Err(e) => return Err(aof_error(FormatError::Io(e))),
+        Ok(_) => {}
+    }
     let scan = scan_aof(&aof_path, snapshot_crc, key).map_err(aof_error)?;
     if scan.stale {
         warn!(
@@ -197,7 +218,7 @@ fn scan_aof(
     snapshot_crc: Option<u32>,
     key: Option<&Key>,
 ) -> Result<AofScan, FormatError> {
-    let mut reader = open_aof(path, key)?;
+    let mut reader = AofReader::open_with(path, key)?;
     let (mut index, mut start, mut stale, mut anchored) = (0, 0, false, false);
     while let Some(record) = reader.read_record()? {
         if let AofRecord::Checkpoint { snapshot_crc: crc } = record {
@@ -232,7 +253,7 @@ fn replay_aof(
     key: Option<&Key>,
     target: &mut impl Recover,
 ) -> Result<usize, FormatError> {
-    let mut reader = open_aof(path, key)?;
+    let mut reader = AofReader::open_with(path, key)?;
     let mut count = 0;
     let mut index = 0;
     while let Some(record) = reader.read_record()? {
@@ -249,16 +270,16 @@ fn replay_aof(
 
 /// Records replayed even before the replay start. Schemas live only in the
 /// AOF, never in the snapshot, and registering one again is harmless.
-fn always_replayed(#[allow(unused_variables)] record: &AofRecord) -> bool {
+fn always_replayed(record: &AofRecord) -> bool {
     #[cfg(feature = "protobuf")]
-    if matches!(record, AofRecord::ProtoRegister { .. }) {
-        return true;
+    {
+        matches!(record, AofRecord::ProtoRegister { .. })
     }
-    false
-}
-
-fn open_aof(path: &Path, key: Option<&Key>) -> Result<AofReader, FormatError> {
-    AofReader::open_with(path, key)
+    #[cfg(not(feature = "protobuf"))]
+    {
+        let _ = record;
+        false
+    }
 }
 
 /// Cuts off a partial record left at the end of the AOF by a crash.
@@ -318,6 +339,19 @@ mod tests {
         let (target, result) = recover(dir.path());
         assert!(target.applied.is_empty());
         assert!(result.unanchored_aof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aof_metadata_io_error_is_propagated_not_treated_as_empty() {
+        let dir = temp_dir();
+        let aof_path = aof::aof_path(dir.path(), 0);
+        // Self-referential symlink causes metadata() to fail with ELOOP, not NotFound.
+        std::os::unix::fs::symlink(&aof_path, &aof_path).unwrap();
+
+        let mut target = Recorded::default();
+        let err = recover_shard(dir.path(), 0, &mut target).unwrap_err();
+        assert!(matches!(err, RecoveryError::Aof { .. }), "{err}");
     }
 
     fn temp_dir() -> tempfile::TempDir {
