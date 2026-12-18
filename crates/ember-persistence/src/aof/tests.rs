@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use super::record::TAG_SET;
+use super::record::{TAG_SET, TAG_SETBIT, TAG_SETRANGE};
 use super::*;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -9,54 +9,8 @@ fn temp_dir() -> tempfile::TempDir {
     tempfile::tempdir().expect("create temp dir")
 }
 
-#[test]
-fn record_round_trip_set() -> Result {
-    let rec = AofRecord::Set {
-        key: "hello".into(),
-        value: Bytes::from("world"),
-        expire_ms: 5000,
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_del() -> Result {
-    let rec = AofRecord::Del { key: "gone".into() };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_expire() -> Result {
-    let rec = AofRecord::Expire {
-        key: "ttl".into(),
-        seconds: 300,
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn set_with_no_expiry() -> Result {
-    let rec = AofRecord::Set {
-        key: "k".into(),
-        value: Bytes::from("v"),
-        expire_ms: -1,
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-/// One record of every kind the writer can produce.
+/// One record of every kind the writer can produce (plus edge cases like
+/// `Set` with no expiry and multi-element collections).
 fn one_of_each_record() -> Vec<AofRecord> {
     let key = || String::from("k");
     let val = || Bytes::from("v");
@@ -66,6 +20,11 @@ fn one_of_each_record() -> Vec<AofRecord> {
             value: val(),
             expire_ms: 1_000,
         },
+        AofRecord::Set {
+            key: "no_ttl".into(),
+            value: val(),
+            expire_ms: -1,
+        },
         AofRecord::Del { key: key() },
         AofRecord::Expire {
             key: key(),
@@ -73,11 +32,11 @@ fn one_of_each_record() -> Vec<AofRecord> {
         },
         AofRecord::LPush {
             key: key(),
-            values: vec![val()],
+            values: vec![val(), Bytes::from("v2")],
         },
         AofRecord::RPush {
             key: key(),
-            values: vec![val(), val()],
+            values: vec![val(), Bytes::from("v2")],
         },
         AofRecord::LPop { key: key() },
         AofRecord::RPop { key: key() },
@@ -104,11 +63,11 @@ fn one_of_each_record() -> Vec<AofRecord> {
         },
         AofRecord::ZAdd {
             key: key(),
-            members: vec![(1.5, "m".into())],
+            members: vec![(1.5, "m".into()), (200.5, "m2".into())],
         },
         AofRecord::ZRem {
             key: key(),
-            members: vec!["m".into()],
+            members: vec!["m".into(), "m2".into()],
         },
         AofRecord::Persist { key: key() },
         AofRecord::Pexpire {
@@ -123,24 +82,24 @@ fn one_of_each_record() -> Vec<AofRecord> {
         AofRecord::Decr { key: key() },
         AofRecord::HSet {
             key: key(),
-            fields: vec![("f".into(), val())],
+            fields: vec![("f1".into(), val()), ("f2".into(), Bytes::from("v2"))],
         },
         AofRecord::HDel {
             key: key(),
-            fields: vec!["f".into()],
+            fields: vec!["f1".into(), "f2".into()],
         },
         AofRecord::HIncrBy {
             key: key(),
             field: "f".into(),
-            delta: -3,
+            delta: -42,
         },
         AofRecord::SAdd {
             key: key(),
-            members: vec!["m".into()],
+            members: vec!["m1".into(), "m2".into()],
         },
         AofRecord::SRem {
             key: key(),
-            members: vec!["m".into()],
+            members: vec!["m1".into()],
         },
         AofRecord::IncrBy {
             key: key(),
@@ -223,6 +182,20 @@ fn one_of_each_record() -> Vec<AofRecord> {
 }
 
 #[test]
+fn record_bytes_round_trip_covers_every_record_kind() -> Result {
+    let mut reused = Vec::new();
+    for record in one_of_each_record() {
+        let bytes = record.to_bytes()?;
+        assert_eq!(AofRecord::from_bytes(&bytes)?, record);
+
+        reused.clear();
+        record.encode_into(&mut reused)?;
+        assert_eq!(reused, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn writer_reader_round_trip_covers_every_record_kind() -> Result {
     let dir = temp_dir();
     let path = dir.path().join("all.aof");
@@ -241,49 +214,7 @@ fn writer_reader_round_trip_covers_every_record_kind() -> Result {
         got.push(record);
     }
     assert_eq!(got, records);
-    assert_eq!(reader.valid_len(), std::fs::metadata(&path)?.len());
-    Ok(())
-}
-
-#[test]
-fn writer_reader_round_trip() -> Result {
-    let dir = temp_dir();
-    let path = dir.path().join("test.aof");
-
-    let records = vec![
-        AofRecord::Set {
-            key: "a".into(),
-            value: Bytes::from("1"),
-            expire_ms: -1,
-        },
-        AofRecord::Set {
-            key: "b".into(),
-            value: Bytes::from("2"),
-            expire_ms: 10_000,
-        },
-        AofRecord::Del { key: "a".into() },
-        AofRecord::Expire {
-            key: "b".into(),
-            seconds: 60,
-        },
-    ];
-
-    // write
-    {
-        let mut writer = AofWriter::open(&path)?;
-        for rec in &records {
-            writer.write_record(rec)?;
-        }
-        writer.sync()?;
-    }
-
-    // read back
-    let mut reader = AofReader::open(&path)?;
-    let mut got = Vec::new();
-    while let Some(rec) = reader.read_record()? {
-        got.push(rec);
-    }
-    assert_eq!(records, got);
+    assert_eq!(reader.valid_len(), fs::metadata(&path)?.len());
     Ok(())
 }
 
@@ -292,44 +223,50 @@ fn empty_aof_returns_no_records() -> Result {
     let dir = temp_dir();
     let path = dir.path().join("empty.aof");
 
-    // just write the header
     {
         let _writer = AofWriter::open(&path)?;
     }
 
     let mut reader = AofReader::open(&path)?;
+    assert_eq!(reader.valid_len(), frame::HEADER_LEN as u64);
     assert!(reader.read_record()?.is_none());
+    assert_eq!(reader.valid_len(), frame::HEADER_LEN as u64);
     Ok(())
 }
 
 #[test]
-fn truncated_record_treated_as_eof() -> Result {
+fn valid_len_tracks_each_record_and_stops_before_torn_tail() -> Result {
     let dir = temp_dir();
-    let path = dir.path().join("trunc.aof");
+    let path = dir.path().join("offsets.aof");
 
-    // write one good record, then append garbage (simulating a crash)
+    let mut ends = Vec::new();
     {
         let mut writer = AofWriter::open(&path)?;
-        writer.write_record(&AofRecord::Set {
-            key: "ok".into(),
-            value: Bytes::from("good"),
-            expire_ms: -1,
-        })?;
-        writer.flush()?;
+        for key in ["first", "second", "third"] {
+            writer.write_record(&AofRecord::Set {
+                key: key.into(),
+                value: Bytes::from("payload"),
+                expire_ms: -1,
+            })?;
+            writer.flush()?;
+            ends.push(fs::metadata(&path)?.len());
+        }
     }
 
-    // append a partial tag with no payload
+    // append a torn tail after the third record
     {
         let mut file = OpenOptions::new().append(true).open(&path)?;
-        file.write_all(&[TAG_SET])?;
+        file.write_all(&[TAG_SET, 0, 1])?;
     }
 
     let mut reader = AofReader::open(&path)?;
-    // first record should be fine
-    let rec = reader.read_record()?.unwrap();
-    assert!(matches!(rec, AofRecord::Set { .. }));
-    // second should be None (truncated)
+    assert_eq!(reader.valid_len(), frame::HEADER_LEN as u64);
+    for expected_end in &ends {
+        assert!(reader.read_record()?.is_some());
+        assert_eq!(reader.valid_len(), *expected_end);
+    }
     assert!(reader.read_record()?.is_none());
+    assert_eq!(reader.valid_len(), *ends.last().unwrap());
     Ok(())
 }
 
@@ -384,7 +321,6 @@ fn truncate_resets_aof() -> Result {
         })?;
         writer.truncate(7)?;
 
-        // write a new record after truncation
         writer.write_record(&AofRecord::Set {
             key: "new".into(),
             value: Bytes::from("fresh"),
@@ -403,222 +339,7 @@ fn truncate_resets_aof() -> Result {
         AofRecord::Set { key, .. } => assert_eq!(key, "new"),
         other => panic!("expected Set, got {other:?}"),
     }
-    // only one record after truncation
     assert!(reader.read_record()?.is_none());
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_lpush() -> Result {
-    let rec = AofRecord::LPush {
-        key: "list".into(),
-        values: vec![Bytes::from("a"), Bytes::from("b")],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_rpush() -> Result {
-    let rec = AofRecord::RPush {
-        key: "list".into(),
-        values: vec![Bytes::from("x")],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_lpop() -> Result {
-    let rec = AofRecord::LPop { key: "list".into() };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_rpop() -> Result {
-    let rec = AofRecord::RPop { key: "list".into() };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn writer_reader_round_trip_with_list_records() -> Result {
-    let dir = temp_dir();
-    let path = dir.path().join("list.aof");
-
-    let records = vec![
-        AofRecord::LPush {
-            key: "l".into(),
-            values: vec![Bytes::from("a"), Bytes::from("b")],
-        },
-        AofRecord::RPush {
-            key: "l".into(),
-            values: vec![Bytes::from("c")],
-        },
-        AofRecord::LPop { key: "l".into() },
-        AofRecord::RPop { key: "l".into() },
-    ];
-
-    {
-        let mut writer = AofWriter::open(&path)?;
-        for rec in &records {
-            writer.write_record(rec)?;
-        }
-        writer.sync()?;
-    }
-
-    let mut reader = AofReader::open(&path)?;
-    let mut got = Vec::new();
-    while let Some(rec) = reader.read_record()? {
-        got.push(rec);
-    }
-    assert_eq!(records, got);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_zadd() -> Result {
-    let rec = AofRecord::ZAdd {
-        key: "board".into(),
-        members: vec![(100.0, "alice".into()), (200.5, "bob".into())],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_zrem() -> Result {
-    let rec = AofRecord::ZRem {
-        key: "board".into(),
-        members: vec!["alice".into(), "bob".into()],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn writer_reader_round_trip_with_sorted_set_records() -> Result {
-    let dir = temp_dir();
-    let path = dir.path().join("zset.aof");
-
-    let records = vec![
-        AofRecord::ZAdd {
-            key: "board".into(),
-            members: vec![(100.0, "alice".into()), (200.0, "bob".into())],
-        },
-        AofRecord::ZRem {
-            key: "board".into(),
-            members: vec!["alice".into()],
-        },
-    ];
-
-    {
-        let mut writer = AofWriter::open(&path)?;
-        for rec in &records {
-            writer.write_record(rec)?;
-        }
-        writer.sync()?;
-    }
-
-    let mut reader = AofReader::open(&path)?;
-    let mut got = Vec::new();
-    while let Some(rec) = reader.read_record()? {
-        got.push(rec);
-    }
-    assert_eq!(records, got);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_persist() -> Result {
-    let rec = AofRecord::Persist {
-        key: "mykey".into(),
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_pexpire() -> Result {
-    let rec = AofRecord::Pexpire {
-        key: "mykey".into(),
-        milliseconds: 5000,
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_incr() -> Result {
-    let rec = AofRecord::Incr {
-        key: "counter".into(),
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_decr() -> Result {
-    let rec = AofRecord::Decr {
-        key: "counter".into(),
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn writer_reader_round_trip_with_persist_pexpire() -> Result {
-    let dir = temp_dir();
-    let path = dir.path().join("persist_pexpire.aof");
-
-    let records = vec![
-        AofRecord::Set {
-            key: "k".into(),
-            value: Bytes::from("v"),
-            expire_ms: 5000,
-        },
-        AofRecord::Persist { key: "k".into() },
-        AofRecord::Pexpire {
-            key: "k".into(),
-            milliseconds: 3000,
-        },
-    ];
-
-    {
-        let mut writer = AofWriter::open(&path)?;
-        for rec in &records {
-            writer.write_record(rec)?;
-        }
-        writer.sync()?;
-    }
-
-    let mut reader = AofReader::open(&path)?;
-    let mut got = Vec::new();
-    while let Some(rec) = reader.read_record()? {
-        got.push(rec);
-    }
-    assert_eq!(records, got);
     Ok(())
 }
 
@@ -629,85 +350,56 @@ fn aof_path_format() {
 }
 
 #[test]
-fn record_round_trip_hset() -> Result {
-    let rec = AofRecord::HSet {
-        key: "hash".into(),
-        fields: vec![
-            ("f1".into(), Bytes::from("v1")),
-            ("f2".into(), Bytes::from("v2")),
-        ],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
+fn rejects_negative_setrange_offset() {
+    let mut buf = Vec::new();
+    format::write_u8(&mut buf, TAG_SETRANGE).unwrap();
+    format::write_bytes(&mut buf, b"k").unwrap();
+    format::write_i64(&mut buf, -5).unwrap();
+    format::write_bytes(&mut buf, b"val").unwrap();
+
+    let err = AofRecord::from_bytes(&buf).unwrap_err();
+    assert!(matches!(err, FormatError::InvalidData(_)));
 }
 
 #[test]
-fn record_round_trip_hdel() -> Result {
-    let rec = AofRecord::HDel {
-        key: "hash".into(),
-        fields: vec!["f1".into(), "f2".into()],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
+fn rejects_negative_setbit_offset_and_invalid_bit_value() {
+    let mut neg = Vec::new();
+    format::write_u8(&mut neg, TAG_SETBIT).unwrap();
+    format::write_bytes(&mut neg, b"k").unwrap();
+    format::write_i64(&mut neg, -1).unwrap();
+    format::write_u8(&mut neg, 1).unwrap();
+    assert!(matches!(
+        AofRecord::from_bytes(&neg),
+        Err(FormatError::InvalidData(_))
+    ));
+
+    let bad_val = AofRecord::SetBit {
+        key: "k".into(),
+        offset: 4,
+        value: 2,
+    }
+    .to_bytes()
+    .unwrap();
+    assert!(matches!(
+        AofRecord::from_bytes(&bad_val),
+        Err(FormatError::InvalidData(_))
+    ));
 }
 
 #[test]
-fn record_round_trip_hincrby() -> Result {
-    let rec = AofRecord::HIncrBy {
-        key: "hash".into(),
-        field: "counter".into(),
-        delta: -42,
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_sadd() -> Result {
-    let rec = AofRecord::SAdd {
-        key: "set".into(),
-        members: vec!["m1".into(), "m2".into(), "m3".into()],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[test]
-fn record_round_trip_srem() -> Result {
-    let rec = AofRecord::SRem {
-        key: "set".into(),
-        members: vec!["m1".into()],
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
-}
-
-#[cfg(feature = "vector")]
-#[test]
-fn record_round_trip_vadd() -> Result {
-    let rec = AofRecord::VAdd {
-        key: "embeddings".into(),
-        element: "doc1".into(),
-        vector: vec![0.1, 0.2, 0.3],
-        metric: 0,       // cosine
-        quantization: 0, // f32
-        connectivity: 16,
-        expansion_add: 64,
-    };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
+fn rejects_non_finite_zadd_score() {
+    for score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bytes = AofRecord::ZAdd {
+            key: "z".into(),
+            members: vec![(score, "m".into())],
+        }
+        .to_bytes()
+        .unwrap();
+        assert!(matches!(
+            AofRecord::from_bytes(&bytes),
+            Err(FormatError::InvalidData(_))
+        ));
+    }
 }
 
 #[cfg(feature = "vector")]
@@ -730,15 +422,69 @@ fn record_round_trip_vadd_high_dim() -> Result {
 
 #[cfg(feature = "vector")]
 #[test]
-fn record_round_trip_vrem() -> Result {
-    let rec = AofRecord::VRem {
-        key: "embeddings".into(),
-        element: "doc1".into(),
+fn rejects_invalid_vadd_fields() {
+    let base = || AofRecord::VAdd {
+        key: "v".into(),
+        element: "e".into(),
+        vector: vec![1.0, 2.0],
+        metric: 0,
+        quantization: 0,
+        connectivity: 16,
+        expansion_add: 64,
     };
-    let bytes = rec.to_bytes()?;
-    let decoded = AofRecord::from_bytes(&bytes)?;
-    assert_eq!(rec, decoded);
-    Ok(())
+
+    let cases = [
+        {
+            let mut r = base();
+            if let AofRecord::VAdd { vector, .. } = &mut r {
+                vector[1] = f32::NAN;
+            }
+            r
+        },
+        {
+            let mut r = base();
+            if let AofRecord::VAdd { vector, .. } = &mut r {
+                vector[0] = f32::INFINITY;
+            }
+            r
+        },
+        {
+            let mut r = base();
+            if let AofRecord::VAdd { metric, .. } = &mut r {
+                *metric = 3;
+            }
+            r
+        },
+        {
+            let mut r = base();
+            if let AofRecord::VAdd { quantization, .. } = &mut r {
+                *quantization = 3;
+            }
+            r
+        },
+        {
+            let mut r = base();
+            if let AofRecord::VAdd { connectivity, .. } = &mut r {
+                *connectivity = format::MAX_PERSISTED_HNSW_PARAM + 1;
+            }
+            r
+        },
+        {
+            let mut r = base();
+            if let AofRecord::VAdd { expansion_add, .. } = &mut r {
+                *expansion_add = format::MAX_PERSISTED_HNSW_PARAM + 1;
+            }
+            r
+        },
+    ];
+
+    for rec in cases {
+        let bytes = rec.to_bytes().unwrap();
+        assert!(matches!(
+            AofRecord::from_bytes(&bytes),
+            Err(FormatError::InvalidData(_))
+        ));
+    }
 }
 
 #[cfg(feature = "encryption")]
@@ -750,6 +496,10 @@ mod encrypted {
 
     fn test_key() -> EncryptionKey {
         EncryptionKey::from_bytes([0x42; 32])
+    }
+
+    fn del(key: &str) -> AofRecord {
+        AofRecord::Del { key: key.into() }
     }
 
     #[test]
@@ -783,12 +533,14 @@ mod encrypted {
             writer.sync()?;
         }
 
-        let mut reader = AofReader::open_encrypted(&path, key)?;
+        let mut reader = AofReader::open_encrypted(&path, &key)?;
+        assert_eq!(reader.valid_len(), frame::ENCRYPTED_HEADER_LEN as u64);
         let mut got = Vec::new();
         while let Some(rec) = reader.read_record()? {
             got.push(rec);
         }
         assert_eq!(records, got);
+        assert_eq!(reader.valid_len(), fs::metadata(&path)?.len());
         Ok(())
     }
 
@@ -809,7 +561,7 @@ mod encrypted {
             writer.sync()?;
         }
 
-        let mut reader = AofReader::open_encrypted(&path, wrong_key)?;
+        let mut reader = AofReader::open_encrypted(&path, &wrong_key)?;
         let err = reader.read_record().unwrap_err();
         assert!(matches!(err, FormatError::DecryptionFailed));
         Ok(())
@@ -830,18 +582,17 @@ mod encrypted {
         }
 
         // a plaintext file could have been swapped in for an encrypted one
-        let err = AofReader::open_encrypted(&path, test_key()).unwrap_err();
+        let err = AofReader::open_encrypted(&path, &test_key()).unwrap_err();
         assert!(matches!(err, FormatError::NotEncrypted));
         Ok(())
     }
 
     #[test]
-    fn v3_file_without_key_returns_error() -> Result {
+    fn encrypted_file_without_key_returns_error() -> Result {
         let dir = temp_dir();
-        let path = dir.path().join("v3_nokey.aof");
+        let path = dir.path().join("enc_nokey.aof");
         let key = test_key();
 
-        // write an encrypted v3 file
         {
             let mut writer = AofWriter::open_encrypted(&path, key)?;
             writer.write_record(&AofRecord::Set {
@@ -852,7 +603,6 @@ mod encrypted {
             writer.sync()?;
         }
 
-        // try to open without a key
         let err = AofReader::open(&path).unwrap_err();
         assert!(matches!(err, FormatError::EncryptionRequired));
         Ok(())
@@ -864,7 +614,7 @@ mod encrypted {
         let path = dir.path().join("switch.aof");
         {
             let mut writer = AofWriter::open(&path)?;
-            writer.write_record(&AofRecord::Del { key: "k".into() })?;
+            writer.write_record(&del("k"))?;
             writer.sync()?;
             assert!(!writer.needs_rewrite());
         }
@@ -903,7 +653,7 @@ mod encrypted {
             writer.sync()?;
         }
 
-        let mut reader = AofReader::open_encrypted(&path, key)?;
+        let mut reader = AofReader::open_encrypted(&path, &key)?;
         assert_eq!(
             reader.read_record()?,
             Some(AofRecord::Checkpoint { snapshot_crc: 7 })
@@ -917,12 +667,8 @@ mod encrypted {
         Ok(())
     }
 
-    fn del(key: &str) -> AofRecord {
-        AofRecord::Del { key: key.into() }
-    }
-
     #[test]
-    fn reopened_v4_file_keeps_its_salt() -> Result {
+    fn reopened_encrypted_file_keeps_its_salt() -> Result {
         let dir = temp_dir();
         let path = dir.path().join("enc.aof");
         let key = test_key();
@@ -933,7 +679,7 @@ mod encrypted {
             writer.sync()?;
         }
 
-        let mut reader = AofReader::open_encrypted(&path, key)?;
+        let mut reader = AofReader::open_encrypted(&path, &key)?;
         assert_eq!(reader.read_record()?, Some(del("a")));
         assert_eq!(reader.read_record()?, Some(del("b")));
         Ok(())
@@ -950,15 +696,15 @@ mod encrypted {
             writer.sync()?;
         }
 
-        // same header length, so the second file's record lines up
-        // after the first file's header
-        let header_len = 4 + 1 + crate::encryption::SALT_SIZE;
+        // same header length, so the second file's record frame lines up
+        // right after the first file's header and salt
+        let header_len = frame::ENCRYPTED_HEADER_LEN;
         let first = fs::read(&paths[0])?;
         let second = fs::read(&paths[1])?;
         let spliced = [&first[..header_len], &second[header_len..]].concat();
         fs::write(&paths[0], spliced)?;
 
-        let mut reader = AofReader::open_encrypted(&paths[0], key)?;
+        let mut reader = AofReader::open_encrypted(&paths[0], &key)?;
         assert!(matches!(
             reader.read_record(),
             Err(FormatError::DecryptionFailed)

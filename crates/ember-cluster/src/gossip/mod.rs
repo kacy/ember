@@ -1,0 +1,952 @@
+//! SWIM gossip protocol implementation.
+//!
+//! Implements the Scalable Weakly-consistent Infection-style Membership
+//! protocol for failure detection and cluster membership management.
+//!
+//! # Protocol Overview
+//!
+//! Each protocol period:
+//! 1. Pick a random node to probe with `Ping`
+//! 2. If no `Ack` within `probe_timeout`, send `PingReq` to `indirect_probes` random nodes
+//! 3. If still no `Ack`, mark the node as `Suspect`
+//! 4. After `protocol_period * suspicion_mult`, confirm the node as `Dead`
+//! 5. Piggyback state updates on outgoing `Ping` and `Ack` messages
+
+mod dissemination;
+mod failure_detector;
+#[cfg(test)]
+mod tests;
+
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info, trace, warn};
+
+use crate::message::{ElectionMessage, GossipMessage, MemberInfo, NodeUpdate, PeerRole};
+use crate::topology::DEFAULT_BUS_PORT_OFFSET;
+use crate::{NodeId, SlotRange};
+
+use self::dissemination::DisseminationQueue;
+use self::failure_detector::{PendingProbe, RelayEntry};
+
+/// Maximum allowed incarnation value. Rejects updates beyond this threshold so
+/// a buggy or malicious peer cannot permanently disable suspicion refutation.
+const MAX_INCARNATION: u64 = u64::MAX / 2;
+
+/// Maximum allowed single-hop incarnation jump. Legitimate nodes increment
+/// their incarnation by 1 on refutation or role/slot changes, so large jumps
+/// indicate a bug or DoS attempt.
+const MAX_INCARNATION_JUMP: u64 = 1000;
+
+/// Maximum Join messages answered per second to prevent Welcome amplification
+/// attacks against forged source addresses.
+const MAX_JOINS_PER_SEC: u32 = 16;
+
+/// Configuration for the SWIM gossip protocol.
+#[derive(Debug, Clone)]
+pub struct GossipConfig {
+    /// How often to run a protocol period (probe a random node).
+    pub protocol_period: Duration,
+    /// How long to wait for a direct or indirect probe response.
+    pub probe_timeout: Duration,
+    /// Multiplier for suspicion timeout (`protocol_period * suspicion_mult`).
+    pub suspicion_mult: u32,
+    /// Number of relay peers asked to perform indirect probes.
+    pub indirect_probes: usize,
+    /// Maximum number of updates to piggyback per message.
+    pub max_piggyback: usize,
+    /// Port offset for gossip (`data_port + gossip_port_offset`).
+    pub gossip_port_offset: u16,
+}
+
+impl Default for GossipConfig {
+    fn default() -> Self {
+        Self {
+            protocol_period: Duration::from_secs(1),
+            probe_timeout: Duration::from_millis(500),
+            suspicion_mult: 5,
+            indirect_probes: 3,
+            max_piggyback: 10,
+            gossip_port_offset: DEFAULT_BUS_PORT_OFFSET,
+        }
+    }
+}
+
+/// Internal state of a cluster member as tracked by gossip.
+#[derive(Debug, Clone)]
+pub struct MemberState {
+    pub id: NodeId,
+    pub addr: SocketAddr,
+    pub incarnation: u64,
+    pub state: MemberStatus,
+    pub state_change: Instant,
+    pub role: PeerRole,
+    pub slots: Vec<SlotRange>,
+    /// Config epoch of the member's latest slot claim.
+    pub config_epoch: u64,
+    /// Replication offset the member last reported in a `Ping` or `Ack`.
+    pub repl_offset: u64,
+}
+
+impl MemberState {
+    /// Creates a newly discovered alive member, treated as a primary with no
+    /// slots until role or slot updates say otherwise.
+    fn new(id: NodeId, addr: SocketAddr, incarnation: u64, now: Instant) -> Self {
+        Self {
+            id,
+            addr,
+            incarnation,
+            state: MemberStatus::Alive,
+            state_change: now,
+            role: PeerRole::Primary,
+            slots: Vec::new(),
+            config_epoch: 0,
+            repl_offset: 0,
+        }
+    }
+}
+
+/// Health status of a cluster member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberStatus {
+    Alive,
+    Suspect,
+    Dead,
+}
+
+/// Events emitted by [`GossipEngine`] and drained via [`GossipEngine::take_events`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GossipEvent {
+    /// A new node joined the cluster with its claimed slots and config epoch.
+    MemberJoined {
+        node: NodeId,
+        addr: SocketAddr,
+        slots: Vec<SlotRange>,
+        config_epoch: u64,
+    },
+    /// A node is suspected to be failing.
+    MemberSuspected { node: NodeId },
+    /// A node has been confirmed dead.
+    MemberFailed { node: NodeId },
+    /// A node that was suspected or declared dead is alive again.
+    MemberAlive { node: NodeId },
+    /// A node's slot claim changed.
+    SlotsChanged {
+        node: NodeId,
+        slots: Vec<SlotRange>,
+        config_epoch: u64,
+    },
+    /// A node's role changed (primary ↔ replica).
+    RoleChanged { node: NodeId, role: PeerRole },
+    /// A replica requested votes for a failover election.
+    VoteRequested {
+        candidate: NodeId,
+        /// The primary the candidate wants to replace.
+        failed_primary: NodeId,
+        epoch: u64,
+        /// Candidate's replication offset at the time of the request.
+        offset: u64,
+    },
+    /// A primary granted its vote to a candidate.
+    VoteGranted {
+        voter: NodeId,
+        candidate: NodeId,
+        epoch: u64,
+    },
+}
+
+/// Pure synchronous SWIM gossip state machine for membership and failure detection.
+pub struct GossipEngine {
+    local_id: NodeId,
+    local_addr: SocketAddr,
+    incarnation: u64,
+    config: GossipConfig,
+    members: HashMap<NodeId, MemberState>,
+    dissemination: DisseminationQueue,
+    next_seq: u64,
+    pending_probes: HashMap<u64, PendingProbe>,
+    pending_events: Vec<GossipEvent>,
+    local_slots: Vec<SlotRange>,
+    local_config_epoch: u64,
+    local_role: PeerRole,
+    local_repl_offset: u64,
+    relay_pending: HashMap<u64, RelayEntry>,
+    join_window: (Instant, u32),
+}
+
+impl GossipEngine {
+    /// Creates a new gossip engine.
+    pub fn new(local_id: NodeId, local_addr: SocketAddr, config: GossipConfig) -> Self {
+        Self {
+            local_id,
+            local_addr,
+            incarnation: 1,
+            config,
+            members: HashMap::new(),
+            dissemination: DisseminationQueue::default(),
+            next_seq: 1,
+            pending_probes: HashMap::new(),
+            pending_events: Vec::new(),
+            local_slots: Vec::new(),
+            local_config_epoch: 0,
+            local_role: PeerRole::Primary,
+            local_repl_offset: 0,
+            relay_pending: HashMap::new(),
+            join_window: (Instant::now(), 0),
+        }
+    }
+
+    /// Returns the local node ID.
+    pub fn local_id(&self) -> NodeId {
+        self.local_id
+    }
+
+    /// Returns how long a suspected node stays unanswered before being declared dead.
+    pub fn failure_timeout(&self) -> Duration {
+        self.config.protocol_period * self.config.suspicion_mult
+    }
+
+    /// Returns the local node's current incarnation number.
+    pub fn local_incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    /// Increments the local incarnation (capped at `MAX_INCARNATION`) and
+    /// returns the new value.
+    ///
+    /// Peers apply an update about this node only when its incarnation is newer
+    /// than the last one they saw, so local role or slot changes bump it first.
+    pub fn bump_incarnation(&mut self) -> u64 {
+        self.incarnation = self.incarnation.saturating_add(1).min(MAX_INCARNATION);
+        self.incarnation
+    }
+
+    /// Restores the incarnation number from a previous session (capped at
+    /// `MAX_INCARNATION`) so the node does not regress after restart.
+    pub fn set_incarnation(&mut self, n: u64) {
+        self.incarnation = n.min(MAX_INCARNATION);
+    }
+
+    /// Sets the local node's role advertised in `Welcome` replies.
+    pub fn set_local_role(&mut self, role: PeerRole) {
+        self.local_role = role;
+    }
+
+    /// Returns an iterator over all known members.
+    pub fn members(&self) -> impl Iterator<Item = &MemberState> {
+        self.members.values()
+    }
+
+    /// Returns gossip addresses for all non-dead (`Alive` or `Suspect`) members.
+    pub fn alive_member_addrs(&self) -> Vec<SocketAddr> {
+        self.members
+            .values()
+            .filter(|m| m.state != MemberStatus::Dead)
+            .map(|m| m.addr)
+            .collect()
+    }
+
+    /// Returns the number of `Alive` members (excluding self).
+    pub fn alive_count(&self) -> usize {
+        self.members
+            .values()
+            .filter(|m| m.state == MemberStatus::Alive)
+            .count()
+    }
+
+    /// Updates the local node's slot ownership and config epoch advertised in
+    /// `Welcome` replies and piggybacked on `Ping`/`Ack` messages.
+    pub fn set_local_slots(&mut self, slots: Vec<SlotRange>, config_epoch: u64) {
+        self.local_slots = slots;
+        self.local_config_epoch = config_epoch;
+    }
+
+    /// Sets the local replication offset sent in outgoing `Ping` and `Ack` messages.
+    pub fn set_repl_offset(&mut self, offset: u64) {
+        self.local_repl_offset = offset;
+    }
+
+    /// Queues a slot ownership update for epidemic gossip propagation.
+    pub fn queue_slots_update(
+        &mut self,
+        node: NodeId,
+        incarnation: u64,
+        config_epoch: u64,
+        slots: Vec<SlotRange>,
+    ) {
+        self.queue_update(NodeUpdate::SlotsChanged {
+            node,
+            incarnation,
+            config_epoch,
+            slots,
+        });
+    }
+
+    /// Queues a role change update for epidemic gossip propagation.
+    pub fn queue_role_update(&mut self, node: NodeId, incarnation: u64, role: PeerRole) {
+        if node == self.local_id {
+            self.local_role = role;
+        }
+        self.queue_update(NodeUpdate::RoleChanged {
+            node,
+            incarnation,
+            role,
+        });
+    }
+
+    /// Builds a direct `VoteRequest` election message to `voter`, or `None` if
+    /// `voter` is unknown.
+    pub fn vote_request(
+        &self,
+        voter: NodeId,
+        failed_primary: NodeId,
+        epoch: u64,
+        offset: u64,
+    ) -> Option<(SocketAddr, GossipMessage)> {
+        self.election_message(
+            voter,
+            ElectionMessage::VoteRequest {
+                candidate: self.local_id,
+                failed_primary,
+                epoch,
+                offset,
+            },
+        )
+    }
+
+    /// Builds a direct `VoteGranted` election message to `candidate`, or `None`
+    /// if `candidate` is unknown.
+    pub fn vote_granted(
+        &self,
+        candidate: NodeId,
+        epoch: u64,
+    ) -> Option<(SocketAddr, GossipMessage)> {
+        self.election_message(
+            candidate,
+            ElectionMessage::VoteGranted {
+                voter: self.local_id,
+                candidate,
+                epoch,
+            },
+        )
+    }
+
+    fn election_message(
+        &self,
+        to: NodeId,
+        message: ElectionMessage,
+    ) -> Option<(SocketAddr, GossipMessage)> {
+        let addr = self.members.get(&to)?.addr;
+        Some((
+            addr,
+            GossipMessage::Election {
+                sender: self.local_id,
+                message,
+            },
+        ))
+    }
+
+    /// Stops tracking `id` (e.g. a replaced `CLUSTER MEET` placeholder or a
+    /// node removed via `CLUSTER FORGET`).
+    pub fn remove_member(&mut self, id: NodeId) {
+        self.members.remove(&id);
+    }
+
+    /// Adds a seed node to bootstrap cluster discovery.
+    pub fn add_seed(&mut self, id: NodeId, addr: SocketAddr) {
+        self.ensure_member(id, addr);
+    }
+
+    /// Adds a peer restored from persisted cluster config with its saved role,
+    /// slots, and config epoch so `Welcome` replies describe it accurately.
+    pub fn add_known_node(
+        &mut self,
+        id: NodeId,
+        addr: SocketAddr,
+        role: PeerRole,
+        slots: Vec<SlotRange>,
+        config_epoch: u64,
+    ) {
+        self.ensure_member(id, addr);
+        if let Some(member) = self.members.get_mut(&id) {
+            member.role = role;
+            member.slots = slots;
+            member.config_epoch = config_epoch;
+        }
+    }
+
+    /// Creates a `Join` message to send to a seed node.
+    pub fn create_join_message(&self) -> GossipMessage {
+        GossipMessage::Join {
+            sender: self.local_id,
+            sender_addr: self.local_addr,
+        }
+    }
+
+    /// Returns this node's rank among non-dead replicas of `primary`: how many
+    /// sibling replicas reported a higher replication offset (ties broken by
+    /// lower node ID). Rank 0 asks for votes first during automatic failover.
+    pub fn replica_rank(&self, primary: NodeId) -> usize {
+        let key = |offset: u64, id: NodeId| (Reverse(offset), id.0);
+        let ours = key(self.local_repl_offset, self.local_id);
+        self.members
+            .values()
+            .filter(|m| m.role.replicates() == Some(primary) && m.state != MemberStatus::Dead)
+            .filter(|m| key(m.repl_offset, m.id) < ours)
+            .count()
+    }
+
+    /// Drains and returns all events produced since the last call.
+    pub fn take_events(&mut self) -> Vec<GossipEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Runs one SWIM protocol period: checks timeouts, cleans up stale relays,
+    /// and probes one random member.
+    ///
+    /// Returns all outgoing `(destination, message)` pairs to send.
+    pub fn tick(&mut self) -> Vec<(SocketAddr, GossipMessage)> {
+        let now = Instant::now();
+        let mut outgoing = self.check_probe_timeouts(now);
+        self.check_suspicion_timeouts(now);
+        self.cleanup_stale_relays(now);
+
+        if let Some(probe) = self.probe_random_member(now) {
+            outgoing.push(probe);
+        }
+        outgoing
+    }
+
+    /// Handles an incoming gossip message and returns any outgoing messages to send.
+    pub fn handle_message(
+        &mut self,
+        msg: GossipMessage,
+        from: SocketAddr,
+    ) -> Vec<(SocketAddr, GossipMessage)> {
+        match msg {
+            GossipMessage::Ping {
+                seq,
+                sender,
+                repl_offset,
+                updates,
+            } => self.handle_ping(seq, sender, repl_offset, updates, from),
+            GossipMessage::PingReq {
+                seq,
+                sender,
+                target,
+                target_addr,
+            } => self.handle_ping_req(seq, sender, target, target_addr, from),
+            GossipMessage::Ack {
+                seq,
+                sender,
+                repl_offset,
+                updates,
+            } => self.handle_ack(seq, sender, repl_offset, updates, from),
+            GossipMessage::Join {
+                sender,
+                sender_addr,
+            } => self.handle_join(sender, sender_addr, from),
+            GossipMessage::Welcome { sender, members } => {
+                self.handle_welcome(sender, members, from);
+                Vec::new()
+            }
+            GossipMessage::Election { sender, message } => {
+                self.handle_election(sender, message, from);
+                Vec::new()
+            }
+            GossipMessage::SlotsAnnounce {
+                sender,
+                incarnation,
+                config_epoch,
+                slots,
+            } => {
+                self.handle_slots_announce(sender, incarnation, config_epoch, slots, from);
+                Vec::new()
+            }
+        }
+    }
+
+    // -- Incoming message handlers --
+
+    fn handle_ping(
+        &mut self,
+        seq: u64,
+        sender: NodeId,
+        repl_offset: u64,
+        updates: Vec<NodeUpdate>,
+        from: SocketAddr,
+    ) -> Vec<(SocketAddr, GossipMessage)> {
+        trace!("received ping seq={seq} from {}", sender.short());
+        self.apply_updates(updates);
+        self.ensure_member(sender, from);
+        self.record_repl_offset(sender, repl_offset);
+
+        let response_updates = self.updates_for(sender);
+        vec![(
+            from,
+            GossipMessage::Ack {
+                seq,
+                sender: self.local_id,
+                repl_offset: self.local_repl_offset,
+                updates: response_updates,
+            },
+        )]
+    }
+
+    fn handle_ack(
+        &mut self,
+        seq: u64,
+        sender: NodeId,
+        repl_offset: u64,
+        updates: Vec<NodeUpdate>,
+        from: SocketAddr,
+    ) -> Vec<(SocketAddr, GossipMessage)> {
+        trace!("received ack seq={seq} from {}", sender.short());
+        self.apply_updates(updates);
+        self.ensure_member(sender, from);
+        self.record_repl_offset(sender, repl_offset);
+        self.complete_probe_and_relay(seq, Instant::now())
+    }
+
+    fn handle_join(
+        &mut self,
+        sender: NodeId,
+        sender_addr: SocketAddr,
+        from: SocketAddr,
+    ) -> Vec<(SocketAddr, GossipMessage)> {
+        if !self.take_join_slot() {
+            debug!(
+                "dropping join from {}: too many joins this second",
+                sender.short()
+            );
+            return Vec::new();
+        }
+        info!("node {} joining from {sender_addr}", sender.short());
+
+        if self.ensure_member(sender, sender_addr) {
+            self.emit(GossipEvent::MemberJoined {
+                node: sender,
+                addr: sender_addr,
+                slots: Vec::new(),
+                config_epoch: 0,
+            });
+        }
+
+        self.queue_update(NodeUpdate::Alive {
+            node: sender,
+            addr: sender_addr,
+            incarnation: 1,
+        });
+
+        // List this node first so the joiner immediately learns our role and slots.
+        let mut members = Vec::with_capacity(self.members.len() + 1);
+        members.push(MemberInfo {
+            id: self.local_id,
+            addr: self.local_addr,
+            incarnation: self.incarnation,
+            role: self.local_role,
+            config_epoch: self.local_config_epoch,
+            slots: self.local_slots.clone(),
+        });
+        members.extend(
+            self.members
+                .values()
+                .filter(|m| m.state == MemberStatus::Alive)
+                .map(|m| MemberInfo {
+                    id: m.id,
+                    addr: m.addr,
+                    incarnation: m.incarnation,
+                    role: m.role,
+                    config_epoch: m.config_epoch,
+                    slots: m.slots.clone(),
+                }),
+        );
+
+        GossipMessage::welcomes(self.local_id, members)
+            .into_iter()
+            .map(|welcome| (from, welcome))
+            .collect()
+    }
+
+    fn handle_welcome(&mut self, sender: NodeId, members: Vec<MemberInfo>, from: SocketAddr) {
+        info!(
+            "received welcome from {} with {} members",
+            sender.short(),
+            members.len()
+        );
+        let now = Instant::now();
+
+        for member in members {
+            if member.id == self.local_id {
+                continue;
+            }
+            match self.members.entry(member.id) {
+                Entry::Occupied(entry) => {
+                    update_known_member(entry.into_mut(), member, &mut self.pending_events);
+                }
+                Entry::Vacant(entry) => {
+                    let MemberInfo {
+                        id,
+                        addr,
+                        incarnation,
+                        role,
+                        config_epoch,
+                        slots,
+                    } = member;
+                    entry.insert(MemberState {
+                        id,
+                        addr,
+                        incarnation,
+                        state: MemberStatus::Alive,
+                        state_change: now,
+                        role,
+                        slots: slots.clone(),
+                        config_epoch,
+                        repl_offset: 0,
+                    });
+                    self.emit(GossipEvent::MemberJoined {
+                        node: id,
+                        addr,
+                        slots,
+                        config_epoch,
+                    });
+                    // Disseminate newly learned peers so nodes introduced via a
+                    // common seed (star-topology MEET) converge to a full mesh.
+                    self.queue_update(NodeUpdate::Alive {
+                        node: id,
+                        addr,
+                        incarnation,
+                    });
+                    // Joining nodes start out as primaries; notify cluster state
+                    // about replicas so they are not counted as voting primaries.
+                    if !role.is_primary() {
+                        self.emit(GossipEvent::RoleChanged { node: id, role });
+                    }
+                }
+            }
+        }
+
+        if self.ensure_member(sender, from) {
+            self.emit(GossipEvent::MemberJoined {
+                node: sender,
+                addr: from,
+                slots: Vec::new(),
+                config_epoch: 0,
+            });
+            self.queue_update(NodeUpdate::Alive {
+                node: sender,
+                addr: from,
+                incarnation: 0,
+            });
+        }
+    }
+
+    fn handle_election(&mut self, sender: NodeId, message: ElectionMessage, from: SocketAddr) {
+        // Every node shares the cluster secret, so verify both that the packet
+        // came from the sender's known address and that the payload names sender.
+        let from_sender = self.members.get(&sender).is_some_and(|m| m.addr == from);
+        let names_sender = match message {
+            ElectionMessage::VoteRequest { candidate, .. } => candidate == sender,
+            ElectionMessage::VoteGranted { voter, .. } => voter == sender,
+        };
+        if !(from_sender && names_sender) {
+            debug!(
+                "ignoring election message claiming to be from {} sent from {from}",
+                sender.short()
+            );
+            return;
+        }
+
+        match message {
+            ElectionMessage::VoteRequest {
+                candidate,
+                failed_primary,
+                epoch,
+                offset,
+            } => self.emit(GossipEvent::VoteRequested {
+                candidate,
+                failed_primary,
+                epoch,
+                offset,
+            }),
+            ElectionMessage::VoteGranted {
+                voter,
+                candidate,
+                epoch,
+            } => self.emit(GossipEvent::VoteGranted {
+                voter,
+                candidate,
+                epoch,
+            }),
+        }
+    }
+
+    fn handle_slots_announce(
+        &mut self,
+        sender: NodeId,
+        incarnation: u64,
+        config_epoch: u64,
+        slots: Vec<SlotRange>,
+        from: SocketAddr,
+    ) {
+        self.ensure_member(sender, from);
+        self.apply_update(
+            NodeUpdate::SlotsChanged {
+                node: sender,
+                incarnation,
+                config_epoch,
+                slots,
+            },
+            Instant::now(),
+        );
+    }
+
+    // -- Membership and update helpers --
+
+    fn record_repl_offset(&mut self, id: NodeId, offset: u64) {
+        if let Some(member) = self.members.get_mut(&id) {
+            member.repl_offset = offset;
+        }
+    }
+
+    /// Adds a member not seen before and returns `true` if newly inserted.
+    ///
+    /// Like [`ClusterState`](crate::ClusterState), a newly discovered node
+    /// starts as a primary with no slots until a role or slot update says
+    /// otherwise.
+    pub(super) fn ensure_member(&mut self, id: NodeId, addr: SocketAddr) -> bool {
+        if id == self.local_id {
+            return false;
+        }
+        match self.members.entry(id) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert(MemberState::new(id, addr, 0, Instant::now()));
+                true
+            }
+        }
+    }
+
+    pub(super) fn emit(&mut self, event: GossipEvent) {
+        self.pending_events.push(event);
+    }
+
+    /// Returns whether an update about `node` at `incarnation` is plausible.
+    ///
+    /// Nodes raise their own incarnation one step at a time, so a large jump
+    /// past what we know indicates a bug or an attempt to exhaust the
+    /// incarnation space (including claims about self, since refuting one
+    /// adopts its incarnation + 1).
+    fn plausible_incarnation(&self, node: NodeId, incarnation: u64) -> bool {
+        let known = if node == self.local_id {
+            Some(self.incarnation)
+        } else {
+            self.members.get(&node).map(|m| m.incarnation)
+        };
+        incarnation <= MAX_INCARNATION
+            && known.is_none_or(|k| incarnation <= k.saturating_add(MAX_INCARNATION_JUMP))
+    }
+
+    fn apply_updates(&mut self, updates: Vec<NodeUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for update in updates {
+            self.apply_update(update, now);
+        }
+    }
+
+    fn apply_update(&mut self, update: NodeUpdate, now: Instant) {
+        let (node, incarnation) = match &update {
+            NodeUpdate::Alive {
+                node, incarnation, ..
+            }
+            | NodeUpdate::Suspect { node, incarnation }
+            | NodeUpdate::Dead { node, incarnation }
+            | NodeUpdate::SlotsChanged {
+                node, incarnation, ..
+            }
+            | NodeUpdate::RoleChanged {
+                node, incarnation, ..
+            } => (*node, *incarnation),
+        };
+
+        if !self.plausible_incarnation(node, incarnation) {
+            warn!(
+                "rejecting gossip update for {} with incarnation {incarnation}",
+                node.short()
+            );
+            return;
+        }
+
+        match update {
+            NodeUpdate::Alive {
+                node,
+                addr,
+                incarnation,
+            } => {
+                if node == self.local_id {
+                    return;
+                }
+                match self.members.entry(node) {
+                    Entry::Occupied(mut entry) => {
+                        // Keep the existing known address: any node sharing the
+                        // cluster secret can emit Alive, so moving a peer's
+                        // address would redirect its election messages.
+                        let member = entry.get_mut();
+                        if incarnation > member.incarnation {
+                            member.incarnation = incarnation;
+                            if member.state != MemberStatus::Alive {
+                                member.state = MemberStatus::Alive;
+                                member.state_change = now;
+                                self.emit(GossipEvent::MemberAlive { node });
+                            }
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(MemberState::new(node, addr, incarnation, now));
+                        self.emit(GossipEvent::MemberJoined {
+                            node,
+                            addr,
+                            slots: Vec::new(),
+                            config_epoch: 0,
+                        });
+                    }
+                }
+            }
+
+            NodeUpdate::Suspect { node, incarnation } => {
+                if node == self.local_id {
+                    if incarnation >= self.incarnation {
+                        self.refute_self(incarnation);
+                    }
+                    return;
+                }
+                if let Some(member) = self.members.get_mut(&node) {
+                    if incarnation >= member.incarnation && member.state == MemberStatus::Alive {
+                        member.state = MemberStatus::Suspect;
+                        member.state_change = now;
+                        self.emit(GossipEvent::MemberSuspected { node });
+                    }
+                }
+            }
+
+            NodeUpdate::Dead { node, incarnation } => {
+                if node == self.local_id {
+                    self.refute_self(incarnation);
+                    return;
+                }
+                if let Some(member) = self.members.get_mut(&node) {
+                    if incarnation >= member.incarnation && member.state != MemberStatus::Dead {
+                        member.state = MemberStatus::Dead;
+                        member.state_change = now;
+                        self.emit(GossipEvent::MemberFailed { node });
+                    }
+                }
+            }
+
+            NodeUpdate::SlotsChanged {
+                node,
+                incarnation,
+                config_epoch,
+                slots,
+            } => {
+                if node == self.local_id {
+                    return;
+                }
+                let accepted = match self.members.get_mut(&node) {
+                    Some(member)
+                        if incarnation >= member.incarnation
+                            && config_epoch >= member.config_epoch =>
+                    {
+                        member.slots = slots.clone();
+                        member.config_epoch = config_epoch;
+                        true
+                    }
+                    _ => false,
+                };
+                if accepted {
+                    self.emit(GossipEvent::SlotsChanged {
+                        node,
+                        slots,
+                        config_epoch,
+                    });
+                }
+            }
+
+            NodeUpdate::RoleChanged {
+                node,
+                incarnation,
+                role,
+            } => {
+                if node == self.local_id {
+                    return;
+                }
+                if let Some(member) = self.members.get_mut(&node) {
+                    if incarnation > member.incarnation {
+                        member.incarnation = incarnation;
+                        member.role = role;
+                        self.emit(GossipEvent::RoleChanged { node, role });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Refutes a `Suspect` or `Dead` claim about this node by ensuring our
+    /// incarnation exceeds `claimed_incarnation` (without ever lowering it)
+    /// and queueing an `Alive` announcement.
+    fn refute_self(&mut self, claimed_incarnation: u64) {
+        self.incarnation = self
+            .incarnation
+            .max(claimed_incarnation.saturating_add(1))
+            .min(MAX_INCARNATION);
+        self.queue_update(NodeUpdate::Alive {
+            node: self.local_id,
+            addr: self.local_addr,
+            incarnation: self.incarnation,
+        });
+    }
+
+    fn take_join_slot(&mut self) -> bool {
+        let (start, count) = &mut self.join_window;
+        if start.elapsed() >= Duration::from_secs(1) {
+            *start = Instant::now();
+            *count = 0;
+        }
+        if *count >= MAX_JOINS_PER_SEC {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+/// Applies newer role or slot information from a `Welcome` entry for an
+/// already-known member, appending any resulting events to `events`.
+fn update_known_member(member: &mut MemberState, info: MemberInfo, events: &mut Vec<GossipEvent>) {
+    if info.incarnation > member.incarnation {
+        member.incarnation = info.incarnation;
+        if member.role != info.role {
+            member.role = info.role;
+            events.push(GossipEvent::RoleChanged {
+                node: info.id,
+                role: info.role,
+            });
+        }
+    }
+
+    if info.config_epoch > member.config_epoch {
+        member.config_epoch = info.config_epoch;
+        member.slots = info.slots.clone();
+        events.push(GossipEvent::SlotsChanged {
+            node: info.id,
+            slots: info.slots,
+            config_epoch: info.config_epoch,
+        });
+    }
+}

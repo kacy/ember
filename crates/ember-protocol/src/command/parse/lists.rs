@@ -1,96 +1,59 @@
 //! Parsers for list commands.
 
-use super::*;
+use bytes::Bytes;
 
-pub(super) fn parse_lpush(args: &[Frame]) -> Result<Command, ProtocolError> {
+use crate::command::Command;
+use crate::error::ProtocolError;
+use crate::types::Frame;
+
+use super::{
+    extract_bytes, extract_bytes_vec, extract_string, extract_strings, parse_i64, parse_numkeys,
+    parse_timeout, parse_usize, uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+};
+
+/// LPUSH / RPUSH: `key value [value ...]`.
+pub(super) fn parse_push(
+    args: &[Frame],
+    cmd: &'static str,
+    make: impl FnOnce(String, Vec<Bytes>) -> Command,
+) -> Result<Command, ProtocolError> {
     if args.len() < 2 {
-        return Err(wrong_arity("LPUSH"));
+        return Err(wrong_arity(cmd));
     }
     let key = extract_string(&args[0])?;
     let values = extract_bytes_vec(&args[1..])?;
-    Ok(Command::LPush { key, values })
+    Ok(make(key, values))
 }
 
-pub(super) fn parse_rpush(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() < 2 {
-        return Err(wrong_arity("RPUSH"));
-    }
-    let key = extract_string(&args[0])?;
-    let values = extract_bytes_vec(&args[1..])?;
-    Ok(Command::RPush { key, values })
-}
-
-pub(super) fn parse_lpop(args: &[Frame]) -> Result<Command, ProtocolError> {
+/// LPOP / RPOP: `key [count]`.
+pub(super) fn parse_pop(
+    args: &[Frame],
+    cmd: &'static str,
+    make: impl FnOnce(String, Option<usize>) -> Command,
+) -> Result<Command, ProtocolError> {
     if args.is_empty() || args.len() > 2 {
-        return Err(wrong_arity("LPOP"));
+        return Err(wrong_arity(cmd));
     }
     let key = extract_string(&args[0])?;
-    let count = if args.len() == 2 {
-        Some(parse_usize(&args[1], "LPOP")?)
-    } else {
-        None
+    let count = args.get(1).map(|f| parse_usize(f, cmd)).transpose()?;
+    Ok(make(key, count))
+}
+
+/// BLPOP / BRPOP: `key [key ...] timeout`.
+pub(super) fn parse_bpop(
+    args: &[Frame],
+    cmd: &'static str,
+    make: impl FnOnce(Vec<String>, f64) -> Command,
+) -> Result<Command, ProtocolError> {
+    let Some((timeout_frame, key_frames)) = args.split_last() else {
+        return Err(wrong_arity(cmd));
     };
-    Ok(Command::LPop { key, count })
-}
-
-pub(super) fn parse_rpop(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(wrong_arity("RPOP"));
+    if key_frames.is_empty() {
+        return Err(wrong_arity(cmd));
     }
-    let key = extract_string(&args[0])?;
-    let count = if args.len() == 2 {
-        Some(parse_usize(&args[1], "RPOP")?)
-    } else {
-        None
-    };
-    Ok(Command::RPop { key, count })
-}
-
-pub(super) fn parse_lrange(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 3 {
-        return Err(wrong_arity("LRANGE"));
-    }
-    let key = extract_string(&args[0])?;
-    let start = parse_i64(&args[1], "LRANGE")?;
-    let stop = parse_i64(&args[2], "LRANGE")?;
-    Ok(Command::LRange { key, start, stop })
-}
-
-pub(super) fn parse_llen(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
-        return Err(wrong_arity("LLEN"));
-    }
-    let key = extract_string(&args[0])?;
-    Ok(Command::LLen { key })
-}
-
-/// Parses BLPOP/BRPOP: all args except the last are keys, the last is the
-/// timeout in seconds (float). At least one key is required.
-pub(super) fn parse_blpop(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() < 2 {
-        return Err(wrong_arity("BLPOP"));
-    }
-    let timeout_secs = parse_timeout(&args[args.len() - 1], "BLPOP")?;
-    let keys = extract_strings(&args[..args.len() - 1])?;
-    Ok(Command::BLPop { keys, timeout_secs })
-}
-
-pub(super) fn parse_brpop(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() < 2 {
-        return Err(wrong_arity("BRPOP"));
-    }
-    let timeout_secs = parse_timeout(&args[args.len() - 1], "BRPOP")?;
-    let keys = extract_strings(&args[..args.len() - 1])?;
-    Ok(Command::BRPop { keys, timeout_secs })
-}
-
-pub(super) fn parse_lindex(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 2 {
-        return Err(wrong_arity("LINDEX"));
-    }
-    let key = extract_string(&args[0])?;
-    let index = parse_i64(&args[1], "LINDEX")?;
-    Ok(Command::LIndex { key, index })
+    let timeout_secs = parse_timeout(timeout_frame, cmd)?;
+    let keys = extract_strings(key_frames)?;
+    Ok(make(keys, timeout_secs))
 }
 
 pub(super) fn parse_lset(args: &[Frame]) -> Result<Command, ProtocolError> {
@@ -103,30 +66,16 @@ pub(super) fn parse_lset(args: &[Frame]) -> Result<Command, ProtocolError> {
     Ok(Command::LSet { key, index, value })
 }
 
-pub(super) fn parse_ltrim(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 3 {
-        return Err(wrong_arity("LTRIM"));
-    }
-    let key = extract_string(&args[0])?;
-    let start = parse_i64(&args[1], "LTRIM")?;
-    let stop = parse_i64(&args[2], "LTRIM")?;
-    Ok(Command::LTrim { key, start, stop })
-}
-
 pub(super) fn parse_linsert(args: &[Frame]) -> Result<Command, ProtocolError> {
     if args.len() != 4 {
         return Err(wrong_arity("LINSERT"));
     }
     let key = extract_string(&args[0])?;
-    let direction = extract_string(&args[1])?;
-    let before = match direction.to_ascii_uppercase().as_str() {
+    let mut kw = [0u8; MAX_KEYWORD_LEN];
+    let before = match uppercase_arg(&args[1], &mut kw)? {
         "BEFORE" => true,
         "AFTER" => false,
-        _ => {
-            return Err(ProtocolError::InvalidCommandFrame(
-                "ERR syntax error".into(),
-            ))
-        }
+        _ => return Err(ProtocolError::InvalidCommandFrame("syntax error".into())),
     };
     let pivot = extract_bytes(&args[2])?;
     let value = extract_bytes(&args[3])?;
@@ -149,13 +98,10 @@ pub(super) fn parse_lrem(args: &[Frame]) -> Result<Command, ProtocolError> {
 }
 
 pub(super) fn parse_lpos(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Err(wrong_arity("LPOS"));
-    }
-    let key = extract_string(&args[0])?;
     if args.len() < 2 {
         return Err(wrong_arity("LPOS"));
     }
+    let key = extract_string(&args[0])?;
     let element = extract_bytes(&args[1])?;
 
     let mut rank: i64 = 1;
@@ -164,57 +110,52 @@ pub(super) fn parse_lpos(args: &[Frame]) -> Result<Command, ProtocolError> {
 
     let mut i = 2;
     while i < args.len() {
-        let opt = extract_string(&args[i])?.to_ascii_uppercase();
-        match opt.as_str() {
+        let mut kw = [0u8; MAX_KEYWORD_LEN];
+        let opt = uppercase_arg(&args[i], &mut kw)?;
+        match opt {
             "RANK" => {
                 i += 1;
-                if i >= args.len() {
-                    return Err(ProtocolError::InvalidCommandFrame(
-                        "ERR syntax error".into(),
-                    ));
-                }
-                rank = parse_i64(&args[i], "LPOS")?;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| ProtocolError::InvalidCommandFrame("syntax error".into()))?;
+                rank = parse_i64(val, "LPOS")?;
                 if rank == 0 {
                     return Err(ProtocolError::InvalidCommandFrame(
-                        "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative values for starting from the end of the list".into(),
+                        "RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative values for starting from the end of the list".into(),
                     ));
                 }
             }
             "COUNT" => {
                 i += 1;
-                if i >= args.len() {
-                    return Err(ProtocolError::InvalidCommandFrame(
-                        "ERR syntax error".into(),
-                    ));
-                }
-                let n = parse_i64(&args[i], "LPOS")?;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| ProtocolError::InvalidCommandFrame("syntax error".into()))?;
+                let n = parse_i64(val, "LPOS")?;
                 if n < 0 {
                     return Err(ProtocolError::InvalidCommandFrame(
-                        "ERR COUNT can't be negative".into(),
+                        "COUNT can't be negative".into(),
                     ));
                 }
-                count = Some(n as usize);
+                count = Some(usize::try_from(n).map_err(|_| {
+                    ProtocolError::InvalidCommandFrame("COUNT is out of range".into())
+                })?);
             }
             "MAXLEN" => {
                 i += 1;
-                if i >= args.len() {
-                    return Err(ProtocolError::InvalidCommandFrame(
-                        "ERR syntax error".into(),
-                    ));
-                }
-                let n = parse_i64(&args[i], "LPOS")?;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| ProtocolError::InvalidCommandFrame("syntax error".into()))?;
+                let n = parse_i64(val, "LPOS")?;
                 if n < 0 {
                     return Err(ProtocolError::InvalidCommandFrame(
-                        "ERR MAXLEN can't be negative".into(),
+                        "MAXLEN can't be negative".into(),
                     ));
                 }
-                maxlen = n as usize;
+                maxlen = usize::try_from(n).map_err(|_| {
+                    ProtocolError::InvalidCommandFrame("MAXLEN is out of range".into())
+                })?;
             }
-            _ => {
-                return Err(ProtocolError::InvalidCommandFrame(
-                    "ERR syntax error".into(),
-                ))
-            }
+            _ => return Err(ProtocolError::InvalidCommandFrame("syntax error".into())),
         }
         i += 1;
     }
@@ -250,7 +191,8 @@ pub(super) fn parse_mpop_tail(
     let (side, count) = match rest {
         [side] => (side, 1),
         [side, tag, n] => {
-            if !extract_string(tag)?.eq_ignore_ascii_case("COUNT") {
+            let mut kw = [0u8; MAX_KEYWORD_LEN];
+            if uppercase_arg(tag, &mut kw)? != "COUNT" {
                 return Err(ProtocolError::InvalidCommandFrame(format!(
                     "{cmd}: expected COUNT"
                 )));
@@ -265,10 +207,11 @@ pub(super) fn parse_mpop_tail(
         }
         _ => return Err(wrong_arity(cmd)),
     };
-    let side = extract_string(side)?;
-    if side.eq_ignore_ascii_case(first) {
+    let mut kw = [0u8; MAX_KEYWORD_LEN];
+    let side = uppercase_arg(side, &mut kw)?;
+    if side == first {
         Ok((true, count))
-    } else if side.eq_ignore_ascii_case(second) {
+    } else if side == second {
         Ok((false, count))
     } else {
         Err(ProtocolError::InvalidCommandFrame(format!(
@@ -284,26 +227,19 @@ pub(super) fn parse_lmove(args: &[Frame]) -> Result<Command, ProtocolError> {
     let source = extract_string(&args[0])?;
     let destination = extract_string(&args[1])?;
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let src_left = match uppercase_arg(&args[2], &mut kw)? {
-        "LEFT" => true,
-        "RIGHT" => false,
-        other => {
-            return Err(ProtocolError::InvalidCommandFrame(format!(
-                "LMOVE: invalid wherefrom '{other}', expected LEFT or RIGHT"
-            )));
+    let parse_side = |frame: &Frame, label: &str| {
+        let mut kw = [0u8; MAX_KEYWORD_LEN];
+        match uppercase_arg(frame, &mut kw)? {
+            "LEFT" => Ok(true),
+            "RIGHT" => Ok(false),
+            other => Err(ProtocolError::InvalidCommandFrame(format!(
+                "LMOVE: invalid {label} '{other}', expected LEFT or RIGHT"
+            ))),
         }
     };
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let dst_left = match uppercase_arg(&args[3], &mut kw)? {
-        "LEFT" => true,
-        "RIGHT" => false,
-        other => {
-            return Err(ProtocolError::InvalidCommandFrame(format!(
-                "LMOVE: invalid whereto '{other}', expected LEFT or RIGHT"
-            )));
-        }
-    };
+
+    let src_left = parse_side(&args[2], "wherefrom")?;
+    let dst_left = parse_side(&args[3], "whereto")?;
 
     Ok(Command::LMove {
         source,

@@ -4000,3 +4000,105 @@ fn vadd_batch_with_one_dimension_reads_trailing_options_as_options() {
     );
     assert_eq!((connectivity, expansion_add), (32, 128));
 }
+
+#[test]
+fn zrangebyscore_rejects_negative_limit() {
+    for command in ["ZRANGEBYSCORE", "ZREVRANGEBYSCORE"] {
+        for (offset, count) in [("-1", "5"), ("0", "-1"), ("-2", "-3")] {
+            let err = Command::from_frame(cmd(&[command, "z", "0", "10", "LIMIT", offset, count]))
+                .unwrap_err();
+            assert!(
+                matches!(err, ProtocolError::InvalidCommandFrame(_)),
+                "{command} LIMIT {offset} {count} gave {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn score_bound_from_str() {
+    assert_eq!("-inf".parse::<ScoreBound>().unwrap(), ScoreBound::NegInf);
+    assert_eq!("-INF".parse::<ScoreBound>().unwrap(), ScoreBound::NegInf);
+    assert_eq!("+inf".parse::<ScoreBound>().unwrap(), ScoreBound::PosInf);
+    assert_eq!("+INF".parse::<ScoreBound>().unwrap(), ScoreBound::PosInf);
+    assert_eq!("inf".parse::<ScoreBound>().unwrap(), ScoreBound::PosInf);
+    assert_eq!("INF".parse::<ScoreBound>().unwrap(), ScoreBound::PosInf);
+    assert_eq!(
+        "3.5".parse::<ScoreBound>().unwrap(),
+        ScoreBound::Inclusive(3.5)
+    );
+    assert_eq!(
+        "(3.5".parse::<ScoreBound>().unwrap(),
+        ScoreBound::Exclusive(3.5)
+    );
+
+    for bad in ["nan", "NaN", "(nan", "(NaN", "", "(", "abc"] {
+        assert!(bad.parse::<ScoreBound>().is_err(), "should reject {bad:?}");
+    }
+}
+
+#[test]
+fn bitop_kind_u8_round_trip() {
+    for (byte, kind) in [
+        (0u8, BitOpKind::And),
+        (1, BitOpKind::Or),
+        (2, BitOpKind::Xor),
+        (3, BitOpKind::Not),
+    ] {
+        assert_eq!(u8::from(kind), byte);
+        assert_eq!(BitOpKind::try_from(byte).unwrap(), kind);
+    }
+    assert_eq!(BitOpKind::try_from(4), Err(InvalidBitOp(4)));
+    assert_eq!(BitOpKind::try_from(255), Err(InvalidBitOp(255)));
+}
+
+#[test]
+fn bgsave_command_table_arity_is_exact_one() {
+    let reply = table::handle_command_cmd(Some("INFO"), &["bgsave".into()]);
+    let Frame::Array(entries) = reply else {
+        panic!("expected array");
+    };
+    let Frame::Array(ref fields) = entries[0] else {
+        panic!("expected command entry array");
+    };
+    assert_eq!(fields[0], Frame::Bulk(Bytes::from_static(b"bgsave")));
+    assert_eq!(fields[1], Frame::Integer(1));
+}
+
+#[test]
+fn getex_and_zset_multi_reject_trailing_garbage() {
+    let err = Command::from_frame(cmd(&["GETEX", "k", "PERSIST", "extra"])).unwrap_err();
+    assert!(matches!(err, ProtocolError::WrongArity(_)));
+
+    let err = Command::from_frame(cmd(&["GETEX", "k", "EX", "10", "extra"])).unwrap_err();
+    assert!(matches!(err, ProtocolError::WrongArity(_)));
+
+    for multi in ["ZDIFF", "ZINTER", "ZUNION"] {
+        let err = Command::from_frame(cmd(&[multi, "2", "a", "b", "BOGUS"])).unwrap_err();
+        assert!(matches!(err, ProtocolError::InvalidCommandFrame(_)));
+    }
+
+    for store in ["ZDIFFSTORE", "ZINTERSTORE", "ZUNIONSTORE"] {
+        let err = Command::from_frame(cmd(&[store, "d", "2", "a", "b", "extra"])).unwrap_err();
+        assert!(matches!(err, ProtocolError::WrongArity(_)));
+    }
+}
+
+#[test]
+fn invalid_command_frame_has_no_double_err_prefix() {
+    for parts in [
+        &["LINSERT", "k", "SIDEWAYS", "p", "v"][..],
+        &["LPOS", "k", "v", "RANK", "0"][..],
+        &["LPOS", "k", "v", "COUNT", "-1"][..],
+        &["SPOP", "k", "-1"][..],
+    ] {
+        let err = Command::from_frame(cmd(parts)).unwrap_err();
+        let ProtocolError::InvalidCommandFrame(msg) = err else {
+            panic!("{parts:?}: expected InvalidCommandFrame, got {err:?}");
+        };
+        assert!(
+            !msg.starts_with("ERR "),
+            "{parts:?}: unexpected ERR prefix in {msg:?}"
+        );
+    }
+}

@@ -1,191 +1,113 @@
-//! Parsers for server, connection and ACL commands.
+//! Parsers for server, connection, and ACL commands.
 
-use super::*;
+use crate::command::Command;
+use crate::error::ProtocolError;
+use crate::types::Frame;
+
+use super::{
+    extract_bytes, extract_raw_bytes, extract_string, extract_strings, parse_key_only,
+    parse_no_args, parse_u64, parse_usize, uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+};
 
 /// Longest name CLIENT SETNAME accepts.
 const MAX_CLIENT_NAME_LEN: usize = 1024;
 
 pub(super) fn parse_ping(args: &[Frame]) -> Result<Command, ProtocolError> {
-    match args.len() {
-        0 => Ok(Command::Ping(None)),
-        1 => {
-            let msg = extract_bytes(&args[0])?;
-            Ok(Command::Ping(Some(msg)))
-        }
+    match args {
+        [] => Ok(Command::Ping(None)),
+        [msg] => Ok(Command::Ping(Some(extract_bytes(msg)?))),
         _ => Err(wrong_arity("PING")),
     }
 }
 
 pub(super) fn parse_echo(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 1 {
+    let [msg] = args else {
         return Err(wrong_arity("ECHO"));
-    }
-    let msg = extract_bytes(&args[0])?;
-    Ok(Command::Echo(msg))
-}
-
-pub(super) fn parse_dbsize(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if !args.is_empty() {
-        return Err(wrong_arity("DBSIZE"));
-    }
-    Ok(Command::DbSize)
+    };
+    Ok(Command::Echo(extract_bytes(msg)?))
 }
 
 pub(super) fn parse_info(args: &[Frame]) -> Result<Command, ProtocolError> {
-    match args.len() {
-        0 => Ok(Command::Info { section: None }),
-        1 => {
-            let section = extract_string(&args[0])?;
-            Ok(Command::Info {
-                section: Some(section),
-            })
-        }
+    match args {
+        [] => Ok(Command::Info { section: None }),
+        [section] => Ok(Command::Info {
+            section: Some(extract_string(section)?),
+        }),
         _ => Err(wrong_arity("INFO")),
     }
 }
 
-pub(super) fn parse_bgsave(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if !args.is_empty() {
-        return Err(wrong_arity("BGSAVE"));
-    }
-    Ok(Command::BgSave)
-}
-
-pub(super) fn parse_bgrewriteaof(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if !args.is_empty() {
-        return Err(wrong_arity("BGREWRITEAOF"));
-    }
-    Ok(Command::BgRewriteAof)
-}
-
-pub(super) fn parse_flushdb(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Ok(Command::FlushDb { async_mode: false });
-    }
-    if args.len() == 1 {
-        let arg = extract_string(&args[0])?;
-        if arg.eq_ignore_ascii_case("ASYNC") {
-            return Ok(Command::FlushDb { async_mode: true });
-        }
-    }
-    Err(wrong_arity("FLUSHDB"))
-}
-
-pub(super) fn parse_flushall(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Ok(Command::FlushAll { async_mode: false });
-    }
-    if args.len() == 1 {
-        let arg = extract_string(&args[0])?;
-        if arg.eq_ignore_ascii_case("ASYNC") {
-            return Ok(Command::FlushAll { async_mode: true });
-        }
-    }
-    Err(wrong_arity("FLUSHALL"))
+/// FLUSHDB / FLUSHALL: `[ASYNC]`.
+pub(super) fn parse_flush(
+    args: &[Frame],
+    cmd: &'static str,
+    make: impl FnOnce(bool) -> Command,
+) -> Result<Command, ProtocolError> {
+    let async_mode = match args {
+        [] => false,
+        [arg] if extract_raw_bytes(arg)?.eq_ignore_ascii_case(b"ASYNC") => true,
+        _ => return Err(wrong_arity(cmd)),
+    };
+    Ok(make(async_mode))
 }
 
 pub(super) fn parse_memory_cmd(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Err(ProtocolError::WrongArity("memory".into()));
-    }
-    let subcommand = extract_string(&args[0])?;
-    if subcommand.eq_ignore_ascii_case("USAGE") {
-        if args.len() < 2 {
+    let Some((subcmd_frame, rest)) = args.split_first() else {
+        return Err(wrong_arity("memory"));
+    };
+    let mut kw = [0u8; MAX_KEYWORD_LEN];
+    let subcommand = uppercase_arg(subcmd_frame, &mut kw)?;
+    if subcommand == "USAGE" {
+        let Some(key_frame) = rest.first() else {
             return Err(wrong_arity("MEMORY USAGE"));
-        }
-        let key = extract_string(&args[1])?;
+        };
+        let key = extract_string(key_frame)?;
         // Accept but ignore SAMPLES count; the size estimate is exact, not sampled.
         Ok(Command::MemoryUsage { key })
     } else {
         Err(ProtocolError::InvalidCommandFrame(format!(
-            "unknown subcommand '{}' for 'memory' command",
-            subcommand
+            "unknown subcommand '{subcommand}' for 'memory' command"
         )))
     }
 }
 
-pub(super) fn parse_watch(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
-        return Err(wrong_arity("WATCH"));
-    }
-    let keys = extract_strings(args)?;
-    Ok(Command::Watch { keys })
-}
-
-pub(super) fn parse_no_args(
-    name: &'static str,
-    args: &[Frame],
-    cmd: Command,
-) -> Result<Command, ProtocolError> {
-    if !args.is_empty() {
-        return Err(wrong_arity(name));
-    }
-    Ok(cmd)
-}
-
 pub(super) fn parse_acl(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
+    let Some((subcmd_frame, rest)) = args.split_first() else {
         return Err(wrong_arity("ACL"));
-    }
+    };
 
     let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(&args[0], &mut kw)?;
+    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
     match subcmd {
-        "WHOAMI" => {
-            if args.len() != 1 {
-                return Err(wrong_arity("ACL|WHOAMI"));
-            }
-            Ok(Command::AclWhoAmI)
-        }
-        "LIST" => {
-            if args.len() != 1 {
-                return Err(wrong_arity("ACL|LIST"));
-            }
-            Ok(Command::AclList)
-        }
-        "USERS" => {
-            if args.len() != 1 {
-                return Err(wrong_arity("ACL|USERS"));
-            }
-            Ok(Command::AclUsers)
-        }
-        "GETUSER" => {
-            if args.len() != 2 {
-                return Err(wrong_arity("ACL|GETUSER"));
-            }
-            let username = extract_string(&args[1])?;
-            Ok(Command::AclGetUser { username })
-        }
+        "WHOAMI" => parse_no_args("ACL|WHOAMI", rest, Command::AclWhoAmI),
+        "LIST" => parse_no_args("ACL|LIST", rest, Command::AclList),
+        "USERS" => parse_no_args("ACL|USERS", rest, Command::AclUsers),
+        "GETUSER" => parse_key_only("ACL|GETUSER", rest, |username| Command::AclGetUser {
+            username,
+        }),
         "DELUSER" => {
-            if args.len() < 2 {
+            if rest.is_empty() {
                 return Err(wrong_arity("ACL|DELUSER"));
             }
-            let usernames = extract_strings(&args[1..])?;
-            Ok(Command::AclDelUser { usernames })
+            Ok(Command::AclDelUser {
+                usernames: extract_strings(rest)?,
+            })
         }
         "SETUSER" => {
-            if args.len() < 2 {
+            let Some((user_frame, rule_frames)) = rest.split_first() else {
                 return Err(wrong_arity("ACL|SETUSER"));
-            }
-            let username = extract_string(&args[1])?;
-            let rules = if args.len() > 2 {
-                extract_strings(&args[2..])?
-            } else {
-                Vec::new()
             };
+            let username = extract_string(user_frame)?;
+            let rules = extract_strings(rule_frames)?;
             Ok(Command::AclSetUser { username, rules })
         }
-        "CAT" => {
-            if args.len() > 2 {
-                return Err(wrong_arity("ACL|CAT"));
-            }
-            let category = if args.len() == 2 {
-                Some(extract_string(&args[1])?)
-            } else {
-                None
-            };
-            Ok(Command::AclCat { category })
-        }
+        "CAT" => match rest {
+            [] => Ok(Command::AclCat { category: None }),
+            [cat] => Ok(Command::AclCat {
+                category: Some(extract_string(cat)?),
+            }),
+            _ => Err(wrong_arity("ACL|CAT")),
+        },
         other => Err(ProtocolError::InvalidCommandFrame(format!(
             "unknown ACL subcommand '{other}'"
         ))),
@@ -193,34 +115,24 @@ pub(super) fn parse_acl(args: &[Frame]) -> Result<Command, ProtocolError> {
 }
 
 pub(super) fn parse_config(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
+    let Some((subcmd_frame, rest)) = args.split_first() else {
         return Err(wrong_arity("CONFIG"));
-    }
+    };
 
     let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(&args[0], &mut kw)?;
+    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
     match subcmd {
-        "GET" => {
-            if args.len() != 2 {
-                return Err(wrong_arity("CONFIG|GET"));
-            }
-            let pattern = extract_string(&args[1])?;
-            Ok(Command::ConfigGet { pattern })
-        }
+        "GET" => parse_key_only("CONFIG|GET", rest, |pattern| Command::ConfigGet { pattern }),
         "SET" => {
-            if args.len() != 3 {
+            let [param_frame, value_frame] = rest else {
                 return Err(wrong_arity("CONFIG|SET"));
-            }
-            let param = extract_string(&args[1])?;
-            let value = extract_string(&args[2])?;
-            Ok(Command::ConfigSet { param, value })
+            };
+            Ok(Command::ConfigSet {
+                param: extract_string(param_frame)?,
+                value: extract_string(value_frame)?,
+            })
         }
-        "REWRITE" => {
-            if args.len() != 1 {
-                return Err(wrong_arity("CONFIG|REWRITE"));
-            }
-            Ok(Command::ConfigRewrite)
-        }
+        "REWRITE" => parse_no_args("CONFIG|REWRITE", rest, Command::ConfigRewrite),
         other => Err(ProtocolError::InvalidCommandFrame(format!(
             "unknown CONFIG subcommand '{other}'"
         ))),
@@ -228,19 +140,18 @@ pub(super) fn parse_config(args: &[Frame]) -> Result<Command, ProtocolError> {
 }
 
 pub(super) fn parse_slowlog(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
+    let Some((subcmd_frame, rest)) = args.split_first() else {
         return Err(wrong_arity("SLOWLOG"));
-    }
+    };
 
     let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(&args[0], &mut kw)?;
+    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
     match subcmd {
         "GET" => {
-            let count = if args.len() > 1 {
-                Some(parse_u64(&args[1], "SLOWLOG")? as usize)
-            } else {
-                None
-            };
+            let count = rest
+                .first()
+                .map(|f| parse_usize(f, "SLOWLOG"))
+                .transpose()?;
             Ok(Command::SlowLogGet { count })
         }
         "LEN" => Ok(Command::SlowLogLen),
@@ -252,24 +163,24 @@ pub(super) fn parse_slowlog(args: &[Frame]) -> Result<Command, ProtocolError> {
 }
 
 pub(super) fn parse_client(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
+    let Some((subcmd_frame, rest)) = args.split_first() else {
         return Err(wrong_arity("CLIENT"));
-    }
+    };
 
     let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(&args[0], &mut kw)?;
+    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
     match subcmd {
         "ID" => Ok(Command::ClientId),
         "GETNAME" => Ok(Command::ClientGetName),
         "LIST" => Ok(Command::ClientList),
         "SETNAME" => {
-            if args.len() < 2 {
+            let Some(name_frame) = rest.first() else {
                 return Err(wrong_arity("CLIENT SETNAME"));
-            }
-            let name = extract_string(&args[1])?;
+            };
+            let name = extract_string(name_frame)?;
             // CLIENT LIST prints the name inside a space-separated line, so
-            // a space or newline in it would add fields or lines. refuse
-            // them as Redis does, and cap the length
+            // a space or newline in it would add fields or lines. Refuse
+            // them as Redis does, and cap the length.
             if name.len() > MAX_CLIENT_NAME_LEN || name.bytes().any(|b| !(b'!'..=b'~').contains(&b))
             {
                 return Err(ProtocolError::InvalidCommandFrame(
@@ -287,52 +198,25 @@ pub(super) fn parse_client(args: &[Frame]) -> Result<Command, ProtocolError> {
 }
 
 pub(super) fn parse_auth(args: &[Frame]) -> Result<Command, ProtocolError> {
-    match args.len() {
-        1 => {
-            let password = extract_string(&args[0])?;
-            Ok(Command::Auth {
-                username: None,
-                password,
-            })
-        }
-        2 => {
-            let username = extract_string(&args[0])?;
-            let password = extract_string(&args[1])?;
-            Ok(Command::Auth {
-                username: Some(username),
-                password,
-            })
-        }
+    match args {
+        [pw] => Ok(Command::Auth {
+            username: None,
+            password: extract_string(pw)?,
+        }),
+        [user, pw] => Ok(Command::Auth {
+            username: Some(extract_string(user)?),
+            password: extract_string(pw)?,
+        }),
         _ => Err(wrong_arity("AUTH")),
     }
 }
 
-pub(super) fn parse_quit(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if !args.is_empty() {
-        return Err(wrong_arity("QUIT"));
-    }
-    Ok(Command::Quit)
-}
-
-pub(super) fn parse_monitor(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if !args.is_empty() {
-        return Err(wrong_arity("MONITOR"));
-    }
-    Ok(Command::Monitor)
-}
-
 pub(super) fn parse_wait(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.len() != 2 {
+    let [replicas_frame, timeout_frame] = args else {
         return Err(wrong_arity("WAIT"));
-    }
-    let numreplicas_str = extract_string(&args[0])?;
-    let timeout_ms_str = extract_string(&args[1])?;
-    let numreplicas = numreplicas_str.parse::<u64>().map_err(|_| {
-        ProtocolError::InvalidCommandFrame("WAIT numreplicas must be an integer".into())
-    })?;
-    let timeout_ms = timeout_ms_str.parse::<u64>().map_err(|_| {
-        ProtocolError::InvalidCommandFrame("WAIT timeout must be an integer".into())
-    })?;
+    };
+    let numreplicas = parse_u64(replicas_frame, "WAIT")?;
+    let timeout_ms = parse_u64(timeout_frame, "WAIT")?;
     Ok(Command::Wait {
         numreplicas,
         timeout_ms,
@@ -340,46 +224,33 @@ pub(super) fn parse_wait(args: &[Frame]) -> Result<Command, ProtocolError> {
 }
 
 pub(super) fn parse_command_cmd(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() {
+    let Some((sub_frame, rest)) = args.split_first() else {
         return Ok(Command::Command {
             subcommand: None,
             args: vec![],
         });
-    }
-    let sub = extract_string(&args[0])?.to_ascii_uppercase();
-    match sub.as_str() {
-        "COUNT" => Ok(Command::Command {
-            subcommand: Some("COUNT".into()),
+    };
+    let mut kw = [0u8; MAX_KEYWORD_LEN];
+    let sub = uppercase_arg(sub_frame, &mut kw)?;
+    match sub {
+        "COUNT" | "GETKEYS" | "LIST" => Ok(Command::Command {
+            subcommand: Some(sub.to_owned()),
             args: vec![],
         }),
-        "INFO" => {
-            let names = args[1..]
+        "INFO" | "DOCS" => {
+            let names = rest
                 .iter()
-                .map(|f| extract_string(f).map(|s| s.to_ascii_uppercase()))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|f| {
+                    let mut s = extract_string(f)?;
+                    s.make_ascii_uppercase();
+                    Ok(s)
+                })
+                .collect::<Result<Vec<_>, ProtocolError>>()?;
             Ok(Command::Command {
-                subcommand: Some("INFO".into()),
+                subcommand: Some(sub.to_owned()),
                 args: names,
             })
         }
-        "DOCS" => {
-            let names = args[1..]
-                .iter()
-                .map(|f| extract_string(f).map(|s| s.to_ascii_uppercase()))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Command::Command {
-                subcommand: Some("DOCS".into()),
-                args: names,
-            })
-        }
-        "GETKEYS" => Ok(Command::Command {
-            subcommand: Some("GETKEYS".into()),
-            args: vec![],
-        }),
-        "LIST" => Ok(Command::Command {
-            subcommand: Some("LIST".into()),
-            args: vec![],
-        }),
         _ => Err(ProtocolError::InvalidCommandFrame(format!(
             "unknown COMMAND subcommand: {sub}"
         ))),

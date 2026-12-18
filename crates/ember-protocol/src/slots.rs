@@ -71,18 +71,16 @@ fn crc16(data: &[u8]) -> u16 {
 /// - `foo{bar` → hashes `foo{bar` (no closing brace)
 /// - `foobar` → hashes `foobar` (no tag)
 pub fn extract_hash_tag(key: &[u8]) -> &[u8] {
-    // Find first '{'
-    let Some(open) = key.iter().position(|&b| b == b'{') else {
+    let Some(open) = memchr::memchr(b'{', key) else {
         return key;
     };
 
-    // Find first '}' after the '{'
     let after_open = &key[open + 1..];
-    let Some(close) = after_open.iter().position(|&b| b == b'}') else {
+    let Some(close) = memchr::memchr(b'}', after_open) else {
         return key;
     };
 
-    // Empty tag (e.g., "foo{}bar") means use the whole key
+    // Empty tag (e.g., "foo{}bar") uses the whole key.
     if close == 0 {
         return key;
     }

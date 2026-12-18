@@ -4,56 +4,84 @@
 //! byte constants. All multi-byte integers are stored in little-endian.
 //! The file header and record framing are in [`crate::frame`].
 
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::path::Path;
 
 use crc32fast::Hasher;
 use thiserror::Error;
 
 /// Magic bytes for the AOF file header.
-pub const AOF_MAGIC: &[u8; 4] = b"EAOF";
+pub(crate) const AOF_MAGIC: &[u8; 4] = b"EAOF";
 
 /// Magic bytes for the snapshot file header.
-pub const SNAP_MAGIC: &[u8; 4] = b"ESNP";
+pub(crate) const SNAP_MAGIC: &[u8; 4] = b"ESNP";
 
 /// Errors that can occur when reading or writing persistence formats.
 #[derive(Debug, Error)]
 pub enum FormatError {
+    /// Input ended before the expected bytes were read.
     #[error("unexpected end of file")]
     UnexpectedEof,
 
+    /// File header did not start with the expected magic bytes.
     #[error("invalid magic bytes")]
     InvalidMagic,
 
+    /// File header declared an unsupported format version.
     #[error("unsupported format version: {0}")]
     UnsupportedVersion(u8),
 
+    /// Stored CRC32 checksum did not match the computed checksum.
     #[error("crc32 mismatch (expected {expected:#010x}, got {actual:#010x})")]
     ChecksumMismatch { expected: u32, actual: u32 },
 
+    /// Encountered an unrecognized record or value type tag.
     #[error("unknown record tag: {0}")]
     UnknownTag(u8),
 
+    /// Decoded data violated a structural or semantic invariant.
     #[error("invalid data: {0}")]
     InvalidData(String),
 
+    /// File is encrypted on disk but no encryption key was supplied.
     #[error("file is encrypted but no encryption key was provided")]
     EncryptionRequired,
 
+    /// File is plaintext on disk but an encryption key was supplied.
     #[error("file is not encrypted but an encryption key was provided")]
     NotEncrypted,
 
+    /// AEAD authentication failed due to a wrong key, tampering, or reordering.
     #[error("decryption failed (wrong key or tampered data)")]
     DecryptionFailed,
 
+    /// Underlying filesystem or stream I/O error.
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
 
 /// Computes a CRC32 checksum over a byte slice.
-pub fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut h = Hasher::new();
     h.update(data);
     h.finalize()
+}
+
+/// Verifies that `data` matches the expected CRC32 checksum.
+pub(crate) fn verify_crc32(data: &[u8], expected: u32) -> Result<(), FormatError> {
+    verify_crc32_values(crc32(data), expected)
+}
+
+/// Verifies that two CRC32 values match.
+pub(crate) fn verify_crc32_values(computed: u32, stored: u32) -> Result<(), FormatError> {
+    if computed != stored {
+        return Err(FormatError::ChecksumMismatch {
+            expected: stored,
+            actual: computed,
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -61,41 +89,42 @@ pub fn crc32(data: &[u8]) -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Writes a `u8` to the writer.
-pub fn write_u8(w: &mut impl Write, val: u8) -> io::Result<()> {
+pub(crate) fn write_u8(w: &mut impl Write, val: u8) -> io::Result<()> {
     w.write_all(&[val])
 }
 
 /// Writes a `u16` in little-endian.
-pub fn write_u16(w: &mut impl Write, val: u16) -> io::Result<()> {
+pub(crate) fn write_u16(w: &mut impl Write, val: u16) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
 /// Writes a `u32` in little-endian.
-pub fn write_u32(w: &mut impl Write, val: u32) -> io::Result<()> {
+pub(crate) fn write_u32(w: &mut impl Write, val: u32) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
 /// Writes an `i64` in little-endian.
-pub fn write_i64(w: &mut impl Write, val: i64) -> io::Result<()> {
+pub(crate) fn write_i64(w: &mut impl Write, val: i64) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
 /// Writes an `f32` in little-endian.
-pub fn write_f32(w: &mut impl Write, val: f32) -> io::Result<()> {
+#[cfg(feature = "vector")]
+pub(crate) fn write_f32(w: &mut impl Write, val: f32) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
 /// Writes an `f64` in little-endian.
-pub fn write_f64(w: &mut impl Write, val: f64) -> io::Result<()> {
+pub(crate) fn write_f64(w: &mut impl Write, val: f64) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
-/// Writes a collection length as u32, returning an error if it exceeds `u32::MAX`.
-pub fn write_len(w: &mut impl Write, len: usize) -> io::Result<()> {
+/// Writes a length as `u32`, returning an error if it exceeds `u32::MAX`.
+pub(crate) fn write_len(w: &mut impl Write, len: usize) -> io::Result<()> {
     let len = u32::try_from(len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("collection length {len} exceeds u32::MAX"),
+            format!("length {len} exceeds u32::MAX"),
         )
     })?;
     write_u32(w, len)
@@ -104,14 +133,8 @@ pub fn write_len(w: &mut impl Write, len: usize) -> io::Result<()> {
 /// Writes a length-prefixed byte slice: `[len: u32][data]`.
 ///
 /// Returns an error if the data length exceeds `u32::MAX`.
-pub fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(data.len()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("data length {} exceeds u32::MAX", data.len()),
-        )
-    })?;
-    write_u32(w, len)?;
+pub(crate) fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    write_len(w, data.len())?;
     w.write_all(data)
 }
 
@@ -120,66 +143,64 @@ pub fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Reads a `u8` from the reader.
-pub fn read_u8(r: &mut impl Read) -> Result<u8, FormatError> {
+pub(crate) fn read_u8(r: &mut impl Read) -> Result<u8, FormatError> {
     let mut buf = [0u8; 1];
     read_exact(r, &mut buf)?;
     Ok(buf[0])
 }
 
 /// Reads a `u16` in little-endian.
-pub fn read_u16(r: &mut impl Read) -> Result<u16, FormatError> {
+pub(crate) fn read_u16(r: &mut impl Read) -> Result<u16, FormatError> {
     let mut buf = [0u8; 2];
     read_exact(r, &mut buf)?;
     Ok(u16::from_le_bytes(buf))
 }
 
 /// Reads a `u32` in little-endian.
-pub fn read_u32(r: &mut impl Read) -> Result<u32, FormatError> {
+pub(crate) fn read_u32(r: &mut impl Read) -> Result<u32, FormatError> {
     let mut buf = [0u8; 4];
     read_exact(r, &mut buf)?;
     Ok(u32::from_le_bytes(buf))
 }
 
 /// Reads an `i64` in little-endian.
-pub fn read_i64(r: &mut impl Read) -> Result<i64, FormatError> {
+pub(crate) fn read_i64(r: &mut impl Read) -> Result<i64, FormatError> {
     let mut buf = [0u8; 8];
     read_exact(r, &mut buf)?;
     Ok(i64::from_le_bytes(buf))
 }
 
 /// Reads an `f32` in little-endian.
-pub fn read_f32(r: &mut impl Read) -> Result<f32, FormatError> {
+#[cfg(feature = "vector")]
+pub(crate) fn read_f32(r: &mut impl Read) -> Result<f32, FormatError> {
     let mut buf = [0u8; 4];
     read_exact(r, &mut buf)?;
     Ok(f32::from_le_bytes(buf))
 }
 
 /// Reads an `f64` in little-endian.
-pub fn read_f64(r: &mut impl Read) -> Result<f64, FormatError> {
+pub(crate) fn read_f64(r: &mut impl Read) -> Result<f64, FormatError> {
     let mut buf = [0u8; 8];
     read_exact(r, &mut buf)?;
     Ok(f64::from_le_bytes(buf))
 }
 
-/// Maximum length we'll allocate when reading a length-prefixed field.
-/// 512 MB is generous for any realistic key or value — a corrupt or
-/// malicious length prefix won't cause a multi-gigabyte allocation.
-pub const MAX_FIELD_LEN: usize = 512 * 1024 * 1024;
+/// Maximum length allocated when reading a length-prefixed field (512 MB).
+/// Prevents corrupt or malicious length prefixes from causing unbounded allocations.
+pub(crate) const MAX_FIELD_LEN: usize = 512 * 1024 * 1024;
 
 /// Reads a length-prefixed byte vector: `[len: u32][data]`.
 ///
-/// Returns an error if the declared length exceeds [`MAX_FIELD_LEN`]
-/// to prevent unbounded allocations from corrupt data.
-pub fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>, FormatError> {
+/// Returns [`FormatError::InvalidData`] if the declared length exceeds [`MAX_FIELD_LEN`].
+pub(crate) fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>, FormatError> {
     let len = read_u32(r)? as usize;
     if len > MAX_FIELD_LEN {
-        return Err(FormatError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("field length {len} exceeds maximum of {MAX_FIELD_LEN}"),
+        return Err(FormatError::InvalidData(format!(
+            "field length {len} exceeds maximum of {MAX_FIELD_LEN}"
         )));
     }
-    // grow the buffer as data arrives, so a length prefix on a short input
-    // can't make us allocate up to MAX_FIELD_LEN for nothing
+    // Grow as bytes arrive so a bogus length prefix on a short input cannot
+    // reserve up to MAX_FIELD_LEN upfront.
     let mut buf = Vec::with_capacity(len.min(64 * 1024));
     r.by_ref().take(len as u64).read_to_end(&mut buf)?;
     if buf.len() < len {
@@ -188,8 +209,15 @@ pub fn read_bytes(r: &mut impl Read) -> Result<Vec<u8>, FormatError> {
     Ok(buf)
 }
 
+/// Reads a length-prefixed field and decodes it as UTF-8.
+pub(crate) fn read_string(r: &mut impl Read, field: &str) -> Result<String, FormatError> {
+    let bytes = read_bytes(r)?;
+    String::from_utf8(bytes)
+        .map_err(|_| FormatError::InvalidData(format!("{field} is not valid utf-8")))
+}
+
 /// Reads exactly `buf.len()` bytes, returning `UnexpectedEof` on short read.
-pub fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), FormatError> {
+pub(crate) fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), FormatError> {
     r.read_exact(buf).map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             FormatError::UnexpectedEof
@@ -199,33 +227,20 @@ pub fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), FormatError> 
     })
 }
 
-/// Verifies that `data` matches the expected CRC32 checksum.
-pub fn verify_crc32(data: &[u8], expected: u32) -> Result<(), FormatError> {
-    let actual = crc32(data);
-    verify_crc32_values(actual, expected)
-}
+// ---------------------------------------------------------------------------
+// bounds & validation helpers
+// ---------------------------------------------------------------------------
 
-/// Caps pre-allocation to avoid huge allocations from corrupt count fields.
-///
-/// The loop will still iterate `count` times — this just limits the
-/// up-front `Vec::with_capacity` reservation so a bogus u32 (up to 4 billion)
-/// can't cause a multi-gigabyte allocation on the first call. The cap of
-/// 65,536 is a pragmatic choice: large enough that realistic collections
-/// never re-allocate during deserialization, small enough that even a
-/// corrupt count only wastes ~1 MB (65k × 16 bytes per element).
-pub fn capped_capacity(count: u32) -> usize {
+/// Caps pre-allocation to avoid huge upfront reservations from corrupt count fields.
+pub(crate) fn capped_capacity(count: u32) -> usize {
     (count as usize).min(65_536)
 }
 
-/// Maximum element count for collections (lists, sets, hashes, sorted sets)
-/// in persistence formats. Prevents corrupt count fields from causing
-/// unbounded iteration during deserialization. 100M is well beyond any
-/// realistic collection while catching obviously corrupt u32 values.
-pub const MAX_COLLECTION_COUNT: u32 = 100_000_000;
+/// Maximum element count for persisted collections (lists, sets, hashes, sorted sets).
+pub(crate) const MAX_COLLECTION_COUNT: u32 = 100_000_000;
 
 /// Validates that a deserialized collection count is within bounds.
-/// Returns `InvalidData` if the count exceeds `MAX_COLLECTION_COUNT`.
-pub fn validate_collection_count(count: u32, label: &str) -> Result<(), FormatError> {
+pub(crate) fn validate_collection_count(count: u32, label: &str) -> Result<(), FormatError> {
     if count > MAX_COLLECTION_COUNT {
         return Err(FormatError::InvalidData(format!(
             "{label} count {count} exceeds max {MAX_COLLECTION_COUNT}"
@@ -235,27 +250,25 @@ pub fn validate_collection_count(count: u32, label: &str) -> Result<(), FormatEr
 }
 
 /// Maximum vector dimensions allowed in persistence formats.
-/// Matches the protocol-layer cap. Records exceeding this are rejected
-/// during deserialization to prevent OOM from corrupt files.
-pub const MAX_PERSISTED_VECTOR_DIMS: u32 = 65_536;
+#[cfg(feature = "vector")]
+pub(crate) const MAX_PERSISTED_VECTOR_DIMS: u32 = 65_536;
 
-/// Largest HNSW connectivity (M) or expansion (EF) a snapshot may hold, the
-/// same limit VADD applies.
-pub const MAX_PERSISTED_HNSW_PARAM: u32 = 1024;
+/// Largest HNSW connectivity (M) or expansion (EF) permitted in persisted files.
+#[cfg(feature = "vector")]
+pub(crate) const MAX_PERSISTED_HNSW_PARAM: u32 = 1024;
 
 /// Maximum element count per vector set in persistence formats.
-/// Prevents corrupt count fields from causing unbounded loops.
-pub const MAX_PERSISTED_VECTOR_COUNT: u32 = 10_000_000;
+#[cfg(feature = "vector")]
+pub(crate) const MAX_PERSISTED_VECTOR_COUNT: u32 = 10_000_000;
 
-/// Maximum total f32 elements (dim * count) for vector deserialization.
-/// Caps total allocation at ~4 GB. Without this, a crafted file with
-/// 65536 dims x 10M vectors would attempt ~2.6 TB.
-pub const MAX_PERSISTED_VECTOR_TOTAL_FLOATS: u64 = 1_000_000_000;
+/// Maximum total `f32` elements (`dim * count`) for vector deserialization (~4 GB cap).
+#[cfg(feature = "vector")]
+pub(crate) const MAX_PERSISTED_VECTOR_TOTAL_FLOATS: u64 = 1_000_000_000;
 
-/// Validates that the total vector element budget (dim * count) is within
-/// bounds. Call after validating dim and count individually.
-pub fn validate_vector_total(dim: u32, count: u32) -> Result<(), FormatError> {
-    let total = dim as u64 * count as u64;
+/// Validates that the total vector element budget (`dim * count`) is within bounds.
+#[cfg(feature = "vector")]
+pub(crate) fn validate_vector_total(dim: u32, count: u32) -> Result<(), FormatError> {
+    let total = u64::from(dim) * u64::from(count);
     if total > MAX_PERSISTED_VECTOR_TOTAL_FLOATS {
         return Err(FormatError::InvalidData(format!(
             "vector total elements ({dim} dims x {count} vectors = {total}) \
@@ -265,14 +278,93 @@ pub fn validate_vector_total(dim: u32, count: u32) -> Result<(), FormatError> {
     Ok(())
 }
 
-/// Verifies that two CRC32 values match.
-pub fn verify_crc32_values(computed: u32, stored: u32) -> Result<(), FormatError> {
-    if computed != stored {
-        return Err(FormatError::ChecksumMismatch {
-            expected: stored,
-            actual: computed,
-        });
+/// Validates persisted HNSW index parameters and vector dimensionality.
+#[cfg(feature = "vector")]
+pub(crate) fn validate_vector_params(
+    metric: u8,
+    quantization: u8,
+    connectivity: u32,
+    expansion_add: u32,
+    dim: u32,
+) -> Result<(), FormatError> {
+    if metric > 2 {
+        return Err(FormatError::InvalidData(format!(
+            "unknown vector metric: {metric}"
+        )));
     }
+    if quantization > 2 {
+        return Err(FormatError::InvalidData(format!(
+            "unknown vector quantization: {quantization}"
+        )));
+    }
+    if connectivity.max(expansion_add) > MAX_PERSISTED_HNSW_PARAM {
+        return Err(FormatError::InvalidData(format!(
+            "vector connectivity {connectivity} or expansion {expansion_add} \
+             exceeds max {MAX_PERSISTED_HNSW_PARAM}"
+        )));
+    }
+    if dim > MAX_PERSISTED_VECTOR_DIMS {
+        return Err(FormatError::InvalidData(format!(
+            "vector dimension {dim} exceeds max {MAX_PERSISTED_VECTOR_DIMS}"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads `dim` finite `f32` vector components from `r`.
+#[cfg(feature = "vector")]
+pub(crate) fn read_finite_f32s(r: &mut impl Read, dim: u32) -> Result<Vec<f32>, FormatError> {
+    let mut vector = Vec::with_capacity(dim as usize);
+    for _ in 0..dim {
+        let v = read_f32(r)?;
+        if !v.is_finite() {
+            return Err(FormatError::InvalidData(format!(
+                "vector component {v} is not finite"
+            )));
+        }
+        vector.push(v);
+    }
+    Ok(vector)
+}
+
+// ---------------------------------------------------------------------------
+// filesystem helpers
+// ---------------------------------------------------------------------------
+
+/// Opens `path` using `opts`, setting `0o600` permissions on Unix.
+pub(crate) fn open_private_file(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Fsyncs the directory holding `path` so a rename into it survives a crash.
+/// Best effort: some platforms cannot open a directory for syncing.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    if let Some(dir) = path.parent().and_then(|p| File::open(p).ok()) {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Writes `data` to `tmp` with `0o600` permissions on Unix, fsyncs it,
+/// atomically renames it to `dest`, and fsyncs the parent directory.
+pub(crate) fn write_atomic_private(dest: &Path, tmp: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = open_private_file(
+        tmp,
+        OpenOptions::new().write(true).create(true).truncate(true),
+    )?;
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(tmp, dest) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    sync_parent_dir(dest);
     Ok(())
 }
 
@@ -328,6 +420,14 @@ mod tests {
     }
 
     #[test]
+    fn read_string_rejects_invalid_utf8() {
+        let mut buf = Vec::new();
+        write_bytes(&mut buf, &[0xFF, 0xFE]).unwrap();
+        let err = read_string(&mut Cursor::new(&buf), "key").unwrap_err();
+        assert!(matches!(err, FormatError::InvalidData(_)));
+    }
+
+    #[test]
     fn crc32_deterministic() {
         let a = crc32(b"test data");
         let b = crc32(b"test data");
@@ -372,11 +472,10 @@ mod tests {
 
     #[test]
     fn read_bytes_rejects_oversized_length() {
-        // encode a length that exceeds MAX_FIELD_LEN
         let bogus_len = (MAX_FIELD_LEN as u32) + 1;
         let mut buf = Vec::new();
         write_u32(&mut buf, bogus_len).unwrap();
         let err = read_bytes(&mut Cursor::new(&buf)).unwrap_err();
-        assert!(matches!(err, FormatError::Io(_)));
+        assert!(matches!(err, FormatError::InvalidData(_)));
     }
 }

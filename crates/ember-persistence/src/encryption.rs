@@ -22,8 +22,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
-use aes_gcm::{AeadCore, Aes256Gcm, Nonce};
+use aes_gcm::aead::{AeadCore, AeadInPlace, KeyInit, OsRng};
+use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -31,13 +31,13 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::format::{self, FormatError};
 
 /// AES-256-GCM nonce size in bytes.
-pub const NONCE_SIZE: usize = 12;
+pub(crate) const NONCE_SIZE: usize = 12;
 
 /// AES-256-GCM authentication tag size in bytes.
-pub const TAG_SIZE: usize = 16;
+pub(crate) const TAG_SIZE: usize = 16;
 
 /// Size of the random salt in each encrypted file's header.
-pub const SALT_SIZE: usize = 16;
+pub(crate) const SALT_SIZE: usize = 16;
 
 /// A 256-bit master key for AES-256-GCM.
 ///
@@ -88,20 +88,16 @@ impl EncryptionKey {
         // try hex-encoded (64 chars + optional trailing whitespace)
         let trimmed = std::str::from_utf8(&data)
             .map_err(|_| {
-                FormatError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "encryption key file is not valid UTF-8 or raw 32 bytes",
-                ))
+                FormatError::InvalidData(
+                    "encryption key file is not valid UTF-8 or raw 32 bytes".into(),
+                )
             })?
             .trim();
 
         if trimmed.len() != 64 {
-            return Err(FormatError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "encryption key file must be 32 raw bytes or 64 hex characters, got {} bytes",
-                    data.len()
-                ),
+            return Err(FormatError::InvalidData(format!(
+                "encryption key file must be 32 raw bytes or 64 hex characters, got {} bytes",
+                data.len()
             )));
         }
 
@@ -113,10 +109,9 @@ impl EncryptionKey {
             .zip(trimmed.as_bytes().as_chunks::<2>().0)
         {
             let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else {
-                return Err(FormatError::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "encryption key file contains invalid hex characters",
-                )));
+                return Err(FormatError::InvalidData(
+                    "encryption key file contains invalid hex characters".into(),
+                ));
             };
             *byte = (hi * 16 + lo) as u8;
         }
@@ -134,7 +129,7 @@ impl EncryptionKey {
     /// from the master key and the salt with HKDF-SHA256. `header` is the
     /// file's header before the salt, the file type, version and flags,
     /// so a file whose header was changed decrypts to nothing.
-    pub fn file_cipher(&self, salt: &[u8; SALT_SIZE], header: &[u8]) -> FileCipher {
+    pub(crate) fn file_cipher(&self, salt: &[u8; SALT_SIZE], header: &[u8]) -> FileCipher {
         let mut subkey = Zeroizing::new([0u8; 32]);
         Hkdf::<Sha256>::new(Some(salt), &self.bytes)
             .expand_multi_info(&[b"ember file key", header], subkey.as_mut())
@@ -144,7 +139,11 @@ impl EncryptionKey {
 
     /// Picks a salt for a new file, writes it to `w` and returns the file's
     /// cipher. `header` is as for [`file_cipher`](Self::file_cipher).
-    pub fn write_new_file_salt(&self, w: &mut impl Write, header: &[u8]) -> io::Result<FileCipher> {
+    pub(crate) fn write_new_file_salt(
+        &self,
+        w: &mut impl Write,
+        header: &[u8],
+    ) -> io::Result<FileCipher> {
         let mut salt = [0u8; SALT_SIZE];
         OsRng.fill_bytes(&mut salt);
         w.write_all(&salt)?;
@@ -154,7 +153,7 @@ impl EncryptionKey {
     /// Reads a file's salt from `r`, which must be positioned at it, and
     /// returns the file's cipher. `header` is as for
     /// [`file_cipher`](Self::file_cipher).
-    pub fn read_file_cipher(
+    pub(crate) fn read_file_cipher(
         &self,
         r: &mut impl Read,
         header: &[u8],
@@ -166,7 +165,7 @@ impl EncryptionKey {
 }
 
 /// AES-256-GCM set up with the key for one file.
-pub struct FileCipher {
+pub(crate) struct FileCipher {
     cipher: Aes256Gcm,
 }
 
@@ -177,42 +176,63 @@ impl FileCipher {
         }
     }
 
-    /// Encrypts the record at `position` in the file. Returns
-    /// `(nonce, ciphertext)`, where the ciphertext ends with the 16-byte
-    /// auth tag.
-    pub fn encrypt(
+    /// Encrypts the record at `position` directly into `out` as
+    /// `[nonce: 12B][ciphertext][tag: 16B]`.
+    pub(crate) fn encrypt_into(
         &self,
         position: u64,
         plaintext: &[u8],
-    ) -> Result<([u8; NONCE_SIZE], Vec<u8>), FormatError> {
+        out: &mut Vec<u8>,
+    ) -> Result<(), FormatError> {
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let payload = Payload {
-            msg: plaintext,
-            aad: &position.to_le_bytes(),
-        };
-        let ciphertext = self
-            .cipher
-            .encrypt(&nonce, payload)
-            .map_err(|e| FormatError::Io(io::Error::other(format!("encryption failed: {e}"))))?;
-        Ok((nonce.into(), ciphertext))
+        let start = out.len();
+        out.reserve(NONCE_SIZE + plaintext.len() + TAG_SIZE);
+        out.extend_from_slice(&nonce);
+        let ct_start = out.len();
+        out.extend_from_slice(plaintext);
+        match self.cipher.encrypt_in_place_detached(
+            &nonce,
+            &position.to_le_bytes(),
+            &mut out[ct_start..],
+        ) {
+            Ok(tag) => {
+                out.extend_from_slice(&tag);
+                Ok(())
+            }
+            Err(e) => {
+                out.truncate(start);
+                Err(FormatError::Io(io::Error::other(format!(
+                    "encryption failed: {e}"
+                ))))
+            }
+        }
     }
 
-    /// Decrypts a record produced by [`encrypt`](Self::encrypt) at the same
-    /// `position`. Returns `DecryptionFailed` if the key is wrong, the data
-    /// was changed or the record was moved.
-    pub fn decrypt(
+    /// Decrypts a `[nonce: 12B][ciphertext][tag: 16B]` buffer produced by
+    /// [`encrypt_into`](Self::encrypt_into) in place and returns the plaintext slice.
+    ///
+    /// Returns [`FormatError::DecryptionFailed`] if the key is wrong, the data
+    /// was tampered with, or the record was moved to a different position.
+    pub(crate) fn decrypt_in_place<'a>(
         &self,
         position: u64,
-        nonce: &[u8; NONCE_SIZE],
-        ciphertext: &[u8],
-    ) -> Result<Vec<u8>, FormatError> {
-        let payload = Payload {
-            msg: ciphertext,
-            aad: &position.to_le_bytes(),
+        body: &'a mut [u8],
+    ) -> Result<&'a [u8], FormatError> {
+        let Some((nonce, rest)) = body.split_first_chunk_mut::<NONCE_SIZE>() else {
+            return Err(FormatError::DecryptionFailed);
+        };
+        let Some((ciphertext, tag)) = rest.split_last_chunk_mut::<TAG_SIZE>() else {
+            return Err(FormatError::DecryptionFailed);
         };
         self.cipher
-            .decrypt(Nonce::from_slice(nonce), payload)
-            .map_err(|_| FormatError::DecryptionFailed)
+            .decrypt_in_place_detached(
+                Nonce::from_slice(nonce),
+                &position.to_le_bytes(),
+                ciphertext,
+                Tag::from_slice(tag),
+            )
+            .map_err(|_| FormatError::DecryptionFailed)?;
+        Ok(ciphertext)
     }
 }
 
@@ -230,13 +250,19 @@ mod tests {
         key.file_cipher(&SALT, b"")
     }
 
+    fn seal(fc: &FileCipher, position: u64, plaintext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        fc.encrypt_into(position, plaintext, &mut out).unwrap();
+        out
+    }
+
     #[test]
     fn each_salt_gets_its_own_key() {
         let key = test_key();
-        let (nonce, ciphertext) = key.file_cipher(&SALT, b"").encrypt(0, b"data").unwrap();
+        let mut sealed = seal(&key.file_cipher(&SALT, b""), 0, b"data");
         let other = key.file_cipher(&[8; SALT_SIZE], b"");
         assert!(matches!(
-            other.decrypt(0, &nonce, &ciphertext),
+            other.decrypt_in_place(0, &mut sealed),
             Err(FormatError::DecryptionFailed)
         ));
     }
@@ -245,13 +271,10 @@ mod tests {
     fn salt_round_trips_through_a_file() {
         let key = test_key();
         let mut file = Vec::new();
-        let (nonce, ciphertext) = key
-            .write_new_file_salt(&mut file, b"")
-            .unwrap()
-            .encrypt(0, b"data")
-            .unwrap();
+        let fc = key.write_new_file_salt(&mut file, b"").unwrap();
+        let mut sealed = seal(&fc, 0, b"data");
         let cipher = key.read_file_cipher(&mut file.as_slice(), b"").unwrap();
-        assert_eq!(cipher.decrypt(0, &nonce, &ciphertext).unwrap(), b"data");
+        assert_eq!(cipher.decrypt_in_place(0, &mut sealed).unwrap(), b"data");
     }
 
     #[test]
@@ -259,8 +282,8 @@ mod tests {
         let key = test_key();
         let plaintext = b"hello, encrypted world";
 
-        let (nonce, ciphertext) = cipher(&key).encrypt(0, plaintext).unwrap();
-        let decrypted = cipher(&key).decrypt(0, &nonce, &ciphertext).unwrap();
+        let mut sealed = seal(&cipher(&key), 0, plaintext);
+        let decrypted = cipher(&key).decrypt_in_place(0, &mut sealed).unwrap();
 
         assert_eq!(decrypted, plaintext);
     }
@@ -269,11 +292,10 @@ mod tests {
     fn wrong_key_fails() {
         let key = test_key();
         let wrong_key = EncryptionKey::from_bytes([0xFF; 32]);
-        let plaintext = b"secret data";
 
-        let (nonce, ciphertext) = cipher(&key).encrypt(0, plaintext).unwrap();
+        let mut sealed = seal(&cipher(&key), 0, b"secret data");
         let err = cipher(&wrong_key)
-            .decrypt(0, &nonce, &ciphertext)
+            .decrypt_in_place(0, &mut sealed)
             .unwrap_err();
 
         assert!(matches!(err, FormatError::DecryptionFailed));
@@ -282,26 +304,26 @@ mod tests {
     #[test]
     fn tampered_ciphertext_fails() {
         let key = test_key();
-        let plaintext = b"integrity check";
+        let mut sealed = seal(&cipher(&key), 0, b"integrity check");
+        // flip a byte in the ciphertext (after the nonce)
+        sealed[NONCE_SIZE] ^= 0xFF;
 
-        let (nonce, mut ciphertext) = cipher(&key).encrypt(0, plaintext).unwrap();
-        // flip a byte in the ciphertext
-        ciphertext[0] ^= 0xFF;
-
-        let err = cipher(&key).decrypt(0, &nonce, &ciphertext).unwrap_err();
+        let err = cipher(&key).decrypt_in_place(0, &mut sealed).unwrap_err();
         assert!(matches!(err, FormatError::DecryptionFailed));
     }
 
     #[test]
     fn a_record_moved_to_another_position_fails() {
         let key = test_key();
-        let (nonce, ciphertext) = cipher(&key).encrypt(3, b"data").unwrap();
+        let sealed = seal(&cipher(&key), 3, b"data");
+        let mut copy = sealed.clone();
         assert_eq!(
-            cipher(&key).decrypt(3, &nonce, &ciphertext).unwrap(),
+            cipher(&key).decrypt_in_place(3, &mut copy).unwrap(),
             b"data"
         );
+        let mut moved = sealed;
         assert!(matches!(
-            cipher(&key).decrypt(4, &nonce, &ciphertext),
+            cipher(&key).decrypt_in_place(4, &mut moved),
             Err(FormatError::DecryptionFailed)
         ));
     }
@@ -309,13 +331,10 @@ mod tests {
     #[test]
     fn empty_plaintext() {
         let key = test_key();
-        let plaintext = b"";
+        let mut sealed = seal(&cipher(&key), 0, b"");
+        assert_eq!(sealed.len(), NONCE_SIZE + TAG_SIZE);
 
-        let (nonce, ciphertext) = cipher(&key).encrypt(0, plaintext).unwrap();
-        // ciphertext should be exactly the auth tag size
-        assert_eq!(ciphertext.len(), TAG_SIZE);
-
-        let decrypted = cipher(&key).decrypt(0, &nonce, &ciphertext).unwrap();
+        let decrypted = cipher(&key).decrypt_in_place(0, &mut sealed).unwrap();
         assert!(decrypted.is_empty());
     }
 
@@ -324,13 +343,11 @@ mod tests {
         let key = test_key();
         let plaintext = b"same data";
 
-        let (nonce1, ct1) = cipher(&key).encrypt(0, plaintext).unwrap();
-        let (nonce2, ct2) = cipher(&key).encrypt(0, plaintext).unwrap();
+        let s1 = seal(&cipher(&key), 0, plaintext);
+        let s2 = seal(&cipher(&key), 0, plaintext);
 
-        // nonces should differ (probabilistically guaranteed with random nonces)
-        assert_ne!(nonce1, nonce2);
-        // ciphertexts should differ too
-        assert_ne!(ct1, ct2);
+        assert_ne!(&s1[..NONCE_SIZE], &s2[..NONCE_SIZE]);
+        assert_ne!(&s1[NONCE_SIZE..], &s2[NONCE_SIZE..]);
     }
 
     #[test]
@@ -362,7 +379,7 @@ mod tests {
         std::fs::write(&path, "too short").unwrap();
 
         let err = EncryptionKey::from_file(&path).unwrap_err();
-        assert!(matches!(err, FormatError::Io(_)));
+        assert!(matches!(err, FormatError::InvalidData(_)));
     }
 
     #[test]
@@ -373,7 +390,7 @@ mod tests {
         std::fs::write(&path, format!("a{}{}", "é", "b".repeat(61))).unwrap();
 
         let err = EncryptionKey::from_file(&path).unwrap_err();
-        assert!(matches!(err, FormatError::Io(_)));
+        assert!(matches!(err, FormatError::InvalidData(_)));
     }
 
     #[test]

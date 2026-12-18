@@ -3,6 +3,7 @@ name = "ember-protocol"
 description = "RESP3 wire protocol parser and serializer for ember"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -21,3 +22,6 @@ criterion = { workspace = true }
 [[bench]]
 name = "protocol"
 harness = false
+
+[lints]
+workspace = true

@@ -1,41 +1,45 @@
 //! Shared-secret authentication for cluster transport.
 //!
-//! When a `ClusterSecret` is configured, every gossip UDP message and replication
-//! frame is authenticated with HMAC-SHA256. Unauthenticated messages are silently
-//! dropped to prevent oracle attacks.
+//! When a [`ClusterSecret`] is configured, every gossip UDP message and
+//! replication frame is authenticated with HMAC-SHA256. Unauthenticated
+//! messages are silently dropped to prevent oracle attacks.
+
+use std::fmt;
+use std::io;
+use std::path::Path;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// HMAC tag length (SHA-256 output).
+/// HMAC tag length in bytes (SHA-256 output).
 pub const TAG_LEN: usize = 32;
 
 /// A shared secret used to authenticate cluster transport messages.
 ///
-/// Wraps the raw password bytes and provides sign/verify operations.
-/// The `Debug` impl redacts the secret to prevent accidental logging.
+/// Pre-computes the HMAC key schedule on construction so signing and
+/// verification only clone the initialized state. The [`Debug`](fmt::Debug)
+/// implementation redacts the secret to prevent accidental logging.
 pub struct ClusterSecret {
-    key: Vec<u8>,
+    template: HmacSha256,
 }
 
 impl ClusterSecret {
     /// Creates a secret from a password string.
     pub fn from_password(password: &str) -> Self {
-        Self {
-            key: password.as_bytes().to_vec(),
-        }
+        let template =
+            HmacSha256::new_from_slice(password.as_bytes()).expect("HMAC accepts any key length");
+        Self { template }
     }
 
-    /// Creates a secret by reading and trimming a file.
-    pub fn from_file(path: &std::path::Path) -> Result<Self, std::io::Error> {
+    /// Creates a secret by reading and trimming trailing whitespace from a file.
+    pub fn from_file(path: &Path) -> io::Result<Self> {
         let contents = std::fs::read_to_string(path)?;
         let password = contents.trim_end();
         if password.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "cluster auth password file is empty",
             ));
         }
@@ -44,23 +48,21 @@ impl ClusterSecret {
 
     /// Computes an HMAC-SHA256 tag over `payload`.
     pub fn sign(&self, payload: &[u8]) -> [u8; TAG_LEN] {
-        let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC accepts any key length");
+        let mut mac = self.template.clone();
         mac.update(payload);
         mac.finalize().into_bytes().into()
     }
 
     /// Verifies an HMAC-SHA256 tag in constant time.
     pub fn verify(&self, payload: &[u8], tag: &[u8]) -> bool {
-        if tag.len() != TAG_LEN {
-            return false;
-        }
-        let expected = self.sign(payload);
-        bool::from(expected.ct_eq(tag))
+        let mut mac = self.template.clone();
+        mac.update(payload);
+        mac.verify_slice(tag).is_ok()
     }
 }
 
-impl std::fmt::Debug for ClusterSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ClusterSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClusterSecret")
             .field("key", &"[redacted]")
             .finish()
@@ -70,6 +72,7 @@ impl std::fmt::Debug for ClusterSecret {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn sign_and_verify_roundtrip() {
@@ -103,8 +106,23 @@ mod tests {
     #[test]
     fn debug_redacts_secret() {
         let secret = ClusterSecret::from_password("super-secret");
-        let debug = format!("{:?}", secret);
+        let debug = format!("{secret:?}");
         assert!(!debug.contains("super-secret"));
         assert!(debug.contains("redacted"));
+    }
+
+    #[test]
+    fn from_file_trims_trailing_whitespace_and_rejects_empty() {
+        let mut valid = tempfile::NamedTempFile::new().unwrap();
+        writeln!(valid, "file-secret").unwrap();
+        let from_file = ClusterSecret::from_file(valid.path()).unwrap();
+        let from_pass = ClusterSecret::from_password("file-secret");
+        let tag = from_pass.sign(b"payload");
+        assert!(from_file.verify(b"payload", &tag));
+
+        let mut empty = tempfile::NamedTempFile::new().unwrap();
+        writeln!(empty, "   ").unwrap();
+        let err = ClusterSecret::from_file(empty.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

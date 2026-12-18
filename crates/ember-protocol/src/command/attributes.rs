@@ -55,6 +55,10 @@ impl Command {
             Command::Set { .. } => "set",
             Command::MGet { .. } => "mget",
             Command::MSet { .. } => "mset",
+            Command::MSetNx { .. } => "msetnx",
+            Command::GetSet { .. } => "getset",
+            Command::GetDel { .. } => "getdel",
+            Command::GetEx { .. } => "getex",
             Command::Incr { .. } => "incr",
             Command::Decr { .. } => "decr",
             Command::IncrBy { .. } => "incrby",
@@ -81,6 +85,9 @@ impl Command {
             Command::ObjectEncoding { .. } => "object",
             Command::ObjectRefcount { .. } => "object",
             Command::Keys { .. } => "keys",
+            Command::RandomKey => "randomkey",
+            Command::Touch { .. } => "touch",
+            Command::Sort { .. } => "sort",
             Command::Scan { .. } => "scan",
             Command::SScan { .. } => "sscan",
             Command::HScan { .. } => "hscan",
@@ -111,6 +118,7 @@ impl Command {
             Command::ConfigGet { .. } => "config",
             Command::ConfigSet { .. } => "config",
             Command::ConfigRewrite => "config",
+            Command::Command { .. } => "command",
             Command::Multi => "multi",
             Command::Exec => "exec",
             Command::Discard => "discard",
@@ -133,10 +141,7 @@ impl Command {
             Command::LRem { .. } => "lrem",
             Command::LPos { .. } => "lpos",
             Command::LMove { .. } => "lmove",
-            Command::GetDel { .. } => "getdel",
-            Command::GetEx { .. } => "getex",
-            Command::GetSet { .. } => "getset",
-            Command::MSetNx { .. } => "msetnx",
+            Command::Lmpop { .. } => "lmpop",
 
             // sorted set
             Command::ZAdd { .. } => "zadd",
@@ -153,7 +158,6 @@ impl Command {
             Command::ZRevRangeByScore { .. } => "zrevrangebyscore",
             Command::ZPopMin { .. } => "zpopmin",
             Command::ZPopMax { .. } => "zpopmax",
-            Command::Lmpop { .. } => "lmpop",
             Command::Zmpop { .. } => "zmpop",
             Command::ZDiff { .. } => "zdiff",
             Command::ZInter { .. } => "zinter",
@@ -171,6 +175,7 @@ impl Command {
             Command::HExists { .. } => "hexists",
             Command::HLen { .. } => "hlen",
             Command::HIncrBy { .. } => "hincrby",
+            Command::HIncrByFloat { .. } => "hincrbyfloat",
             Command::HKeys { .. } => "hkeys",
             Command::HVals { .. } => "hvals",
             Command::HMGet { .. } => "hmget",
@@ -256,20 +261,13 @@ impl Command {
             Command::ProtoFind { .. } => "proto.find",
 
             // acl
-            Command::AclWhoAmI => "acl",
-            Command::AclList => "acl",
-            Command::AclUsers => "acl",
-            Command::AclGetUser { .. } => "acl",
-            Command::AclDelUser { .. } => "acl",
-            Command::AclSetUser { .. } => "acl",
-            Command::AclCat { .. } => "acl",
-
-            Command::RandomKey => "randomkey",
-            Command::Touch { .. } => "touch",
-            Command::Sort { .. } => "sort",
-
-            Command::Command { .. } => "command",
-            Command::HIncrByFloat { .. } => "hincrbyfloat",
+            Command::AclWhoAmI
+            | Command::AclList
+            | Command::AclUsers
+            | Command::AclGetUser { .. }
+            | Command::AclDelUser { .. }
+            | Command::AclSetUser { .. }
+            | Command::AclCat { .. } => "acl",
 
             Command::Unknown(_) => "unknown",
         }
@@ -296,17 +294,22 @@ impl Command {
     /// compares this mask with the categories a user may run. As in Redis,
     /// every admin command is also dangerous.
     pub fn acl_categories(&self) -> u64 {
-        use category::*;
+        use category::{
+            ADMIN, CLUSTER, CONNECTION, DANGEROUS, FAST, HASH, KEYSPACE, LIST, PUBSUB, READ,
+            SERVER, SET, SLOW, SORTEDSET, STRING, TRANSACTION, WRITE,
+        };
 
         let categories = match self {
             // connection
-            Command::Ping(_) | Command::Echo(_) => CONNECTION | FAST,
-            Command::Auth { .. } | Command::Quit => CONNECTION | FAST,
+            Command::Ping(_)
+            | Command::Echo(_)
+            | Command::Auth { .. }
+            | Command::Quit
+            | Command::AclWhoAmI => CONNECTION | FAST,
             Command::ClientId | Command::ClientGetName | Command::ClientSetName { .. } => {
                 CONNECTION | SLOW
             }
-            Command::ClientList => CONNECTION | ADMIN | SLOW,
-            Command::Monitor => CONNECTION | ADMIN | SLOW,
+            Command::ClientList | Command::Monitor => CONNECTION | ADMIN | SLOW,
 
             // string — reads
             Command::Get { .. }
@@ -330,50 +333,58 @@ impl Command {
             | Command::Decr { .. }
             | Command::IncrBy { .. }
             | Command::DecrBy { .. }
-            | Command::IncrByFloat { .. } => WRITE | STRING | FAST,
+            | Command::IncrByFloat { .. }
+            | Command::GetDel { .. }
+            | Command::GetEx { .. } => WRITE | STRING | FAST,
 
             // keyspace — reads
-            Command::Exists { .. } | Command::Type { .. } | Command::Touch { .. } => {
-                READ | KEYSPACE | FAST
-            }
-            Command::RandomKey => READ | KEYSPACE | FAST,
-            Command::Keys { .. } => READ | KEYSPACE | DANGEROUS | SLOW,
-            Command::Sort { .. } => WRITE | SET | SORTEDSET | LIST | SLOW,
-            Command::Scan { .. }
-            | Command::SScan { .. }
-            | Command::HScan { .. }
-            | Command::ZScan { .. } => READ | KEYSPACE | SLOW,
-            Command::Ttl { .. }
+            Command::Exists { .. }
+            | Command::Type { .. }
+            | Command::Touch { .. }
+            | Command::RandomKey
+            | Command::Ttl { .. }
             | Command::Pttl { .. }
             | Command::Expiretime { .. }
             | Command::Pexpiretime { .. }
             | Command::ObjectEncoding { .. }
             | Command::ObjectRefcount { .. } => READ | KEYSPACE | FAST,
+            Command::Keys { .. } => READ | KEYSPACE | DANGEROUS | SLOW,
+            Command::Sort { .. } => WRITE | SET | SORTEDSET | LIST | SLOW,
+            Command::Scan { .. }
+            | Command::SScan { .. }
+            | Command::HScan { .. }
+            | Command::ZScan { .. }
+            | Command::MemoryUsage { .. } => READ | KEYSPACE | SLOW,
 
             // keyspace — writes
-            Command::Del { .. } | Command::Unlink { .. } => WRITE | KEYSPACE | FAST,
-            Command::Rename { .. } | Command::Copy { .. } => WRITE | KEYSPACE | SLOW,
-            Command::Expire { .. }
+            Command::Del { .. }
+            | Command::Unlink { .. }
+            | Command::Expire { .. }
             | Command::Expireat { .. }
             | Command::Pexpire { .. }
             | Command::Pexpireat { .. }
             | Command::Persist { .. } => WRITE | KEYSPACE | FAST,
+            Command::Rename { .. } | Command::Copy { .. } => WRITE | KEYSPACE | SLOW,
 
             // list — reads
-            Command::LRange { .. } | Command::LLen { .. } => READ | LIST | SLOW,
+            Command::LRange { .. } | Command::LLen { .. } | Command::LPos { .. } => {
+                READ | LIST | SLOW
+            }
             Command::LIndex { .. } => READ | LIST | FAST,
-            Command::LPos { .. } => READ | LIST | SLOW,
 
             // list — writes
             Command::LPush { .. }
             | Command::RPush { .. }
             | Command::LPop { .. }
             | Command::RPop { .. }
-            | Command::LSet { .. } => WRITE | LIST | FAST,
-            Command::LTrim { .. } | Command::LInsert { .. } | Command::LRem { .. } => {
-                WRITE | LIST | SLOW
-            }
-            Command::BLPop { .. } | Command::BRPop { .. } => WRITE | LIST | SLOW,
+            | Command::LSet { .. }
+            | Command::LMove { .. } => WRITE | LIST | FAST,
+            Command::LTrim { .. }
+            | Command::LInsert { .. }
+            | Command::LRem { .. }
+            | Command::BLPop { .. }
+            | Command::BRPop { .. }
+            | Command::Lmpop { .. } => WRITE | LIST | SLOW,
 
             // sorted set — reads
             Command::ZScore { .. }
@@ -384,7 +395,11 @@ impl Command {
             Command::ZRange { .. }
             | Command::ZRevRange { .. }
             | Command::ZRangeByScore { .. }
-            | Command::ZRevRangeByScore { .. } => READ | SORTEDSET | SLOW,
+            | Command::ZRevRangeByScore { .. }
+            | Command::ZDiff { .. }
+            | Command::ZInter { .. }
+            | Command::ZUnion { .. }
+            | Command::ZRandMember { .. } => READ | SORTEDSET | SLOW,
 
             // sorted set — writes
             Command::ZAdd { .. }
@@ -392,27 +407,10 @@ impl Command {
             | Command::ZIncrBy { .. }
             | Command::ZPopMin { .. }
             | Command::ZPopMax { .. }
-            | Command::Zmpop { .. } => WRITE | SORTEDSET | SLOW,
-
-            // list — multi-key pop (Redis 7.0+)
-            Command::Lmpop { .. } => WRITE | LIST | SLOW,
-
-            // sorted set — reads (Redis 6.2+)
-            Command::ZDiff { .. }
-            | Command::ZInter { .. }
-            | Command::ZUnion { .. }
-            | Command::ZRandMember { .. } => READ | SORTEDSET | SLOW,
-
-            // sorted set — store variants (Redis 6.2+)
-            Command::ZDiffStore { .. }
+            | Command::Zmpop { .. }
+            | Command::ZDiffStore { .. }
             | Command::ZInterStore { .. }
             | Command::ZUnionStore { .. } => WRITE | SORTEDSET | SLOW,
-
-            // string extras (Redis 6.2+)
-            Command::GetDel { .. } | Command::GetEx { .. } => WRITE | STRING | FAST,
-
-            // list extras (Redis 6.2+)
-            Command::LMove { .. } => WRITE | LIST | FAST,
 
             // hash — reads
             Command::HGet { .. } | Command::HExists { .. } | Command::HLen { .. } => {
@@ -425,48 +423,60 @@ impl Command {
             | Command::HRandField { .. } => READ | HASH | SLOW,
 
             // hash — writes
-            Command::HSet { .. } | Command::HDel { .. } | Command::HIncrBy { .. } => {
-                WRITE | HASH | FAST
-            }
+            Command::HSet { .. }
+            | Command::HDel { .. }
+            | Command::HIncrBy { .. }
+            | Command::HIncrByFloat { .. } => WRITE | HASH | FAST,
 
             // set — reads
             Command::SIsMember { .. } | Command::SCard { .. } | Command::SMisMember { .. } => {
                 READ | SET | FAST
             }
-            Command::SMembers { .. } | Command::SRandMember { .. } => READ | SET | SLOW,
-            Command::SUnion { .. } | Command::SInter { .. } | Command::SDiff { .. } => {
-                READ | SET | SLOW
-            }
-            Command::SInterCard { .. } => READ | SET | SLOW,
+            Command::SMembers { .. }
+            | Command::SRandMember { .. }
+            | Command::SUnion { .. }
+            | Command::SInter { .. }
+            | Command::SDiff { .. }
+            | Command::SInterCard { .. } => READ | SET | SLOW,
 
             // set — writes
-            Command::SAdd { .. } | Command::SRem { .. } | Command::SPop { .. } => {
-                WRITE | SET | FAST
-            }
-            Command::SMove { .. } => WRITE | SET | FAST,
+            Command::SAdd { .. }
+            | Command::SRem { .. }
+            | Command::SPop { .. }
+            | Command::SMove { .. } => WRITE | SET | FAST,
             Command::SUnionStore { .. }
             | Command::SInterStore { .. }
             | Command::SDiffStore { .. } => WRITE | SET | SLOW,
 
-            // server
+            // server & ACL
             Command::DbSize => SERVER | KEYSPACE | READ | FAST,
-            Command::Info { .. } => SERVER | SLOW,
+            Command::Info { .. } | Command::AclCat { .. } | Command::Command { .. } => {
+                SERVER | SLOW
+            }
             Command::Time | Command::LastSave | Command::Role | Command::Wait { .. } => {
                 SERVER | FAST
             }
-            Command::BgSave | Command::BgRewriteAof => SERVER | ADMIN | SLOW,
-            Command::FlushDb { .. } => KEYSPACE | WRITE | ADMIN | DANGEROUS | SLOW,
-            Command::FlushAll { .. } => KEYSPACE | WRITE | ADMIN | DANGEROUS | SLOW,
-            Command::MemoryUsage { .. } => READ | KEYSPACE | SLOW,
-            Command::ConfigGet { .. } => SERVER | ADMIN | SLOW,
-            Command::ConfigSet { .. } | Command::ConfigRewrite => SERVER | ADMIN | SLOW,
-            Command::SlowLogGet { .. } | Command::SlowLogLen | Command::SlowLogReset => {
-                SERVER | ADMIN | SLOW
-            }
+            Command::BgSave
+            | Command::BgRewriteAof
+            | Command::ConfigGet { .. }
+            | Command::ConfigSet { .. }
+            | Command::ConfigRewrite
+            | Command::SlowLogGet { .. }
+            | Command::SlowLogLen
+            | Command::SlowLogReset
+            | Command::AclList
+            | Command::AclUsers
+            | Command::AclGetUser { .. }
+            | Command::AclSetUser { .. }
+            | Command::AclDelUser { .. } => SERVER | ADMIN | SLOW,
+            Command::FlushDb { .. } | Command::FlushAll { .. } => KEYSPACE | WRITE | ADMIN | SLOW,
 
             // transactions
-            Command::Multi | Command::Exec | Command::Discard => TRANSACTION | FAST,
-            Command::Watch { .. } | Command::Unwatch => TRANSACTION | FAST,
+            Command::Multi
+            | Command::Exec
+            | Command::Discard
+            | Command::Watch { .. }
+            | Command::Unwatch => TRANSACTION | FAST,
 
             // cluster
             Command::ClusterInfo
@@ -488,7 +498,7 @@ impl Command {
             | Command::ClusterCountKeysInSlot { .. }
             | Command::ClusterGetKeysInSlot { .. } => CLUSTER | ADMIN | SLOW,
             Command::Migrate { .. } | Command::Restore { .. } => {
-                CLUSTER | KEYSPACE | WRITE | ADMIN | DANGEROUS | SLOW
+                CLUSTER | KEYSPACE | WRITE | ADMIN | SLOW
             }
             Command::Asking => CLUSTER | FAST,
 
@@ -496,11 +506,11 @@ impl Command {
             Command::Subscribe { .. }
             | Command::Unsubscribe { .. }
             | Command::PSubscribe { .. }
-            | Command::PUnsubscribe { .. } => PUBSUB | SLOW,
-            Command::Publish { .. } => PUBSUB | FAST,
-            Command::PubSubChannels { .. }
+            | Command::PUnsubscribe { .. }
+            | Command::PubSubChannels { .. }
             | Command::PubSubNumSub { .. }
             | Command::PubSubNumPat => PUBSUB | SLOW,
+            Command::Publish { .. } => PUBSUB | FAST,
 
             // vector
             Command::VAdd { .. } | Command::VAddBatch { .. } | Command::VRem { .. } => WRITE | SLOW,
@@ -511,7 +521,7 @@ impl Command {
             | Command::VInfo { .. } => READ | SLOW,
 
             // protobuf
-            Command::ProtoRegister { .. } => WRITE | ADMIN | DANGEROUS | SERVER | SLOW,
+            Command::ProtoRegister { .. } => WRITE | ADMIN | SERVER | SLOW,
             Command::ProtoSet { .. }
             | Command::ProtoSetField { .. }
             | Command::ProtoDelField { .. } => WRITE | STRING | SLOW,
@@ -522,17 +532,6 @@ impl Command {
             | Command::ProtoGetField { .. }
             | Command::ProtoScan { .. }
             | Command::ProtoFind { .. } => READ | STRING | SLOW,
-
-            // ACL commands
-            Command::AclWhoAmI => CONNECTION | FAST,
-            Command::AclList | Command::AclUsers | Command::AclGetUser { .. } => {
-                SERVER | ADMIN | SLOW
-            }
-            Command::AclSetUser { .. } | Command::AclDelUser { .. } => SERVER | ADMIN | SLOW,
-            Command::AclCat { .. } => SERVER | SLOW,
-
-            Command::Command { .. } => SERVER | SLOW,
-            Command::HIncrByFloat { .. } => WRITE | HASH | FAST,
 
             Command::Unknown(_) => 0,
         };
@@ -677,13 +676,13 @@ impl Command {
                 source,
                 destination,
                 ..
-            } => CommandKeys::two(source, destination),
-            Command::SMove {
+            }
+            | Command::SMove {
                 source,
                 destination,
                 ..
-            } => CommandKeys::two(source, destination),
-            Command::Copy {
+            }
+            | Command::Copy {
                 source,
                 destination,
                 ..
@@ -838,6 +837,6 @@ impl<'a> CommandKeys<'a> {
     }
 
     pub fn is_empty(self) -> bool {
-        self.iter().next().is_none()
+        self.first.is_none() && self.list.is_empty() && self.pairs.is_empty() && self.last.is_none()
     }
 }

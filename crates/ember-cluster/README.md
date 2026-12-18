@@ -18,10 +18,11 @@ distributed coordination for [ember](https://github.com/kacy/ember). provides cl
 |--------|-------------|
 | `slots` | CRC16 hash function, slot-to-node mapping, slot ranges |
 | `topology` | `NodeId`, `ClusterNode`, `ClusterState`, health tracking |
-| `gossip` | SWIM protocol engine, membership events, probe management |
-| `migration` | migration state machine, batch streaming, key tracking |
-| `message` | binary wire format for gossip messages |
-| `error` | cluster-specific error types with MOVED/ASK support |
+| `nodes_conf` | `nodes.conf` serialization and parsing |
+| `gossip` | SWIM protocol engine, dissemination queue, failure detector |
+| `migration` | active slot migration and in-flight key transfer tracking |
+| `message` | binary wire format for gossip and election messages |
+| `error` | topology operation error types |
 | `auth` | HMAC-SHA256 cluster transport authentication |
 | `election` | replica failover election state machine |
 

@@ -7,7 +7,7 @@ use std::hint::black_box;
 
 use bytes::{Bytes, BytesMut};
 use criterion::{criterion_group, criterion_main, Criterion};
-use ember_protocol::{parse_frame, Command, Frame};
+use ember_protocol::{parse_frame, parse_request, Command, Frame};
 
 /// Builds the raw RESP3 bytes for `SET <key> <value>` where value is `size` bytes.
 fn build_set_bytes(key: &str, value_size: usize) -> Vec<u8> {
@@ -44,6 +44,32 @@ fn bench_parse(c: &mut Criterion) {
     let set_1k = build_set_bytes("key:12345", 1024);
     group.bench_function("set_1KB", |b| {
         b.iter(|| black_box(parse_frame(&set_1k).unwrap().unwrap()));
+    });
+
+    group.finish();
+}
+
+fn bench_parse_request(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_request");
+
+    let ping = b"*1\r\n$4\r\nPING\r\n";
+    group.bench_function("ping", |b| {
+        b.iter(|| black_box(parse_request(ping).unwrap().unwrap()));
+    });
+
+    let get_cmd = b"*2\r\n$3\r\nGET\r\n$9\r\nkey:12345\r\n";
+    group.bench_function("get", |b| {
+        b.iter(|| black_box(parse_request(get_cmd).unwrap().unwrap()));
+    });
+
+    let set_64 = build_set_bytes("key:12345", 64);
+    group.bench_function("set_64B", |b| {
+        b.iter(|| black_box(parse_request(&set_64).unwrap().unwrap()));
+    });
+
+    let set_1k = build_set_bytes("key:12345", 1024);
+    group.bench_function("set_1KB", |b| {
+        b.iter(|| black_box(parse_request(&set_1k).unwrap().unwrap()));
     });
 
     group.finish();
@@ -108,5 +134,11 @@ fn bench_command_parse(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_parse, bench_serialize, bench_command_parse);
+criterion_group!(
+    benches,
+    bench_parse,
+    bench_parse_request,
+    bench_serialize,
+    bench_command_parse
+);
 criterion_main!(benches);

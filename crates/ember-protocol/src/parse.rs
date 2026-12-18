@@ -1,29 +1,14 @@
-//! Zero-copy RESP3 parser.
+//! Synchronous RESP3 wire protocol parser.
 //!
-//! Operates on buffered byte slices. The caller is responsible for reading
-//! data from the network into a buffer — this parser is purely synchronous.
+//! Operates on buffered byte slices without consuming them, returning
+//! `Ok(None)` when more network bytes are needed so the caller can retry
+//! once additional data arrives.
 //!
-//! The parser uses a `Cursor<&[u8]>` to track its position through the
-//! input buffer without consuming it, allowing the caller to retry once
-//! more data arrives.
-//!
-//! # Single-pass design
-//!
-//! Earlier versions used a two-pass approach: `check()` to validate a
-//! complete frame exists, then `parse()` to build Frame values. This
-//! scanned every byte twice. The current implementation does a single
-//! pass that builds Frame values directly, returning `Incomplete` if
-//! the buffer doesn't contain enough data yet.
-//!
-//! # Zero-copy bulk strings
-//!
-//! When parsing from a `Bytes` buffer via [`parse_frame_bytes`], bulk
-//! string data is returned as a zero-copy `Bytes::slice()` into the
-//! original buffer. This avoids a heap allocation per bulk string.
-//! The fallback [`parse_frame`] copies bulk data for callers that
-//! only have a `&[u8]`.
-
-use std::io::Cursor;
+//! - [`parse_frame`] parses general RESP3 frames (responses and nested
+//!   structures) in a single pass.
+//! - [`parse_request`] parses client requests: either a flat RESP array of
+//!   bulk strings (validated to be complete before allocating any `Frame`
+//!   values) or a Redis-style inline text command.
 
 use bytes::Bytes;
 
@@ -48,39 +33,29 @@ const MAX_BULK_LEN: i64 = 512 * 1024 * 1024;
 /// while still letting the Vec grow organically as elements are parsed.
 const PREALLOC_CAP: usize = 1024;
 
-/// Zero-copy frame parser. Bulk string data is returned as `Bytes::slice()`
-/// into the input buffer, avoiding a heap copy per bulk string.
-///
-/// Use this on the hot path when the caller has a `Bytes` (e.g. from
-/// `BytesMut::freeze()`).
-///
-/// Returns `Ok(Some((frame, consumed)))` if a complete frame was parsed,
-/// `Ok(None)` if the buffer doesn't contain enough data yet,
-/// or `Err(...)` if the data is malformed.
-#[inline]
-pub fn parse_frame_bytes(buf: &Bytes) -> Result<Option<(Frame, usize)>, ProtocolError> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
+/// Stack span buffer size for `parse_command_array`. Most Redis commands
+/// have at most 8 arguments, avoiding a heap allocation for the span table.
+const INLINE_ARG_SPANS: usize = 8;
 
-    let mut cursor = Cursor::new(buf.as_ref());
+/// Internal parser error distinguishing incomplete input from malformed frames.
+enum ParseError {
+    Incomplete,
+    Protocol(ProtocolError),
+}
 
-    match try_parse(&mut cursor, Some(buf), 0) {
-        Ok(frame) => {
-            let consumed = cursor.position() as usize;
-            Ok(Some((frame, consumed)))
-        }
-        Err(ProtocolError::Incomplete) => Ok(None),
-        Err(e) => Err(e),
+impl From<ProtocolError> for ParseError {
+    #[inline]
+    fn from(err: ProtocolError) -> Self {
+        Self::Protocol(err)
     }
 }
 
 /// Checks whether `buf` contains a complete RESP3 frame and parses it.
 ///
-/// Bulk string data is copied out of the buffer. Prefer [`parse_frame_bytes`]
-/// on hot paths when a `Bytes` reference is available.
+/// Bulk string data is copied into independent `Bytes` buffers so parsed
+/// values do not pin the caller's read buffer.
 ///
-/// Returns `Ok(Some(frame))` if a complete frame was parsed,
+/// Returns `Ok(Some((frame, consumed)))` if a complete frame was parsed,
 /// `Ok(None)` if the buffer doesn't contain enough data yet,
 /// or `Err(...)` if the data is malformed.
 #[inline]
@@ -89,15 +64,11 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolError> 
         return Ok(None);
     }
 
-    let mut cursor = Cursor::new(buf);
-
-    match try_parse(&mut cursor, None, 0) {
-        Ok(frame) => {
-            let consumed = cursor.position() as usize;
-            Ok(Some((frame, consumed)))
-        }
-        Err(ProtocolError::Incomplete) => Ok(None),
-        Err(e) => Err(e),
+    let mut pos = 0;
+    match try_parse(buf, &mut pos, 0) {
+        Ok(frame) => Ok(Some((frame, pos))),
+        Err(ParseError::Incomplete) => Ok(None),
+        Err(ParseError::Protocol(e)) => Err(e),
     }
 }
 
@@ -136,7 +107,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolError
         }
 
         let window = &rest[..rest.len().min(MAX_INLINE_LEN + 1)];
-        let Some(nl) = window.iter().position(|&b| b == b'\n') else {
+        let Some(nl) = memchr::memchr(b'\n', window) else {
             if rest.len() > MAX_INLINE_LEN {
                 return Err(inline_error("inline command too long"));
             }
@@ -167,9 +138,37 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolError
 /// client from making every read scan a growing line.
 const MAX_LENGTH_LINE: usize = 32;
 
+/// Scans one `$len\r\n<payload>\r\n` bulk string at `buf[*pos..]`, advancing
+/// `*pos` past the trailing `\r\n` and returning `Some((payload_start, len))`.
+/// Returns `Ok(None)` when more input bytes are needed.
+#[inline]
+fn scan_bulk_span(buf: &[u8], pos: &mut usize) -> Result<Option<(usize, usize)>, ProtocolError> {
+    let Some(len) = length_line(buf, pos, b'$')? else {
+        return Ok(None);
+    };
+    if len < 0 {
+        return Err(ProtocolError::InvalidFrameLength(len));
+    }
+    if len > MAX_BULK_LEN {
+        return Err(ProtocolError::BulkStringTooLarge(len as usize));
+    }
+    let len = len as usize;
+    if buf.len().saturating_sub(*pos) < len + 2 {
+        return Ok(None);
+    }
+    let start = *pos;
+    let end = start + len;
+    if &buf[end..end + 2] != b"\r\n" {
+        return Err(ProtocolError::InvalidFrameLength(len as i64));
+    }
+    *pos = end + 2;
+    Ok(Some((start, len)))
+}
+
 /// Parses a request sent as a RESP array of bulk strings. The first pass
-/// only finds where each argument ends, so a request that arrives a piece
-/// at a time costs no allocations until it is complete.
+/// validates completeness and records each bulk string's `(start, len)` span
+/// (on the stack for up to 8 arguments), so incomplete requests allocate
+/// nothing and pass 2 copies each bulk string directly without re-parsing.
 fn parse_command_array(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolError> {
     let mut pos = 0;
     let Some(count) = length_line(buf, &mut pos, b'*')? else {
@@ -183,41 +182,46 @@ fn parse_command_array(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolErr
     }
     let count = count as usize;
 
-    let args_start = pos;
-    for _ in 0..count {
-        let Some(len) = length_line(buf, &mut pos, b'$')? else {
-            return Ok(None);
-        };
-        if len < 0 {
-            return Err(ProtocolError::InvalidFrameLength(len));
+    let args = if count <= INLINE_ARG_SPANS {
+        let mut spans = [(0usize, 0usize); INLINE_ARG_SPANS];
+        for slot in &mut spans[..count] {
+            let Some(span) = scan_bulk_span(buf, &mut pos)? else {
+                return Ok(None);
+            };
+            *slot = span;
         }
-        if len > MAX_BULK_LEN {
-            return Err(ProtocolError::BulkStringTooLarge(len as usize));
+        build_bulk_frames(buf, &spans[..count])
+    } else {
+        // Bound initial capacity by both PREALLOC_CAP and what could fit in buf
+        // (each bulk string is at least "$0\r\n\r\n" = 6 bytes).
+        let est = count
+            .min(buf.len().saturating_sub(pos) / 6)
+            .min(PREALLOC_CAP);
+        let mut spans = Vec::with_capacity(est);
+        for _ in 0..count {
+            let Some(span) = scan_bulk_span(buf, &mut pos)? else {
+                return Ok(None);
+            };
+            spans.push(span);
         }
-        let end = pos + len as usize;
-        if buf.len() < end + 2 {
-            return Ok(None);
-        }
-        if &buf[end..end + 2] != b"\r\n" {
-            return Err(ProtocolError::InvalidFrameLength(len));
-        }
-        pos = end + 2;
-    }
+        build_bulk_frames(buf, &spans)
+    };
 
-    // the request is complete and well formed: build it
-    let mut args = Vec::with_capacity(count);
-    let mut at = args_start;
-    for _ in 0..count {
-        let len = length_line(buf, &mut at, b'$')?.expect("checked above") as usize;
-        args.push(Frame::Bulk(Bytes::copy_from_slice(&buf[at..at + len])));
-        at += len + 2;
-    }
     Ok(Some((Frame::Array(args), pos)))
+}
+
+#[inline]
+fn build_bulk_frames(buf: &[u8], spans: &[(usize, usize)]) -> Vec<Frame> {
+    spans
+        .iter()
+        .map(|&(start, len)| Frame::Bulk(Bytes::copy_from_slice(&buf[start..start + len])))
+        .collect()
 }
 
 /// Reads a line such as `*3` or `$5` at `pos`, which must start with
 /// `prefix`, and moves `pos` past it. Returns `None` when the line isn't
 /// complete yet.
+#[inline]
 fn length_line(buf: &[u8], pos: &mut usize, prefix: u8) -> Result<Option<i64>, ProtocolError> {
     let rest = &buf[*pos..];
     match rest.first() {
@@ -226,7 +230,7 @@ fn length_line(buf: &[u8], pos: &mut usize, prefix: u8) -> Result<Option<i64>, P
         Some(_) => {}
     }
     let window = &rest[..rest.len().min(MAX_LENGTH_LINE)];
-    let Some(cr) = window.windows(2).position(|w| w == b"\r\n") else {
+    let Some(cr) = find_crlf_in(window) else {
         if rest.len() >= MAX_LENGTH_LINE {
             return Err(ProtocolError::InvalidCommandFrame(
                 "length line too long".into(),
@@ -234,7 +238,7 @@ fn length_line(buf: &[u8], pos: &mut usize, prefix: u8) -> Result<Option<i64>, P
         }
         return Ok(None);
     };
-    let n = parse_i64_bytes(&rest[1..cr])?;
+    let n = parse_i64_bytes(&rest[1..cr]).ok_or(ProtocolError::InvalidInteger)?;
     *pos += cr + 2;
     Ok(Some(n))
 }
@@ -319,228 +323,165 @@ fn inline_error(msg: &str) -> ProtocolError {
 // single-pass parser: validates and builds Frame values in one traversal
 // ---------------------------------------------------------------------------
 
-/// Parses a complete RESP3 frame from the cursor position, returning
-/// `Incomplete` if the buffer doesn't contain enough data.
-///
-/// When `src` is `Some`, bulk string bytes are sliced zero-copy from the
-/// source buffer. When `None`, they are copied.
-fn try_parse(
-    cursor: &mut Cursor<&[u8]>,
-    src: Option<&Bytes>,
-    depth: usize,
-) -> Result<Frame, ProtocolError> {
-    let prefix = read_byte(cursor)?;
+/// Parses a complete RESP3 frame starting at `buf[*pos]`, returning
+/// [`ParseError::Incomplete`] if more data is needed.
+fn try_parse(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Frame, ParseError> {
+    let prefix = read_byte(buf, pos)?;
 
     match prefix {
-        b'+' => {
-            let line = read_line(cursor)?;
+        b'+' | b'-' => {
+            let line = read_line(buf, pos)?;
+            let kind = if prefix == b'+' { "simple" } else { "error" };
             let s = std::str::from_utf8(line).map_err(|_| {
-                ProtocolError::InvalidCommandFrame("invalid utf-8 in simple string".into())
+                ProtocolError::InvalidCommandFrame(format!("invalid utf-8 in {kind} string"))
             })?;
-            Ok(Frame::Simple(s.to_owned()))
+            Ok(if prefix == b'+' {
+                Frame::Simple(s.to_owned())
+            } else {
+                Frame::Error(s.to_owned())
+            })
         }
-        b'-' => {
-            let line = read_line(cursor)?;
-            let s = std::str::from_utf8(line).map_err(|_| {
-                ProtocolError::InvalidCommandFrame("invalid utf-8 in error string".into())
-            })?;
-            Ok(Frame::Error(s.to_owned()))
-        }
-        b':' => {
-            let val = read_integer_line(cursor)?;
-            Ok(Frame::Integer(val))
-        }
+        b':' => Ok(Frame::Integer(read_integer_line(buf, pos)?)),
         b'$' => {
-            let len = read_integer_line(cursor)?;
+            let len = read_integer_line(buf, pos)?;
             if len < 0 {
-                return Err(ProtocolError::InvalidFrameLength(len));
+                return Err(ProtocolError::InvalidFrameLength(len).into());
             }
             if len > MAX_BULK_LEN {
-                return Err(ProtocolError::BulkStringTooLarge(len as usize));
+                return Err(ProtocolError::BulkStringTooLarge(len as usize).into());
             }
             let len = len as usize;
 
-            // need `len` bytes of data + \r\n
-            let remaining = remaining(cursor);
-            if remaining < len + 2 {
-                return Err(ProtocolError::Incomplete);
+            if buf.len().saturating_sub(*pos) < len + 2 {
+                return Err(ParseError::Incomplete);
             }
 
-            let pos = cursor.position() as usize;
-
-            // verify trailing \r\n (scope the borrow so we can mutate cursor after)
-            {
-                let buf = cursor.get_ref();
-                if buf[pos + len] != b'\r' || buf[pos + len + 1] != b'\n' {
-                    return Err(ProtocolError::InvalidFrameLength(len as i64));
-                }
+            let start = *pos;
+            let end = start + len;
+            if &buf[end..end + 2] != b"\r\n" {
+                return Err(ProtocolError::InvalidFrameLength(len as i64).into());
             }
+            *pos = end + 2;
 
-            cursor.set_position((pos + len + 2) as u64);
-
-            // zero-copy when source Bytes is available, copy otherwise
-            let data = match src {
-                Some(b) => b.slice(pos..pos + len),
-                None => Bytes::copy_from_slice(&cursor.get_ref()[pos..pos + len]),
-            };
-            Ok(Frame::Bulk(data))
+            Ok(Frame::Bulk(Bytes::copy_from_slice(&buf[start..end])))
         }
-        b'*' => {
+        b'*' | b'%' => {
             let next_depth = depth + 1;
             if next_depth > MAX_NESTING_DEPTH {
-                return Err(ProtocolError::NestingTooDeep(MAX_NESTING_DEPTH));
+                return Err(ProtocolError::NestingTooDeep(MAX_NESTING_DEPTH).into());
             }
 
-            let count = read_integer_line(cursor)?;
+            let count = read_integer_line(buf, pos)?;
             if count < 0 {
-                return Err(ProtocolError::InvalidFrameLength(count));
+                return Err(ProtocolError::InvalidFrameLength(count).into());
             }
             if count as usize > MAX_ARRAY_ELEMENTS {
-                return Err(ProtocolError::TooManyElements(count as usize));
+                return Err(ProtocolError::TooManyElements(count as usize).into());
             }
-
             let count = count as usize;
-            let mut frames = Vec::with_capacity(count.min(PREALLOC_CAP));
-            for _ in 0..count {
-                frames.push(try_parse(cursor, src, next_depth)?);
+
+            if prefix == b'*' {
+                let mut frames = Vec::with_capacity(count.min(PREALLOC_CAP));
+                for _ in 0..count {
+                    frames.push(try_parse(buf, pos, next_depth)?);
+                }
+                Ok(Frame::Array(frames))
+            } else {
+                let mut pairs = Vec::with_capacity(count.min(PREALLOC_CAP));
+                for _ in 0..count {
+                    let key = try_parse(buf, pos, next_depth)?;
+                    let val = try_parse(buf, pos, next_depth)?;
+                    pairs.push((key, val));
+                }
+                Ok(Frame::Map(pairs))
             }
-            Ok(Frame::Array(frames))
         }
         b'_' => {
-            // consume the trailing \r\n
-            let _ = read_line(cursor)?;
+            let line = read_line(buf, pos)?;
+            if !line.is_empty() {
+                return Err(ProtocolError::InvalidCommandFrame("invalid null frame".into()).into());
+            }
             Ok(Frame::Null)
         }
-        b'%' => {
-            let next_depth = depth + 1;
-            if next_depth > MAX_NESTING_DEPTH {
-                return Err(ProtocolError::NestingTooDeep(MAX_NESTING_DEPTH));
-            }
-
-            let count = read_integer_line(cursor)?;
-            if count < 0 {
-                return Err(ProtocolError::InvalidFrameLength(count));
-            }
-            if count as usize > MAX_ARRAY_ELEMENTS {
-                return Err(ProtocolError::TooManyElements(count as usize));
-            }
-
-            let count = count as usize;
-            let mut pairs = Vec::with_capacity(count.min(PREALLOC_CAP));
-            for _ in 0..count {
-                let key = try_parse(cursor, src, next_depth)?;
-                let val = try_parse(cursor, src, next_depth)?;
-                pairs.push((key, val));
-            }
-            Ok(Frame::Map(pairs))
-        }
-        other => Err(ProtocolError::InvalidPrefix(other)),
+        other => Err(ProtocolError::InvalidPrefix(other).into()),
     }
 }
 
 // ---------------------------------------------------------------------------
-// low-level cursor helpers
+// low-level slice cursor helpers
 // ---------------------------------------------------------------------------
 
-fn read_byte(cursor: &mut Cursor<&[u8]>) -> Result<u8, ProtocolError> {
-    let pos = cursor.position() as usize;
-    if pos >= cursor.get_ref().len() {
-        return Err(ProtocolError::Incomplete);
-    }
-    cursor.set_position((pos + 1) as u64);
-    Ok(cursor.get_ref()[pos])
+#[inline]
+fn read_byte(buf: &[u8], pos: &mut usize) -> Result<u8, ParseError> {
+    let &b = buf.get(*pos).ok_or(ParseError::Incomplete)?;
+    *pos += 1;
+    Ok(b)
 }
 
-/// Returns the slice of bytes up to (but not including) the next `\r\n`,
-/// and advances the cursor past the `\r\n`.
-fn read_line<'a>(cursor: &mut Cursor<&'a [u8]>) -> Result<&'a [u8], ProtocolError> {
-    let start = cursor.position() as usize;
-    let end = find_crlf(cursor)?;
-    Ok(&cursor.get_ref()[start..end])
-}
-
-/// Reads a line and parses it as an i64.
-fn read_integer_line(cursor: &mut Cursor<&[u8]>) -> Result<i64, ProtocolError> {
-    let line = read_line(cursor)?;
-    parse_i64_bytes(line)
-}
-
-/// Finds the next `\r\n` in the buffer starting from the cursor position.
-/// Returns the index of `\r` and advances the cursor past the `\n`.
-fn find_crlf(cursor: &mut Cursor<&[u8]>) -> Result<usize, ProtocolError> {
-    let buf = cursor.get_ref();
-    let start = cursor.position() as usize;
-
-    if start >= buf.len() {
-        return Err(ProtocolError::Incomplete);
-    }
-
+/// Finds the byte offset of the first `\r\n` in `buf`, returning the index of `\r`.
+#[inline]
+fn find_crlf_in(buf: &[u8]) -> Option<usize> {
     // SIMD-accelerated scan for \r, then verify \n follows.
-    // memchr processes 16-32 bytes per cycle vs 1 byte in a naive loop.
-    let mut pos = start;
+    let mut pos = 0;
     while let Some(offset) = memchr::memchr(b'\r', &buf[pos..]) {
         let cr = pos + offset;
         if cr + 1 < buf.len() && buf[cr + 1] == b'\n' {
-            cursor.set_position((cr + 2) as u64);
-            return Ok(cr);
+            return Some(cr);
         }
         // bare \r without \n — keep scanning past it
         pos = cr + 1;
     }
-
-    Err(ProtocolError::Incomplete)
+    None
 }
 
-fn remaining(cursor: &Cursor<&[u8]>) -> usize {
-    let len = cursor.get_ref().len();
-    let pos = cursor.position() as usize;
-    len.saturating_sub(pos)
+/// Returns the slice of bytes up to (but not including) the next `\r\n`,
+/// and advances `pos` past the `\r\n`.
+#[inline]
+fn read_line<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], ParseError> {
+    let rest = buf.get(*pos..).ok_or(ParseError::Incomplete)?;
+    let cr = find_crlf_in(rest).ok_or(ParseError::Incomplete)?;
+    *pos += cr + 2;
+    Ok(&rest[..cr])
 }
 
-/// Parses an i64 directly from a byte slice without allocating a String.
-///
-/// Negative numbers are accumulated in the negative direction so that
-/// `i64::MIN` (-9223372036854775808) is representable without overflow.
-fn parse_i64_bytes(buf: &[u8]) -> Result<i64, ProtocolError> {
+/// Reads a line and parses it as an i64.
+#[inline]
+fn read_integer_line(buf: &[u8], pos: &mut usize) -> Result<i64, ParseError> {
+    let line = read_line(buf, pos)?;
+    parse_i64_bytes(line).ok_or_else(|| ProtocolError::InvalidInteger.into())
+}
+
+/// Parses an unsigned base-10 integer directly from ASCII digits.
+#[inline]
+pub(crate) fn parse_u64_bytes(buf: &[u8]) -> Option<u64> {
     if buf.is_empty() {
-        return Err(ProtocolError::InvalidInteger);
+        return None;
     }
+    let mut n: u64 = 0;
+    for &b in buf {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(n)
+}
 
-    let (negative, digits) = if buf[0] == b'-' {
-        (true, &buf[1..])
-    } else {
-        (false, buf)
+/// Parses a signed base-10 integer directly from a byte slice without allocating.
+#[inline]
+pub(crate) fn parse_i64_bytes(buf: &[u8]) -> Option<i64> {
+    let (negative, digits) = match buf.first()? {
+        b'-' => (true, &buf[1..]),
+        _ => (false, buf),
     };
-
-    if digits.is_empty() {
-        return Err(ProtocolError::InvalidInteger);
-    }
-
+    let mag = parse_u64_bytes(digits)?;
     if negative {
-        // accumulate in the negative direction to handle i64::MIN
-        let mut n: i64 = 0;
-        for &b in digits {
-            if !b.is_ascii_digit() {
-                return Err(ProtocolError::InvalidInteger);
-            }
-            n = n
-                .checked_mul(10)
-                .and_then(|n| n.checked_sub((b - b'0') as i64))
-                .ok_or(ProtocolError::InvalidInteger)?;
+        if mag > i64::MIN.unsigned_abs() {
+            return None;
         }
-        Ok(n)
+        Some((mag as i64).wrapping_neg())
     } else {
-        let mut n: i64 = 0;
-        for &b in digits {
-            if !b.is_ascii_digit() {
-                return Err(ProtocolError::InvalidInteger);
-            }
-            n = n
-                .checked_mul(10)
-                .and_then(|n| n.checked_add((b - b'0') as i64))
-                .ok_or(ProtocolError::InvalidInteger)?;
-        }
-        Ok(n)
+        i64::try_from(mag).ok()
     }
 }
 
@@ -550,14 +491,6 @@ mod tests {
 
     fn must_parse(input: &[u8]) -> Frame {
         let (frame, consumed) = parse_frame(input)
-            .expect("parse should not error")
-            .expect("parse should return a frame");
-        assert_eq!(consumed, input.len(), "should consume entire input");
-        frame
-    }
-
-    fn must_parse_zerocopy(input: &Bytes) -> Frame {
-        let (frame, consumed) = parse_frame_bytes(input)
             .expect("parse should not error")
             .expect("parse should return a frame");
         assert_eq!(consumed, input.len(), "should consume entire input");
@@ -624,6 +557,12 @@ mod tests {
     #[test]
     fn null() {
         assert_eq!(must_parse(b"_\r\n"), Frame::Null);
+    }
+
+    #[test]
+    fn null_rejects_trailing_garbage() {
+        let err = parse_frame(b"_garbage\r\n").unwrap_err();
+        assert!(matches!(err, ProtocolError::InvalidCommandFrame(_)));
     }
 
     #[test]
@@ -747,42 +686,40 @@ mod tests {
     }
 
     #[test]
-    fn zerocopy_bulk_string() {
-        let input = Bytes::from_static(b"$5\r\nhello\r\n");
-        assert_eq!(
-            must_parse_zerocopy(&input),
-            Frame::Bulk(Bytes::from_static(b"hello"))
-        );
-    }
-
-    #[test]
-    fn zerocopy_array() {
-        let input = Bytes::from_static(b"*2\r\n$3\r\nGET\r\n$5\r\nmykey\r\n");
-        let frame = must_parse_zerocopy(&input);
-        assert_eq!(
-            frame,
-            Frame::Array(vec![
-                Frame::Bulk(Bytes::from_static(b"GET")),
-                Frame::Bulk(Bytes::from_static(b"mykey")),
-            ])
-        );
-    }
-
-    #[test]
     fn parse_i64_bytes_valid() {
-        assert_eq!(parse_i64_bytes(b"0").unwrap(), 0);
-        assert_eq!(parse_i64_bytes(b"42").unwrap(), 42);
-        assert_eq!(parse_i64_bytes(b"-1").unwrap(), -1);
-        assert_eq!(parse_i64_bytes(b"9223372036854775807").unwrap(), i64::MAX);
-        assert_eq!(parse_i64_bytes(b"-9223372036854775808").unwrap(), i64::MIN);
+        assert_eq!(parse_i64_bytes(b"0"), Some(0));
+        assert_eq!(parse_i64_bytes(b"-0"), Some(0));
+        assert_eq!(parse_i64_bytes(b"42"), Some(42));
+        assert_eq!(parse_i64_bytes(b"-1"), Some(-1));
+        assert_eq!(parse_i64_bytes(b"9223372036854775807"), Some(i64::MAX));
+        assert_eq!(parse_i64_bytes(b"-9223372036854775808"), Some(i64::MIN));
     }
 
     #[test]
     fn parse_i64_bytes_invalid() {
-        assert!(parse_i64_bytes(b"").is_err());
-        assert!(parse_i64_bytes(b"-").is_err());
-        assert!(parse_i64_bytes(b"abc").is_err());
-        assert!(parse_i64_bytes(b"12a").is_err());
+        assert_eq!(parse_i64_bytes(b""), None);
+        assert_eq!(parse_i64_bytes(b"-"), None);
+        assert_eq!(parse_i64_bytes(b"abc"), None);
+        assert_eq!(parse_i64_bytes(b"12a"), None);
+        assert_eq!(parse_i64_bytes(b"9223372036854775808"), None);
+        assert_eq!(parse_i64_bytes(b"-9223372036854775809"), None);
+    }
+
+    #[test]
+    fn request_parses_many_arguments_via_heap_spans() {
+        let mut input = b"*12\r\n$4\r\nMGET\r\n".to_vec();
+        for i in 0..11 {
+            let key = format!("k{i}");
+            input.extend_from_slice(format!("${}\r\n{key}\r\n", key.len()).as_bytes());
+        }
+        let (frame, consumed) = parse_request(&input).unwrap().unwrap();
+        assert_eq!(consumed, input.len());
+        let Frame::Array(items) = frame else {
+            panic!("expected array");
+        };
+        assert_eq!(items.len(), 12);
+        assert_eq!(items[0], Frame::Bulk(Bytes::from_static(b"MGET")));
+        assert_eq!(items[11], Frame::Bulk(Bytes::from_static(b"k10")));
     }
 
     // --- inline commands ---
