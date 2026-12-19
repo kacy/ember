@@ -24,13 +24,17 @@ use thiserror::Error;
 /// Prevents a single PROTO.REGISTER from consuming unbounded memory.
 const MAX_DESCRIPTOR_BYTES: usize = 10 * 1024 * 1024;
 
+/// Maximum combined size of all registered `FileDescriptorSet`s in bytes (128 MB).
+/// Prevents registering many 10 MB schemas up to `MAX_SCHEMAS`.
+const MAX_TOTAL_DESCRIPTOR_BYTES: usize = 128 * 1024 * 1024;
+
 /// Maximum number of segments in a dot-separated field path.
 /// Deep nesting beyond this is almost certainly a bug or an abuse vector.
 const MAX_FIELD_PATH_DEPTH: usize = 16;
 
 /// Maximum allowed size for a single proto value in bytes (64 MB).
-/// Prevents a single PROTO.SET from exhausting shard memory.
-const MAX_PROTO_VALUE_BYTES: usize = 64 * 1024 * 1024;
+/// Prevents a single PROTO.SET or RESTORE from exhausting shard memory.
+pub(crate) const MAX_PROTO_VALUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of schemas that can be registered.
 /// Prevents unbounded growth of the schema registry.
@@ -65,6 +69,9 @@ pub enum SchemaError {
 
     #[error("schema limit reached: {0} schemas (max {1})")]
     TooManySchemas(usize, usize),
+
+    #[error("total schema descriptors too large: {0} bytes (max {1})")]
+    TotalDescriptorsTooLarge(usize, usize),
 }
 
 /// A registered schema: the raw descriptor bytes and its message type names.
@@ -84,6 +91,8 @@ pub struct SchemaRegistry {
     /// Flattened index of message type full name -> descriptor, built from
     /// all registered schemas. Turns `find_message` from O(schemas) to O(1).
     message_cache: HashMap<String, MessageDescriptor>,
+    /// Total raw descriptor bytes stored across all registered schemas.
+    total_descriptor_bytes: usize,
 }
 
 /// Thread-safe handle to a shared schema registry.
@@ -95,6 +104,7 @@ impl SchemaRegistry {
         Self {
             schemas: HashMap::new(),
             message_cache: HashMap::new(),
+            total_descriptor_bytes: 0,
         }
     }
 
@@ -112,14 +122,35 @@ impl SchemaRegistry {
         name: String,
         descriptor_bytes: Bytes,
     ) -> Result<Vec<String>, SchemaError> {
-        self.register_with_limit(name, descriptor_bytes, MAX_DESCRIPTOR_BYTES)
+        self.register_with_limits(
+            name,
+            descriptor_bytes,
+            MAX_DESCRIPTOR_BYTES,
+            MAX_TOTAL_DESCRIPTOR_BYTES,
+        )
     }
 
+    #[cfg(test)]
     fn register_with_limit(
         &mut self,
         name: String,
         descriptor_bytes: Bytes,
         max_descriptor_bytes: usize,
+    ) -> Result<Vec<String>, SchemaError> {
+        self.register_with_limits(
+            name,
+            descriptor_bytes,
+            max_descriptor_bytes,
+            MAX_TOTAL_DESCRIPTOR_BYTES,
+        )
+    }
+
+    fn register_with_limits(
+        &mut self,
+        name: String,
+        descriptor_bytes: Bytes,
+        max_descriptor_bytes: usize,
+        max_total_descriptor_bytes: usize,
     ) -> Result<Vec<String>, SchemaError> {
         if self.schemas.contains_key(&name) {
             return Err(SchemaError::AlreadyExists(name));
@@ -133,6 +164,16 @@ impl SchemaRegistry {
             return Err(SchemaError::DescriptorTooLarge(
                 descriptor_bytes.len(),
                 max_descriptor_bytes,
+            ));
+        }
+
+        let new_total = self
+            .total_descriptor_bytes
+            .saturating_add(descriptor_bytes.len());
+        if new_total > max_total_descriptor_bytes {
+            return Err(SchemaError::TotalDescriptorsTooLarge(
+                new_total,
+                max_total_descriptor_bytes,
             ));
         }
 
@@ -218,6 +259,7 @@ impl SchemaRegistry {
             self.message_cache.insert(desc.full_name().to_owned(), desc);
         }
 
+        let len = descriptor_bytes.len();
         self.schemas.insert(
             name,
             RegisteredSchema {
@@ -225,6 +267,7 @@ impl SchemaRegistry {
                 message_types: message_types.clone(),
             },
         );
+        self.total_descriptor_bytes = self.total_descriptor_bytes.saturating_add(len);
 
         Ok(message_types)
     }
@@ -1391,5 +1434,22 @@ mod tests {
         let desc = make_descriptor("overflow", "Overflow", "val");
         let err = registry.register("overflow".into(), desc).unwrap_err();
         assert!(matches!(err, SchemaError::TooManySchemas(_, _)));
+    }
+
+    #[test]
+    fn total_descriptor_bytes_limit() {
+        let mut registry = SchemaRegistry::new();
+        let desc1 = make_descriptor("pkg1", "Msg1", "val");
+        let desc2 = make_descriptor("pkg2", "Msg2", "val");
+        let max_total = desc1.len() + desc2.len() - 1;
+
+        registry
+            .register_with_limits("s1".into(), desc1.clone(), MAX_DESCRIPTOR_BYTES, max_total)
+            .unwrap();
+        let err = registry
+            .register_with_limits("s2".into(), desc2.clone(), MAX_DESCRIPTOR_BYTES, max_total)
+            .unwrap_err();
+        assert!(matches!(err, SchemaError::TotalDescriptorsTooLarge(_, m) if m == max_total));
+        assert_eq!(registry.total_descriptor_bytes, desc1.len());
     }
 }

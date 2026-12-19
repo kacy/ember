@@ -116,6 +116,7 @@ impl SortedSet {
                 self.sorted.remove(idx);
             }
             self.data_bytes -= name.len();
+            self.shrink_scores_if_sparse();
             true
         } else {
             false
@@ -269,7 +270,17 @@ impl SortedSet {
             self.data_bytes -= member.len();
             result.push((member.to_string(), score.0));
         }
+        self.shrink_scores_if_sparse();
         result
+    }
+
+    #[inline]
+    fn shrink_scores_if_sparse(&mut self) {
+        let cap = self.scores.capacity();
+        let len = self.scores.len();
+        if cap > 64 && len * 4 < cap {
+            self.scores.shrink_to(len.max(16));
+        }
     }
 
     /// Returns the number of members.
@@ -293,23 +304,42 @@ impl SortedSet {
 
     /// Estimates memory usage in bytes.
     ///
-    /// O(1) — uses the cached `data_bytes` sum plus a fixed overhead per member.
+    /// Accounts for the backing [`BlockList`] slot capacity, score map
+    /// entries, shared `Arc<str>` headers, and cached `data_bytes`.
     #[inline]
     pub fn memory_usage(&self) -> usize {
-        Self::BASE_OVERHEAD + self.scores.len() * Self::MEMBER_FIXED_OVERHEAD + self.data_bytes
+        let block_bytes = self
+            .sorted
+            .allocated_slots()
+            .saturating_mul(Self::BLOCK_SLOT_BYTES);
+        let member_bytes = self
+            .scores
+            .len()
+            .saturating_mul(Self::NON_BLOCK_MEMBER_OVERHEAD);
+        Self::BASE_OVERHEAD
+            .saturating_add(block_bytes)
+            .saturating_add(member_bytes)
+            .saturating_add(self.data_bytes)
     }
 
     /// Base overhead of an empty sorted set (BlockList shell + HashMap shell + usize).
     pub const BASE_OVERHEAD: usize = 24 + 48 + 8;
 
+    /// Size of one `(OrderedFloat<f64>, Arc<str>)` slot inside `BlockList`.
+    const BLOCK_SLOT_BYTES: usize = std::mem::size_of::<(OrderedFloat<f64>, Arc<str>)>();
+
+    /// Per-member overhead outside the `BlockList` slots (HashMap entry +
+    /// shared `Arc` header + second `Arc` pointer).
+    const NON_BLOCK_MEMBER_OVERHEAD: usize = 56 + 16 + 8;
+
     /// Fixed per-member overhead, excluding the variable-length string data.
     ///
     /// Accounts for:
-    /// - BlockList entry: `(OrderedFloat<f64>, Arc<str>)` = 8 + 16 = 24 bytes
+    /// - BlockList entry: `(OrderedFloat<f64>, Arc<str>)` = 24 bytes
     /// - HashMap entry: Arc<str> key + OrderedFloat value + bucket overhead = 56 bytes
     /// - Arc heap header: 16 bytes (strong + weak counts, stored once)
     /// - Second Arc pointer: 8 bytes (Arc<str> clone shared between sorted and scores)
-    const MEMBER_FIXED_OVERHEAD: usize = 24 + 56 + 16 + 8;
+    const MEMBER_FIXED_OVERHEAD: usize = Self::BLOCK_SLOT_BYTES + Self::NON_BLOCK_MEMBER_OVERHEAD;
 
     /// Estimates the memory cost of storing a single member.
     ///
@@ -368,7 +398,10 @@ impl SortedSet {
     fn lower_bound_idx(&self, bound: &ScoreBound) -> usize {
         match *bound {
             ScoreBound::NegInf => 0,
-            ScoreBound::PosInf => self.sorted.len(),
+            ScoreBound::PosInf => {
+                let target = OrderedFloat(f64::INFINITY);
+                self.sorted.partition_point(|(s, _)| *s < target)
+            }
             ScoreBound::Inclusive(v) => {
                 let target = OrderedFloat(v);
                 self.sorted.partition_point(|(s, _)| *s < target)
@@ -383,7 +416,10 @@ impl SortedSet {
     /// Returns the exclusive end index (`0..=len`) for the upper bound.
     fn upper_bound_end(&self, bound: &ScoreBound) -> usize {
         match *bound {
-            ScoreBound::NegInf => 0,
+            ScoreBound::NegInf => {
+                let target = OrderedFloat(f64::NEG_INFINITY);
+                self.sorted.partition_point(|(s, _)| *s <= target)
+            }
             ScoreBound::PosInf => self.sorted.len(),
             ScoreBound::Inclusive(v) => {
                 let target = OrderedFloat(v);
@@ -1041,5 +1077,40 @@ mod tests {
 
         ss.pop_max(1);
         assert_eq!(ss.data_bytes, 0);
+    }
+
+    #[test]
+    fn score_bounds_include_infinite_member_scores() {
+        let mut ss = SortedSet::new();
+        ss.add("neg", f64::NEG_INFINITY);
+        ss.add("mid", 1.0);
+        ss.add("pos", f64::INFINITY);
+
+        assert_eq!(
+            ss.range_by_score(ScoreBound::PosInf, ScoreBound::PosInf, 0, None),
+            vec![("pos", f64::INFINITY)]
+        );
+        assert_eq!(
+            ss.range_by_score(ScoreBound::NegInf, ScoreBound::NegInf, 0, None),
+            vec![("neg", f64::NEG_INFINITY)]
+        );
+        assert_eq!(ss.count_by_score(ScoreBound::PosInf, ScoreBound::PosInf), 1);
+        assert_eq!(ss.count_by_score(ScoreBound::NegInf, ScoreBound::NegInf), 1);
+    }
+
+    #[test]
+    fn heavy_pop_shrinks_scores_map_capacity() {
+        let mut ss = SortedSet::new();
+        for i in 0..500 {
+            ss.add(&format!("m{i}"), i as f64);
+        }
+        let peak_cap = ss.scores.capacity();
+        assert!(peak_cap >= 500);
+        ss.pop_min(490);
+        assert!(
+            ss.scores.capacity() < peak_cap / 2,
+            "scores map should shrink: peak={peak_cap}, now={}",
+            ss.scores.capacity()
+        );
     }
 }

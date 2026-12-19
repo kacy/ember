@@ -223,15 +223,24 @@ pub fn from_aof_record(record: AofRecord) -> Option<ShardRequest> {
 /// unit-tested against deterministic fault injection without runtime overhead.
 pub(super) trait AofBackend {
     fn needs_rewrite(&self) -> bool;
+    fn needs_rekey(&self) -> bool;
     fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError>;
     fn flush(&mut self) -> Result<(), FormatError>;
     fn sync(&mut self) -> Result<(), FormatError>;
-    fn truncate(&mut self, snapshot_crc: u32) -> Result<(), FormatError>;
+    fn truncate_with_records(
+        &mut self,
+        snapshot_id: u64,
+        initial_records: &[AofRecord],
+    ) -> Result<(), FormatError>;
 }
 
 impl AofBackend for AofWriter {
     fn needs_rewrite(&self) -> bool {
         AofWriter::needs_rewrite(self)
+    }
+
+    fn needs_rekey(&self) -> bool {
+        AofWriter::needs_rekey(self)
     }
 
     fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {
@@ -246,8 +255,12 @@ impl AofBackend for AofWriter {
         AofWriter::sync(self)
     }
 
-    fn truncate(&mut self, snapshot_crc: u32) -> Result<(), FormatError> {
-        AofWriter::truncate(self, snapshot_crc)
+    fn truncate_with_records(
+        &mut self,
+        snapshot_id: u64,
+        initial_records: &[AofRecord],
+    ) -> Result<(), FormatError> {
+        AofWriter::truncate_with_records(self, snapshot_id, initial_records)
     }
 }
 
@@ -255,17 +268,12 @@ impl AofBackend for AofWriter {
 #[derive(Debug)]
 pub(super) enum SnapshotAofError {
     Truncate(FormatError),
-    #[cfg_attr(not(feature = "protobuf"), allow(dead_code))]
-    Write(FormatError),
-    Sync(FormatError),
 }
 
 impl fmt::Display for SnapshotAofError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncate(e) => write!(f, "aof truncate failed: {e}"),
-            Self::Write(e) => write!(f, "aof write failed: {e}"),
-            Self::Sync(e) => write!(f, "aof sync failed: {e}"),
         }
     }
 }
@@ -281,8 +289,10 @@ impl fmt::Display for SnapshotAofError {
 /// Write failures and sync failures are tracked independently:
 /// - A vacuous `flush()` with no pending bytes never clears any failure.
 /// - A real `flush()` clears `write_errors` only — never `sync_errors`.
-/// - Only a successful `sync()` or [`reset_after_snapshot`](Self::reset_after_snapshot)
-///   clears `sync_errors`.
+/// - Once `sync()` fails (`fsyncgate`), `sync_failed_latched` is latched until
+///   [`reset_after_snapshot`](Self::reset_after_snapshot) atomically replaces
+///   the AOF file, because on Linux a subsequent `fsync()` on the same fd can
+///   return `Ok(())` after the kernel has discarded dirty page-cache buffers.
 pub(super) struct AofLog<W = AofWriter> {
     writer: W,
     policy: FsyncPolicy,
@@ -294,6 +304,9 @@ pub(super) struct AofLog<W = AofWriter> {
     write_errors: u32,
     /// Consecutive failed fsync operations.
     sync_errors: u32,
+    /// Latched on any `sync()` failure (Linux fsyncgate). Cleared only by a
+    /// successful [`reset_after_snapshot`](Self::reset_after_snapshot).
+    sync_failed_latched: bool,
 }
 
 impl<W: AofBackend> AofLog<W> {
@@ -305,12 +318,19 @@ impl<W: AofBackend> AofLog<W> {
             has_pending: false,
             write_errors: 0,
             sync_errors: 0,
+            sync_failed_latched: false,
         }
     }
 
     /// Whether any write or sync failure is active. Writes are rejected while true.
     pub(super) fn failing(&self) -> bool {
-        self.write_errors > 0 || self.sync_errors > 0
+        self.write_errors > 0 || self.sync_errors > 0 || self.sync_failed_latched
+    }
+
+    /// Whether writes are currently rejected due to an active AOF error or
+    /// latched fsync failure.
+    pub(super) fn is_rejecting_writes(&self) -> bool {
+        self.failing()
     }
 
     /// Whether the underlying AOF file requires a snapshot rewrite before appending.
@@ -318,11 +338,20 @@ impl<W: AofBackend> AofLog<W> {
         self.writer.needs_rewrite()
     }
 
+    /// Whether the underlying encrypted AOF has reached its rekey threshold
+    /// and should be rotated via a snapshot + truncate.
+    pub fn needs_rekey(&self) -> bool {
+        self.writer.needs_rekey()
+    }
+
     /// Queues `records`, and under `FsyncPolicy::Always` flushes and fsyncs them
     /// immediately. Returns `true` if durability matches the configured policy.
     pub(super) fn append(&mut self, records: &[AofRecord]) -> bool {
         if records.is_empty() {
             return true;
+        }
+        if self.sync_failed_latched {
+            return false;
         }
         for record in records {
             if let Err(e) = self.writer.write_record(record) {
@@ -371,32 +400,62 @@ impl<W: AofBackend> AofLog<W> {
         }
     }
 
-    /// Runs on the periodic fsync tick: fsyncs under `EverySec`, and retries
-    /// `sync()` while failing under any policy so the shard can recover.
+    /// Runs on the periodic fsync tick: flushes pending write errors and fsyncs
+    /// under `EverySec`.
+    ///
+    /// If `sync_failed_latched` is set, does NOT call `sync()` or clear errors
+    /// (Linux fsyncgate: dirty pages were already dropped by the kernel). Only
+    /// [`reset_after_snapshot`](Self::reset_after_snapshot) can clear the latch.
     pub(super) fn tick(&mut self) {
-        if self.policy == FsyncPolicy::EverySec || self.failing() {
-            match self.writer.sync() {
-                Ok(()) => {
-                    self.has_pending = false;
-                    self.clear_all_errors();
+        if self.sync_failed_latched {
+            return;
+        }
+        if self.policy == FsyncPolicy::EverySec || self.write_errors > 0 {
+            let flushed_pending = if self.has_pending {
+                match self.writer.flush() {
+                    Ok(()) => {
+                        self.has_pending = false;
+                        self.clear_write_errors();
+                        true
+                    }
+                    Err(e) => {
+                        self.record_write_error(&e);
+                        return;
+                    }
                 }
-                Err(e) => self.record_sync_error(&e),
+            } else {
+                false
+            };
+            if self.policy == FsyncPolicy::EverySec
+                || (self.policy == FsyncPolicy::Always && flushed_pending)
+            {
+                match self.writer.sync() {
+                    Ok(()) => {
+                        self.clear_sync_errors();
+                    }
+                    Err(e) => self.record_sync_error(&e),
+                }
             }
         }
     }
 
-    /// Truncates the AOF to a checkpoint referencing `snapshot_crc`, writes
-    /// `post_truncate` records (e.g. protobuf schemas), and fsyncs.
+    /// Atomically replaces the AOF with a checkpoint referencing `snapshot_id`
+    /// followed by `post_truncate` records (e.g. protobuf schemas), synced into
+    /// `.aof.tmp` before rename.
     ///
+    /// On success, clears any write/sync failure including `sync_failed_latched`.
     /// If truncation fails, appends a fallback checkpoint to the existing AOF
     /// so recovery still skips records already present in the snapshot.
     pub(super) fn reset_after_snapshot(
         &mut self,
-        snapshot_crc: u32,
+        snapshot_id: u64,
         post_truncate: &[AofRecord],
     ) -> Result<(), SnapshotAofError> {
-        if let Err(e) = self.writer.truncate(snapshot_crc) {
-            let checkpoint = AofRecord::Checkpoint { snapshot_crc };
+        if let Err(e) = self
+            .writer
+            .truncate_with_records(snapshot_id, post_truncate)
+        {
+            let checkpoint = AofRecord::Checkpoint { snapshot_id };
             if let Err(cp_err) = self
                 .writer
                 .write_record(&checkpoint)
@@ -412,20 +471,7 @@ impl<W: AofBackend> AofLog<W> {
         }
 
         self.has_pending = false;
-        for record in post_truncate {
-            if let Err(e) = self.writer.write_record(record) {
-                self.record_write_error(&e);
-                return Err(SnapshotAofError::Write(e));
-            }
-            self.has_pending = true;
-        }
-
-        if let Err(e) = self.writer.sync() {
-            self.record_sync_error(&e);
-            return Err(SnapshotAofError::Sync(e));
-        }
-
-        self.has_pending = false;
+        self.sync_failed_latched = false;
         self.clear_all_errors();
         Ok(())
     }
@@ -440,6 +486,7 @@ impl<W: AofBackend> AofLog<W> {
     }
 
     fn record_sync_error(&mut self, err: &FormatError) {
+        self.sync_failed_latched = true;
         self.sync_errors = self.sync_errors.saturating_add(1);
         self.log_error("sync", err);
     }
@@ -557,6 +604,18 @@ impl ReplicationLog {
             metrics::counter!("ember_replication_send_failures_total").increment(1);
         }
     }
+
+    /// Discards buffered records that were not persisted to the AOF (e.g.
+    /// after a burst flush failure), reverting the published offset.
+    pub(super) fn discard(&mut self) {
+        let dropped = self.pending.len() as u64;
+        if dropped > 0 {
+            self.pending.clear();
+            self.local_offset = self.local_offset.saturating_sub(dropped);
+            self.shared_offset
+                .store(self.local_offset, Ordering::Release);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -571,10 +630,12 @@ mod tests {
         fail_flush: bool,
         fail_sync: bool,
         fail_truncate: bool,
+        rekey_needed: bool,
         write_calls: usize,
         flush_calls: usize,
         sync_calls: usize,
         truncate_calls: usize,
+        last_snapshot_id: Option<u64>,
         records: Vec<AofRecord>,
     }
 
@@ -585,6 +646,10 @@ mod tests {
     impl AofBackend for MockBackend {
         fn needs_rewrite(&self) -> bool {
             false
+        }
+
+        fn needs_rekey(&self) -> bool {
+            self.rekey_needed
         }
 
         fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {
@@ -612,12 +677,19 @@ mod tests {
             Ok(())
         }
 
-        fn truncate(&mut self, _snapshot_crc: u32) -> Result<(), FormatError> {
+        fn truncate_with_records(
+            &mut self,
+            snapshot_id: u64,
+            initial_records: &[AofRecord],
+        ) -> Result<(), FormatError> {
             self.truncate_calls += 1;
             if self.fail_truncate {
                 return Err(io_err());
             }
+            self.last_snapshot_id = Some(snapshot_id);
             self.records.clear();
+            self.records.extend(initial_records.iter().cloned());
+            self.rekey_needed = false;
             Ok(())
         }
     }
@@ -654,7 +726,7 @@ mod tests {
     fn from_aof_record_del_and_checkpoint() {
         let req = from_aof_record(AofRecord::Del { key: "gone".into() }).unwrap();
         assert!(matches!(req, ShardRequest::Del { key } if key == "gone"));
-        assert!(from_aof_record(AofRecord::Checkpoint { snapshot_crc: 42 }).is_none());
+        assert!(from_aof_record(AofRecord::Checkpoint { snapshot_id: 42 }).is_none());
     }
 
     #[test]
@@ -682,27 +754,38 @@ mod tests {
     }
 
     #[test]
-    fn aof_log_vacuous_flush_does_not_clear_sync_failure() {
+    fn aof_log_vacuous_flush_and_tick_do_not_clear_latched_sync_failure() {
         let backend = MockBackend {
             fail_sync: true,
             ..MockBackend::default()
         };
         let mut log = AofLog::new(backend, FsyncPolicy::EverySec, 0);
 
-        // Periodic tick fails sync_data().
+        // Periodic tick fails sync_data() -> latches fsyncgate.
         log.tick();
         assert!(log.failing());
+        assert!(log.is_rejecting_writes());
+        assert!(log.sync_failed_latched);
         assert_eq!(log.writer.flush_calls, 0);
+        assert_eq!(log.writer.sync_calls, 1);
 
         // A read-only burst calls flush() with nothing pending: must NOT clear failure.
         assert!(!log.flush());
         assert!(log.failing());
         assert_eq!(log.writer.flush_calls, 0);
 
-        // Once disk recovers, the next tick clears the failure.
+        // Even if the underlying disk starts returning Ok on fsync (Linux
+        // fsyncgate), tick() must NOT call sync() or clear the latch.
         log.writer.fail_sync = false;
         log.tick();
+        assert_eq!(log.writer.sync_calls, 1);
+        assert!(log.failing());
+        assert!(log.sync_failed_latched);
+
+        // Only a full snapshot + atomic AOF replacement clears the latch.
+        log.reset_after_snapshot(1234, &[]).unwrap();
         assert!(!log.failing());
+        assert!(!log.sync_failed_latched);
     }
 
     #[test]
@@ -731,54 +814,59 @@ mod tests {
     #[test]
     fn aof_log_flush_never_clears_sync_error_when_both_failed() {
         let backend = MockBackend {
-            fail_flush: true,
+            fail_flush: false,
             fail_sync: true,
             ..MockBackend::default()
         };
         let mut log = AofLog::new(backend, FsyncPolicy::EverySec, 0);
 
-        log.append(&[sample_del()]);
-        assert!(!log.flush());
+        // Trigger sync failure first, latching sync_failed_latched.
         log.tick();
-        assert_eq!(log.write_errors, 1);
         assert_eq!(log.sync_errors, 1);
+        assert!(log.sync_failed_latched);
 
-        // Flush succeeds, clearing write_errors, but sync_errors remains active.
-        log.writer.fail_flush = false;
-        assert!(!log.flush());
-        assert_eq!(log.write_errors, 0);
-        assert_eq!(log.sync_errors, 1);
+        // Even after a snapshot truncate fails (write_errors = 1), flush()
+        // alone cannot clear the latched sync failure.
+        log.writer.fail_truncate = true;
+        assert!(log.reset_after_snapshot(77, &[]).is_err());
+        assert_eq!(log.write_errors, 1);
         assert!(log.failing());
 
-        // Sync recovers on tick.
+        // Subsequent healthy snapshot clears both write_errors and sync latch.
+        log.writer.fail_truncate = false;
         log.writer.fail_sync = false;
-        log.tick();
+        log.reset_after_snapshot(78, &[]).unwrap();
         assert!(!log.failing());
+        assert!(!log.sync_failed_latched);
     }
 
     #[test]
-    fn aof_log_always_policy_sync_failure_persists_across_read_bursts() {
+    fn aof_log_always_policy_sync_failure_latches_until_snapshot() {
         let backend = MockBackend {
             fail_sync: true,
             ..MockBackend::default()
         };
         let mut log = AofLog::new(backend, FsyncPolicy::Always, 0);
 
-        // Flush succeeds, sync fails -> sync_errors = 1, has_pending = false.
+        // Flush succeeds, sync fails -> sync_errors = 1, sync_failed_latched = true.
         assert!(!log.append(&[sample_del()]));
         assert!(log.failing());
+        assert!(log.sync_failed_latched);
         assert_eq!(log.write_errors, 0);
         assert_eq!(log.sync_errors, 1);
 
-        // Read-only flush must not reset sync_errors.
+        // Read-only flush and subsequent ticks must NOT reset the latch.
         let flushes_before = log.writer.flush_calls;
+        let syncs_before = log.writer.sync_calls;
         assert!(!log.flush());
         assert_eq!(log.writer.flush_calls, flushes_before);
-        assert!(log.failing());
-
-        // Recovery on tick.
         log.writer.fail_sync = false;
         log.tick();
+        assert_eq!(log.writer.sync_calls, syncs_before);
+        assert!(log.failing());
+
+        // Only snapshot rewrite clears the latch.
+        log.reset_after_snapshot(42, &[]).unwrap();
         assert!(!log.failing());
     }
 
@@ -792,11 +880,12 @@ mod tests {
         log.tick();
         assert!(log.failing());
 
-        // Snapshot rewrite succeeds once disk is healthy, clearing prior errors.
+        // Snapshot rewrite atomically writes initial records and clears prior errors.
         log.writer.fail_sync = false;
         log.reset_after_snapshot(123, &[sample_del()]).unwrap();
         assert!(!log.failing());
         assert_eq!(log.writer.truncate_calls, 1);
+        assert_eq!(log.writer.last_snapshot_id, Some(123));
         assert_eq!(log.writer.records.len(), 1);
 
         // Truncate failure writes fallback checkpoint and marks log failing.
@@ -806,22 +895,25 @@ mod tests {
         assert!(log.failing());
         assert!(matches!(
             log.writer.records.last(),
-            Some(AofRecord::Checkpoint { snapshot_crc: 456 })
+            Some(AofRecord::Checkpoint { snapshot_id: 456 })
         ));
+    }
 
-        // Post-truncate write failure marks log failing and propagates error.
-        log.writer.fail_truncate = false;
-        log.writer.fail_write = true;
-        let err = log.reset_after_snapshot(789, &[sample_del()]).unwrap_err();
-        assert!(matches!(err, SnapshotAofError::Write(_)));
-        assert!(log.failing());
+    #[test]
+    fn replication_log_discard_reverts_buffered_records_and_offset() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let shared = Arc::new(AtomicU64::new(0));
+        let mut log = ReplicationLog::new(tx, Arc::clone(&shared), 0);
 
-        // Post-truncate sync failure marks log failing and propagates error.
-        log.writer.fail_write = false;
-        log.writer.fail_sync = true;
-        let err = log.reset_after_snapshot(999, &[]).unwrap_err();
-        assert!(matches!(err, SnapshotAofError::Sync(_)));
-        assert!(log.failing());
+        log.push([sample_del(), sample_del()]);
+        assert_eq!(log.offset(), 2);
+        assert_eq!(shared.load(Ordering::Acquire), 2);
+
+        log.discard();
+        assert_eq!(log.offset(), 0);
+        assert_eq!(shared.load(Ordering::Acquire), 0);
+        log.flush();
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

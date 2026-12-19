@@ -85,9 +85,11 @@ impl Keyspace {
                 .as_vector_mut()
                 .ok_or(VectorWriteError::WrongType)?;
 
+            let existed = vs.contains(&element);
             let added = match vs.add(&element, &vector) {
                 Ok(added) => added,
                 Err(e) => {
+                    let removed_existing = existed && !vs.contains(&element);
                     // a failed update removes the old vector; reconcile memory/empty state
                     if entry.value.is_empty_collection() {
                         if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
@@ -98,7 +100,12 @@ impl Keyspace {
                     } else {
                         let new_entry_size = entry.entry_size(key);
                         self.memory.adjust(old_entry_size, new_entry_size);
-                        self.bump_version(key);
+                        if removed_existing {
+                            self.bump_version(key);
+                        }
+                    }
+                    if removed_existing {
+                        return Err(VectorWriteError::IndexErrorRemoved(e.to_string()));
                     }
                     return Err(VectorWriteError::IndexError(e.to_string()));
                 }
@@ -134,6 +141,10 @@ impl Keyspace {
             .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
 
         let value = Value::Vector(Box::new(vs));
+        let actual_size = memory::entry_size(key, &value);
+        if actual_size > estimated_increase && !self.enforce_memory_limit(key, actual_size) {
+            return Err(VectorWriteError::OutOfMemory);
+        }
         self.memory.add(key, &value);
         self.entries.insert(
             CompactString::from(key),
@@ -253,13 +264,18 @@ impl Keyspace {
             (batch, existed)
         } else {
             // construct and populate before inserting so failure leaves no empty key
-            let mut vs = VectorSet::new(dim, config)
+            let mut vs = VectorSet::with_capacity(dim, config, entries.len())
                 .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
             let batch = vs
                 .add_batch_parallel(&entries)
                 .map_err(|e| VectorWriteError::IndexError(e.to_string()))?;
             if !vs.is_empty() {
                 let value = Value::Vector(Box::new(vs));
+                let actual_size = memory::entry_size(key, &value);
+                if actual_size > estimated_increase && !self.enforce_memory_limit(key, actual_size)
+                {
+                    return Err(VectorWriteError::OutOfMemory);
+                }
                 self.memory.add(key, &value);
                 self.entries.insert(
                     CompactString::from(key),
@@ -294,12 +310,15 @@ impl Keyspace {
         count: usize,
         ef_search: usize,
     ) -> Result<Vec<SearchResult>, VectorSearchError> {
-        let Some(res) = self.read_typed(key, Value::as_vector, |vs| {
-            vs.search(query, count, ef_search)
-        })?
-        else {
+        let Some(idx) = self.live_index(key) else {
             return Ok(Vec::new());
         };
+        let entry = &mut self.entries[idx];
+        let Some(vs) = entry.value.as_vector_mut() else {
+            return Err(VectorSearchError::WrongType);
+        };
+        let res = vs.search(query, count, ef_search);
+        entry.touch(self.track_access);
         res.map_err(|e| VectorSearchError::IndexError(e.to_string()))
     }
 

@@ -9,7 +9,10 @@ use crate::time;
 use crate::types::hash::HashValue;
 use crate::types::Value;
 
-use super::{format_float, Entry, IncrError, IncrFloatError, Keyspace, WriteError, WrongType};
+use super::{
+    format_float, Entry, IncrError, IncrFloatError, Keyspace, RandomSampleError, WriteError,
+    WrongType,
+};
 
 fn empty_hash() -> Value {
     Value::Hash(Box::default())
@@ -270,6 +273,24 @@ impl Keyspace {
                 hash.rand_fields(count, with_values)
             })?
             .unwrap_or_default())
+    }
+
+    /// Like [`hrandfield`](Self::hrandfield), enforcing a `max_bytes` reply
+    /// budget on negative-count (with-replacement) sampling.
+    pub(crate) fn hrandfield_bounded(
+        &mut self,
+        key: &str,
+        count: Option<i64>,
+        with_values: bool,
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Option<Bytes>)>, RandomSampleError> {
+        match self.read_typed(key, Value::as_hash, |hash| {
+            hash.rand_fields_bounded(count, with_values, max_bytes)
+        })? {
+            Some(Some(fields)) => Ok(fields),
+            Some(None) => Err(RandomSampleError::ReplyTooLarge),
+            None => Ok(Vec::new()),
+        }
     }
 }
 

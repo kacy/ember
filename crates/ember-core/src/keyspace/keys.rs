@@ -158,7 +158,7 @@ impl Keyspace {
     /// the key string, the value, and the per-entry overhead.
     pub fn memory_usage(&mut self, key: &str) -> Option<usize> {
         let idx = self.live_index(key)?;
-        Some(self.entries[idx].entry_size(key))
+        Some(self.entries[idx].total_size(key))
     }
 
     /// Returns all keys matching a glob pattern.
@@ -206,14 +206,40 @@ impl Keyspace {
     }
 
     /// Renames a key to a new name. Returns an error if the source key
-    /// doesn't exist. If the destination key already exists, it is overwritten.
+    /// doesn't exist or if growing the key name would exceed `max_memory`.
+    /// If the destination key already exists, it is overwritten.
     pub fn rename(&mut self, key: &str, newkey: &str) -> Result<(), RenameError> {
+        if key == newkey {
+            return if self.live_index(key).is_some() {
+                Ok(())
+            } else {
+                Err(RenameError::NoSuchKey)
+            };
+        }
+
+        // Resolve/expire destination before source so expiring `newkey` via
+        // `swap_remove_index` cannot invalidate `src_idx`.
+        let dest_idx = self.live_index(newkey);
         let Some(src_idx) = self.live_index(key) else {
             return Err(RenameError::NoSuchKey);
         };
-        if key == newkey {
-            return Ok(());
+
+        let old_src_size = self.entries[src_idx].total_size(key);
+        let old_dest_size = dest_idx.map_or(0, |i| self.entries[i].total_size(newkey));
+        let new_size = self.entries[src_idx].total_size(newkey);
+        let net_increase = new_size.saturating_sub(old_src_size.saturating_add(old_dest_size));
+        let evicted_before = self.evicted_total;
+        if net_increase > 0 && !self.enforce_memory_limit_for(&[key, newkey], net_increase) {
+            return Err(RenameError::OutOfMemory);
         }
+
+        let src_idx = if self.evicted_total == evicted_before {
+            src_idx
+        } else {
+            self.entries
+                .get_index_of(key)
+                .ok_or(RenameError::NoSuchKey)?
+        };
 
         let Some((_, entry)) = self.entries.swap_remove_index(src_idx) else {
             return Err(RenameError::NoSuchKey);
@@ -222,7 +248,6 @@ impl Keyspace {
         self.untrack_expiry(key, &entry);
         self.remove_version(key);
 
-        self.remove_if_expired(newkey);
         if let Some(old_dest) = self.entries.swap_remove(newkey) {
             self.memory.remove(newkey, &old_dest.value);
             self.untrack_expiry(newkey, &old_dest);
@@ -240,10 +265,12 @@ impl Keyspace {
     /// the destination already exists, returns `Ok(false)`. Returns `Ok(true)` on
     /// success.
     pub fn copy(&mut self, source: &str, dest: &str, replace: bool) -> Result<bool, CopyError> {
+        // Expire/resolve `dest` BEFORE `source` so `swap_remove_index` on an
+        // expired `dest` cannot shift `source` out from under `src_idx`.
+        let dest_idx = self.live_index(dest);
         let Some(src_idx) = self.live_index(source) else {
             return Err(CopyError::NoSuchKey);
         };
-        let dest_idx = self.live_index(dest);
 
         if !replace && dest_idx.is_some() {
             return Ok(false);
@@ -251,9 +278,9 @@ impl Keyspace {
 
         // Compute sizes before cloning so OOM rejects without wasting an allocation.
         let src_entry = &self.entries[src_idx];
-        let new_size = memory::entry_size(dest, &src_entry.value);
+        let new_size = src_entry.total_size(dest);
         let src_expires_at_ms = src_entry.expires_at_ms;
-        let old_dest_size = dest_idx.map_or(0, |i| self.entries[i].entry_size(dest));
+        let old_dest_size = dest_idx.map_or(0, |i| self.entries[i].total_size(dest));
 
         // The source is read (and logged as COPY in AOF), so eviction must protect both.
         let net_increase = new_size.saturating_sub(old_dest_size);
@@ -304,6 +331,29 @@ impl Keyspace {
         Some((&entry.value, ttl_ms))
     }
 
+    /// Checks (and evicts if allowed) that a `RESTORE` payload with estimated
+    /// value size `estimated_value_size` fits within `max_memory`, BEFORE
+    /// materializing the full in-memory value (such as an HNSW vector index).
+    pub(crate) fn reserve_restore_memory(
+        &mut self,
+        key: &str,
+        estimated_value_size: usize,
+        has_expiry: bool,
+    ) -> bool {
+        self.remove_if_expired(key);
+        let old = self.entries.get(key).map_or(0, |e| e.total_size(key));
+        let new = key
+            .len()
+            .saturating_add(estimated_value_size)
+            .saturating_add(memory::ENTRY_OVERHEAD)
+            .saturating_add(if has_expiry {
+                memory::expiry_entry_size(key)
+            } else {
+                0
+            });
+        self.enforce_memory_limit(key, new.saturating_sub(old))
+    }
+
     /// Stores a value for RESTORE, within the memory limit. Returns
     /// `false`, changing nothing, when the limit leaves no room for it even
     /// after eviction.
@@ -317,8 +367,13 @@ impl Keyspace {
         let old = self
             .entries
             .get(key.as_str())
-            .map_or(0, |e| e.entry_size(&key));
-        let increase = memory::entry_size(&key, &value).saturating_sub(old);
+            .map_or(0, |e| e.total_size(&key));
+        let new = memory::entry_size(&key, &value).saturating_add(if ttl.is_some() {
+            memory::expiry_entry_size(&key)
+        } else {
+            0
+        });
+        let increase = new.saturating_sub(old);
         if !self.enforce_memory_limit(&key, increase) {
             return false;
         }

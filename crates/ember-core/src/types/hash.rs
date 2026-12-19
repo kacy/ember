@@ -90,6 +90,11 @@ impl FullHash {
             return false;
         };
         self.data_bytes -= field.len() + old.len();
+        let cap = self.map.capacity();
+        let len = self.map.len();
+        if cap > 64 && len * 4 < cap {
+            self.map.shrink_to(len.max(16));
+        }
         true
     }
 
@@ -243,6 +248,11 @@ impl HashValue {
                         buf.drain(offset..next_offset);
                         if let Some(count) = read_u16(buf, 0) {
                             write_u16(buf, 0, count.saturating_sub(1));
+                        }
+                        let cap = buf.capacity();
+                        let len = buf.len();
+                        if cap > 64 && len * 4 < cap {
+                            buf.shrink_to(len.max(16));
                         }
                         return true;
                     }
@@ -425,9 +435,23 @@ impl HashValue {
         count: Option<i64>,
         with_values: bool,
     ) -> Vec<(String, Option<Bytes>)> {
+        self.rand_fields_bounded(count, with_values, usize::MAX)
+            .unwrap_or_default()
+    }
+
+    /// Samples random fields from the hash, enforcing `max_bytes` on
+    /// negative-count (with-replacement) sampling. Returns `None` if the
+    /// sampled reply would exceed `max_bytes`.
+    pub(crate) fn rand_fields_bounded(
+        &self,
+        count: Option<i64>,
+        with_values: bool,
+        max_bytes: usize,
+    ) -> Option<Vec<(String, Option<Bytes>)>> {
         if self.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
+        const ENTRY_OVERHEAD: usize = std::mem::size_of::<(String, Option<Bytes>)>();
         let mut rng = rand::rng();
         match &self.0 {
             HashRepr::Full(full) => {
@@ -441,20 +465,41 @@ impl HashValue {
                     })
                 };
                 match count {
-                    None => pick(rng.random_range(0..len), false).into_iter().collect(),
-                    Some(0) => Vec::new(),
+                    None => Some(pick(rng.random_range(0..len), false).into_iter().collect()),
+                    Some(0) => Some(Vec::new()),
                     Some(n) if n > 0 => {
                         let n = (n as usize).min(len);
-                        rand::seq::index::sample(&mut rng, len, n)
-                            .into_iter()
-                            .filter_map(|i| pick(i, with_values))
-                            .collect()
+                        Some(
+                            rand::seq::index::sample(&mut rng, len, n)
+                                .into_iter()
+                                .filter_map(|i| pick(i, with_values))
+                                .collect(),
+                        )
                     }
                     Some(n) => {
                         let n = n.unsigned_abs() as usize;
-                        (0..n)
-                            .filter_map(|_| pick(rng.random_range(0..len), with_values))
-                            .collect()
+                        if n.saturating_mul(ENTRY_OVERHEAD) > max_bytes {
+                            return None;
+                        }
+                        let mut out = Vec::with_capacity(n.min(4096));
+                        let mut total_bytes = 0usize;
+                        for _ in 0..n {
+                            let idx = rng.random_range(0..len);
+                            if let Some((f, v)) = full.map.get_index(idx) {
+                                let item_bytes = ENTRY_OVERHEAD
+                                    .saturating_add(f.len())
+                                    .saturating_add(if with_values { v.len() } else { 0 });
+                                total_bytes = total_bytes.saturating_add(item_bytes);
+                                if total_bytes > max_bytes {
+                                    return None;
+                                }
+                                out.push((
+                                    f.to_string(),
+                                    if with_values { Some(v.clone()) } else { None },
+                                ));
+                            }
+                        }
+                        Some(out)
                     }
                 }
             }
@@ -463,7 +508,7 @@ impl HashValue {
                     PackedIter::new(buf).collect();
                 let len = entries.len();
                 if len == 0 {
-                    return Vec::new();
+                    return Some(Vec::new());
                 }
                 let make = |(f, v): (&str, &[u8]), include_val: bool| {
                     (
@@ -476,20 +521,36 @@ impl HashValue {
                     )
                 };
                 match count {
-                    None => vec![make(entries[rng.random_range(0..len)], false)],
-                    Some(0) => Vec::new(),
+                    None => Some(vec![make(entries[rng.random_range(0..len)], false)]),
+                    Some(0) => Some(Vec::new()),
                     Some(n) if n > 0 => {
                         let n = (n as usize).min(len);
-                        rand::seq::index::sample(&mut rng, len, n)
-                            .into_iter()
-                            .map(|i| make(entries[i], with_values))
-                            .collect()
+                        Some(
+                            rand::seq::index::sample(&mut rng, len, n)
+                                .into_iter()
+                                .map(|i| make(entries[i], with_values))
+                                .collect(),
+                        )
                     }
                     Some(n) => {
                         let n = n.unsigned_abs() as usize;
-                        (0..n)
-                            .map(|_| make(entries[rng.random_range(0..len)], with_values))
-                            .collect()
+                        if n.saturating_mul(ENTRY_OVERHEAD) > max_bytes {
+                            return None;
+                        }
+                        let mut out = Vec::with_capacity(n.min(4096));
+                        let mut total_bytes = 0usize;
+                        for _ in 0..n {
+                            let (f, v) = entries[rng.random_range(0..len)];
+                            let item_bytes = ENTRY_OVERHEAD
+                                .saturating_add(f.len())
+                                .saturating_add(if with_values { v.len() } else { 0 });
+                            total_bytes = total_bytes.saturating_add(item_bytes);
+                            if total_bytes > max_bytes {
+                                return None;
+                            }
+                            out.push(make((f, v), with_values));
+                        }
+                        Some(out)
                     }
                 }
             }
@@ -677,6 +738,11 @@ fn rebuild_with_update(
     entry.extend_from_slice(new_val);
 
     buf.splice(field_start..field_end, entry);
+    let cap = buf.capacity();
+    let len = buf.len();
+    if cap > 64 && len * 4 < cap {
+        buf.shrink_to(len.max(16));
+    }
 }
 
 /// Drains a packed buffer into a `FullHash` on promotion.
@@ -831,5 +897,36 @@ mod tests {
         assert_eq!(h.get("anything"), None);
         assert_eq!(h.iter().count(), 0);
         assert_eq!(h.iter().size_hint(), (0, Some(5)));
+    }
+
+    #[test]
+    fn full_hash_shrinks_when_sparse() {
+        let mut h = HashValue::default();
+        for i in 0..500 {
+            h.insert(format!("f{i}").into(), Bytes::from_static(b"v"));
+        }
+        let peak_cap = match &h.0 {
+            HashRepr::Full(full) => full.map.capacity(),
+            HashRepr::Packed(_) => panic!("expected Full"),
+        };
+        for i in 0..490 {
+            assert!(h.remove(&format!("f{i}")));
+        }
+        let now_cap = match &h.0 {
+            HashRepr::Full(full) => full.map.capacity(),
+            HashRepr::Packed(_) => panic!("expected Full"),
+        };
+        assert!(
+            now_cap < peak_cap / 2,
+            "full hash should shrink: peak={peak_cap}, now={now_cap}"
+        );
+    }
+
+    #[test]
+    fn rand_fields_bounded_enforces_byte_budget() {
+        let mut h = HashValue::default();
+        h.insert("k".into(), Bytes::from(vec![b'x'; 1024]));
+        assert!(h.rand_fields_bounded(Some(-100), true, 4096).is_none());
+        assert!(h.rand_fields_bounded(Some(-2), true, 4096).is_some());
     }
 }

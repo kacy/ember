@@ -61,6 +61,7 @@ impl SetValue {
         let removed = self.members.swap_remove(member);
         if removed {
             self.data_bytes -= member.len();
+            self.shrink_if_sparse();
         }
         removed
     }
@@ -70,7 +71,17 @@ impl SetValue {
     pub fn swap_remove_index(&mut self, index: usize) -> Option<String> {
         let member = self.members.swap_remove_index(index)?;
         self.data_bytes -= member.len();
+        self.shrink_if_sparse();
         Some(member)
+    }
+
+    #[inline]
+    fn shrink_if_sparse(&mut self) {
+        let cap = self.members.capacity();
+        let len = self.members.len();
+        if cap > 64 && len * 4 < cap {
+            self.members.shrink_to(len.max(16));
+        }
     }
 
     /// Estimated memory used by the set, excluding the keyspace entry.
@@ -123,5 +134,23 @@ mod tests {
         let c: SetValue = ["x"].map(String::from).into_iter().collect();
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn shrinks_backing_set_when_sparse() {
+        let mut set = SetValue::default();
+        for i in 0..500 {
+            set.insert(format!("m{i}"));
+        }
+        let peak_cap = set.members.capacity();
+        assert!(peak_cap >= 500);
+        for i in 0..490 {
+            assert!(set.remove(&format!("m{i}")));
+        }
+        assert!(
+            set.members.capacity() < peak_cap / 2,
+            "set should shrink: peak={peak_cap}, now={}",
+            set.members.capacity()
+        );
     }
 }

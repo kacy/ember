@@ -22,15 +22,15 @@ pub use engine::{Engine, EngineConfig, DEFAULT_SHARD_BUFFER};
 pub use error::{BroadcastError, ShardError};
 pub use glob::{glob_match, glob_match_nocase};
 pub use keyspace::{
-    CopyError, EvictionPolicy, ExpiryUpdate, IncrError, IncrFloatError, InsertPosition, Keyspace,
-    KeyspaceStats, ListSide, LsetError, RenameError, SetCondition, ShardConfig, SortError,
-    TtlResult, WriteError, WrongType, ZAddResult,
+    AppendError, CopyError, EvictionPolicy, ExpiryUpdate, IncrError, IncrFloatError,
+    InsertPosition, Keyspace, KeyspaceStats, ListSide, LsetError, RandomSampleError, RenameError,
+    SetCondition, ShardConfig, SortError, TtlResult, WriteError, WrongType, ZAddError, ZAddResult,
 };
 #[cfg(feature = "vector")]
 pub use keyspace::{VAddResult, VectorSearchError, VectorWriteError};
 pub use shard::{
-    from_aof_record, run_prepared, LInsertRequest, PopWaiter, PreparedShard, ReplicationEvent,
-    ScoreSide, ShardHandle, ShardPersistenceConfig, ShardRequest, ShardResponse,
+    from_aof_record, run_prepared, LInsertRequest, PopDelivery, PopWaiter, PreparedShard,
+    ReplicationEvent, ScoreSide, ShardHandle, ShardPersistenceConfig, ShardRequest, ShardResponse,
 };
 #[cfg(feature = "protobuf")]
 pub use shard::{ProtoFindRequest, ProtoSetRequest};

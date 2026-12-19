@@ -8,7 +8,9 @@ use crate::glob::glob_match;
 use crate::types::sorted_set::{AddOutcome, ScoreBound, SortedSet, ZAddFlags};
 use crate::types::Value;
 
-use super::{IncrFloatError, Keyspace, WriteError, WrongType, ZAddResult};
+use super::{
+    IncrFloatError, Keyspace, RandomSampleError, WriteError, WrongType, ZAddError, ZAddResult,
+};
 
 fn empty_zset() -> Value {
     Value::SortedSet(Box::default())
@@ -35,11 +37,14 @@ impl Keyspace {
         key: &str,
         members: &[(f64, String)],
         flags: &ZAddFlags,
-    ) -> Result<ZAddResult, WriteError> {
+    ) -> Result<ZAddResult, ZAddError> {
+        if members.iter().any(|(score, _)| score.is_nan()) {
+            return Err(ZAddError::InvalidScore);
+        }
         let existing_idx = self.live_index(key);
         if let Some(idx) = existing_idx {
             if self.entries[idx].value.as_zset().is_none() {
-                return Err(WriteError::WrongType);
+                return Err(ZAddError::WrongType);
             }
         }
         if members.is_empty() || (existing_idx.is_none() && flags.xx) {
@@ -80,6 +85,7 @@ impl Keyspace {
             let changed = !applied.is_empty();
             (ZAddResult { count, applied }, changed)
         })
+        .map_err(ZAddError::from)
     }
 
     /// Removes members from a sorted set. Returns the names of members
@@ -546,42 +552,78 @@ impl Keyspace {
         count: Option<i64>,
         with_scores: bool,
     ) -> Result<Vec<(String, Option<f64>)>, WrongType> {
-        Ok(self
-            .read_typed(key, Value::as_zset, |zset| {
-                let len = zset.len();
-                if len == 0 || count == Some(0) {
-                    return Vec::new();
-                }
+        match self.zrandmember_bounded(key, count, with_scores, usize::MAX) {
+            Ok(v) => Ok(v),
+            Err(RandomSampleError::WrongType) => Err(WrongType),
+            Err(RandomSampleError::ReplyTooLarge) => Ok(Vec::new()),
+        }
+    }
 
-                let mut rng = rand::rng();
-                match count {
-                    None => zset
-                        .get_by_rank(rng.random_range(0..len))
-                        .map(|(m, _)| (m.to_owned(), None))
+    /// Like [`zrandmember`](Self::zrandmember), enforcing a `max_bytes` reply
+    /// budget on negative-count (with-replacement) sampling.
+    pub(crate) fn zrandmember_bounded(
+        &mut self,
+        key: &str,
+        count: Option<i64>,
+        with_scores: bool,
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Option<f64>)>, RandomSampleError> {
+        const ENTRY_OVERHEAD: usize = std::mem::size_of::<(String, Option<f64>)>();
+        const SCORE_WIRE_ESTIMATE: usize = 16;
+
+        let res = self.read_typed(key, Value::as_zset, |zset| {
+            let len = zset.len();
+            if len == 0 || count == Some(0) {
+                return Ok(Vec::new());
+            }
+
+            let mut rng = rand::rng();
+            match count {
+                None => Ok(zset
+                    .get_by_rank(rng.random_range(0..len))
+                    .map(|(m, _)| (m.to_owned(), None))
+                    .into_iter()
+                    .collect()),
+                Some(n) if n > 0 => {
+                    let take = (n as usize).min(len);
+                    Ok(rand::seq::index::sample(&mut rng, len, take)
                         .into_iter()
-                        .collect(),
-                    Some(n) if n > 0 => {
-                        let take = (n as usize).min(len);
-                        rand::seq::index::sample(&mut rng, len, take)
-                            .into_iter()
-                            .filter_map(|idx| {
-                                zset.get_by_rank(idx)
-                                    .map(|(m, s)| (m.to_owned(), with_scores.then_some(s)))
-                            })
-                            .collect()
-                    }
-                    Some(n) => {
-                        let take = n.unsigned_abs() as usize;
-                        (0..take)
-                            .filter_map(|_| {
-                                zset.get_by_rank(rng.random_range(0..len))
-                                    .map(|(m, s)| (m.to_owned(), with_scores.then_some(s)))
-                            })
-                            .collect()
-                    }
+                        .filter_map(|idx| {
+                            zset.get_by_rank(idx)
+                                .map(|(m, s)| (m.to_owned(), with_scores.then_some(s)))
+                        })
+                        .collect())
                 }
-            })?
-            .unwrap_or_default())
+                Some(n) => {
+                    let take = n.unsigned_abs() as usize;
+                    let base_item = ENTRY_OVERHEAD.saturating_add(if with_scores {
+                        SCORE_WIRE_ESTIMATE
+                    } else {
+                        0
+                    });
+                    if take.saturating_mul(base_item) > max_bytes {
+                        return Err(RandomSampleError::ReplyTooLarge);
+                    }
+                    let mut out = Vec::with_capacity(take.min(4096));
+                    let mut total_bytes = 0usize;
+                    for _ in 0..take {
+                        if let Some((m, s)) = zset.get_by_rank(rng.random_range(0..len)) {
+                            let item_bytes = base_item.saturating_add(m.len());
+                            total_bytes = total_bytes.saturating_add(item_bytes);
+                            if total_bytes > max_bytes {
+                                return Err(RandomSampleError::ReplyTooLarge);
+                            }
+                            out.push((m.to_owned(), with_scores.then_some(s)));
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+        })?;
+        match res {
+            Some(inner) => inner,
+            None => Ok(Vec::new()),
+        }
     }
 }
 
@@ -989,7 +1031,7 @@ mod tests {
         );
 
         let result = ks.zadd("z", &[(1.0, "member".into())], &ZAddFlags::default());
-        assert!(matches!(result, Err(WriteError::OutOfMemory)));
+        assert!(matches!(result, Err(ZAddError::OutOfMemory)));
 
         // original key should be untouched
         assert!(ks.exists("a"));
@@ -1425,5 +1467,48 @@ mod tests {
         let mut ks = Keyspace::new();
         ks.set("str".into(), Bytes::from("v"), None, SetCondition::Always);
         assert!(ks.zrandmember("str", Some(0), false).is_err());
+    }
+
+    #[test]
+    fn zadd_rejects_nan_and_allows_infinities() {
+        let mut ks = Keyspace::new();
+        assert_eq!(
+            ks.zadd("z", &[(f64::NAN, "bad".into())], &ZAddFlags::default())
+                .unwrap_err(),
+            ZAddError::InvalidScore
+        );
+        assert!(!ks.exists("z"));
+
+        let res = ks
+            .zadd(
+                "z",
+                &[
+                    (f64::NEG_INFINITY, "lo".into()),
+                    (1.0, "mid".into()),
+                    (f64::INFINITY, "hi".into()),
+                ],
+                &ZAddFlags::default(),
+            )
+            .unwrap();
+        assert_eq!(res.count, 3);
+        assert_eq!(ks.zscore("z", "lo").unwrap(), Some(f64::NEG_INFINITY));
+        assert_eq!(ks.zscore("z", "hi").unwrap(), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn zrandmember_bounded_rejects_oversized_negative_sample() {
+        let mut ks = Keyspace::new();
+        ks.zadd("z", &[(1.0, "x".repeat(1024))], &ZAddFlags::default())
+            .unwrap();
+        assert_eq!(
+            ks.zrandmember_bounded("z", Some(-100), false, 4096),
+            Err(RandomSampleError::ReplyTooLarge)
+        );
+        assert_eq!(
+            ks.zrandmember_bounded("z", Some(-2), false, 4096)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

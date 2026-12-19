@@ -306,10 +306,17 @@ fn noeviction_returns_oom_when_full() {
     assert!(ks.exists("a"));
 }
 
-/// The tracked total must match the sum of the entries' sizes, which each
-/// value type counts itself.
+/// The tracked total must match the sum of the entries' sizes plus expiry
+/// tracking overhead.
 fn assert_memory_matches(ks: &Keyspace) {
-    let total: usize = ks.entries.iter().map(|(k, e)| e.entry_size(k)).sum();
+    let total: usize = ks.entries.iter().map(|(k, e)| e.total_size(k)).sum();
+    let expiring: usize = ks
+        .expiring
+        .iter()
+        .map(|k| memory::expiry_entry_size(k))
+        .sum();
+    let entries_only: usize = ks.entries.iter().map(|(k, e)| e.entry_size(k)).sum();
+    assert_eq!(total, entries_only + expiring);
     assert_eq!(ks.memory.used_bytes(), total);
     assert_eq!(ks.memory.key_count(), ks.entries.len());
 }
@@ -1600,4 +1607,145 @@ fn smove_onto_the_same_set_changes_nothing() {
     assert_eq!(ks.smove("s", "s", "missing"), Ok(false));
     // moving the last member out and back used to drop the TTL
     assert!(matches!(ks.ttl("s"), TtlResult::Seconds(_)));
+}
+
+#[test]
+fn copy_over_expired_earlier_dest_does_not_panic_oob() {
+    // Regression for C-1: `dest` sits at index 0, `src` sits at index 1 (last).
+    // Expiring `dest` via `swap_remove_index(0)` moves `src` to index 0;
+    // `copy` must not index `entries[1]` after expiring `dest`.
+    for replace in [false, true] {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "dest".into(),
+            Bytes::from("old"),
+            Some(Duration::from_millis(1)),
+            SetCondition::Always,
+        );
+        ks.set(
+            "src".into(),
+            Bytes::from("fresh"),
+            None,
+            SetCondition::Always,
+        );
+        thread::sleep(Duration::from_millis(15));
+
+        assert_eq!(ks.copy("src", "dest", replace), Ok(true));
+        assert_eq!(ks.get_string("dest").unwrap(), Some(Bytes::from("fresh")));
+        assert_eq!(ks.get_string("src").unwrap(), Some(Bytes::from("fresh")));
+        assert_memory_matches(&ks);
+    }
+}
+
+#[test]
+fn versions_table_bounded_by_bytes_and_shrunk_on_reset() {
+    let mut ks = Keyspace::new();
+    let big_prefix = "k".repeat(256 * 1024); // 256 KiB per key
+    let mut first_ver = None;
+    for i in 0..80 {
+        let key = format!("{big_prefix}-{i}");
+        let v = ks.key_version(&key);
+        if i == 0 {
+            first_ver = Some(v);
+        }
+        assert!(
+            ks.version_bytes <= MAX_TRACKED_VERSION_BYTES,
+            "version_bytes={} exceeded limit",
+            ks.version_bytes
+        );
+    }
+    // 80 * 256 KiB = 20 MiB > 16 MiB, so forget_versions() must have triggered
+    // and invalidated the first key's version.
+    let first_key = format!("{big_prefix}-0");
+    assert_ne!(ks.key_version(&first_key), first_ver.unwrap());
+
+    ks.clear();
+    assert_eq!(ks.version_bytes, 0);
+    assert_eq!(ks.versions.capacity(), 0);
+}
+
+#[test]
+fn clear_shrinks_large_entries_and_expiring_tables() {
+    let mut ks = Keyspace::new();
+    for i in 0..1500 {
+        ks.set(
+            format!("k{i}"),
+            Bytes::from_static(b"v"),
+            Some(Duration::from_secs(60)),
+            SetCondition::Always,
+        );
+    }
+    assert!(ks.entries.capacity() > 1024);
+    assert!(ks.expiring.capacity() > 1024);
+
+    ks.clear();
+    assert_eq!(ks.entries.capacity(), 0);
+    assert_eq!(ks.expiring.capacity(), 0);
+    assert_eq!(ks.stats().used_bytes, 0);
+}
+
+#[test]
+fn rename_enforces_max_memory_on_longer_destination_key() {
+    let mut ks = Keyspace::with_config(ShardConfig {
+        max_memory: Some(256),
+        eviction_policy: EvictionPolicy::NoEviction,
+        ..ShardConfig::default()
+    });
+    assert_eq!(
+        ks.set("a".into(), Bytes::from("v"), None, SetCondition::Always),
+        SetResult::Ok
+    );
+    let long_key = "b".repeat(512);
+    assert_eq!(ks.rename("a", &long_key), Err(RenameError::OutOfMemory));
+    assert!(ks.exists("a"));
+    assert!(!ks.exists(&long_key));
+    assert_memory_matches(&ks);
+}
+
+#[test]
+fn expiring_memory_accounting_stays_exact_across_lifecycle() {
+    let mut ks = Keyspace::new();
+    ks.set(
+        "k1".into(),
+        Bytes::from("v1"),
+        Some(Duration::from_secs(60)),
+        SetCondition::Always,
+    );
+    assert_memory_matches(&ks);
+    let with_ttl = ks.stats().used_bytes;
+    assert_eq!(ks.memory_usage("k1"), Some(with_ttl));
+
+    // PERSIST drops the expiry-set entry overhead.
+    assert!(ks.persist("k1"));
+    assert_memory_matches(&ks);
+    let without_ttl = ks.stats().used_bytes;
+    assert_eq!(with_ttl - without_ttl, memory::expiry_entry_size("k1"));
+
+    // EXPIRE adds it back.
+    assert!(ks.expire("k1", 60));
+    assert_memory_matches(&ks);
+    assert_eq!(ks.stats().used_bytes, with_ttl);
+
+    // RENAME transfers expiry overhead to the new key length.
+    ks.rename("k1", "longer_key_name").unwrap();
+    assert_memory_matches(&ks);
+
+    // COPY preserves expiry overhead on the destination.
+    ks.copy("longer_key_name", "copy_dest", true).unwrap();
+    assert_memory_matches(&ks);
+
+    // Overwrite without TTL removes expiry overhead.
+    ks.set(
+        "copy_dest".into(),
+        Bytes::from("v2"),
+        None,
+        SetCondition::Always,
+    );
+    assert_memory_matches(&ks);
+
+    // Delete cleans everything back to zero.
+    ks.del("longer_key_name");
+    ks.del("copy_dest");
+    assert_eq!(ks.stats().used_bytes, 0);
+    assert_memory_matches(&ks);
 }

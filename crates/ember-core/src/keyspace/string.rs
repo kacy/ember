@@ -11,7 +11,8 @@ use crate::time;
 use crate::types::{self, normalize_range, Value};
 
 use super::{
-    format_float, Entry, IncrError, IncrFloatError, Keyspace, SetResult, WriteError, WrongType,
+    format_float, AppendError, Entry, IncrError, IncrFloatError, Keyspace, SetResult, WriteError,
+    WrongType, MAX_STRING_LEN,
 };
 
 /// Condition controlling whether `SET` creates or overwrites a key.
@@ -143,19 +144,23 @@ impl Keyspace {
         let expires_at_ms = time::expiry_from_duration(expire);
         let has_expiry = expires_at_ms != time::NO_EXPIRY;
 
-        // Single probe: check existence, expiry, old size, and old expiry flag.
-        let existing = self.entries.get_full(key.as_str()).map(|(idx, _, e)| {
-            if e.is_expired() {
-                (idx, None)
-            } else {
-                (
-                    idx,
-                    Some((e.entry_size(&key), e.expires_at_ms != time::NO_EXPIRY)),
-                )
+        // Single probe: lazily remove any expired entry BEFORE checking memory
+        // limits so an expired key at the same name cannot trigger false OOM
+        // or evict live keys.
+        let live_info = match self.entries.get_full(key.as_str()) {
+            Some((idx, _, e)) if e.is_expired() => {
+                self.remove_expired_index(idx);
+                None
             }
-        });
+            Some((idx, _, e)) => Some((
+                idx,
+                e.entry_size(&key),
+                e.total_size(&key),
+                e.expires_at_ms != time::NO_EXPIRY,
+            )),
+            None => None,
+        };
 
-        let live_info = existing.and_then(|(_, info)| info);
         match condition {
             SetCondition::Always => {}
             SetCondition::Nx if live_info.is_some() => return SetResult::Blocked,
@@ -163,8 +168,13 @@ impl Keyspace {
             SetCondition::Nx | SetCondition::Xx => {}
         }
 
-        let old_size = live_info.map_or(0, |(size, _)| size);
-        let net_increase = new_size.saturating_sub(old_size);
+        let new_total_size = new_size.saturating_add(if has_expiry {
+            memory::expiry_entry_size(&key)
+        } else {
+            0
+        });
+        let old_total_size = live_info.map_or(0, |(_, _, total, _)| total);
+        let net_increase = new_total_size.saturating_sub(old_total_size);
         let evicted_before = self.evicted_total;
         if !self.enforce_memory_limit(&key, net_increase) {
             return SetResult::OutOfMemory;
@@ -177,7 +187,7 @@ impl Keyspace {
             0
         };
 
-        if let Some((idx, Some((_, had_expiry)))) = existing {
+        if let Some((idx, old_size, _, had_expiry)) = live_info {
             let entry_opt = if self.evicted_total == evicted_before {
                 self.entries.get_index_mut(idx).map(|(_, e)| e)
             } else {
@@ -192,14 +202,6 @@ impl Keyspace {
                 self.bump_version(&key);
                 self.defer_drop(old_value);
                 return SetResult::Ok;
-            }
-        }
-
-        if let Some((idx, None)) = existing {
-            if self.evicted_total == evicted_before {
-                self.remove_expired_index(idx);
-            } else {
-                self.remove_if_expired(&key);
             }
         }
 
@@ -251,16 +253,31 @@ impl Keyspace {
     /// Adds a float `delta` to the current value of the key, creating it
     /// if necessary. Preserves any existing TTL in place.
     pub fn incr_by_float(&mut self, key: &str, delta: f64) -> Result<String, IncrFloatError> {
+        self.incr_by_float_with_expiry(key, delta).map(|(v, _)| v)
+    }
+
+    /// Like [`incr_by_float`](Self::incr_by_float), also returning the key's
+    /// absolute Unix expiry timestamp in milliseconds (if any), captured
+    /// atomically from the live entry so AOF emission cannot race with expiry.
+    pub(crate) fn incr_by_float_with_expiry(
+        &mut self,
+        key: &str,
+        delta: f64,
+    ) -> Result<(String, Option<u64>), IncrFloatError> {
         let existing_idx = self.live_index(key);
-        let current = match existing_idx {
-            Some(idx) => match &self.entries[idx].value {
-                Value::String(data) => std::str::from_utf8(data)
-                    .ok()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .ok_or(IncrFloatError::NotAFloat)?,
-                _ => return Err(IncrFloatError::WrongType),
-            },
-            None => 0.0,
+        let (current, expires_at_ms) = match existing_idx {
+            Some(idx) => {
+                let entry = &self.entries[idx];
+                let val = match &entry.value {
+                    Value::String(data) => std::str::from_utf8(data)
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .ok_or(IncrFloatError::NotAFloat)?,
+                    _ => return Err(IncrFloatError::WrongType),
+                };
+                (val, entry.expires_at_ms)
+            }
+            None => (0.0, time::NO_EXPIRY),
         };
 
         let new_val = current + delta;
@@ -272,7 +289,8 @@ impl Keyspace {
         let formatted = format_float(new_val);
         let new_bytes = Bytes::copy_from_slice(formatted.as_bytes());
         self.write_string_preserving_ttl(key, existing_idx, new_bytes)?;
-        Ok(formatted)
+        let expires_unix_ms = time::monotonic_to_unix_ms(expires_at_ms);
+        Ok((formatted, expires_unix_ms))
     }
 
     /// Returns the value of a key and deletes it atomically.
@@ -426,24 +444,35 @@ impl Keyspace {
     }
 
     /// Appends a value to an existing string key, or creates a new key if
-    /// it doesn't exist. Checks memory limits before allocating and preserves
-    /// any existing TTL in place. Returns the new string length.
-    pub fn append(&mut self, key: &str, value: &[u8]) -> Result<usize, WriteError> {
+    /// it doesn't exist. Enforces [`MAX_STRING_LEN`] (512 MB) and memory limits
+    /// before allocating, and preserves any existing TTL in place. Returns the
+    /// new string length.
+    pub fn append(&mut self, key: &str, value: &[u8]) -> Result<usize, AppendError> {
+        self.append_with_limit(key, value, MAX_STRING_LEN)
+    }
+
+    pub(crate) fn append_with_limit(
+        &mut self,
+        key: &str,
+        value: &[u8],
+        max_len: usize,
+    ) -> Result<usize, AppendError> {
         let existing_idx = self.live_index(key);
         let old_len = match existing_idx {
             Some(idx) => match &self.entries[idx].value {
                 Value::String(existing) => existing.len(),
-                _ => return Err(WriteError::WrongType),
+                _ => return Err(AppendError::WrongType),
             },
             None => 0,
         };
 
         let new_len = old_len
             .checked_add(value.len())
-            .ok_or(WriteError::OutOfMemory)?;
+            .filter(|&len| len <= max_len)
+            .ok_or(AppendError::ExceedsMaxSize)?;
         let evicted_before = self.evicted_total;
         if !self.reserve_string_growth(key, existing_idx.is_some(), old_len, new_len) {
-            return Err(WriteError::OutOfMemory);
+            return Err(AppendError::OutOfMemory);
         }
 
         if let Some(idx) = existing_idx {
@@ -452,12 +481,12 @@ impl Keyspace {
             } else {
                 self.entries
                     .get_index_of(key)
-                    .ok_or(WriteError::WrongType)?
+                    .ok_or(AppendError::WrongType)?
             };
             let entry = &mut self.entries[idx];
             let old_size = entry.entry_size(key);
             let Value::String(ref existing) = entry.value else {
-                return Err(WriteError::WrongType);
+                return Err(AppendError::WrongType);
             };
             let mut new_data = Vec::with_capacity(new_len);
             new_data.extend_from_slice(existing);
@@ -653,8 +682,8 @@ mod tests {
     use bytes::Bytes;
 
     use crate::keyspace::{
-        format_float, ExpiryUpdate, IncrError, IncrFloatError, Keyspace, SetCondition, SetResult,
-        ShardConfig, TtlResult, WriteError, WrongType,
+        format_float, AppendError, ExpiryUpdate, IncrError, IncrFloatError, Keyspace, SetCondition,
+        SetResult, ShardConfig, TtlResult, WriteError, WrongType,
     };
     use crate::types::sorted_set::ZAddFlags;
     use crate::types::Value;
@@ -977,7 +1006,19 @@ mod tests {
         let mut ks = Keyspace::new();
         ks.lpush("mylist", &[Bytes::from("a")]).unwrap();
         let err = ks.append("mylist", b"value").unwrap_err();
-        assert_eq!(err, WriteError::WrongType);
+        assert_eq!(err, AppendError::WrongType);
+    }
+
+    #[test]
+    fn append_rejects_exceeding_max_string_len() {
+        let mut ks = Keyspace::new();
+        ks.set("k".into(), Bytes::from("12345"), None, SetCondition::Always);
+        assert_eq!(ks.append_with_limit("k", b"678", 8), Ok(8));
+        assert_eq!(
+            ks.append_with_limit("k", b"9", 8),
+            Err(AppendError::ExceedsMaxSize)
+        );
+        assert_eq!(ks.get_string("k").unwrap(), Some(Bytes::from("12345678")));
     }
 
     #[test]
@@ -1470,5 +1511,39 @@ mod tests {
             SetResult::Ok
         );
         assert_eq!(ks.get_string("k").unwrap(), Some(Bytes::from("2")));
+    }
+
+    #[test]
+    fn set_overwriting_expired_entry_reclaims_memory_before_limit_check() {
+        let payload = Bytes::from(vec![b'a'; 1024]);
+        let entry_bytes = 1
+            + payload.len()
+            + crate::memory::ENTRY_OVERHEAD
+            + crate::memory::expiry_entry_size("k");
+        // Fit one entry comfortably, but not two.
+        let max_memory = (entry_bytes + 64) * 100 / crate::memory::MEMORY_SAFETY_MARGIN_PERCENT;
+        let mut ks = Keyspace::with_config(ShardConfig {
+            max_memory: Some(max_memory),
+            ..ShardConfig::default()
+        });
+
+        assert_eq!(
+            ks.set(
+                "k".into(),
+                payload.clone(),
+                Some(Duration::from_millis(1)),
+                SetCondition::Always,
+            ),
+            SetResult::Ok
+        );
+        thread::sleep(Duration::from_millis(15));
+
+        // Re-setting `k` after expiry must reclaim the expired entry's memory
+        // BEFORE enforcing max_memory (regression for H-19 / M-13).
+        assert_eq!(
+            ks.set("k".into(), payload, None, SetCondition::Always),
+            SetResult::Ok
+        );
+        assert_eq!(ks.len(), 1);
     }
 }

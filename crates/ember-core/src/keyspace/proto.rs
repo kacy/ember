@@ -46,9 +46,15 @@ impl Keyspace {
         let has_expiry = expires_at_ms != time::NO_EXPIRY;
         let new_value = Value::Proto { type_name, data };
         let new_size = memory::entry_size(&key, &new_value);
+        let new_total = new_size.saturating_add(if has_expiry {
+            memory::expiry_entry_size(&key)
+        } else {
+            0
+        });
 
         let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(&key));
-        let net_increase = new_size.saturating_sub(old_size);
+        let old_total = existing_idx.map_or(0, |idx| self.entries[idx].total_size(&key));
+        let net_increase = new_total.saturating_sub(old_total);
 
         let evicted_before = self.evicted_total;
         if !self.enforce_memory_limit(&key, net_increase) {
