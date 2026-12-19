@@ -48,7 +48,7 @@
 # tls-cert-file = ""              # path to server certificate (PEM)
 # tls-key-file = ""               # path to server private key (PEM)
 # tls-ca-cert-file = ""           # CA cert for client verification (PEM)
-# tls-auth-clients = "no"         # require client certificates ("yes" or "no")
+# tls-auth-clients = "auto"       # require client certificates ("auto", "yes", or "no"; auto enables mTLS when CA cert is set)
 
 # --- notifications ---
 

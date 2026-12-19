@@ -303,33 +303,38 @@ pub(super) async fn bitpos(
     reply::int_response(frame)
 }
 
+fn parse_bitop_command(r: proto::BitopRequest) -> Result<Command, Status> {
+    if r.keys.is_empty() {
+        return Err(Status::invalid_argument("at least one source key required"));
+    }
+    let op = match r.op.to_uppercase().as_str() {
+        "AND" => BitOpKind::And,
+        "OR" => BitOpKind::Or,
+        "XOR" => BitOpKind::Xor,
+        "NOT" => BitOpKind::Not,
+        other => {
+            return Err(Status::invalid_argument(format!(
+                "unsupported BITOP operation: {other}"
+            )));
+        }
+    };
+    if matches!(op, BitOpKind::Not) && r.keys.len() != 1 {
+        return Err(Status::invalid_argument(
+            "BITOP NOT must be called with a single source key",
+        ));
+    }
+    Ok(Command::BitOp {
+        op,
+        dest: r.dest,
+        keys: r.keys,
+    })
+}
+
 pub(super) async fn bitop(
     svc: &EmberService,
     request: Request<proto::BitopRequest>,
 ) -> Result<Response<proto::IntResponse>, Status> {
-    let frame = svc
-        .try_call(request, |r| {
-            if r.keys.is_empty() {
-                return Err(Status::invalid_argument("at least one source key required"));
-            }
-            let op = match r.op.to_uppercase().as_str() {
-                "AND" => BitOpKind::And,
-                "OR" => BitOpKind::Or,
-                "XOR" => BitOpKind::Xor,
-                "NOT" => BitOpKind::Not,
-                other => {
-                    return Err(Status::invalid_argument(format!(
-                        "unsupported BITOP operation: {other}"
-                    )));
-                }
-            };
-            Ok(Command::BitOp {
-                op,
-                dest: r.dest,
-                keys: r.keys,
-            })
-        })
-        .await?;
+    let frame = svc.try_call(request, parse_bitop_command).await?;
     reply::int_response(frame)
 }
 
@@ -370,5 +375,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(getex_expiry(&req), Some(Some(SetExpire::Ex(u64::MAX))));
+    }
+
+    #[test]
+    fn bitop_not_rejects_multiple_source_keys() {
+        let req = proto::BitopRequest {
+            op: "NOT".into(),
+            dest: "d".into(),
+            keys: vec!["k1".into(), "k2".into()],
+        };
+        let err = parse_bitop_command(req).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let ok_req = proto::BitopRequest {
+            op: "NOT".into(),
+            dest: "d".into(),
+            keys: vec!["k1".into()],
+        };
+        assert!(parse_bitop_command(ok_req).is_ok());
     }
 }

@@ -16,13 +16,22 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
+/// Minimum bytes that must be written while a write deadline is armed before
+/// the deadline is disarmed and restarted. Prevents a slow-reading client from
+/// holding a connection open indefinitely by reading 1 byte per timeout window
+/// while still permitting legitimate low-bandwidth readers.
+const MIN_WRITE_PROGRESS_BYTES: usize = 256;
+
 /// Single-direction operation deadline backed by one lazily-allocated,
 /// reused [`Sleep`] timer.
 struct Deadline {
     timeout: Duration,
     sleep: Option<Pin<Box<Sleep>>>,
-    /// Set while an operation is pending, cleared as soon as one makes progress.
+    /// Set while an operation is pending, cleared once it completes or makes
+    /// meaningful write progress.
     armed: bool,
+    /// Bytes written since `armed` transitioned to `true`.
+    bytes_since_arm: usize,
     message: &'static str,
 }
 
@@ -32,27 +41,24 @@ impl Deadline {
             timeout,
             sleep: None,
             armed: false,
+            bytes_since_arm: 0,
             message,
         }
     }
 
-    /// Passes through an I/O poll result, or fails it with `TimedOut` once it
-    /// has stayed `Pending` for `self.timeout`.
-    fn check<T>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        if poll.is_ready() {
-            self.armed = false;
-            return poll;
-        }
+    fn arm_and_poll<T>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
         let sleep = match self.sleep.as_mut() {
             Some(sleep) => {
                 if !self.armed {
                     sleep.as_mut().reset(Instant::now() + self.timeout);
                     self.armed = true;
+                    self.bytes_since_arm = 0;
                 }
                 sleep
             }
             None => {
                 self.armed = true;
+                self.bytes_since_arm = 0;
                 self.sleep.insert(Box::pin(tokio::time::sleep_until(
                     Instant::now() + self.timeout,
                 )))
@@ -61,9 +67,59 @@ impl Deadline {
         match sleep.as_mut().poll(cx) {
             Poll::Ready(()) => {
                 self.armed = false;
+                self.bytes_since_arm = 0;
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, self.message)))
             }
             Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Passes through an I/O poll result, or fails it with `TimedOut` once it
+    /// has stayed `Pending` for `self.timeout`.
+    fn check<T>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if poll.is_ready() {
+            self.armed = false;
+            self.bytes_since_arm = 0;
+            return poll;
+        }
+        self.arm_and_poll(cx)
+    }
+
+    /// Like [`check`](Self::check) for write polls, but only disarms an active
+    /// deadline once the entire requested buffer is written or at least
+    /// [`MIN_WRITE_PROGRESS_BYTES`] bytes have been written in this window.
+    fn check_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: Poll<io::Result<usize>>,
+        requested: usize,
+    ) -> Poll<io::Result<usize>> {
+        match poll {
+            Poll::Ready(Ok(n)) => {
+                if self.armed {
+                    self.bytes_since_arm = self.bytes_since_arm.saturating_add(n);
+                    if n >= requested || self.bytes_since_arm >= MIN_WRITE_PROGRESS_BYTES {
+                        self.armed = false;
+                        self.bytes_since_arm = 0;
+                    } else if let Some(sleep) = self.sleep.as_mut() {
+                        if sleep.as_mut().poll(cx).is_ready() {
+                            self.armed = false;
+                            self.bytes_since_arm = 0;
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                self.message,
+                            )));
+                        }
+                    }
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(e)) => {
+                self.armed = false;
+                self.bytes_since_arm = 0;
+                Poll::Ready(Err(e))
+            }
+            Poll::Pending => self.arm_and_poll(cx),
         }
     }
 }
@@ -102,7 +158,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
-        this.write.check(cx, poll)
+        this.write.check_write(cx, poll, buf.len())
     }
 
     fn poll_write_vectored(
@@ -111,8 +167,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<S> {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
+        let requested: usize = bufs.iter().map(|b| b.len()).sum();
         let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
-        this.write.check(cx, poll)
+        this.write.check_write(cx, poll, requested)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -176,7 +233,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
-        this.write.check(cx, poll)
+        this.write.check_write(cx, poll, buf.len())
     }
 
     fn poll_write_vectored(
@@ -185,8 +242,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        let requested: usize = bufs.iter().map(|b| b.len()).sum();
         let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
-        this.write.check(cx, poll)
+        this.write.check_write(cx, poll, requested)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -259,5 +317,27 @@ mod tests {
         let slices = [IoSlice::new(b"hello"), IoSlice::new(b"world")];
         let err = stream.write_vectored(&slices).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_one_byte_trickle_times_out() {
+        let (client, mut peer) = tokio::io::duplex(64);
+        let mut stream = WriteTimeout::new(client, Duration::from_secs(5));
+
+        // Peer reads 1 byte every second — never enough to disarm the deadline.
+        let reader = tokio::spawn(async move {
+            let mut byte = [0u8; 1];
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if peer.read(&mut byte).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+        });
+
+        let err = stream.write_all(&[0u8; 1024]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(stream);
+        reader.await.unwrap();
     }
 }

@@ -68,26 +68,23 @@ enum PreCheck {
     Reply(Frame),
 }
 
-/// Validates command sizes, handles connection-scoped `ACL WHOAMI`/`ASKING`,
-/// and checks ACL permissions.
+/// Validates command sizes, checks ACL permissions, and handles
+/// connection-scoped `ACL WHOAMI` / `ASKING`.
 fn pre_check(cmd: Command, ctx: &ServerContext, asking: &mut bool, session: &Session) -> PreCheck {
-    if let Some(err) = validate_command_sizes(
-        &cmd,
-        ctx.limits.max_key_len,
-        ctx.limits.max_value_len,
-        ctx.limits.max_command_memory,
-    ) {
+    if let Some(err) = validate_command_sizes(&cmd, &ctx.limits) {
+        return PreCheck::Reply(err);
+    }
+
+    // permission check — fast path skips when unrestricted; must run BEFORE
+    // connection-scoped commands like ACL WHOAMI so unauthorized or revoked
+    // sessions cannot bypass ACLs.
+    if let Some(err) = session.check(&cmd) {
         return PreCheck::Reply(err);
     }
 
     // ACL WHOAMI needs per-connection state
     if matches!(cmd, Command::AclWhoAmI) {
         return PreCheck::Reply(Frame::Bulk(Bytes::from(session.username().to_owned())));
-    }
-
-    // permission check — fast path skips when unrestricted
-    if let Some(err) = session.check(&cmd) {
-        return PreCheck::Reply(err);
     }
 
     // handle ASKING: set the flag and return OK immediately
@@ -109,7 +106,7 @@ pub(super) async fn process(
     broadcast_monitor(&frame, deps.ctx, deps.peer_addr);
 
     match Command::from_frame(frame) {
-        Ok(cmd) => run_command(cmd, &deps.as_exec(), asking, deps.client_id, session).await,
+        Ok(cmd) => run_command(cmd, &deps.as_exec(session), asking, deps.client_id, session).await,
         Err(e) => {
             // ASKING covers only the next command, even one that fails
             *asking = false;

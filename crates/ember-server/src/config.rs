@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use ember_core::{
@@ -122,12 +122,33 @@ pub fn build_engine_config(
 // EmberConfig: unified TOML configuration
 // ---------------------------------------------------------------------------
 
+/// Resolves `tls-auth-clients` (`"auto"`, `""`, `"yes"`/`"true"`/`"1"`,
+/// `"no"`/`"false"`/`"0"`) given whether `tls-ca-cert-file` is configured.
+///
+/// When unset or `"auto"`, client certificates are required whenever a CA file
+/// is configured (`has_ca == true`), enabling mTLS as documented. Explicit
+/// `"yes"` without a CA file is rejected; explicit `"no"` opts out.
+pub fn resolve_tls_auth_clients(value: &str, has_ca: bool) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(has_ca),
+        "yes" | "true" | "1" => {
+            if !has_ca {
+                Err("tls-auth-clients requires tls-ca-cert-file".into())
+            } else {
+                Ok(true)
+            }
+        }
+        "no" | "false" | "0" => Ok(false),
+        _ => Err("tls-auth-clients must be 'yes', 'no', or 'auto'".into()),
+    }
+}
+
 /// Top-level configuration loaded from a TOML file.
 ///
 /// Every field has a default matching the current hard-coded values so a
 /// completely empty file is valid. Fields are grouped into sections that
 /// mirror the TOML layout.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct EmberConfig {
     // -- server --
@@ -242,7 +263,7 @@ impl Default for EmberConfig {
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
             tls_ca_cert_file: String::new(),
-            tls_auth_clients: "no".into(),
+            tls_auth_clients: "auto".into(),
             protected_mode: "yes".into(),
 
             notify_keyspace_events: String::new(),
@@ -260,8 +281,61 @@ impl Default for EmberConfig {
     }
 }
 
+impl std::fmt::Debug for EmberConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let requirepass = if self.requirepass.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("EmberConfig")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("shards", &self.shards)
+            .field("requirepass", &requirepass)
+            .field("aclfile", &self.aclfile)
+            .field("data_dir", &self.data_dir)
+            .field("maxclients", &self.maxclients)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("max_pipeline_depth", &self.max_pipeline_depth)
+            .field("max_auth_failures", &self.max_auth_failures)
+            .field("maxmemory", &self.maxmemory)
+            .field("maxmemory_policy", &self.maxmemory_policy)
+            .field("appendonly", &self.appendonly)
+            .field("appendfsync", &self.appendfsync)
+            .field("active_expiry_interval_ms", &self.active_expiry_interval_ms)
+            .field("aof_fsync_interval_secs", &self.aof_fsync_interval_secs)
+            .field("save_interval_secs", &self.save_interval_secs)
+            .field("encryption_key_file", &self.encryption_key_file)
+            .field("protobuf", &self.protobuf)
+            .field("grpc_port", &self.grpc_port)
+            .field("metrics_port", &self.metrics_port)
+            .field("slowlog_log_slower_than", &self.slowlog_log_slower_than)
+            .field("slowlog_max_len", &self.slowlog_max_len)
+            .field("tls_port", &self.tls_port)
+            .field("tls_cert_file", &self.tls_cert_file)
+            .field("tls_key_file", &self.tls_key_file)
+            .field("tls_ca_cert_file", &self.tls_ca_cert_file)
+            .field("tls_auth_clients", &self.tls_auth_clients)
+            .field("protected_mode", &self.protected_mode)
+            .field("notify_keyspace_events", &self.notify_keyspace_events)
+            .field("max_key_len", &self.max_key_len)
+            .field("max_value_len", &self.max_value_len)
+            .field(
+                "max_subscriptions_per_connection",
+                &self.max_subscriptions_per_connection,
+            )
+            .field("max_pattern_len", &self.max_pattern_len)
+            .field("read_buffer_capacity", &self.read_buffer_capacity)
+            .field("max_buffer_size", &self.max_buffer_size)
+            .field("cluster", &self.cluster)
+            .field("engine", &self.engine)
+            .finish()
+    }
+}
+
 /// Cluster-specific configuration (`[cluster]` section).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct ClusterConfig {
     pub enabled: bool,
@@ -273,6 +347,25 @@ pub struct ClusterConfig {
     pub node_timeout_ms: u64,
     pub auth_pass: String,
     pub gossip: GossipSection,
+}
+
+impl std::fmt::Debug for ClusterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let auth_pass = if self.auth_pass.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("ClusterConfig")
+            .field("enabled", &self.enabled)
+            .field("bootstrap", &self.bootstrap)
+            .field("port_offset", &self.port_offset)
+            .field("raft_port_offset", &self.raft_port_offset)
+            .field("node_timeout_ms", &self.node_timeout_ms)
+            .field("auth_pass", &auth_pass)
+            .field("gossip", &self.gossip)
+            .finish()
+    }
 }
 
 impl Default for ClusterConfig {
@@ -491,6 +584,15 @@ impl EmberConfig {
             "stats-poll-interval-secs".into(),
             self.engine.stats_poll_interval_secs.to_string(),
         );
+        let effective_tls_auth = match resolve_tls_auth_clients(
+            &self.tls_auth_clients,
+            !self.tls_ca_cert_file.is_empty(),
+        ) {
+            Ok(true) => "yes".into(),
+            Ok(false) => "no".into(),
+            Err(_) => self.tls_auth_clients.clone(),
+        };
+        params.insert("tls-auth-clients".into(), effective_tls_auth);
         ConfigRegistry::new(params)
     }
 
@@ -578,8 +680,12 @@ pub struct ConnectionLimits {
 /// Stores all server parameters as strings (matching Redis convention).
 /// Only a small whitelist of parameters are mutable at runtime — the
 /// rest return an error on CONFIG SET.
+///
+/// Clones share the underlying parameter map so background tasks like
+/// `CONFIG REWRITE` read live values inside the rewrite mutex.
+#[derive(Clone)]
 pub struct ConfigRegistry {
-    params: RwLock<HashMap<String, String>>,
+    params: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl std::fmt::Debug for ConfigRegistry {
@@ -606,7 +712,7 @@ impl ConfigRegistry {
     /// Creates a new registry from the initial parameter map.
     pub fn new(params: HashMap<String, String>) -> Self {
         Self {
-            params: RwLock::new(params),
+            params: Arc::new(RwLock::new(params)),
         }
     }
 
@@ -747,6 +853,19 @@ impl ConfigRegistry {
 fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
+    struct TempFileGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
     let permissions = std::fs::metadata(path)?.permissions();
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
@@ -758,10 +877,33 @@ fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&tmp_path)?;
+    let mut guard = TempFileGuard {
+        path: tmp_path,
+        armed: true,
+    };
+
     file.write_all(contents)?;
-    file.sync_all()?;
     file.set_permissions(permissions)?;
-    std::fs::rename(&tmp_path, path)
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&guard.path, path)?;
+    guard.armed = false;
+
+    // fsync parent directory so the rename is durable across power loss
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1131,5 +1273,66 @@ mod tests {
         let result = registry.set("slowlog-log-slower-than", "-2");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("must be >= -1"));
+    }
+
+    #[test]
+    fn debug_redacts_requirepass_and_cluster_auth_pass() {
+        let mut cfg = EmberConfig::default();
+        let empty_dbg = format!("{cfg:?}");
+        assert!(!empty_dbg.contains("[REDACTED]"));
+
+        cfg.requirepass = "super-secret-pass".into();
+        cfg.cluster.auth_pass = "cluster-shared-secret".into();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-pass"), "{dbg}");
+        assert!(!dbg.contains("cluster-shared-secret"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    }
+
+    #[test]
+    fn resolve_tls_auth_clients_defaults_to_mtls_when_ca_set() {
+        // default ("auto" or "") enables mTLS when CA cert is configured
+        assert_eq!(resolve_tls_auth_clients("auto", false), Ok(false));
+        assert_eq!(resolve_tls_auth_clients("auto", true), Ok(true));
+        assert_eq!(resolve_tls_auth_clients("", true), Ok(true));
+        // explicit opt-out and opt-in
+        assert_eq!(resolve_tls_auth_clients("no", true), Ok(false));
+        assert_eq!(resolve_tls_auth_clients("yes", true), Ok(true));
+        // explicit yes without CA is rejected
+        assert!(resolve_tls_auth_clients("yes", false).is_err());
+        assert!(resolve_tls_auth_clients("maybe", true).is_err());
+
+        // CONFIG GET tls-auth-clients reflects effective mTLS state
+        let mut cfg = EmberConfig::default();
+        assert_eq!(
+            cfg.to_registry().get_matching("tls-auth-clients")[0].1,
+            "no"
+        );
+        cfg.tls_ca_cert_file = "/etc/ssl/ca.pem".into();
+        assert_eq!(
+            cfg.to_registry().get_matching("tls-auth-clients")[0].1,
+            "yes"
+        );
+        cfg.tls_auth_clients = "no".into();
+        assert_eq!(
+            cfg.to_registry().get_matching("tls-auth-clients")[0].1,
+            "no"
+        );
+    }
+
+    #[test]
+    fn config_registry_clone_shares_live_params_for_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ember.toml");
+        std::fs::write(&path, "port = 6379\n").unwrap();
+
+        let registry = EmberConfig::from_file(&path).unwrap().to_registry();
+        let writer = registry.clone();
+        // Mutate via original registry AFTER cloning for rewrite
+        registry.set("maxmemory", "256M").unwrap();
+        writer.rewrite(&path).unwrap();
+
+        let reloaded = EmberConfig::from_file(&path).unwrap();
+        assert_eq!(reloaded.maxmemory, "256M");
     }
 }

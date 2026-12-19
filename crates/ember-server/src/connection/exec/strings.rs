@@ -11,12 +11,25 @@ use crate::keyspace_notifications::{notify_keyspace_event, FLAG_DOLLAR};
 
 use super::ExecCtx;
 
+/// Maximum number of source keys accepted by a single `BITOP` command.
+const MAX_BITOP_KEYS: usize = 4096;
+
 pub(in crate::connection) async fn bitop(
     op: BitOpKind,
     dest: String,
     keys: Vec<String>,
     cx: &ExecCtx<'_>,
 ) -> Frame {
+    if keys.len() > MAX_BITOP_KEYS {
+        return Frame::Error(format!(
+            "ERR too many keys for BITOP ({}, max {MAX_BITOP_KEYS})",
+            keys.len()
+        ));
+    }
+    if matches!(op, BitOpKind::Not) && keys.len() != 1 {
+        return Frame::Error("ERR BITOP NOT must be called with a single source key".into());
+    }
+
     // Read source keys from their respective shards, then compute the
     // bitwise result here and write it to dest's shard.
     let responses = match cx
@@ -38,6 +51,12 @@ pub(in crate::connection) async fn bitop(
     }
 
     let result_len = sources.iter().map(|s| s.len()).max().unwrap_or(0);
+    if result_len > cx.ctx.limits.max_value_len {
+        return Frame::Error(format!(
+            "ERR BITOP result length {result_len} exceeds limit of {} bytes",
+            cx.ctx.limits.max_value_len
+        ));
+    }
     let mut result = vec![0u8; result_len];
     match op {
         BitOpKind::Not => {
@@ -108,14 +127,28 @@ pub(in crate::connection) async fn mget(keys: Vec<String>, cx: &ExecCtx<'_>) -> 
         .await
     {
         Ok(responses) => {
-            let frames: Vec<Frame> = responses
-                .into_iter()
-                .map(|r| match r {
-                    ShardResponse::Value(Some(Value::String(data))) => Frame::Bulk(data),
+            let max_reply = cx.ctx.limits.max_command_memory;
+            let mut total_bytes = 0usize;
+            let mut frames = Vec::with_capacity(responses.len().min(65_536));
+            for r in responses {
+                match r {
+                    ShardResponse::Value(Some(Value::String(data))) => {
+                        total_bytes = total_bytes.saturating_add(data.len()).saturating_add(16);
+                        if total_bytes > max_reply {
+                            return Frame::Error("ERR reply exceeds maximum allowed size".into());
+                        }
+                        frames.push(Frame::Bulk(data));
+                    }
                     // MGET on missing or wrong-type keys returns null per Redis behavior
-                    _ => Frame::Null,
-                })
-                .collect();
+                    _ => {
+                        total_bytes = total_bytes.saturating_add(3);
+                        if total_bytes > max_reply {
+                            return Frame::Error("ERR reply exceeds maximum allowed size".into());
+                        }
+                        frames.push(Frame::Null);
+                    }
+                }
+            }
             Frame::Array(frames)
         }
         Err(e) => Frame::Error(format!("ERR {e}")),

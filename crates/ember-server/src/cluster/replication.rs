@@ -111,13 +111,18 @@ impl ClusterCoordinator {
             %repl_addr,
             "starting replication client"
         );
-        // an offset from another primary's stream means nothing for this one
-        self.repl_offset.store(0, Ordering::Relaxed);
+        // an offset from another primary's stream means nothing for this one,
+        // and automatic failover must not promote this replica until its first
+        // full sync from the new primary completes.
+        self.repl_offset.store(0, Ordering::Release);
+        self.repl_syncing.store(true, Ordering::Release);
         let task = ReplicationClient::start(
             Arc::clone(engine),
             repl_addr,
+            Some(primary_id),
             self.secret.clone(),
             Arc::clone(&self.repl_offset),
+            Arc::clone(&self.repl_syncing),
         );
         // a second REPLICATE replaces the first; two streams would mix data
         if let Some(previous) = self.lock_replication_task().replace(task) {
@@ -125,11 +130,16 @@ impl ClusterCoordinator {
         }
     }
 
-    /// Stops pulling from the primary, if this node was replicating one.
-    pub(super) fn stop_replication_client(&self) {
-        if let Some(task) = self.lock_replication_task().take() {
+    /// Stops pulling from the primary and waits for the replication task to
+    /// terminate, ensuring no in-flight `FlushDb` or snapshot batch can race
+    /// with subsequent writes after promotion.
+    pub(super) async fn stop_replication_client(&self) {
+        let task = self.lock_replication_task().take();
+        if let Some(task) = task {
             task.abort();
+            let _ = task.await;
         }
+        self.repl_syncing.store(false, Ordering::Release);
     }
 
     /// Starts replicating from our primary if the saved cluster state says

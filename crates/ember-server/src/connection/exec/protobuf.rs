@@ -28,16 +28,17 @@ pub(in crate::connection) async fn proto_register(
     };
     match result {
         Ok(types) => {
-            // persist the registration to all shards' AOF
+            // persist the registration to all shards' AOF and surface any error
             if let Err(e) = cx
                 .engine
-                .broadcast(|| ShardRequest::ProtoRegisterAof {
+                .broadcast_ok(|| ShardRequest::ProtoRegisterAof {
                     name: name.clone(),
                     descriptor: descriptor.clone(),
                 })
                 .await
             {
                 tracing::warn!("failed to persist proto registration to AOF: {e}");
+                return super::broadcast_error(e);
             }
             Frame::Array(
                 types
@@ -125,12 +126,18 @@ pub(in crate::connection) async fn proto_scan(
     if cx.engine.schema_registry().is_none() {
         return protobuf_disabled();
     }
-    super::shard_scan(cursor, count, cx, |pos, rem| ShardRequest::ProtoScan {
-        cursor: pos,
-        count: rem,
-        pattern: pattern.clone(),
-        type_name: type_name.clone(),
-    })
+    super::shard_scan_filtered(
+        cursor,
+        count,
+        cx,
+        |pos, rem| ShardRequest::ProtoScan {
+            cursor: pos,
+            count: rem,
+            pattern: pattern.clone(),
+            type_name: type_name.clone(),
+        },
+        |key| cx.session.allows_key(key),
+    )
     .await
 }
 
@@ -146,15 +153,21 @@ pub(in crate::connection) async fn proto_find(
     if cx.engine.schema_registry().is_none() {
         return protobuf_disabled();
     }
-    super::shard_scan(cursor, count, cx, |pos, rem| {
-        ShardRequest::ProtoFind(Box::new(ProtoFindRequest {
-            cursor: pos,
-            count: rem,
-            pattern: pattern.clone(),
-            type_name: type_name.clone(),
-            field_path: field_path.clone(),
-            field_value: field_value.clone(),
-        }))
-    })
+    super::shard_scan_filtered(
+        cursor,
+        count,
+        cx,
+        |pos, rem| {
+            ShardRequest::ProtoFind(Box::new(ProtoFindRequest {
+                cursor: pos,
+                count: rem,
+                pattern: pattern.clone(),
+                type_name: type_name.clone(),
+                field_path: field_path.clone(),
+                field_value: field_value.clone(),
+            }))
+        },
+        |key| cx.session.allows_key(key),
+    )
     .await
 }

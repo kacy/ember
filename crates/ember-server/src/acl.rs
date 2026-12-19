@@ -79,6 +79,18 @@ pub fn all_category_names() -> Vec<&'static str> {
     CATEGORY_NAMES.iter().map(|(name, _)| *name).collect()
 }
 
+/// Global monotonic counter for [`AclUser::credential_epoch`].
+///
+/// Every credential change (password add/remove, `resetpass`, `nopass`,
+/// enable/disable, `reset`, or user creation) assigns a strictly newer epoch
+/// so open sessions detect rotation, lockout, and delete+recreate cycles
+/// without ever colliding with an older epoch.
+static NEXT_CREDENTIAL_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn next_credential_epoch() -> u64 {
+    NEXT_CREDENTIAL_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A single ACL user with command and key permissions.
 #[derive(Debug, Clone)]
 pub struct AclUser {
@@ -103,6 +115,10 @@ pub struct AclUser {
     pub allchannels: bool,
     /// Fast path: skip command/category checks.
     pub allcommands: bool,
+    /// Monotonic epoch bumped on credential/lifecycle changes (passwords,
+    /// `resetpass`, `nopass`, enable/disable, reset, or user creation).
+    /// Open sessions compare this on refresh and revoke auth on mismatch.
+    pub(crate) credential_epoch: u64,
 }
 
 impl AclUser {
@@ -119,6 +135,7 @@ impl AclUser {
             channel_patterns: Vec::new(),
             allchannels: false,
             allcommands: false,
+            credential_epoch: next_credential_epoch(),
         }
     }
 
@@ -137,6 +154,7 @@ impl AclUser {
             channel_patterns: Vec::new(),
             allchannels: true,
             allcommands: true,
+            credential_epoch: next_credential_epoch(),
         }
     }
 
@@ -174,15 +192,26 @@ impl AclUser {
         );
     }
 
-    /// Whether the user may run the command `name` (lowercase), which
-    /// belongs to `categories`.
-    fn may_run(&self, name: &str, categories: u64) -> bool {
+    /// Whether the user may run the command `acl_name` (canonical lowercase,
+    /// e.g. `"get"` or `"acl|setuser"`), which belongs to `categories`.
+    ///
+    /// A parent command rule (e.g. `-acl`) matches all of its subcommands
+    /// (`acl|setuser`, `acl|whoami`), while a subcommand rule (`-acl|setuser`)
+    /// matches only that subcommand.
+    fn may_run(&self, acl_name: &str, categories: u64) -> bool {
         self.command_rules
             .iter()
             .rev()
             .find_map(|rule| match rule {
                 CommandRule::Category { flags, allow } if flags & categories != 0 => Some(*allow),
-                CommandRule::Command { name: n, allow } if n == name => Some(*allow),
+                CommandRule::Command { name: n, allow }
+                    if n == acl_name
+                        || acl_name
+                            .strip_prefix(n.as_str())
+                            .is_some_and(|rest| rest.starts_with('|')) =>
+                {
+                    Some(*allow)
+                }
                 _ => None,
             })
             .unwrap_or(false)
@@ -267,18 +296,24 @@ fn sha256_hash(password: &str) -> [u8; 32] {
 pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
     match rule {
         "on" => {
-            user.enabled = true;
+            if !user.enabled {
+                user.enabled = true;
+                user.credential_epoch = next_credential_epoch();
+            }
         }
         "off" => {
             user.enabled = false;
+            user.credential_epoch = next_credential_epoch();
         }
         "nopass" => {
             user.nopass = true;
             user.password_hashes.clear();
+            user.credential_epoch = next_credential_epoch();
         }
         "resetpass" => {
             user.nopass = false;
             user.password_hashes.clear();
+            user.credential_epoch = next_credential_epoch();
         }
         "allcommands" => user.push_rule(CommandRule::Category {
             flags: ALL_CATEGORIES,
@@ -318,11 +353,13 @@ pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
             }
             // adding a password implicitly clears nopass
             user.nopass = false;
+            user.credential_epoch = next_credential_epoch();
         }
         _ if rule.starts_with('<') => {
             let password = &rule[1..];
             let hash = sha256_hash(password);
             user.password_hashes.retain(|h| h != &hash);
+            user.credential_epoch = next_credential_epoch();
         }
         // a password given by its SHA-256 hash, as ACL LIST prints it
         _ if rule.starts_with('#') => {
@@ -332,11 +369,13 @@ pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
                 user.password_hashes.push(hash);
             }
             user.nopass = false;
+            user.credential_epoch = next_credential_epoch();
         }
         _ if rule.starts_with('!') => {
             let hash = hex_decode(&rule[1..])
                 .ok_or("ERR the password hash must be 64 hexadecimal characters")?;
             user.password_hashes.retain(|h| h != &hash);
+            user.credential_epoch = next_credential_epoch();
         }
         _ if rule.starts_with("+@") || rule.starts_with("-@") => {
             let cat_name = &rule[2..];
@@ -352,12 +391,14 @@ pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
             });
         }
         _ if rule.starts_with('+') || rule.starts_with('-') => {
-            let name = rule[1..].to_ascii_lowercase();
-            if name.is_empty() {
+            let raw = &rule[1..];
+            if raw.is_empty() {
                 return Err("ERR empty command name".into());
             }
+            let canonical = ember_protocol::normalize_acl_command_name(raw)
+                .ok_or_else(|| format!("ERR unknown command '{raw}'"))?;
             user.push_rule(CommandRule::Command {
-                name,
+                name: canonical.to_string(),
                 allow: rule.starts_with('+'),
             });
         }
@@ -488,9 +529,14 @@ impl AclState {
 
     /// Loads users from an ACL file in the Redis format: one
     /// `user <name> <rule> ...` line per user. Blank lines and lines
-    /// starting with `#` are skipped. Each line's rules apply on top of any
-    /// existing user with that name, including `default`.
+    /// starting with `#` are skipped.
+    ///
+    /// Each line builds a fresh user from [`AclUser::new`] and replaces any
+    /// existing entry with that name (including `default`), matching Redis
+    /// ACL file semantics so restricting `default` never inherits unrestricted
+    /// defaults. If any line fails to parse, no users are modified.
     pub fn load_file(&mut self, contents: &str) -> Result<(), String> {
+        let mut staged: Vec<(String, AclUser)> = Vec::new();
         for (i, line) in contents.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -500,9 +546,14 @@ impl AclState {
             let (Some("user"), Some(name)) = (words.next(), words.next()) else {
                 return Err(format!("line {}: expected 'user <name> <rules...>'", i + 1));
             };
-            let rules: Vec<String> = words.map(str::to_owned).collect();
-            self.set_user(name, &rules)
-                .map_err(|e| format!("line {}: {e}", i + 1))?;
+            let mut user = AclUser::new();
+            for rule in words {
+                apply_rule(&mut user, rule).map_err(|e| format!("line {}: {e}", i + 1))?;
+            }
+            staged.push((name.to_owned(), user));
+        }
+        for (name, user) in staged {
+            self.users.insert(name, user);
         }
         Ok(())
     }
@@ -583,7 +634,13 @@ fn format_user_line(name: &str, user: &AclUser) -> String {
     }
 
     parts.push(format_commands(user));
-    parts.extend(format_patterns('~', user.allkeys, &user.key_patterns));
+    // emit `resetkeys` when a user has no key rules so replaying the line onto
+    // an existing user clears any prior keys, matching `resetchannels` and Redis
+    let keys = format_patterns('~', user.allkeys, &user.key_patterns);
+    if keys.is_empty() {
+        parts.push("resetkeys".into());
+    }
+    parts.extend(keys);
     // emit `resetchannels` when a user has no channel rules so replaying the
     // line onto an existing user clears any prior channels, matching Redis
     let channels = format_patterns('&', user.allchannels, &user.channel_patterns);
@@ -719,6 +776,16 @@ impl Acl {
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(self: &Arc<Self>) {
+        let acl = Arc::clone(self);
+        let _ = std::thread::spawn(move || {
+            let _guard = acl.users.write().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+    }
 }
 
 pub type SharedAclState = Arc<Acl>;
@@ -821,7 +888,7 @@ fn commands_in_category(flag: u64) -> Vec<&'static str> {
     let mut names: Vec<&'static str> = ember_protocol::command::table::examples()
         .filter_map(|example| ember_protocol::command::table::parse_example(example).ok())
         .filter(|cmd| cmd.acl_categories() & flag != 0)
-        .map(|cmd| cmd.command_name())
+        .map(|cmd| cmd.acl_name())
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -1150,7 +1217,7 @@ mod tests {
                     .collect(),
             );
             let cmd = ember_protocol::Command::from_frame(frame).unwrap();
-            let denied = check_permission(&user, &cmd, cmd.command_name(), cmd.acl_categories());
+            let denied = check_permission(&user, &cmd, cmd.acl_name(), cmd.acl_categories());
             assert!(denied.is_some(), "{args:?} should need @dangerous");
         }
     }
@@ -1350,7 +1417,180 @@ mod tests {
         }
         assert!(!writes.contains(&"get"));
         let dangerous = commands_in_category(category_from_name("dangerous").unwrap());
-        assert!(dangerous.contains(&"cluster_setslot"));
+        assert!(dangerous.contains(&"cluster|setslot"));
+        assert!(dangerous.contains(&"acl|setuser"));
+        assert!(dangerous.contains(&"config|set"));
+    }
+
+    #[test]
+    fn acl_file_replaces_default_user_from_scratch() {
+        let mut state = AclState::new(None);
+        state
+            .load_file("user default on >secret ~app:* &news.* +@read\n")
+            .unwrap();
+        let default = state.get_user("default").unwrap();
+        assert!(default.enabled);
+        assert!(!default.nopass);
+        assert!(default.verify_password("secret"));
+        assert!(!default.verify_password("wrong"));
+        assert!(!default.allkeys);
+        assert_eq!(default.key_patterns, vec!["app:*"]);
+        assert!(!default.allchannels);
+        assert_eq!(default.channel_patterns, vec!["news.*"]);
+        assert!(!default.allcommands);
+        assert!(default.may_run("get", cat::READ | cat::STRING | cat::FAST));
+        assert!(!default.may_run("set", cat::WRITE | cat::STRING | cat::SLOW));
+    }
+
+    #[test]
+    fn acl_list_round_trip_preserves_default_and_resetkeys() {
+        let mut state = AclState::new(None);
+        state
+            .load_file(
+                "user default on >secret +@read ~app:* &news.*\n\
+                 user locked off resetpass -@all resetkeys resetchannels\n",
+            )
+            .unwrap();
+
+        let listed = state.list().join("\n");
+        assert!(listed.contains("resetkeys"), "{listed}");
+        assert!(listed.contains("resetchannels"), "{listed}");
+
+        let mut reloaded = AclState::new(None);
+        reloaded.load_file(&listed).unwrap();
+
+        let orig_default = state.get_user("default").unwrap();
+        let new_default = reloaded.get_user("default").unwrap();
+        assert_eq!(orig_default.enabled, new_default.enabled);
+        assert_eq!(orig_default.nopass, new_default.nopass);
+        assert_eq!(orig_default.password_hashes, new_default.password_hashes);
+        assert_eq!(orig_default.allcommands, new_default.allcommands);
+        assert_eq!(orig_default.command_rules, new_default.command_rules);
+        assert_eq!(orig_default.allkeys, new_default.allkeys);
+        assert_eq!(orig_default.key_patterns, new_default.key_patterns);
+        assert_eq!(orig_default.allchannels, new_default.allchannels);
+        assert_eq!(orig_default.channel_patterns, new_default.channel_patterns);
+
+        let orig_locked = state.get_user("locked").unwrap();
+        let new_locked = reloaded.get_user("locked").unwrap();
+        assert!(!new_locked.enabled);
+        assert!(!new_locked.allkeys);
+        assert!(new_locked.key_patterns.is_empty());
+        assert!(!new_locked.allchannels);
+        assert!(new_locked.channel_patterns.is_empty());
+        assert_eq!(orig_locked.command_rules, new_locked.command_rules);
+    }
+
+    #[test]
+    fn subcommand_acl_rules_match_granularly_and_by_parent() {
+        // -acl|setuser blocks ACL SETUSER while keeping ACL WHOAMI and ACL LIST
+        let mut user = AclUser::unrestricted();
+        apply_rule(&mut user, "-acl|setuser").unwrap();
+        let setuser = ember_protocol::Command::AclSetUser {
+            username: "x".into(),
+            rules: vec![],
+        };
+        let whoami = ember_protocol::Command::AclWhoAmI;
+        assert!(check_permission(
+            &user,
+            &setuser,
+            setuser.acl_name(),
+            setuser.acl_categories()
+        )
+        .is_some());
+        assert!(
+            check_permission(&user, &whoami, whoami.acl_name(), whoami.acl_categories()).is_none()
+        );
+
+        // +acl|whoami grants ONLY ACL WHOAMI, NOT ACL SETUSER
+        let mut limited = AclUser::new();
+        apply_rule(&mut limited, "+acl|whoami").unwrap();
+        assert!(check_permission(
+            &limited,
+            &whoami,
+            whoami.acl_name(),
+            whoami.acl_categories()
+        )
+        .is_none());
+        assert!(check_permission(
+            &limited,
+            &setuser,
+            setuser.acl_name(),
+            setuser.acl_categories()
+        )
+        .is_some());
+
+        // -acl denies all acl|* subcommands; a subsequent +acl|whoami re-allows just whoami
+        let mut parent = AclUser::unrestricted();
+        apply_rule(&mut parent, "-acl").unwrap();
+        assert!(
+            check_permission(&parent, &whoami, whoami.acl_name(), whoami.acl_categories())
+                .is_some()
+        );
+        assert!(check_permission(
+            &parent,
+            &setuser,
+            setuser.acl_name(),
+            setuser.acl_categories()
+        )
+        .is_some());
+        apply_rule(&mut parent, "+acl|whoami").unwrap();
+        assert!(
+            check_permission(&parent, &whoami, whoami.acl_name(), whoami.acl_categories())
+                .is_none()
+        );
+        assert!(check_permission(
+            &parent,
+            &setuser,
+            setuser.acl_name(),
+            setuser.acl_categories()
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn unknown_command_rule_rejected() {
+        let mut user = AclUser::new();
+        let err = apply_rule(&mut user, "-nonexistentcmd").unwrap_err();
+        assert!(err.contains("unknown command"), "{err}");
+        let err = apply_rule(&mut user, "+acl|nosuchsub").unwrap_err();
+        assert!(err.contains("unknown command"), "{err}");
+    }
+
+    #[test]
+    fn credential_epoch_tracks_credential_changes_only() {
+        let mut user = AclUser::new();
+        let e0 = user.credential_epoch;
+        apply_rule(&mut user, "on").unwrap();
+        let e1 = user.credential_epoch;
+        assert_ne!(e0, e1);
+
+        // permission-only changes keep the epoch so open sessions just get NOPERM
+        apply_rule(&mut user, "+get").unwrap();
+        apply_rule(&mut user, "~app:*").unwrap();
+        apply_rule(&mut user, "on").unwrap(); // already enabled
+        assert_eq!(user.credential_epoch, e1);
+
+        // password add, remove, resetpass, nopass, and off all bump the epoch
+        apply_rule(&mut user, ">pw1").unwrap();
+        let e2 = user.credential_epoch;
+        assert_ne!(e1, e2);
+
+        apply_rule(&mut user, "<pw1").unwrap();
+        let e3 = user.credential_epoch;
+        assert_ne!(e2, e3);
+
+        apply_rule(&mut user, "nopass").unwrap();
+        let e4 = user.credential_epoch;
+        assert_ne!(e3, e4);
+
+        apply_rule(&mut user, "resetpass").unwrap();
+        let e5 = user.credential_epoch;
+        assert_ne!(e4, e5);
+
+        apply_rule(&mut user, "off").unwrap();
+        let e6 = user.credential_epoch;
+        assert_ne!(e5, e6);
     }
 
     #[test]

@@ -9,8 +9,11 @@
 // tonic's Status is large, and it is the error type every handler returns
 #![allow(clippy::result_large_err)]
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use dashmap::DashMap;
 use ember_core::Engine;
 use ember_protocol::{Command, Frame};
 use tokio_stream::wrappers::ReceiverStream;
@@ -69,9 +72,7 @@ impl EmberService {
         self,
     ) -> InterceptedService<proto::ember_cache_server::EmberCacheServer<Self>, AuthInterceptor>
     {
-        let interceptor = AuthInterceptor {
-            ctx: Arc::clone(&self.ctx),
-        };
+        let interceptor = AuthInterceptor::new(Arc::clone(&self.ctx));
         let svc = proto::ember_cache_server::EmberCacheServer::new(self)
             .max_decoding_message_size(4 * 1024 * 1024) // 4 MB
             .max_encoding_message_size(4 * 1024 * 1024);
@@ -88,6 +89,7 @@ impl EmberService {
             ctx: &self.ctx,
             slow_log: &self.slow_log,
             pubsub: &self.pubsub,
+            session,
         };
         let frame =
             crate::connection::dispatch::run_command(cmd, &cx, &mut false, 0, session).await;
@@ -129,6 +131,81 @@ impl EmberService {
     }
 }
 
+/// Window over which per-peer gRPC auth failures are counted.
+const GRPC_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Maximum distinct peer IPs tracked in the gRPC auth failure table.
+const MAX_TRACKED_AUTH_PEERS: usize = 10_000;
+
+/// Tracks per-peer gRPC authentication failures within a rolling window.
+#[derive(Clone, Default)]
+struct AuthFailureTracker {
+    entries: Arc<DashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl AuthFailureTracker {
+    /// Returns `Err(ResourceExhausted)` if `peer` is currently locked out.
+    fn check_lockout(&self, peer: IpAddr, max_failures: u32, now: Instant) -> Result<(), Status> {
+        if max_failures == 0 {
+            return Ok(());
+        }
+        let expired = if let Some(entry) = self.entries.get(&peer) {
+            let (count, window_start) = *entry;
+            if now.duration_since(window_start) < GRPC_AUTH_FAILURE_WINDOW {
+                if count >= max_failures {
+                    return Err(Status::resource_exhausted(
+                        "too many authentication failures; try again later",
+                    ));
+                }
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if expired {
+            self.entries.remove_if(&peer, |_, (_, start)| {
+                now.duration_since(*start) >= GRPC_AUTH_FAILURE_WINDOW
+            });
+        }
+        Ok(())
+    }
+
+    /// Clears recorded failures for `peer` after a successful login.
+    fn record_success(&self, peer: IpAddr) {
+        self.entries.remove(&peer);
+    }
+
+    /// Records a failed auth attempt for `peer` and returns `Err(ResourceExhausted)`
+    /// once `max_failures` is reached (or the tracking table is saturated).
+    fn record_failure(&self, peer: IpAddr, max_failures: u32, now: Instant) -> Option<Status> {
+        if max_failures == 0 {
+            return None;
+        }
+        if self.entries.len() >= MAX_TRACKED_AUTH_PEERS && !self.entries.contains_key(&peer) {
+            self.entries
+                .retain(|_, (_, start)| now.duration_since(*start) < GRPC_AUTH_FAILURE_WINDOW);
+            if self.entries.len() >= MAX_TRACKED_AUTH_PEERS {
+                return Some(Status::resource_exhausted(
+                    "too many authentication failures; try again later",
+                ));
+            }
+        }
+        let mut entry = self.entries.entry(peer).or_insert((0, now));
+        if now.duration_since(entry.1) >= GRPC_AUTH_FAILURE_WINDOW {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+        let count = entry.0;
+        drop(entry);
+        (count >= max_failures).then(|| {
+            Status::resource_exhausted("too many authentication failures; try again later")
+        })
+    }
+}
+
 /// gRPC authentication interceptor.
 ///
 /// Logs each request in as an ACL user, the way AUTH does on a RESP
@@ -140,6 +217,16 @@ impl EmberService {
 #[derive(Clone)]
 pub struct AuthInterceptor {
     ctx: Arc<ServerContext>,
+    failures: AuthFailureTracker,
+}
+
+impl AuthInterceptor {
+    fn new(ctx: Arc<ServerContext>) -> Self {
+        Self {
+            ctx,
+            failures: AuthFailureTracker::default(),
+        }
+    }
 }
 
 impl tonic::service::Interceptor for AuthInterceptor {
@@ -151,24 +238,42 @@ impl tonic::service::Interceptor for AuthInterceptor {
                 "protected mode: no password is set, so only loopback clients may connect",
             ));
         }
+
+        let peer_key = peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let max_failures = self.ctx.limits.max_auth_failures;
+        let now = Instant::now();
+        self.failures.check_lockout(peer_key, max_failures, now)?;
+
         let header = |name| req.metadata().get(name).and_then(|v| v.to_str().ok());
-        let session = match (header("username"), header("authorization")) {
+        let auth_result = match (header("username"), header("authorization")) {
             (None, password) => {
                 // Only check open default-user access when no username header was given.
                 let open = Session::new(&self.ctx);
                 if open.is_authenticated() {
-                    open
+                    Ok(open)
                 } else if let Some(password) = password {
-                    Session::login(&self.ctx, "default", password)
-                        .map_err(Status::unauthenticated)?
+                    Session::login(&self.ctx, "default", password).map_err(Status::unauthenticated)
                 } else {
-                    return Err(Status::unauthenticated("authentication required"));
+                    Err(Status::unauthenticated("authentication required"))
                 }
             }
             (Some(username), Some(password)) => {
-                Session::login(&self.ctx, username, password).map_err(Status::unauthenticated)?
+                Session::login(&self.ctx, username, password).map_err(Status::unauthenticated)
             }
-            (Some(_), None) => return Err(Status::unauthenticated("authentication required")),
+            (Some(_), None) => Err(Status::unauthenticated("authentication required")),
+        };
+
+        let session = match auth_result {
+            Ok(session) => {
+                self.failures.record_success(peer_key);
+                session
+            }
+            Err(status) => {
+                if let Some(lockout) = self.failures.record_failure(peer_key, max_failures, now) {
+                    return Err(lockout);
+                }
+                return Err(status);
+            }
         };
         req.extensions_mut().insert(session);
         Ok(req)
@@ -402,5 +507,35 @@ delegate_rpcs! {
 
         type PipelineStream = ReceiverStream<Result<proto::PipelineResponse, Status>>;
         pipeline: Streaming<proto::PipelineRequest> => Self::PipelineStream => server;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_failure_tracker_locks_out_and_recovers_after_window() {
+        let tracker = AuthFailureTracker::default();
+        let peer: IpAddr = "10.0.0.42".parse().unwrap();
+        let t0 = Instant::now();
+
+        assert!(tracker.check_lockout(peer, 3, t0).is_ok());
+        assert!(tracker.record_failure(peer, 3, t0).is_none());
+        assert!(tracker.record_failure(peer, 3, t0).is_none());
+        // 3rd failure hits max_failures and returns ResourceExhausted
+        let lockout = tracker.record_failure(peer, 3, t0).unwrap();
+        assert_eq!(lockout.code(), tonic::Code::ResourceExhausted);
+
+        // Subsequent attempts within the 60s window are rejected before auth
+        let err = tracker
+            .check_lockout(peer, 3, t0 + Duration::from_secs(30))
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+        // Once the window expires, the peer is allowed again
+        assert!(tracker
+            .check_lockout(peer, 3, t0 + GRPC_AUTH_FAILURE_WINDOW)
+            .is_ok());
     }
 }

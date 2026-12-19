@@ -54,12 +54,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use ember_cluster::ClusterSecret;
+use ember_cluster::{ClusterSecret, NodeId};
 use ember_core::{Engine, ShardRequest, ShardResponse};
 use ember_persistence::aof::AofRecord;
 use ember_persistence::snapshot;
@@ -105,6 +105,18 @@ const HANDSHAKE_TIMEOUT: Duration = test_or(Duration::from_secs(10), Duration::f
 /// The most handshakes the primary runs at once. Connections beyond it
 /// are closed.
 const MAX_HANDSHAKES: usize = 16;
+
+/// The most active replicas the primary serves concurrently (including
+/// handshakes, full syncs, and incremental streams). Connections beyond it
+/// are closed.
+const MAX_ACTIVE_REPLICAS: usize = 64;
+
+/// Largest frame body accepted over the replication stream (513 MiB,
+/// accommodating a 512 MiB value plus framing overhead).
+const MAX_REPL_BODY_BYTES: u32 = 513 * 1024 * 1024;
+
+/// Maximum number of protobuf schemas accepted during a single full sync.
+const MAX_REPL_SCHEMAS: usize = 1024;
 
 /// How long either side waits on a read or write that makes no progress
 /// before it drops the connection, as Redis's `repl-timeout`.
@@ -329,6 +341,12 @@ async fn read_body(
     len: u32,
     buf: &mut Vec<u8>,
 ) -> io::Result<()> {
+    if len > MAX_REPL_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("replication frame body length {len} exceeds maximum {MAX_REPL_BODY_BYTES}"),
+        ));
+    }
     buf.clear();
     let expected = u64::from(len);
     let read = r.take(expected).read_to_end(buf).await?;
@@ -398,6 +416,7 @@ impl ReplicationServer {
             secret,
         });
 
+        let active_replicas = Arc::new(Semaphore::new(MAX_ACTIVE_REPLICAS));
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         tokio::spawn(async move {
             let shutdown_fut = crate::server::wait_shutdown(&mut shutdown);
@@ -417,14 +436,19 @@ impl ReplicationServer {
                     },
                 };
 
-                let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
-                    warn!(%peer, "too many replication handshakes; closing connection");
+                let Ok(active_permit) = Arc::clone(&active_replicas).try_acquire_owned() else {
+                    warn!(%peer, "too many active replicas ({MAX_ACTIVE_REPLICAS}); closing connection");
+                    continue;
+                };
+                let Ok(handshake_permit) = Arc::clone(&handshakes).try_acquire_owned() else {
+                    warn!(%peer, "too many replication handshakes ({MAX_HANDSHAKES}); closing connection");
                     continue;
                 };
                 debug!(%peer, "replica connected");
                 let server = Arc::clone(&server);
                 tokio::spawn(async move {
-                    if let Err(e) = server.handle_replica(stream, permit).await {
+                    let _active_permit = active_permit;
+                    if let Err(e) = server.handle_replica(stream, handshake_permit).await {
                         debug!(%peer, "replication connection closed: {e}");
                     }
                 });
@@ -466,64 +490,84 @@ impl ReplicationServer {
         let (queue_tx, mut queue) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
         // aborted on every return, including an error during the full sync
-        let forwarder = AbortOnDrop(tokio::spawn(forward_events(
+        let mut forwarder = AbortOnDrop(tokio::spawn(forward_events(
             rx,
             queue_tx,
             Arc::clone(&queued),
         )));
 
         // --- full sync ---
+        // Cancel full sync and immediately drop queued bytes if the forwarder
+        // exits early (e.g. REPLICA_QUEUE_LIMIT exceeded or broadcast lagged),
+        // so up to 256 MiB is never pinned for the remainder of full sync.
         self.tracker.full_sync_started();
-        // the schemas go first: the snapshots hold PROTO values of their
-        // types, and later PROTO commands need them on the replica too
-        for (name, descriptor) in self.schemas() {
-            let name_len = u32::try_from(name.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "schema name too large"))?;
-            let desc_len = u32::try_from(descriptor.len()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "schema descriptor too large")
-            })?;
-            stream.write_u8(MSG_SCHEMA).await?;
-            stream.write_u32_le(name_len).await?;
-            stream.write_all(name.as_bytes()).await?;
-            stream.write_u32_le(desc_len).await?;
-            stream.write_all(&descriptor).await?;
-        }
-        for shard_idx in 0..self.engine.shard_count() {
-            let resp = self
-                .engine
-                .send_to_shard(shard_idx, ShardRequest::SerializeSnapshot)
-                .await
-                .map_err(|e| {
-                    io::Error::other(format!("shard {shard_idx} serialize failed: {e:?}"))
+        let full_sync = async {
+            // the schemas go first: the snapshots hold PROTO values of their
+            // types, and later PROTO commands need them on the replica too
+            for (name, descriptor) in self.schemas() {
+                let name_len = u32::try_from(name.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "schema name too large")
+                })?;
+                let desc_len = u32::try_from(descriptor.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "schema descriptor too large")
+                })?;
+                stream.write_u8(MSG_SCHEMA).await?;
+                stream.write_u32_le(name_len).await?;
+                stream.write_all(name.as_bytes()).await?;
+                stream.write_u32_le(desc_len).await?;
+                stream.write_all(&descriptor).await?;
+            }
+            for shard_idx in 0..self.engine.shard_count() {
+                let resp = self
+                    .engine
+                    .send_to_shard(shard_idx, ShardRequest::SerializeSnapshot)
+                    .await
+                    .map_err(|e| {
+                        io::Error::other(format!("shard {shard_idx} serialize failed: {e:?}"))
+                    })?;
+
+                let (shard_id, offset, data) = match resp {
+                    ShardResponse::SnapshotData {
+                        shard_id,
+                        offset,
+                        data,
+                    } => (shard_id, offset, data),
+                    other => {
+                        return Err(io::Error::other(format!(
+                            "unexpected shard response: {other:?}"
+                        )));
+                    }
+                };
+
+                let data_len = u32::try_from(data.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "snapshot too large")
                 })?;
 
-            let (shard_id, offset, data) = match resp {
-                ShardResponse::SnapshotData {
-                    shard_id,
-                    offset,
-                    data,
-                } => (shard_id, offset, data),
-                other => {
-                    return Err(io::Error::other(format!(
-                        "unexpected shard response: {other:?}"
-                    )));
-                }
-            };
+                stream.write_u8(MSG_SHARD_SYNC).await?;
+                stream.write_u16_le(shard_id).await?;
+                stream.write_u32_le(data_len).await?;
+                stream.write_all(&data).await?;
 
-            let data_len = u32::try_from(data.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot too large"))?;
+                stream.write_u8(MSG_SHARD_OFFSET).await?;
+                stream.write_u16_le(shard_id).await?;
+                stream.write_u64_le(offset).await?;
+            }
 
-            stream.write_u8(MSG_SHARD_SYNC).await?;
-            stream.write_u16_le(shard_id).await?;
-            stream.write_u32_le(data_len).await?;
-            stream.write_all(&data).await?;
-
-            stream.write_u8(MSG_SHARD_OFFSET).await?;
-            stream.write_u16_le(shard_id).await?;
-            stream.write_u64_le(offset).await?;
-        }
-
-        stream.flush().await?;
+            stream.flush().await
+        };
+        let full_sync_res = tokio::select! {
+            biased;
+            _ = &mut forwarder.0 => {
+                queue.close();
+                while queue.try_recv().is_ok() {}
+                queued.store(0, Ordering::Relaxed);
+                return Err(io::Error::other(
+                    "replication queue overflowed during full sync; triggering resync",
+                ));
+            }
+            res = full_sync => res,
+        };
+        full_sync_res?;
         info!("full sync complete, starting incremental stream");
 
         // --- split stream for concurrent read (ACKs) and write (records) ---
@@ -754,11 +798,18 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub struct ReplicationClient {
     engine: Arc<Engine>,
     primary_addr: SocketAddr,
+    /// When set, the primary's reported node ID in the handshake must match
+    /// this ID before the replica flushes local state or loads snapshots.
+    expected_primary_id: Option<NodeId>,
     /// Proves this replica may pull the primary's data.
     secret: Option<Arc<ClusterSecret>>,
     /// The offsets this replica has applied and acknowledged, summed over
     /// the shards.
     applied: Arc<AtomicU64>,
+    /// `true` while a full sync is in progress (from before `FlushDb` until
+    /// snapshot application and ACKs succeed). Remains `true` if a full sync
+    /// fails mid-way so automatic failover never elects a half-loaded replica.
+    syncing: Arc<AtomicBool>,
 }
 
 impl ReplicationClient {
@@ -771,18 +822,29 @@ impl ReplicationClient {
     pub fn start(
         engine: Arc<Engine>,
         primary_addr: SocketAddr,
+        expected_primary_id: Option<NodeId>,
         secret: Option<Arc<ClusterSecret>>,
         applied: Arc<AtomicU64>,
+        syncing: Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<()> {
         let client = Self {
             engine,
             primary_addr,
+            expected_primary_id,
             secret,
             applied,
+            syncing,
         };
         tokio::spawn(async move {
             client.run().await;
         })
+    }
+
+    /// Returns `true` if a full resync is currently in progress or ended
+    /// mid-way without completing.
+    #[cfg(test)]
+    pub fn is_syncing(&self) -> bool {
+        self.syncing.load(Ordering::Acquire)
     }
 
     async fn run(&self) {
@@ -821,6 +883,12 @@ impl ReplicationClient {
         info!(primary_id = %primary_id, "handshake ok, loading full sync");
         *backoff = INITIAL_BACKOFF;
 
+        // Mark syncing and zero the advertised offset BEFORE flushing local
+        // data so a mid-sync failure or failover election never treats an
+        // empty/partial replica as caught up.
+        self.syncing.store(true, Ordering::Release);
+        self.applied.store(0, Ordering::Release);
+
         // a full sync replaces everything: keys the primary no longer has
         // must not survive it
         self.engine
@@ -835,8 +903,16 @@ impl ReplicationClient {
         // the snapshot buffer holds the largest shard's snapshot, so it is
         // freed once the full sync is in, not kept for the whole stream
         let mut snap_buf = Vec::new();
+        let mut schema_count = 0usize;
         let mut tag = stream.read_u8().await?;
         while tag == MSG_SCHEMA {
+            if schema_count >= MAX_REPL_SCHEMAS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("too many schemas in full sync (limit {MAX_REPL_SCHEMAS})"),
+                ));
+            }
+            schema_count += 1;
             self.load_schema(&mut stream, &mut snap_buf).await?;
             tag = stream.read_u8().await?;
         }
@@ -851,21 +927,34 @@ impl ReplicationClient {
                 ));
             }
             let shard_id = stream.read_u16_le().await?;
+            if usize::from(shard_id) >= shard_count {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("snapshot shard_id {shard_id} out of range (shards={shard_count})"),
+                ));
+            }
             let snap_len = stream.read_u32_le().await?;
             read_body(&mut stream, snap_len, &mut snap_buf).await?;
             self.apply_snapshot(&mut batch, shard_id, &snap_buf).await?;
 
             expect_tag(&mut stream, MSG_SHARD_OFFSET, "MSG_SHARD_OFFSET").await?;
             let offset_shard = stream.read_u16_le().await?;
-            let offset = stream.read_u64_le().await?;
-            if let Some(slot) = snapshot_offsets.get_mut(usize::from(offset_shard)) {
-                *slot = offset;
+            if offset_shard != shard_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "snapshot offset shard mismatch: expected {shard_id}, got {offset_shard}"
+                    ),
+                ));
             }
+            let offset = stream.read_u64_le().await?;
+            snapshot_offsets[usize::from(offset_shard)] = offset;
         }
         drop(snap_buf);
         batch.apply(&self.engine).await?;
 
         let mut applied = snapshot_offsets.clone();
+        let mut seen_offsets = snapshot_offsets.clone();
         let mut acks = Vec::with_capacity(shard_count.saturating_mul(ACK_FRAME_LEN));
         for (shard, &offset) in snapshot_offsets.iter().enumerate() {
             let shard_u16 = u16::try_from(shard)
@@ -878,7 +967,8 @@ impl ReplicationClient {
             stream.write_all(&acks).await?;
         }
         self.applied
-            .store(total_applied(&applied), Ordering::Relaxed);
+            .store(total_applied(&applied), Ordering::Release);
+        self.syncing.store(false, Ordering::Release);
 
         info!("full sync applied, starting incremental replay");
 
@@ -890,6 +980,15 @@ impl ReplicationClient {
             match msg {
                 MSG_RECORD => {
                     let shard_id = stream.read_u16_le().await?;
+                    let shard_idx = usize::from(shard_id);
+                    if shard_idx >= shard_count {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "replication record shard_id {shard_id} out of range (shards={shard_count})"
+                            ),
+                        ));
+                    }
                     let offset = stream.read_u64_le().await?;
                     let record_len = stream.read_u32_le().await?;
                     read_body(&mut stream, record_len, &mut record_bytes).await?;
@@ -902,19 +1001,58 @@ impl ReplicationClient {
                     })?;
 
                     // the primary subscribed before taking the snapshots, so
-                    // the stream repeats events a snapshot already holds.
-                    // applying them again would double INCRs and pushes.
-                    let in_snapshot = snapshot_offsets
-                        .get(usize::from(shard_id))
-                        .is_some_and(|&snapshot| offset <= snapshot);
+                    // the stream may repeat events a snapshot already holds at
+                    // the start of replay. skip those overlaps without
+                    // regressing offsets, and reject any gap or regression once
+                    // replay moves past the snapshot.
+                    let snapshot_offset = snapshot_offsets[shard_idx];
+                    let last_seen = seen_offsets[shard_idx];
+                    if offset <= snapshot_offset {
+                        if last_seen > snapshot_offset {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "replication offset regressed on shard {shard_id}: \
+                                     got {offset}, last seen {last_seen}"
+                                ),
+                            ));
+                        }
+                    } else {
+                        let expected = last_seen.checked_add(1).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("replication offset overflow on shard {shard_id}"),
+                            )
+                        })?;
+                        if offset != expected {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "non-monotonic replication offset on shard {shard_id}: \
+                                     expected {expected}, got {offset}"
+                                ),
+                            ));
+                        }
+                        seen_offsets[shard_idx] = offset;
 
-                    // the handshake checked that both sides have the same shard
-                    // count, so the primary's shard id picks the same shard a
-                    // key lookup would, and it also covers keyless records
-                    let request = (!in_snapshot)
-                        .then(|| ember_core::from_aof_record(record))
-                        .flatten();
-                    batch.push(shard_id, request, Some(offset));
+                        // the handshake checked that both sides have the same shard
+                        // count, so the primary's shard id picks the same shard a
+                        // key lookup would, and it also covers keyless records
+                        let request = if matches!(record, AofRecord::Checkpoint { .. }) {
+                            None
+                        } else {
+                            Some(ember_core::from_aof_record(record).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "unsupported or malformed AOF record on shard {shard_id} \
+                                         at offset {offset}"
+                                    ),
+                                )
+                            })?)
+                        };
+                        batch.push(shard_id, request, Some(offset));
+                    }
                 }
                 MSG_PING => {
                     stream.write_u8(MSG_PING).await?;
@@ -940,13 +1078,13 @@ impl ReplicationClient {
                     acks.extend_from_slice(&shard.to_le_bytes());
                     acks.extend_from_slice(&offset.to_le_bytes());
                     if let Some(slot) = applied.get_mut(usize::from(shard)) {
-                        *slot = offset;
+                        *slot = (*slot).max(offset);
                     }
                 }
                 if !acks.is_empty() {
                     stream.write_all(&acks).await?;
                     self.applied
-                        .store(total_applied(&applied), Ordering::Relaxed);
+                        .store(total_applied(&applied), Ordering::Release);
                 }
             }
         }
@@ -974,6 +1112,15 @@ impl ReplicationClient {
         let mut id_buf = vec![0u8; id_len];
         stream.read_exact(&mut id_buf).await?;
         let primary_id = String::from_utf8_lossy(&id_buf).into_owned();
+
+        if let Some(expected) = self.expected_primary_id {
+            if NodeId::parse(&primary_id).ok() != Some(expected) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("primary node ID mismatch: expected {expected}, got {primary_id}"),
+                ));
+            }
+        }
 
         match stream.read_u8().await? {
             STATUS_OK => {}
@@ -1272,8 +1419,10 @@ mod tests {
         ReplicationClient {
             engine: Arc::new(Engine::new(1)),
             primary_addr: "127.0.0.1:1".parse().unwrap(),
+            expected_primary_id: None,
             secret,
             applied: Arc::default(),
+            syncing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1474,5 +1623,243 @@ mod tests {
         };
         batch.push(0, Some(push), Some(7));
         assert!(batch.apply(&engine).await.is_err());
+    }
+
+    /// Helper: completes the primary side of an unauthenticated handshake for a
+    /// mock server with `primary_id` and `shards` shards.
+    async fn mock_handshake(stream: &mut TcpStream, primary_id: &str, shards: u16) {
+        let mut req = [0u8; 3 + NONCE_LEN];
+        stream.read_exact(&mut req).await.unwrap();
+        let id_bytes = primary_id.as_bytes();
+        let mut reply = Vec::with_capacity(6 + id_bytes.len() + NONCE_LEN + ember_cluster::TAG_LEN);
+        reply.push(REPL_VERSION);
+        reply.extend_from_slice(&shards.to_le_bytes());
+        reply.push(id_bytes.len() as u8);
+        reply.extend_from_slice(id_bytes);
+        reply.push(STATUS_OK);
+        reply.extend_from_slice(&[0u8; NONCE_LEN]);
+        reply.extend_from_slice(&[0u8; ember_cluster::TAG_LEN]);
+        stream.write_all(&reply).await.unwrap();
+        let mut tag = [0u8; ember_cluster::TAG_LEN];
+        stream.read_exact(&mut tag).await.unwrap();
+        stream.write_all(&[STATUS_OK]).await.unwrap();
+    }
+
+    /// Helper: writes an empty shard 0 snapshot + offset `snap_offset`, and
+    /// reads the replica's snapshot ACK.
+    async fn mock_empty_full_sync(stream: &mut TcpStream, snap_offset: u64) {
+        let snap = snapshot::write_snapshot_bytes(0, &[]).unwrap();
+        stream.write_u8(MSG_SHARD_SYNC).await.unwrap();
+        stream.write_u16_le(0).await.unwrap();
+        stream.write_u32_le(snap.len() as u32).await.unwrap();
+        stream.write_all(&snap).await.unwrap();
+        stream.write_u8(MSG_SHARD_OFFSET).await.unwrap();
+        stream.write_u16_le(0).await.unwrap();
+        stream.write_u64_le(snap_offset).await.unwrap();
+
+        let mut ack = [0u8; ACK_FRAME_LEN];
+        stream.read_exact(&mut ack).await.unwrap();
+        assert_eq!(ack[0], MSG_ACK);
+    }
+
+    /// Helper: writes one `MSG_RECORD` frame for `(shard, offset, record)`.
+    async fn write_record_frame(
+        stream: &mut TcpStream,
+        shard: u16,
+        offset: u64,
+        record: &AofRecord,
+    ) {
+        let bytes = record.to_bytes().unwrap();
+        stream.write_u8(MSG_RECORD).await.unwrap();
+        stream.write_u16_le(shard).await.unwrap();
+        stream.write_u64_le(offset).await.unwrap();
+        stream.write_u32_le(bytes.len() as u32).await.unwrap();
+        stream.write_all(&bytes).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_body_rejects_oversized_frame() {
+        let mut cursor = io::Cursor::new(Vec::<u8>::new());
+        let mut buf = Vec::new();
+        let err = read_body(&mut cursor, MAX_REPL_BODY_BYTES + 1, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn full_sync_resets_applied_and_keeps_syncing_on_mid_sync_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_handshake(&mut stream, "primary", 1).await;
+            // Start a shard sync frame and abruptly disconnect mid-body.
+            stream.write_u8(MSG_SHARD_SYNC).await.unwrap();
+            stream.write_u16_le(0).await.unwrap();
+            stream.write_u32_le(64).await.unwrap();
+            stream.write_all(&[1, 2, 3]).await.unwrap();
+        });
+
+        let replica = client(None);
+        // Simulate a replica that previously had a high offset before resyncing.
+        replica.applied.store(999, Ordering::Release);
+        replica
+            .engine
+            .send_to_shard(0, set("stale", "data"))
+            .await
+            .unwrap();
+
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            replica.applied.load(Ordering::Acquire),
+            0,
+            "stale repl_offset must be cleared before FlushDb"
+        );
+        assert!(
+            replica.is_syncing(),
+            "syncing flag must remain true when full sync fails mid-way"
+        );
+        assert!(
+            get(&replica.engine, "stale").await.is_none(),
+            "FlushDb should have cleared stale data"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_mismatched_expected_primary_id_before_flush() {
+        let expected_id = NodeId::new();
+        let wrong_id = NodeId::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 3 + NONCE_LEN];
+            stream.read_exact(&mut req).await.unwrap();
+            let id_str = wrong_id.to_string();
+            let mut reply = Vec::new();
+            reply.push(REPL_VERSION);
+            reply.extend_from_slice(&1u16.to_le_bytes());
+            reply.push(id_str.len() as u8);
+            reply.extend_from_slice(id_str.as_bytes());
+            reply.push(STATUS_OK);
+            let _ = stream.write_all(&reply).await;
+        });
+
+        let mut replica = client(None);
+        replica.expected_primary_id = Some(expected_id);
+        replica.applied.store(42, Ordering::Release);
+        replica
+            .engine
+            .send_to_shard(0, set("keep", "alive"))
+            .await
+            .unwrap();
+
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            get(&replica.engine, "keep").await.unwrap(),
+            "alive",
+            "wrong primary ID must be rejected before FlushDb"
+        );
+        assert_eq!(replica.applied.load(Ordering::Acquire), 42);
+        assert!(!replica.is_syncing());
+    }
+
+    #[tokio::test]
+    async fn full_sync_rejects_too_many_schemas() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_handshake(&mut stream, "primary", 1).await;
+            let mut frame = Vec::new();
+            frame.push(MSG_SCHEMA);
+            frame.extend_from_slice(&1u32.to_le_bytes());
+            frame.push(b'a');
+            frame.extend_from_slice(&0u32.to_le_bytes());
+            for _ in 0..=MAX_REPL_SCHEMAS {
+                if stream.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let replica = client(None);
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn incremental_stream_rejects_bad_shard_gap_regression_and_malformed_record() {
+        let set_rec = |k: &str| AofRecord::Set {
+            key: k.into(),
+            value: Bytes::from_static(b"v"),
+            expire_ms: -1,
+        };
+
+        // 1. Pre-snapshot overlap does NOT regress `applied`, then gap (offset 4 after 2) errors.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_handshake(&mut stream, "primary", 1).await;
+            mock_empty_full_sync(&mut stream, 2).await;
+            // Overlap (offset 1 <= snapshot 2): must be ignored without regressing applied.
+            write_record_frame(&mut stream, 0, 1, &set_rec("overlap")).await;
+            // Gap (expected 3, got 4): must fail with InvalidData.
+            write_record_frame(&mut stream, 0, 4, &set_rec("gap")).await;
+        });
+        let replica = client(None);
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(replica.applied.load(Ordering::Acquire), 2);
+        assert!(get(&replica.engine, "overlap").await.is_none());
+
+        // 2. Duplicate/regressed offset after advancing past snapshot errors.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_handshake(&mut stream, "primary", 1).await;
+            mock_empty_full_sync(&mut stream, 2).await;
+            write_record_frame(&mut stream, 0, 3, &set_rec("ok")).await;
+            write_record_frame(&mut stream, 0, 3, &set_rec("dup")).await;
+        });
+        let replica = client(None);
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 3. Out-of-range shard_id errors.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_handshake(&mut stream, "primary", 1).await;
+            mock_empty_full_sync(&mut stream, 0).await;
+            write_record_frame(&mut stream, 5, 1, &set_rec("bad_shard")).await;
+        });
+        let replica = client(None);
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 4. Non-checkpoint record returning None from from_aof_record errors.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_handshake(&mut stream, "primary", 1).await;
+            mock_empty_full_sync(&mut stream, 0).await;
+            let bad = AofRecord::BitOp {
+                op: 255,
+                dest: "d".into(),
+                keys: vec!["k".into()],
+            };
+            write_record_frame(&mut stream, 0, 1, &bad).await;
+        });
+        let replica = client(None);
+        let err = sync_once(&replica, addr).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

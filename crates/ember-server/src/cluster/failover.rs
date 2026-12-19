@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ember_cluster::{Election, NodeId, NodeRole, PeerRole};
+use ember_cluster::{
+    ClusterError, Election, MemberStatus, NodeId, NodeRole, PeerRole, MAX_CONFIG_EPOCH,
+};
 use ember_protocol::Frame;
 use tracing::{debug, error, info, warn};
 
@@ -65,6 +67,13 @@ impl ClusterCoordinator {
     /// is still a replica. Each round uses a higher epoch, since a primary
     /// votes at most once per epoch.
     pub(super) async fn start_election(&self, failed_primary: NodeId) {
+        if self.is_syncing() {
+            warn!(
+                "election: skipping automatic failover for {} while full resync is in progress",
+                failed_primary.short()
+            );
+            return;
+        }
         if self.electing.swap(true, Ordering::AcqRel) {
             debug!(
                 "election: one is already running; ignoring the failure of {}",
@@ -95,7 +104,6 @@ impl ClusterCoordinator {
     /// `VoteGranted`. Returns `true` if the round timed out and another may
     /// follow.
     async fn election_round(&self, failed_primary: NodeId, round: u64) -> bool {
-        let offset = self.repl_offset.load(Ordering::Relaxed);
         let rank = self.lock_gossip().replica_rank(failed_primary) as u64;
         let delay =
             ELECTION_DELAY_MS + rank * ELECTION_RANK_MS + rand::random_range(0..ELECTION_JITTER_MS);
@@ -104,6 +112,16 @@ impl ClusterCoordinator {
             failed_primary.short()
         );
         tokio::time::sleep(Duration::from_millis(delay)).await;
+
+        if self.is_syncing() {
+            warn!(
+                "election: aborting round for {} because a full resync started",
+                failed_primary.short()
+            );
+            return false;
+        }
+        // Reload offset in case incremental records were applied during sleep.
+        let offset = self.repl_offset.load(Ordering::Acquire);
 
         // Re-read cluster state — the primary may have recovered during our
         // sleep, or another replica may already have taken over its slots.
@@ -202,19 +220,41 @@ impl ClusterCoordinator {
         candidate: NodeId,
         failed_primary: NodeId,
         epoch: u64,
+        offset: u64,
     ) {
         // Only primaries vote, and only when this node also sees the
-        // primary being replaced as failing. Otherwise a replica that merely
-        // lost its own link to a healthy primary could take over its slots.
+        // primary being replaced as failing and still owning slots. Otherwise
+        // a replica that merely lost its own link to a healthy primary, or a
+        // second replica after a peer already claimed the slots, could split-brain.
         //
         // As in Redis Cluster, once a primary votes for a replica to
         // replace a failed primary, it votes for no other replica of it for
-        // two failure timeouts. Otherwise a second replica of the same
-        // primary could win a later round and both would serve its slots.
-        // By then the winner has claimed the slots, and the other replicas
-        // stop their elections. The same replica can ask again, since a
-        // round can fall short of a quorum.
-        let cooldown = 2 * self.lock_gossip().failure_timeout();
+        // at least two failure timeouts and strictly longer than the total
+        // election duration. Otherwise a second replica of the same primary
+        // could win a later round and both would serve its slots.
+        let election_window = Duration::from_secs((ELECTION_ROUNDS + 1) * ELECTION_TIMEOUT_SECS);
+        let (cooldown, better_live_replica) = {
+            let gossip = self.lock_gossip();
+            let cooldown = (2 * gossip.failure_timeout()).max(election_window);
+            let better_live_replica = offset == 0
+                && gossip.members().any(|m| {
+                    m.id != candidate
+                        && m.state != MemberStatus::Dead
+                        && m.role.replicates() == Some(failed_primary)
+                        && m.repl_offset > 0
+                });
+            (cooldown, better_live_replica)
+        };
+        if better_live_replica {
+            debug!(
+                "election: declining vote for zero-offset candidate {} to replace {}; \
+                 another live replica has a higher replication offset",
+                candidate.short(),
+                failed_primary.short()
+            );
+            return;
+        }
+
         {
             let mut votes = self.lock_failover_votes();
             if let Some((chosen, at)) = votes.get(&failed_primary) {
@@ -231,13 +271,14 @@ impl ClusterCoordinator {
             {
                 let mut state = self.write_state();
                 // as in Redis Cluster, only a primary serving slots votes, only
-                // for a known replica of the failed primary, and only once that
-                // primary is marked failed, not merely suspected
+                // for a known replica of the failed primary, and only while that
+                // primary is still a failed primary owning at least one slot
                 let is_voter = state.voting_primaries().any(|n| n.id == self.local_id);
-                let primary_failed = state
-                    .nodes
-                    .get(&failed_primary)
-                    .is_some_and(|primary| primary.flags.fail);
+                let primary_failed = state.nodes.get(&failed_primary).is_some_and(|primary| {
+                    primary.flags.fail
+                        && primary.role == NodeRole::Primary
+                        && !state.slot_map.slots_for_node(failed_primary).is_empty()
+                });
                 let replicates_failed = state
                     .nodes
                     .get(&candidate)
@@ -245,7 +286,7 @@ impl ClusterCoordinator {
                 if !(is_voter && primary_failed && replicates_failed) {
                     debug!(
                         "election: not voting for {}; this node doesn't vote, or the \
-                         candidate isn't a replica of {}, which isn't marked failed",
+                         candidate isn't a replica of {}, which isn't a failed slot-owning primary",
                         candidate.short(),
                         failed_primary.short()
                     );
@@ -371,25 +412,57 @@ impl ClusterCoordinator {
     /// promotion. `epoch` is the epoch an election was won in; `None`, for
     /// CLUSTER FAILOVER, takes the next epoch.
     async fn promote_self(&self, epoch: Option<u64>) -> Result<(), String> {
-        {
+        if let Some(requested) = epoch {
+            let state = self.read_state();
+            if requested <= state.config_epoch || requested > MAX_CONFIG_EPOCH {
+                warn!(
+                    requested,
+                    current = state.config_epoch,
+                    "election: aborting promotion because election epoch is stale or out of range"
+                );
+                return Err(ClusterError::InvalidEpoch {
+                    requested,
+                    current: state.config_epoch,
+                }
+                .to_string());
+            }
+        }
+
+        // Stop and await the replication client BEFORE modifying cluster state
+        // so no in-flight FlushDb or snapshot batch can race with primary writes.
+        self.stop_replication_client().await;
+
+        let promoted = {
             let mut state = self.write_state();
             match epoch {
                 Some(epoch) => state.promote_replica_at(self.local_id, epoch),
                 None => state.promote_replica(self.local_id),
             }
-            .map_err(|e| e.to_string())?;
+        };
+        if let Err(err) = promoted {
+            if let ClusterError::InvalidEpoch { requested, current } = err {
+                warn!(
+                    requested,
+                    current, "election: aborting promotion because election epoch became stale"
+                );
+            }
+            if let Some(primary_id) = self.replicates() {
+                self.start_replication_client(primary_id);
+            }
+            return Err(err.to_string());
         }
+
         self.finish_promotion().await;
         Ok(())
     }
 
     /// Completes a promotion that has already updated the local state:
-    /// stops pulling from the old primary, announces the new role, and
-    /// saves the config.
+    /// announces the new role and slots, and saves the config.
     async fn finish_promotion(&self) {
-        self.stop_replication_client();
         self.announce_promotion().await;
-        let _ = self.save_config().await;
+        if let Err(e) = self.save_config().await {
+            warn!("promotion: failed to persist nodes.conf after promotion: {e}");
+        }
     }
 
     /// Tells the cluster this node is now a primary and which slots it owns.
