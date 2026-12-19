@@ -89,12 +89,14 @@ impl ListValue {
     pub fn pop_front(&mut self) -> Option<Bytes> {
         let value = self.items.pop_front()?;
         self.data_bytes -= value.len();
+        self.shrink_if_sparse();
         Some(value)
     }
 
     pub fn pop_back(&mut self) -> Option<Bytes> {
         let value = self.items.pop_back()?;
         self.data_bytes -= value.len();
+        self.shrink_if_sparse();
         Some(value)
     }
 
@@ -108,6 +110,7 @@ impl ListValue {
     pub fn remove(&mut self, index: usize) -> Option<Bytes> {
         let value = self.items.remove(index)?;
         self.data_bytes -= value.len();
+        self.shrink_if_sparse();
         Some(value)
     }
 
@@ -166,6 +169,9 @@ impl ListValue {
         }
 
         self.data_bytes -= removed_bytes;
+        if removed > 0 {
+            self.shrink_if_sparse();
+        }
         removed
     }
 
@@ -186,6 +192,7 @@ impl ListValue {
         if start > end || start >= self.items.len() {
             self.items.clear();
             self.data_bytes = 0;
+            self.shrink_if_sparse();
             return;
         }
         let dropped_tail = self
@@ -194,6 +201,16 @@ impl ListValue {
         let tail_bytes: usize = dropped_tail.map(|v| v.len()).sum();
         let head_bytes: usize = self.items.drain(..start).map(|v| v.len()).sum();
         self.data_bytes -= tail_bytes + head_bytes;
+        self.shrink_if_sparse();
+    }
+
+    #[inline]
+    fn shrink_if_sparse(&mut self) {
+        let cap = self.items.capacity();
+        let len = self.items.len();
+        if cap > 64 && len * 4 < cap {
+            self.items.shrink_to(len.max(16));
+        }
     }
 
     /// Estimated memory used by the list, excluding the keyspace entry.
@@ -273,5 +290,22 @@ mod tests {
         assert_eq!(l.remove_matching(0, b"aa"), 2);
         assert_eq!(l, list(&["b"]));
         assert_eq!(l.data_bytes, data_bytes(&l));
+    }
+
+    #[test]
+    fn shrinks_backing_deque_when_sparse() {
+        let mut l = ListValue::default();
+        for _ in 0..500 {
+            l.push_back(Bytes::from_static(b"x"));
+        }
+        let peak_cap = l.items.capacity();
+        assert!(peak_cap >= 500);
+        l.keep_range(0, 9);
+        assert_eq!(l.len(), 10);
+        assert!(
+            l.items.capacity() < peak_cap / 2,
+            "deque should shrink: peak={peak_cap}, now={}",
+            l.items.capacity()
+        );
     }
 }

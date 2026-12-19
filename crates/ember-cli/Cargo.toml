@@ -15,7 +15,7 @@ name = "ember-cli"
 path = "src/main.rs"
 
 [dependencies]
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync", "signal", "macros"] }
 bytes = { workspace = true }
 ember-protocol = { workspace = true }
@@ -24,6 +24,9 @@ rand = { workspace = true }
 rustyline = "15"
 colored = "3"
 dirs = "6"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
 workspace = true

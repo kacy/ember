@@ -55,6 +55,7 @@ async fn acl_users_created_at_runtime_are_enforced() {
             "on",
             ">reader-pass",
             "+get",
+            "+acl|whoami",
             "~cache:*",
         ])
         .await;
@@ -93,6 +94,7 @@ async fn server_with_reader() -> (TestServer, crate::helpers::TestClient) {
             "on",
             ">reader-pass",
             "+get",
+            "+acl|whoami",
             "~cache:*",
         ])
         .await;

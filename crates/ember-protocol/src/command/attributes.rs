@@ -3,6 +3,9 @@
 //! Separated from the enum definition for readability. Each method is a
 //! simple match over all variants.
 
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 use bytes::Bytes;
 
 use super::Command;
@@ -270,6 +273,87 @@ impl Command {
             | Command::AclCat { .. } => "acl",
 
             Command::Unknown(_) => "unknown",
+        }
+    }
+
+    /// Returns the canonical lowercase ACL command name, using Redis's
+    /// `command|subcommand` form for subcommand variants.
+    ///
+    /// Top-level commands delegate to [`Self::command_name`]. Unlike
+    /// [`Self::command_name`] (which groups subcommands under their parent for
+    /// metrics and slowlog labels, or uses `cluster_*` underscores), this
+    /// distinguishes individual subcommands for ACL enforcement.
+    pub fn acl_name(&self) -> &'static str {
+        match self {
+            // acl
+            Command::AclWhoAmI => "acl|whoami",
+            Command::AclList => "acl|list",
+            Command::AclUsers => "acl|users",
+            Command::AclGetUser { .. } => "acl|getuser",
+            Command::AclSetUser { .. } => "acl|setuser",
+            Command::AclDelUser { .. } => "acl|deluser",
+            Command::AclCat { .. } => "acl|cat",
+
+            // config
+            Command::ConfigGet { .. } => "config|get",
+            Command::ConfigSet { .. } => "config|set",
+            Command::ConfigRewrite => "config|rewrite",
+
+            // client
+            Command::ClientId => "client|id",
+            Command::ClientGetName => "client|getname",
+            Command::ClientSetName { .. } => "client|setname",
+            Command::ClientList => "client|list",
+
+            // slowlog
+            Command::SlowLogGet { .. } => "slowlog|get",
+            Command::SlowLogLen => "slowlog|len",
+            Command::SlowLogReset => "slowlog|reset",
+
+            // cluster
+            Command::ClusterInfo => "cluster|info",
+            Command::ClusterNodes => "cluster|nodes",
+            Command::ClusterSlots => "cluster|slots",
+            Command::ClusterKeySlot { .. } => "cluster|keyslot",
+            Command::ClusterMyId => "cluster|myid",
+            Command::ClusterMeet { .. } => "cluster|meet",
+            Command::ClusterAddSlots { .. } => "cluster|addslots",
+            Command::ClusterAddSlotsRange { .. } => "cluster|addslotsrange",
+            Command::ClusterDelSlots { .. } => "cluster|delslots",
+            Command::ClusterForget { .. } => "cluster|forget",
+            Command::ClusterSetSlotImporting { .. }
+            | Command::ClusterSetSlotMigrating { .. }
+            | Command::ClusterSetSlotNode { .. }
+            | Command::ClusterSetSlotStable { .. } => "cluster|setslot",
+            Command::ClusterReplicate { .. } => "cluster|replicate",
+            Command::ClusterFailover { .. } => "cluster|failover",
+            Command::ClusterCountKeysInSlot { .. } => "cluster|countkeysinslot",
+            Command::ClusterGetKeysInSlot { .. } => "cluster|getkeysinslot",
+
+            // pub/sub
+            Command::PubSubChannels { .. } => "pubsub|channels",
+            Command::PubSubNumSub { .. } => "pubsub|numsub",
+            Command::PubSubNumPat => "pubsub|numpat",
+
+            // object
+            Command::ObjectEncoding { .. } => "object|encoding",
+            Command::ObjectRefcount { .. } => "object|refcount",
+
+            // memory
+            Command::MemoryUsage { .. } => "memory|usage",
+
+            // command
+            Command::Command { subcommand, .. } => match subcommand.as_deref() {
+                Some(sub) if sub.eq_ignore_ascii_case("COUNT") => "command|count",
+                Some(sub) if sub.eq_ignore_ascii_case("INFO") => "command|info",
+                Some(sub) if sub.eq_ignore_ascii_case("DOCS") => "command|docs",
+                Some(sub) if sub.eq_ignore_ascii_case("LIST") => "command|list",
+                Some(sub) if sub.eq_ignore_ascii_case("GETKEYS") => "command|getkeys",
+                _ => "command",
+            },
+
+            // top-level commands
+            _ => self.command_name(),
         }
     }
 
@@ -839,4 +923,73 @@ impl<'a> CommandKeys<'a> {
     pub fn is_empty(self) -> bool {
         self.first.is_none() && self.list.is_empty() && self.pairs.is_empty() && self.last.is_none()
     }
+}
+
+/// Parent container names for subcommand families, accepted in ACL rules
+/// (e.g. `+config`, `-cluster`) to refer to the entire family.
+const ACL_PARENT_CONTAINERS: &[&str] = &[
+    "acl", "client", "cluster", "command", "config", "memory", "object", "pubsub", "slowlog",
+];
+
+/// Cached set of every valid canonical ACL command name (all `Command::acl_name`
+/// values produced by the command table plus parent container names).
+static VALID_ACL_COMMAND_NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
+
+fn valid_acl_command_names() -> &'static HashSet<&'static str> {
+    VALID_ACL_COMMAND_NAMES.get_or_init(|| {
+        let mut names: HashSet<&'static str> = super::table::examples()
+            .filter_map(|example| super::table::parse_example(example).ok())
+            .map(|cmd| cmd.acl_name())
+            .collect();
+        names.extend(ACL_PARENT_CONTAINERS.iter().copied());
+        names
+    })
+}
+
+/// Normalizes and validates a command name from an ACL rule (such as `+cmd` or `-cmd`).
+///
+/// Accepts case-insensitive command names, canonical `cmd|subcmd` names, parent
+/// container names (`acl`, `client`, `cluster`, `command`, `config`, `memory`,
+/// `object`, `pubsub`, `slowlog`), command aliases parsed into other variants
+/// (`setex`, `psetex`, `setnx` -> `"set"`; `substr` -> `"getrange"`), and legacy
+/// underscore cluster names (`cluster_info` -> `"cluster|info"`, etc.).
+///
+/// Returns `None` for unknown command names so ACL parsers can reject invalid rules.
+pub fn normalize_acl_command_name(name: &str) -> Option<&'static str> {
+    const MAX_ACL_NAME_LEN: usize = 64;
+    if name.is_empty() || name.len() > MAX_ACL_NAME_LEN || !name.is_ascii() {
+        return None;
+    }
+
+    let mut buf = [0u8; MAX_ACL_NAME_LEN];
+    let len = name.len();
+    buf[..len].copy_from_slice(name.as_bytes());
+    buf[..len].make_ascii_lowercase();
+    // Safe because we verified `name.is_ascii()` above and ASCII lowercasing preserves UTF-8.
+    let lower = std::str::from_utf8(&buf[..len]).ok()?;
+
+    // Aliases parsed into another canonical Command variant, and legacy
+    // underscore cluster names from `Command::command_name()`.
+    let canonical = match lower {
+        "setex" | "psetex" | "setnx" => return Some("set"),
+        "substr" => return Some("getrange"),
+        "cluster_info" => return Some("cluster|info"),
+        "cluster_nodes" => return Some("cluster|nodes"),
+        "cluster_slots" => return Some("cluster|slots"),
+        "cluster_keyslot" => return Some("cluster|keyslot"),
+        "cluster_myid" => return Some("cluster|myid"),
+        "cluster_setslot" => return Some("cluster|setslot"),
+        "cluster_meet" => return Some("cluster|meet"),
+        "cluster_addslots" => return Some("cluster|addslots"),
+        "cluster_addslotsrange" => return Some("cluster|addslotsrange"),
+        "cluster_delslots" => return Some("cluster|delslots"),
+        "cluster_forget" => return Some("cluster|forget"),
+        "cluster_replicate" => return Some("cluster|replicate"),
+        "cluster_failover" => return Some("cluster|failover"),
+        "cluster_countkeysinslot" => return Some("cluster|countkeysinslot"),
+        "cluster_getkeysinslot" => return Some("cluster|getkeysinslot"),
+        other => other,
+    };
+
+    valid_acl_command_names().get(canonical).copied()
 }

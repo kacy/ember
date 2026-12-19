@@ -127,6 +127,19 @@ impl MemoryTracker {
         self.used_bytes = self.used_bytes.saturating_sub(size);
         self.key_count = self.key_count.saturating_sub(1);
     }
+
+    /// Adds auxiliary tracked bytes (such as expiry index overhead) without
+    /// changing the key count.
+    #[inline]
+    pub fn add_bytes(&mut self, bytes: usize) {
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+    }
+
+    /// Removes auxiliary tracked bytes without changing the key count.
+    #[inline]
+    pub fn remove_bytes(&mut self, bytes: usize) {
+        self.used_bytes = self.used_bytes.saturating_sub(bytes);
+    }
 }
 
 impl Default for MemoryTracker {
@@ -163,6 +176,18 @@ pub fn is_large_value(value: &Value) -> bool {
         #[cfg(feature = "protobuf")]
         Value::Proto { .. } => false,
     }
+}
+
+/// Estimated per-entry overhead in the `expiring` `IndexSet` on 64-bit platforms.
+///
+/// Covers the `CompactString` key (24 bytes) plus `IndexSet` hash and bucket
+/// bookkeeping (16 bytes).
+pub(crate) const EXPIRY_ENTRY_OVERHEAD: usize = 40;
+
+/// Estimates the memory footprint of tracking `key` in the `expiring` set.
+#[inline]
+pub(crate) fn expiry_entry_size(key: &str) -> usize {
+    key.len() + EXPIRY_ENTRY_OVERHEAD
 }
 
 /// Estimates the total memory footprint of a single entry.

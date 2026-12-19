@@ -98,6 +98,18 @@ pub(in crate::connection) async fn zset_op_store(
     frame
 }
 
+/// Sums two sorted-set scores, normalizing `NaN` (from `+inf + -inf`) to `0.0`
+/// to match Redis and single-shard `Keyspace` semantics.
+#[inline]
+fn sum_scores(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    if sum.is_nan() {
+        0.0
+    } else {
+        sum
+    }
+}
+
 /// Computes `op` over sorted sets that may live on different shards. Each
 /// shard combines its own keys (summing scores for union and intersection),
 /// then the per-shard results are merged here the same way. Results are
@@ -130,14 +142,15 @@ async fn combine(
         match op {
             SetOp::Union => {
                 for (member, score) in part {
-                    *acc.entry(member).or_insert(0.0) += score;
+                    let entry = acc.entry(member).or_insert(0.0);
+                    *entry = sum_scores(*entry, score);
                 }
             }
             SetOp::Inter => {
                 let part: HashMap<String, f64> = part.into_iter().collect();
                 acc.retain(|member, score| match part.get(member) {
                     Some(s) => {
-                        *score += s;
+                        *score = sum_scores(*score, *s);
                         true
                     }
                     None => false,
@@ -153,4 +166,17 @@ async fn combine(
     let mut items: Vec<(String, f64)> = acc.into_iter().collect();
     items.sort_by(|(am, a), (bm, b)| a.total_cmp(b).then_with(|| am.cmp(bm)));
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sum_scores;
+
+    #[test]
+    fn sum_scores_normalizes_nan_to_zero() {
+        assert_eq!(sum_scores(f64::INFINITY, f64::NEG_INFINITY), 0.0);
+        assert_eq!(sum_scores(f64::NEG_INFINITY, f64::INFINITY), 0.0);
+        assert_eq!(sum_scores(1.5, 2.5), 4.0);
+        assert_eq!(sum_scores(f64::INFINITY, 1.0), f64::INFINITY);
+    }
 }

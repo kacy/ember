@@ -90,7 +90,9 @@ impl MigrationManager {
 
     /// Starts importing `slot` from `source` to `local_id`.
     ///
-    /// Returns an error if `slot` is already migrating or importing.
+    /// Idempotent if `slot` is already importing from the same `source` to
+    /// `local_id`. Returns an error if `slot` is migrating or importing from a
+    /// different peer.
     pub fn start_import(
         &mut self,
         slot: u16,
@@ -112,7 +114,9 @@ impl MigrationManager {
 
     /// Starts migrating `slot` from `local_id` to `target`.
     ///
-    /// Returns an error if `slot` is already migrating or importing.
+    /// Idempotent if `slot` is already migrating from `local_id` to the same
+    /// `target`. Returns an error if `slot` is importing or migrating to a
+    /// different peer.
     pub fn start_migrate(
         &mut self,
         slot: u16,
@@ -180,7 +184,13 @@ fn start_migration<'a>(
         return Err(other_err);
     }
     match target_map.entry(migration.slot) {
-        Entry::Occupied(_) => Err(occupied_err),
+        Entry::Occupied(entry) => {
+            if *entry.get() == migration {
+                Ok(entry.into_mut())
+            } else {
+                Err(occupied_err)
+            }
+        }
         Entry::Vacant(entry) => Ok(entry.insert(migration)),
     }
 }
@@ -263,6 +273,30 @@ mod tests {
         assert_eq!(
             manager.start_migrate(200, local, NodeId::new()),
             Err(MigrationError::SlotAlreadyImporting { slot: 200 })
+        );
+    }
+
+    #[test]
+    fn start_import_and_migrate_are_idempotent_for_same_peer() {
+        let mut manager = MigrationManager::new();
+        let local = NodeId::new();
+        let source = NodeId::new();
+        let target = NodeId::new();
+
+        let first = *manager.start_import(100, source, local).unwrap();
+        let second = *manager.start_import(100, source, local).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            manager.start_import(100, NodeId::new(), local),
+            Err(MigrationError::SlotAlreadyImporting { slot: 100 })
+        );
+
+        let first = *manager.start_migrate(200, local, target).unwrap();
+        let second = *manager.start_migrate(200, local, target).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            manager.start_migrate(200, local, NodeId::new()),
+            Err(MigrationError::SlotAlreadyMigrating { slot: 200 })
         );
     }
 }

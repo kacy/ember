@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use super::record::{TAG_SET, TAG_SETBIT, TAG_SETRANGE};
+use super::record::{TAG_CHECKPOINT_LEGACY, TAG_SET, TAG_SETBIT, TAG_SETRANGE};
 use super::*;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -144,7 +144,7 @@ fn one_of_each_record() -> Vec<AofRecord> {
         },
         AofRecord::FlushAll,
         AofRecord::Checkpoint {
-            snapshot_crc: 0xDEAD_BEEF,
+            snapshot_id: 0xDEAD_BEEF_CAFE_BABE,
         },
         AofRecord::Restore {
             key: key(),
@@ -332,7 +332,7 @@ fn truncate_resets_aof() -> Result {
     let mut reader = AofReader::open(&path)?;
     assert_eq!(
         reader.read_record()?,
-        Some(AofRecord::Checkpoint { snapshot_crc: 7 })
+        Some(AofRecord::Checkpoint { snapshot_id: 7 })
     );
     let rec = reader.read_record()?.unwrap();
     match rec {
@@ -387,19 +387,56 @@ fn rejects_negative_setbit_offset_and_invalid_bit_value() {
 }
 
 #[test]
-fn rejects_non_finite_zadd_score() {
-    for score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let bytes = AofRecord::ZAdd {
-            key: "z".into(),
-            members: vec![(score, "m".into())],
-        }
-        .to_bytes()
-        .unwrap();
-        assert!(matches!(
-            AofRecord::from_bytes(&bytes),
-            Err(FormatError::InvalidData(_))
-        ));
+fn rejects_nan_zadd_score() {
+    let bytes = AofRecord::ZAdd {
+        key: "z".into(),
+        members: vec![(f64::NAN, "m".into())],
     }
+    .to_bytes()
+    .unwrap();
+    assert!(matches!(
+        AofRecord::from_bytes(&bytes),
+        Err(FormatError::InvalidData(_))
+    ));
+}
+
+#[test]
+fn zadd_allows_infinite_scores_round_trip() -> Result {
+    let rec = AofRecord::ZAdd {
+        key: "z".into(),
+        members: vec![
+            (f64::NEG_INFINITY, "lo".into()),
+            (0.0, "mid".into()),
+            (f64::INFINITY, "hi".into()),
+        ],
+    };
+    let bytes = rec.to_bytes()?;
+    assert_eq!(AofRecord::from_bytes(&bytes)?, rec);
+
+    let dir = temp_dir();
+    let path = dir.path().join("zinf.aof");
+    {
+        let mut writer = AofWriter::open(&path)?;
+        writer.write_record(&rec)?;
+        writer.sync()?;
+    }
+    let mut reader = AofReader::open(&path)?;
+    assert_eq!(reader.read_record()?, Some(rec));
+    assert_eq!(reader.read_record()?, None);
+    Ok(())
+}
+
+#[test]
+fn legacy_checkpoint_tag_decodes_as_u64_snapshot_id() {
+    let mut buf = Vec::new();
+    format::write_u8(&mut buf, TAG_CHECKPOINT_LEGACY).unwrap();
+    format::write_u32(&mut buf, 0x1234_5678).unwrap();
+    assert_eq!(
+        AofRecord::from_bytes(&buf).unwrap(),
+        AofRecord::Checkpoint {
+            snapshot_id: 0x1234_5678
+        }
+    );
 }
 
 #[cfg(feature = "vector")]
@@ -434,6 +471,13 @@ fn rejects_invalid_vadd_fields() {
     };
 
     let cases = [
+        {
+            let mut r = base();
+            if let AofRecord::VAdd { vector, .. } = &mut r {
+                vector.clear();
+            }
+            r
+        },
         {
             let mut r = base();
             if let AofRecord::VAdd { vector, .. } = &mut r {
@@ -656,7 +700,7 @@ mod encrypted {
         let mut reader = AofReader::open_encrypted(&path, &key)?;
         assert_eq!(
             reader.read_record()?,
-            Some(AofRecord::Checkpoint { snapshot_crc: 7 })
+            Some(AofRecord::Checkpoint { snapshot_id: 7 })
         );
         let rec = reader.read_record()?.unwrap();
         match rec {
@@ -709,6 +753,190 @@ mod encrypted {
             reader.read_record(),
             Err(FormatError::DecryptionFailed)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_writer_with_needs_rewrite_refuses_writes_and_never_emits_plaintext() -> Result {
+        let dir = temp_dir();
+        let path = dir.path().join("switch_locked.aof");
+        {
+            let mut writer = AofWriter::open(&path)?;
+            writer.write_record(&del("plain"))?;
+            writer.sync()?;
+        }
+        let before = fs::read(&path)?;
+
+        let mut writer = AofWriter::open_encrypted(&path, test_key())?;
+        assert!(writer.needs_rewrite());
+        let err = writer
+            .write_record(&AofRecord::Set {
+                key: "top_secret_key".into(),
+                value: Bytes::from("top_secret_val"),
+                expire_ms: -1,
+            })
+            .unwrap_err();
+        assert!(matches!(err, FormatError::InvalidData(_)));
+        writer.sync()?;
+        // File must be completely unchanged — zero plaintext leaked.
+        let after = fs::read(&path)?;
+        assert_eq!(before, after);
+        assert!(!after
+            .windows(b"top_secret_key".len())
+            .any(|w| w == b"top_secret_key"));
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_writer_on_torn_tail_sets_needs_rewrite_and_refuses_writes() -> Result {
+        let dir = temp_dir();
+        let path = dir.path().join("enc_torn.aof");
+        let key = test_key();
+        {
+            let mut writer = AofWriter::open_encrypted(&path, key.clone())?;
+            writer.write_record(&del("a"))?;
+            writer.sync()?;
+        }
+        {
+            let mut f = OpenOptions::new().append(true).open(&path)?;
+            f.write_all(&[0x01, 0x02, 0x03])?;
+        }
+
+        let mut writer = AofWriter::open_encrypted(&path, key)?;
+        assert!(writer.needs_rewrite());
+        assert!(matches!(
+            writer.write_record(&del("b")),
+            Err(FormatError::InvalidData(_))
+        ));
+        writer.truncate(99)?;
+        assert!(!writer.needs_rewrite());
+        writer.write_record(&del("b"))?;
+        writer.sync()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shard_bound_encrypted_aof_round_trip_and_v6_upgrade() -> Result {
+        let dir = temp_dir();
+        let path = dir.path().join("shard-2.aof");
+        let key = test_key();
+
+        // Create shard-bound v7 AOF for shard 2.
+        {
+            let mut writer = AofWriter::open_encrypted_for_shard(&path, key.clone(), 2)?;
+            assert!(!writer.needs_rewrite());
+            writer.write_record(&del("k1"))?;
+            writer.sync()?;
+        }
+
+        // Reopen for shard 2 and append.
+        {
+            let mut writer = AofWriter::open_encrypted_for_shard(&path, key.clone(), 2)?;
+            assert!(!writer.needs_rewrite());
+            writer.write_record(&del("k2"))?;
+            writer.sync()?;
+        }
+
+        // Reading for shard 2 succeeds.
+        let mut reader = AofReader::open_encrypted_for_shard(&path, &key, 2)?;
+        assert_eq!(
+            reader.valid_len(),
+            frame::SHARD_BOUND_ENCRYPTED_HEADER_LEN as u64
+        );
+        assert_eq!(reader.read_record()?, Some(del("k1")));
+        assert_eq!(reader.read_record()?, Some(del("k2")));
+        assert_eq!(reader.read_record()?, None);
+
+        // Reading for shard 3 fails immediately.
+        assert!(matches!(
+            AofReader::open_encrypted_for_shard(&path, &key, 3),
+            Err(FormatError::InvalidData(_))
+        ));
+
+        // Opening a legacy v6 encrypted file with open_encrypted_for_shard:
+        // reader accepts it, writer asks for rewrite, truncate upgrades to v7.
+        let legacy_path = dir.path().join("legacy.aof");
+        {
+            let mut writer = AofWriter::open_encrypted(&legacy_path, key.clone())?;
+            writer.write_record(&del("legacy_rec"))?;
+            writer.sync()?;
+        }
+        {
+            let mut reader = AofReader::open_encrypted_for_shard(&legacy_path, &key, 4)?;
+            assert_eq!(reader.read_record()?, Some(del("legacy_rec")));
+        }
+        {
+            let mut writer = AofWriter::open_encrypted_for_shard(&legacy_path, key.clone(), 4)?;
+            assert!(writer.needs_rewrite());
+            assert!(writer.write_record(&del("blocked")).is_err());
+            writer.truncate_with_records(55, &[del("migrated")])?;
+            assert!(!writer.needs_rewrite());
+        }
+        // Now it's v7 shard-bound to shard 4, so shard 5 is rejected.
+        assert!(matches!(
+            AofReader::open_encrypted_for_shard(&legacy_path, &key, 5),
+            Err(FormatError::InvalidData(_))
+        ));
+        let mut reader = AofReader::open_encrypted_for_shard(&legacy_path, &key, 4)?;
+        assert_eq!(
+            reader.read_record()?,
+            Some(AofRecord::Checkpoint { snapshot_id: 55 })
+        );
+        assert_eq!(reader.read_record()?, Some(del("migrated")));
+        assert_eq!(reader.read_record()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_writer_needs_rekey_and_enforces_frame_limit_until_truncate() -> Result {
+        let dir = temp_dir();
+        let path = dir.path().join("rekey.aof");
+        let key = test_key();
+
+        let mut writer = AofWriter::open_encrypted_for_shard(&path, key.clone(), 0)?;
+        assert!(!writer.needs_rekey());
+
+        writer.codec.set_next_for_test(REKEY_THRESHOLD_FRAMES - 1);
+        assert!(!writer.needs_rekey());
+        writer.write_record(&del("at_threshold"))?;
+        assert!(writer.needs_rekey());
+
+        writer.codec.set_next_for_test(MAX_ENCRYPTED_FRAMES);
+        let err = writer.write_record(&del("over_limit")).unwrap_err();
+        assert!(matches!(err, FormatError::Encryption(_)));
+
+        // Truncate rotates to a fresh salt and resets frame counter.
+        writer.truncate(1234)?;
+        assert!(!writer.needs_rekey());
+        writer.write_record(&del("fresh_subkey"))?;
+        writer.sync()?;
+        drop(writer);
+
+        let mut reader = AofReader::open_encrypted_for_shard(&path, &key, 0)?;
+        assert_eq!(
+            reader.read_record()?,
+            Some(AofRecord::Checkpoint { snapshot_id: 1234 })
+        );
+        assert_eq!(reader.read_record()?, Some(del("fresh_subkey")));
+        assert_eq!(reader.read_record()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_flush_shrinks_oversized_pending_and_scratch_buffers() -> Result {
+        let dir = temp_dir();
+        let path = dir.path().join("enc_shrink.aof");
+        let mut writer = AofWriter::open_encrypted_for_shard(&path, test_key(), 0)?;
+        writer.write_record(&AofRecord::Set {
+            key: "big".into(),
+            value: Bytes::from(vec![b'e'; 512 * 1024]),
+            expire_ms: -1,
+        })?;
+        assert!(writer.pending.capacity() > MAX_RETAINED_BUF_CAP);
+        assert!(writer.scratch.capacity() > MAX_RETAINED_BUF_CAP);
+        writer.flush()?;
+        assert!(writer.pending.capacity() <= MAX_RETAINED_BUF_CAP);
+        assert!(writer.scratch.capacity() <= MAX_RETAINED_BUF_CAP);
         Ok(())
     }
 }
@@ -788,7 +1016,7 @@ fn truncate_works_when_the_old_file_cannot_be_written() -> Result {
     let mut reader = AofReader::open(&path)?;
     assert_eq!(
         reader.read_record()?,
-        Some(AofRecord::Checkpoint { snapshot_crc: 7 })
+        Some(AofRecord::Checkpoint { snapshot_id: 7 })
     );
     assert_eq!(reader.read_record()?, None, "the queued record was dropped");
     Ok(())
@@ -835,7 +1063,7 @@ fn appends_after_a_truncate_land_in_the_new_file() -> Result {
     let mut reader = AofReader::open(&path)?;
     assert_eq!(
         reader.read_record()?,
-        Some(AofRecord::Checkpoint { snapshot_crc: 7 })
+        Some(AofRecord::Checkpoint { snapshot_id: 7 })
     );
     assert_eq!(
         reader.read_record()?,
@@ -859,13 +1087,129 @@ fn a_file_in_an_older_layout_is_refused_and_rewritten() -> Result {
 
     let mut writer = AofWriter::open(&path)?;
     assert!(writer.needs_rewrite());
+    assert!(writer
+        .write_record(&AofRecord::Del {
+            key: "blocked".into()
+        })
+        .is_err());
     writer.truncate(7)?;
     writer.write_record(&AofRecord::Del { key: "k".into() })?;
     drop(writer);
     let mut reader = AofReader::open(&path)?;
     assert_eq!(
         reader.read_record()?,
-        Some(AofRecord::Checkpoint { snapshot_crc: 7 })
+        Some(AofRecord::Checkpoint { snapshot_id: 7 })
     );
+    Ok(())
+}
+
+#[test]
+fn truncate_with_records_writes_checkpoint_and_initial_records_atomically() -> Result {
+    let dir = temp_dir();
+    let path = dir.path().join("atomic_trunc.aof");
+    let initial = vec![
+        AofRecord::Set {
+            key: "schema_a".into(),
+            value: Bytes::from("desc_a"),
+            expire_ms: -1,
+        },
+        AofRecord::Set {
+            key: "schema_b".into(),
+            value: Bytes::from("desc_b"),
+            expire_ms: -1,
+        },
+    ];
+
+    {
+        let mut writer = AofWriter::open(&path)?;
+        writer.write_record(&AofRecord::Del { key: "old".into() })?;
+        writer.truncate_with_records(42, &initial)?;
+        writer.write_record(&AofRecord::Del {
+            key: "after".into(),
+        })?;
+        writer.sync()?;
+    }
+
+    let mut reader = AofReader::open(&path)?;
+    assert_eq!(
+        reader.read_record()?,
+        Some(AofRecord::Checkpoint { snapshot_id: 42 })
+    );
+    assert_eq!(reader.read_record()?, Some(initial[0].clone()));
+    assert_eq!(reader.read_record()?, Some(initial[1].clone()));
+    assert_eq!(
+        reader.read_record()?,
+        Some(AofRecord::Del {
+            key: "after".into(),
+        })
+    );
+    assert_eq!(reader.read_record()?, None);
+    assert!(!path.with_extension("aof.tmp").exists());
+    Ok(())
+}
+
+#[test]
+fn opening_plain_aof_with_torn_tail_sets_needs_rewrite_and_refuses_writes() -> Result {
+    let dir = temp_dir();
+    let path = dir.path().join("plain_torn.aof");
+    {
+        let mut writer = AofWriter::open(&path)?;
+        writer.write_record(&AofRecord::Del { key: "a".into() })?;
+        writer.sync()?;
+    }
+    {
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        file.write_all(&[1, 2, 3])?;
+    }
+
+    let mut writer = AofWriter::open(&path)?;
+    assert!(writer.needs_rewrite());
+    assert!(matches!(
+        writer.write_record(&AofRecord::Del { key: "b".into() }),
+        Err(FormatError::InvalidData(_))
+    ));
+    writer.truncate(10)?;
+    assert!(!writer.needs_rewrite());
+    writer.write_record(&AofRecord::Del { key: "b".into() })?;
+    writer.sync()?;
+    Ok(())
+}
+
+#[test]
+fn flush_shrinks_oversized_writer_buffers() -> Result {
+    let dir = temp_dir();
+    let path = dir.path().join("shrink.aof");
+    let mut writer = AofWriter::open(&path)?;
+    writer.write_record(&AofRecord::Set {
+        key: "big".into(),
+        value: Bytes::from(vec![b'a'; 512 * 1024]),
+        expire_ms: -1,
+    })?;
+    assert!(writer.pending.capacity() > MAX_RETAINED_BUF_CAP);
+    writer.flush()?;
+    assert!(writer.pending.capacity() <= MAX_RETAINED_BUF_CAP);
+    Ok(())
+}
+
+#[test]
+fn opening_zero_byte_aof_initializes_header_atomically() -> Result {
+    let dir = temp_dir();
+    let path = dir.path().join("zero.aof");
+    fs::write(&path, b"")?;
+
+    {
+        let mut writer = AofWriter::open(&path)?;
+        assert!(!writer.needs_rewrite());
+        assert!(!path.with_extension("aof.tmp").exists());
+        writer.write_record(&AofRecord::Del { key: "ok".into() })?;
+        writer.sync()?;
+    }
+
+    let mut reader = AofReader::open(&path)?;
+    assert_eq!(
+        reader.read_record()?,
+        Some(AofRecord::Del { key: "ok".into() })
+    );
+    assert_eq!(reader.read_record()?, None);
     Ok(())
 }

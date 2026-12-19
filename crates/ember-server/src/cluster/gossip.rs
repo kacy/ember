@@ -17,6 +17,11 @@ use tracing::{debug, info, warn};
 
 use super::ClusterCoordinator;
 
+/// Capacity of the bounded channel carrying gossip events from the UDP I/O
+/// task to the state-application task. Bounds memory under UDP floods without
+/// stalling Ping/Ack replies behind `nodes.conf` fsyncs.
+const GOSSIP_EVENT_CHANNEL_CAPACITY: usize = 4096;
+
 /// Work deferred until after the `state` write-lock is released.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PostAction {
@@ -26,6 +31,7 @@ pub(super) enum PostAction {
         candidate: NodeId,
         failed_primary: NodeId,
         epoch: u64,
+        offset: u64,
     },
     HandleVoteGranted {
         voter: NodeId,
@@ -34,9 +40,8 @@ pub(super) enum PostAction {
     },
     /// Another node took slots from this one with a newer epoch.
     AnnounceLocalSlots,
-    /// Another node took this primary's last slots, as when it rejoins after
-    /// a failover replaced it. It becomes a replica of that node, as in
-    /// Redis Cluster.
+    /// Another node took this primary's last slots (or took all slots from
+    /// this replica's primary after a failover). Replicate that new owner.
     FollowNewOwner(NodeId),
 }
 
@@ -45,9 +50,10 @@ pub(super) enum PostAction {
 pub(super) struct EventOutcome {
     pub(super) needs_save: bool,
     pub(super) post_action: PostAction,
-    /// A `CLUSTER MEET` handshake placeholder replaced by the peer's real ID,
-    /// to drop from gossip once the state lock is released.
-    pub(super) replaced_placeholder: Option<NodeId>,
+    /// A member ID to drop from gossip once the state lock is released:
+    /// either a `CLUSTER MEET` handshake placeholder replaced by the peer's
+    /// real ID, or a recently forgotten node whose rejoin was ignored.
+    pub(super) gossip_remove: Option<NodeId>,
 }
 
 /// What to do after `owner` took slots from this node: follow it if this
@@ -61,6 +67,54 @@ fn after_losing_slots(state: &ClusterState, local: NodeId, owner: NodeId) -> Pos
         PostAction::FollowNewOwner(owner)
     } else {
         PostAction::AnnounceLocalSlots
+    }
+}
+
+/// If the local node is a replica whose current primary (distinct from
+/// `claimant`) currently owns at least one slot, returns that primary's ID.
+fn tracked_replica_primary(
+    state: &ClusterState,
+    local: NodeId,
+    claimant: NodeId,
+) -> Option<NodeId> {
+    if claimant == local {
+        return None;
+    }
+    state
+        .local_node()
+        .filter(|n| n.role == NodeRole::Replica)
+        .and_then(|n| n.replicates)
+        .filter(|&primary| {
+            primary != claimant && !state.slot_map.slots_for_node(primary).is_empty()
+        })
+}
+
+/// Non-blocking forward from the UDP I/O loop into the bounded event channel,
+/// dropping excess events with rate-limited warnings so UDP floods cannot OOM
+/// or stall SWIM Ping/Ack replies.
+fn try_forward_events(
+    event_tx: &mpsc::Sender<GossipEvent>,
+    events: Vec<GossipEvent>,
+    last_full_warning: &mut Option<Instant>,
+) {
+    for event in events {
+        match event_tx.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let quiet = last_full_warning.is_some_and(|t| t.elapsed().as_secs() < 60);
+                if quiet {
+                    debug!(
+                        "gossip event channel full ({GOSSIP_EVENT_CHANNEL_CAPACITY}); dropping event"
+                    );
+                } else {
+                    warn!(
+                        "gossip event channel full ({GOSSIP_EVENT_CHANNEL_CAPACITY}); dropping events"
+                    );
+                    *last_full_warning = Some(Instant::now());
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
+        }
     }
 }
 
@@ -151,9 +205,10 @@ impl ClusterCoordinator {
 
         let _ = self.udp_socket.set(Arc::clone(&socket));
 
-        // Unbounded channel ensures UDP Ping/Ack replies in Task 1 never stall
-        // behind `nodes.conf` disk fsyncs in Task 2.
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        // Bounded channel ensures UDP Ping/Ack replies in Task 1 never stall
+        // behind `nodes.conf` disk fsyncs in Task 2 while capping memory under
+        // UDP floods.
+        let (event_tx, event_rx) = mpsc::channel(GOSSIP_EVENT_CHANNEL_CAPACITY);
 
         tokio::spawn(Arc::clone(self).run_gossip_io_loop(socket, event_tx));
         tokio::spawn(Arc::clone(self).run_event_loop(event_rx));
@@ -165,25 +220,24 @@ impl ClusterCoordinator {
     async fn run_gossip_io_loop(
         self: Arc<Self>,
         sock: Arc<UdpSocket>,
-        event_tx: mpsc::UnboundedSender<GossipEvent>,
+        event_tx: mpsc::Sender<GossipEvent>,
     ) {
         let mut recv_buf = vec![0u8; 65535];
         let mut tick_interval = tokio::time::interval(self.gossip_protocol_period);
         // A wrong secret or clocks too far apart drop every message, so
         // warn at most once a minute.
         let mut last_drop_warning: Option<Instant> = None;
+        let mut last_full_warning: Option<Instant> = None;
 
         loop {
             tokio::select! {
                 _ = tick_interval.tick() => {
                     let (outgoing, events) = {
                         let mut gossip = self.lock_gossip();
-                        gossip.set_repl_offset(self.repl_offset.load(Ordering::Relaxed));
+                        gossip.set_repl_offset(self.repl_offset.load(Ordering::Acquire));
                         (gossip.tick(), gossip.take_events())
                     };
-                    for event in events {
-                        let _ = event_tx.send(event);
-                    }
+                    try_forward_events(&event_tx, events, &mut last_full_warning);
                     for (target_addr, msg) in outgoing {
                         let encoded = self.encode_gossip(&msg);
                         if let Err(e) = sock.send_to(&encoded, target_addr).await {
@@ -200,9 +254,7 @@ impl ClusterCoordinator {
                                     let mut gossip = self.lock_gossip();
                                     (gossip.handle_message(msg, from), gossip.take_events())
                                 };
-                                for event in events {
-                                    let _ = event_tx.send(event);
-                                }
+                                try_forward_events(&event_tx, events, &mut last_full_warning);
                                 for (addr, reply) in replies {
                                     let encoded = self.encode_gossip(&reply);
                                     if let Err(e) = sock.send_to(&encoded, addr).await {
@@ -232,11 +284,11 @@ impl ClusterCoordinator {
 
     /// Task 2: consumes gossip events, updates cluster state, runs post-lock
     /// actions, and persists `nodes.conf`.
-    async fn run_event_loop(self: Arc<Self>, mut event_rx: mpsc::UnboundedReceiver<GossipEvent>) {
+    async fn run_event_loop(self: Arc<Self>, mut event_rx: mpsc::Receiver<GossipEvent>) {
         while let Some(event) = event_rx.recv().await {
             let outcome = self.apply_gossip_event(event);
 
-            if let Some(stale) = outcome.replaced_placeholder {
+            if let Some(stale) = outcome.gossip_remove {
                 self.lock_gossip().remove_member(stale);
             }
 
@@ -251,8 +303,22 @@ impl ClusterCoordinator {
     /// Applies a single gossip event to `self.state` and returns any follow-up
     /// work to run after releasing the state lock.
     pub(super) fn apply_gossip_event(&self, event: GossipEvent) -> EventOutcome {
+        if let GossipEvent::MemberJoined { node: id, .. } = &event {
+            if self.is_forgotten(*id) {
+                debug!(
+                    "cluster: ignoring MemberJoined for recently forgotten node {}",
+                    id.short()
+                );
+                return EventOutcome {
+                    needs_save: false,
+                    post_action: PostAction::None,
+                    gossip_remove: Some(*id),
+                };
+            }
+        }
+
         let mut post_action = PostAction::None;
-        let mut replaced_placeholder = None;
+        let mut gossip_remove = None;
 
         let needs_save = {
             let mut state = self.write_state();
@@ -282,7 +348,7 @@ impl ClusterCoordinator {
 
                         let data_addr = if let Some(stale) = stale_id {
                             if let Some(removed) = state.nodes.remove(&stale) {
-                                replaced_placeholder = Some(stale);
+                                gossip_remove = Some(stale);
                                 removed.addr
                             } else {
                                 let data_port =
@@ -294,6 +360,8 @@ impl ClusterCoordinator {
                                 gossip_addr.port().saturating_sub(self.gossip_port_offset);
                             SocketAddr::new(gossip_addr.ip(), data_port)
                         };
+
+                        let tracked_primary = tracked_replica_primary(&state, self.local_id, id);
 
                         // Do NOT assign `node.config_epoch = config_epoch`
                         // before `apply_slot_claim`: `apply_slot_claim` clamps
@@ -307,8 +375,23 @@ impl ClusterCoordinator {
                             self.gossip_port_offset,
                         );
                         state.add_node(node);
-                        if state.apply_slot_claim(id, &slots, config_epoch).local_lost {
+                        let result = state.apply_slot_claim(id, &slots, config_epoch);
+                        if result.local_lost {
                             post_action = after_losing_slots(&state, self.local_id, id);
+                        } else if result.changed {
+                            if let Some(old_primary) = tracked_primary {
+                                if state.slot_map.slots_for_node(old_primary).is_empty() {
+                                    info!(
+                                        old_primary = %old_primary.short(),
+                                        new_primary = %id.short(),
+                                        "cluster: primary lost all slots; repointing replica to new owner"
+                                    );
+                                    if let Some(local) = state.nodes.get_mut(&self.local_id) {
+                                        local.replicates = Some(id);
+                                    }
+                                    post_action = PostAction::FollowNewOwner(id);
+                                }
+                            }
                         }
                         state.update_health();
 
@@ -364,6 +447,7 @@ impl ClusterCoordinator {
                             id.short(),
                             slots.len()
                         );
+                        let tracked_primary = tracked_replica_primary(&state, self.local_id, id);
                         let result = state.apply_slot_claim(id, &slots, config_epoch);
                         if result.local_lost {
                             warn!(
@@ -371,6 +455,20 @@ impl ClusterCoordinator {
                                 id.short()
                             );
                             post_action = after_losing_slots(&state, self.local_id, id);
+                        } else if result.changed {
+                            if let Some(old_primary) = tracked_primary {
+                                if state.slot_map.slots_for_node(old_primary).is_empty() {
+                                    info!(
+                                        old_primary = %old_primary.short(),
+                                        new_primary = %id.short(),
+                                        "cluster: primary lost all slots; repointing replica to new owner"
+                                    );
+                                    if let Some(local) = state.nodes.get_mut(&self.local_id) {
+                                        local.replicates = Some(id);
+                                    }
+                                    post_action = PostAction::FollowNewOwner(id);
+                                }
+                            }
                         }
                         state.update_health();
                         result.changed
@@ -393,12 +491,13 @@ impl ClusterCoordinator {
                     candidate,
                     failed_primary,
                     epoch,
-                    offset: _,
+                    offset,
                 } => {
                     post_action = PostAction::HandleVoteRequest {
                         candidate,
                         failed_primary,
                         epoch,
+                        offset,
                     };
                     false
                 }
@@ -420,7 +519,7 @@ impl ClusterCoordinator {
         EventOutcome {
             needs_save,
             post_action,
-            replaced_placeholder,
+            gossip_remove,
         }
     }
 
@@ -438,8 +537,9 @@ impl ClusterCoordinator {
                 candidate,
                 failed_primary,
                 epoch,
+                offset,
             } => {
-                self.handle_vote_request(candidate, failed_primary, epoch)
+                self.handle_vote_request(candidate, failed_primary, epoch, offset)
                     .await;
             }
             PostAction::HandleVoteGranted {
@@ -462,7 +562,7 @@ impl ClusterCoordinator {
             PostAction::FollowNewOwner(owner) => {
                 info!(
                     owner = %owner.short(),
-                    "cluster: node took this primary's last slots, replicating it"
+                    "cluster: node took over slots, replicating it"
                 );
                 if let Err(e) = self.replicate_primary(owner).await {
                     warn!(

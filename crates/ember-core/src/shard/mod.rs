@@ -36,7 +36,7 @@ mod persistence;
 mod request;
 
 pub use aof::from_aof_record;
-pub use blocking::PopWaiter;
+pub use blocking::{PopDelivery, PopWaiter};
 pub use request::{LInsertRequest, ScoreSide, ShardRequest, ShardResponse};
 #[cfg(feature = "protobuf")]
 pub use request::{ProtoFindRequest, ProtoSetRequest};
@@ -380,7 +380,9 @@ impl ShardState {
                 let path = ember_persistence::aof::aof_path(&pcfg.data_dir, shard_id);
                 #[cfg(feature = "encryption")]
                 let writer = match pcfg.encryption_key {
-                    Some(ref key) => AofWriter::open_encrypted(path, key.clone()),
+                    Some(ref key) => {
+                        AofWriter::open_encrypted_for_shard(path, key.clone(), shard_id)
+                    }
                     None => AofWriter::open(path),
                 };
                 #[cfg(not(feature = "encryption"))]
@@ -401,10 +403,10 @@ impl ShardState {
         };
 
         // Only rewrite when an AOF writer is actually active and needs anchoring,
-        // format conversion, or replacement of a stale pre-snapshot log.
+        // format conversion, rekeying, or replacement of a stale pre-snapshot log.
         if aof
             .as_ref()
-            .is_some_and(|a| stale_aof || unanchored_aof || a.needs_rewrite())
+            .is_some_and(|a| stale_aof || unanchored_aof || a.needs_rewrite() || a.needs_rekey())
         {
             info!(shard_id, "rewriting the aof from a snapshot");
             if let ShardResponse::Err(e) = persistence::handle_snapshot(
@@ -487,17 +489,25 @@ impl ShardState {
 
         let flushed = self.aof.as_mut().is_none_or(aof::AofLog::flush);
         if let Some(ref mut replication) = self.replication {
-            replication.flush();
+            if flushed {
+                replication.flush();
+            } else {
+                replication.discard();
+            }
         }
         self.send_expired();
 
         // Deliver blocking-pop items before held replies so a client whose
         // immediate BLPOP/BRPOP returned `Ok` already sees its item in `rx`.
-        for delivery in self.held_deliveries.drain(..) {
-            if flushed {
+        // On AOF flush failure, roll back in reverse order so multi-pop bursts
+        // restore the list's exact element order.
+        if flushed {
+            for delivery in self.held_deliveries.drain(..) {
                 delivery.deliver();
-            } else {
-                delivery.cancel();
+            }
+        } else {
+            for delivery in self.held_deliveries.drain(..).rev() {
+                delivery.cancel(&mut self.keyspace);
             }
         }
         for held in self.held_replies.drain(..) {
@@ -519,6 +529,25 @@ impl ShardState {
     fn on_fsync_tick(&mut self) {
         if let Some(ref mut aof) = self.aof {
             aof.tick();
+        }
+        if self.aof.as_ref().is_some_and(aof::AofLog::needs_rekey) {
+            info!(
+                shard_id = self.shard_id,
+                "encrypted aof reached rekey threshold, rotating via snapshot"
+            );
+            if let ShardResponse::Err(e) = persistence::handle_snapshot(
+                &self.keyspace,
+                self.persistence.as_ref(),
+                self.aof.as_mut(),
+                self.shard_id,
+                #[cfg(feature = "protobuf")]
+                self.schema_registry.as_ref(),
+            ) {
+                error!(
+                    shard_id = self.shard_id,
+                    "encrypted aof auto-rekey snapshot failed: {e}"
+                );
+            }
         }
     }
 
@@ -622,7 +651,7 @@ impl ShardState {
         let wake_key = (!self.waiters.is_empty())
             .then(|| wake_target(&request))
             .flatten()
-            .filter(|k| self.waiters.contains_key(*k))
+            .filter(|k| self.waiters.contains_key(k))
             .map(str::to_owned);
 
         let (response, logged) = if self.aof.is_some() || self.replication.is_some() {
@@ -676,14 +705,18 @@ impl ShardState {
 
         let mut logged = false;
         if !records.is_empty() {
+            let mut aof_ok = true;
             if let Some(ref mut aof) = self.aof {
                 logged = true;
-                if !aof.append(&records) {
+                aof_ok = aof.append(&records);
+                if !aof_ok {
                     response = ShardResponse::Err(AOF_WRITE_FAILED.into());
                 }
             }
-            if let Some(ref mut replication) = self.replication {
-                replication.push(records);
+            if aof_ok {
+                if let Some(ref mut replication) = self.replication {
+                    replication.push(records);
+                }
             }
         }
         (response, logged)

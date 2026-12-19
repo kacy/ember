@@ -27,6 +27,18 @@ pub(crate) const MAX_PATTERN_LEN: usize = 256;
 /// behind misses the messages published until it catches up.
 const INBOX_CAPACITY: usize = 1024;
 
+/// Maximum approximate payload bytes queued in a single subscriber's inbox.
+/// Bounds memory even when a slow subscriber receives large messages.
+const MAX_INBOX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Approximate byte footprint of a queued pub/sub message.
+fn msg_bytes(msg: &PubMessage) -> usize {
+    msg.data
+        .len()
+        .saturating_add(msg.channel.len())
+        .saturating_add(msg.pattern.as_ref().map_or(0, |p| p.len()))
+}
+
 /// A message published to a channel.
 ///
 /// `channel` and `pattern` are stored as `Arc<str>` so multiple subscribers
@@ -46,21 +58,48 @@ pub struct PubMessage {
 /// Where PUBLISH puts a subscriber's messages.
 struct Inbox {
     tx: mpsc::Sender<PubMessage>,
-    /// Messages dropped because the inbox was full, since the subscriber
-    /// last checked.
+    /// Approximate payload bytes currently queued in `tx`.
+    queued_bytes: AtomicUsize,
+    /// Messages dropped because the inbox was full (by count or bytes),
+    /// since the subscriber last checked.
     dropped: AtomicU64,
 }
 
 impl Inbox {
     /// Puts `msg` in the inbox. Returns whether it went in.
     fn deliver(&self, msg: PubMessage) -> bool {
+        let size = msg_bytes(&msg);
+        let mut current = self.queued_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(size) else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            if next > MAX_INBOX_BYTES {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
         match self.tx.try_send(msg) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
+                self.queued_bytes.fetch_sub(size, Ordering::AcqRel);
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.queued_bytes.fetch_sub(size, Ordering::AcqRel);
+                false
+            }
         }
     }
 }
@@ -241,6 +280,7 @@ impl Subscriber {
             id,
             inbox: Arc::new(Inbox {
                 tx,
+                queued_bytes: AtomicUsize::new(0),
                 dropped: AtomicU64::new(0),
             }),
             rx,
@@ -325,6 +365,9 @@ impl Subscriber {
             let Some(msg) = self.rx.recv().await else {
                 return std::future::pending().await;
             };
+            self.inbox
+                .queued_bytes
+                .fetch_sub(msg_bytes(&msg), Ordering::AcqRel);
             let dropped = self.inbox.dropped.swap(0, Ordering::Relaxed);
             if dropped > 0 {
                 tracing::warn!("subscriber fell behind and missed {dropped} messages");
@@ -506,5 +549,26 @@ mod tests {
         assert_eq!(sub.count(), 0);
         // a pattern right at the limit is allowed
         assert!(sub.psubscribe(&"*".repeat(MAX_PATTERN_LEN)));
+    }
+
+    #[tokio::test]
+    async fn inbox_byte_limit_drops_messages_and_recovers_after_drain() {
+        let mgr = manager();
+        let mut sub = Subscriber::new(Arc::clone(&mgr));
+        sub.subscribe("big");
+
+        let chunk = Bytes::from(vec![b'x'; 9 * 1024 * 1024]);
+        // First 9 MiB message fits within MAX_INBOX_BYTES (16 MiB)
+        assert_eq!(mgr.publish("big", chunk.clone()), 1);
+        // Second 9 MiB message would reach 18 MiB > 16 MiB, so it is dropped
+        assert_eq!(mgr.publish("big", chunk.clone()), 0);
+
+        // Drain the first message; byte budget is reclaimed
+        assert_eq!(sub.recv().await.data.len(), chunk.len());
+        assert_eq!(sub.inbox.queued_bytes.load(Ordering::Acquire), 0);
+
+        // Next large message is accepted again
+        assert_eq!(mgr.publish("big", chunk.clone()), 1);
+        assert_eq!(sub.recv().await.data.len(), chunk.len());
     }
 }

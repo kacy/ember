@@ -36,7 +36,7 @@ impl Keyspace {
         let entry = &mut self.entries[idx];
         if entry.expires_at_ms != time::NO_EXPIRY {
             entry.expires_at_ms = time::NO_EXPIRY;
-            self.expiring.swap_remove(key);
+            self.track_expiry(key, true, false);
             self.bump_version(key);
             true
         } else {
@@ -118,6 +118,15 @@ impl Keyspace {
     fn deadline(&mut self, key: &str) -> Option<u64> {
         let idx = self.live_index(key)?;
         Some(self.entries[idx].expires_at_ms)
+    }
+
+    /// Returns the Unix expiration timestamp in milliseconds for `key` if it
+    /// is currently present and has a deadline, without triggering lazy expiry.
+    /// Used by AOF emission right after an in-place mutation (`LMOVE`/`SMOVE`
+    /// self-move) so a deadline that ticks past mid-command is still preserved.
+    pub(crate) fn entry_expiry_unix_ms(&self, key: &str) -> Option<u64> {
+        let entry = self.entries.get(key)?;
+        time::monotonic_to_unix_ms(entry.expires_at_ms)
     }
 
     /// Returns when `key` expires as a Unix time in milliseconds, or the

@@ -35,6 +35,12 @@ impl<T> BlockList<T> {
         self.len
     }
 
+    /// Returns the total allocated slot capacity across all backing blocks.
+    #[inline]
+    pub fn allocated_slots(&self) -> usize {
+        self.blocks.iter().map(Vec::capacity).sum()
+    }
+
     /// Returns a reference to the element at position `index`, or `None` if
     /// out of bounds. O(n / MAX_BLOCK).
     pub fn get(&self, index: usize) -> Option<&T> {
@@ -96,7 +102,7 @@ impl<T> BlockList<T> {
     pub fn insert(&mut self, index: usize, value: T) {
         assert!(index <= self.len, "insert index out of bounds");
         if self.blocks.is_empty() {
-            self.blocks.push(Vec::with_capacity(MAX_BLOCK));
+            self.blocks.push(Vec::new());
         }
         let (mut b, mut i) = self.locate(index);
         if b == self.blocks.len() {
@@ -126,8 +132,8 @@ impl<T> BlockList<T> {
         value
     }
 
-    /// Drops block `b` when empty, or merges it into the next block when
-    /// both are small, so blocks stay reasonably full after removals.
+    /// Drops block `b` when empty, merges it into the next block when both
+    /// are small, and shrinks sparse blocks so removals release backing capacity.
     fn tidy(&mut self, b: usize) {
         if self.blocks[b].is_empty() {
             self.blocks.remove(b);
@@ -136,7 +142,10 @@ impl<T> BlockList<T> {
         {
             let next = self.blocks.remove(b + 1);
             self.blocks[b].extend(next);
+        } else {
+            shrink_vec_if_sparse(&mut self.blocks[b]);
         }
+        shrink_blocks_if_sparse(&mut self.blocks);
     }
 
     /// Removes and returns the first `n` elements, in order.
@@ -149,9 +158,11 @@ impl<T> BlockList<T> {
                 out.extend(self.blocks.remove(0));
             } else {
                 out.extend(self.blocks[0].drain(..want));
+                shrink_vec_if_sparse(&mut self.blocks[0]);
             }
         }
         self.len -= n;
+        shrink_blocks_if_sparse(&mut self.blocks);
         out
     }
 
@@ -166,12 +177,15 @@ impl<T> BlockList<T> {
             let chunk = if block.len() <= want {
                 self.blocks.pop().expect("checked above")
             } else {
-                block.split_off(block.len() - want)
+                let tail = block.split_off(block.len() - want);
+                shrink_vec_if_sparse(block);
+                tail
             };
             count += chunk.len();
             taken.push(chunk);
         }
         self.len -= n;
+        shrink_blocks_if_sparse(&mut self.blocks);
         taken.into_iter().rev().flatten().collect()
     }
 
@@ -198,6 +212,26 @@ impl<T> BlockList<T> {
 
 fn last<T>(block: &[T]) -> &T {
     block.last().expect("blocks are never empty")
+}
+
+#[inline]
+fn shrink_vec_if_sparse<T>(v: &mut Vec<T>) {
+    let cap = v.capacity();
+    let len = v.len();
+    if cap > 64 && len * 4 < cap {
+        v.shrink_to(len.max(16));
+    }
+}
+
+#[inline]
+fn shrink_blocks_if_sparse<T>(blocks: &mut Vec<Vec<T>>) {
+    let cap = blocks.capacity();
+    let len = blocks.len();
+    if len == 0 && cap > 16 {
+        blocks.shrink_to(0);
+    } else if cap > 64 && len * 4 < cap {
+        blocks.shrink_to(len.max(16));
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +327,32 @@ mod tests {
         assert_eq!(list.drain_back(10_000).len(), model.len());
         assert_eq!(list.len(), 0);
         assert!(list.drain_front(5).is_empty());
+    }
+
+    #[test]
+    fn grows_lazily_and_shrinks_after_heavy_drain() {
+        let mut list = BlockList::default();
+        assert_eq!(list.allocated_slots(), 0);
+        list.insert(0, 1u32);
+        // Should NOT pre-allocate MAX_BLOCK (1024) slots for a 1-element list.
+        assert!(
+            list.allocated_slots() < 64,
+            "allocated_slots={} was eagerly over-allocated",
+            list.allocated_slots()
+        );
+
+        for i in 1..500u32 {
+            list.insert(list.len(), i);
+        }
+        let peak_slots = list.allocated_slots();
+        assert!(peak_slots >= 500);
+
+        list.drain_front(490);
+        assert_eq!(list.len(), 10);
+        assert!(
+            list.allocated_slots() < peak_slots / 2,
+            "sparse block should shrink: peak={peak_slots}, now={}",
+            list.allocated_slots()
+        );
     }
 }

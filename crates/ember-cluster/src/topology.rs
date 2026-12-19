@@ -22,6 +22,11 @@ pub const DEFAULT_BUS_PORT_OFFSET: u16 = 10000;
 /// local increments cannot overflow.
 pub const MAX_CONFIG_EPOCH: u64 = u64::MAX / 2;
 
+/// Maximum number of nodes tracked in a cluster. Bounds memory usage in
+/// [`ClusterState::nodes`] and [`GossipEngine::members`](crate::GossipEngine)
+/// against node-flooding attacks.
+pub const MAX_CLUSTER_NODES: usize = 1024;
+
 const SLOT_BITSET_WORDS: usize = 256;
 const _: () = assert!(SLOT_COUNT as usize == SLOT_BITSET_WORDS * 64);
 
@@ -360,7 +365,12 @@ impl ClusterState {
     }
 
     /// Adds or replaces a node in the cluster.
+    ///
+    /// Ignores additions of unknown nodes once [`MAX_CLUSTER_NODES`] is reached.
     pub fn add_node(&mut self, node: ClusterNode) {
+        if !self.nodes.contains_key(&node.id) && self.nodes.len() >= MAX_CLUSTER_NODES {
+            return;
+        }
         self.nodes.insert(node.id, node);
     }
 
@@ -454,12 +464,13 @@ impl ClusterState {
     ) -> SlotClaimResult {
         // Cap forged epochs so local increments cannot overflow.
         let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
-        if let Some(claimant) = self.nodes.get_mut(&node) {
-            if config_epoch < claimant.config_epoch {
-                return SlotClaimResult::default();
-            }
-            claimant.config_epoch = config_epoch;
+        let Some(claimant) = self.nodes.get_mut(&node) else {
+            return SlotClaimResult::default();
+        };
+        if config_epoch < claimant.config_epoch {
+            return SlotClaimResult::default();
         }
+        claimant.config_epoch = config_epoch;
         self.config_epoch = self.config_epoch.max(config_epoch);
 
         let mut claimed = [0u64; SLOT_BITSET_WORDS];
@@ -546,9 +557,13 @@ impl ClusterState {
         self.promote_replica_at(replica_id, epoch)
     }
 
-    /// Like [`promote_replica`](Self::promote_replica), taking at least `epoch`
-    /// (the epoch an election was won in) or a newer one if this node has seen
-    /// a newer epoch since.
+    /// Like [`promote_replica`](Self::promote_replica), promoting at an explicit
+    /// `epoch` (the epoch an election was won in).
+    ///
+    /// Returns [`ClusterError::InvalidEpoch`] if `epoch` is not strictly newer
+    /// than the current cluster epoch or exceeds [`MAX_CONFIG_EPOCH`], so a
+    /// stale election cannot invent an unelected epoch and overwrite a newer
+    /// failover.
     pub fn promote_replica_at(
         &mut self,
         replica_id: NodeId,
@@ -567,26 +582,30 @@ impl ClusterState {
                 .ok_or(ClusterError::NoPrimaryConfigured(replica_id))?
         };
 
+        if epoch <= self.config_epoch || epoch > MAX_CONFIG_EPOCH {
+            return Err(ClusterError::InvalidEpoch {
+                requested: epoch,
+                current: self.config_epoch,
+            });
+        }
+
         self.slot_map.transfer_owner(primary_id, replica_id);
         let new_primary_slots = self.slot_map.slots_for_node(replica_id);
 
-        let new_epoch = epoch
-            .min(MAX_CONFIG_EPOCH)
-            .max(self.config_epoch.saturating_add(1));
-        self.config_epoch = new_epoch;
+        self.config_epoch = epoch;
 
         if let Some(old_primary) = self.nodes.get_mut(&primary_id) {
             old_primary.role = NodeRole::Replica;
             old_primary.replicates = Some(replica_id);
             old_primary.slots.clear();
-            old_primary.config_epoch = new_epoch;
+            old_primary.config_epoch = epoch;
         }
 
         if let Some(new_primary) = self.nodes.get_mut(&replica_id) {
             new_primary.role = NodeRole::Primary;
             new_primary.replicates = None;
             new_primary.slots = new_primary_slots;
-            new_primary.config_epoch = new_epoch;
+            new_primary.config_epoch = epoch;
         }
 
         self.update_health();
@@ -976,5 +995,97 @@ mod tests {
         state.apply_slot_claim(replica, &[SlotRange::new(0, 9)], 3);
         let node = &state.nodes[&replica];
         assert_eq!((node.role, node.replicates), (NodeRole::Primary, None));
+    }
+
+    #[test]
+    fn apply_slot_claim_ignores_unknown_node() {
+        let (mut state, _) = claim_state();
+        let unknown = NodeId::new();
+        let result = state.apply_slot_claim(unknown, &[SlotRange::new(0, 99)], 10);
+        assert_eq!(result, SlotClaimResult::default());
+        assert_eq!(state.slot_map.owner(0), Some(state.local_id));
+        assert_eq!(state.config_epoch, 1);
+        state.update_health();
+        assert_eq!(state.state, ClusterHealth::Ok);
+    }
+
+    #[test]
+    fn promote_replica_at_rejects_stale_and_overflow_epochs() {
+        let primary = NodeId::new();
+        let replica = NodeId::new();
+        let mut state =
+            ClusterState::single_node(ClusterNode::new_primary(primary, test_addr(7000)));
+        state.add_node(ClusterNode::new_replica(
+            replica,
+            test_addr(7001),
+            primary,
+            DEFAULT_BUS_PORT_OFFSET,
+        ));
+        state.config_epoch = 5;
+
+        // Equal epoch rejected without mutating state.
+        assert_eq!(
+            state.promote_replica_at(replica, 5),
+            Err(ClusterError::InvalidEpoch {
+                requested: 5,
+                current: 5,
+            })
+        );
+        // Older epoch rejected without mutating state.
+        assert_eq!(
+            state.promote_replica_at(replica, 3),
+            Err(ClusterError::InvalidEpoch {
+                requested: 3,
+                current: 5,
+            })
+        );
+        // Epoch exceeding MAX_CONFIG_EPOCH rejected without mutating state.
+        assert_eq!(
+            state.promote_replica_at(replica, MAX_CONFIG_EPOCH + 1),
+            Err(ClusterError::InvalidEpoch {
+                requested: MAX_CONFIG_EPOCH + 1,
+                current: 5,
+            })
+        );
+
+        assert_eq!(state.config_epoch, 5);
+        assert_eq!(state.nodes[&replica].role, NodeRole::Replica);
+        assert_eq!(state.nodes[&primary].role, NodeRole::Primary);
+        assert_eq!(state.slot_map.owner(0), Some(primary));
+
+        // Strictly newer valid epoch succeeds.
+        state.promote_replica_at(replica, 6).unwrap();
+        assert_eq!(state.config_epoch, 6);
+        assert_eq!(state.nodes[&replica].role, NodeRole::Primary);
+        assert_eq!(state.nodes[&replica].config_epoch, 6);
+        assert_eq!(state.slot_map.owner(0), Some(replica));
+    }
+
+    #[test]
+    fn add_node_caps_unknown_nodes_at_max_cluster_nodes() {
+        let local_id = NodeId::new();
+        let mut state = ClusterState::new(local_id);
+        let first = ClusterNode::new_primary(local_id, test_addr(6379));
+        state.add_node(first);
+        for i in 1..MAX_CLUSTER_NODES {
+            state.add_node(ClusterNode::new_primary(
+                NodeId::new(),
+                test_addr(7000 + (i as u16)),
+            ));
+        }
+        assert_eq!(state.nodes.len(), MAX_CLUSTER_NODES);
+
+        // Unknown node beyond cap is ignored.
+        let extra = NodeId::new();
+        state.add_node(ClusterNode::new_primary(extra, test_addr(9999)));
+        assert_eq!(state.nodes.len(), MAX_CLUSTER_NODES);
+        assert!(!state.nodes.contains_key(&extra));
+
+        // Updating an already-known node still works at the cap.
+        let mut updated = ClusterNode::new_primary(local_id, test_addr(6380));
+        updated.set_myself();
+        state.add_node(updated);
+        assert_eq!(state.nodes.len(), MAX_CLUSTER_NODES);
+        assert_eq!(state.nodes[&local_id].addr, test_addr(6380));
     }
 }

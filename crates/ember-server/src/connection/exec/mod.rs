@@ -1,9 +1,10 @@
 //! Shared execution context and helpers for multi-key/broadcast command handlers.
 
 use bytes::Bytes;
-use ember_core::{Engine, ShardRequest, ShardResponse, Value};
+use ember_core::{BroadcastError, Engine, ShardRequest, ShardResponse, Value};
 use ember_protocol::Frame;
 
+use crate::connection_common::Session;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
 use crate::slowlog::SlowLog;
@@ -29,6 +30,8 @@ pub(crate) struct ExecCtx<'a> {
     pub ctx: &'a ServerContext,
     pub pubsub: &'a PubSubManager,
     pub slow_log: &'a SlowLog,
+    #[cfg_attr(not(feature = "protobuf"), allow(dead_code))]
+    pub session: &'a Session,
 }
 
 impl ExecCtx<'_> {
@@ -88,6 +91,16 @@ pub(in crate::connection) fn oom_error() -> Frame {
     Frame::Error("OOM command not allowed when used memory > 'maxmemory'".into())
 }
 
+/// Converts a failed `Engine::broadcast_ok` into a RESP error frame.
+pub(in crate::connection) fn broadcast_error(e: BroadcastError) -> Frame {
+    match e {
+        BroadcastError::Shard(e) => Frame::Error(format!("ERR {e}")),
+        BroadcastError::Command(msg) => Frame::Error(msg),
+        BroadcastError::OutOfMemory => oom_error(),
+        BroadcastError::WrongType => wrongtype_error(),
+    }
+}
+
 /// Routes a single request to its owning shard and maps the response.
 ///
 /// Handles WrongType, OutOfMemory, Err, and channel errors uniformly.
@@ -126,10 +139,26 @@ pub(in crate::connection) async fn shard_scan<F>(
     cursor: u64,
     count: Option<usize>,
     cx: &ExecCtx<'_>,
-    mut make_req: F,
+    make_req: F,
 ) -> Frame
 where
     F: FnMut(u64, usize) -> ShardRequest,
+{
+    shard_scan_filtered(cursor, count, cx, make_req, |_| true).await
+}
+
+/// Like [`shard_scan`], filtering returned keys through `allow_key` (e.g., to
+/// enforce per-tenant ACL key patterns on `PROTO.SCAN` / `PROTO.FIND`).
+pub(in crate::connection) async fn shard_scan_filtered<F, P>(
+    cursor: u64,
+    count: Option<usize>,
+    cx: &ExecCtx<'_>,
+    mut make_req: F,
+    mut allow_key: P,
+) -> Frame
+where
+    F: FnMut(u64, usize) -> ShardRequest,
+    P: FnMut(&str) -> bool,
 {
     let shard_count = cx.engine.shard_count();
     let count = count.unwrap_or(10);
@@ -156,7 +185,7 @@ where
                 cursor: next_pos,
                 keys,
             }) => {
-                all_keys.extend(keys);
+                all_keys.extend(keys.into_iter().filter(|k| allow_key(k)));
                 if next_pos == 0 {
                     current_shard += 1;
                     current_pos = 0;

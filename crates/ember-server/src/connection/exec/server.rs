@@ -5,13 +5,17 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use ember_core::{BroadcastError, Engine, ShardRequest, ShardResponse};
+use ember_core::{Engine, ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
 use crate::connection_common::{get_rss_bytes, human_bytes};
 use crate::server::ServerContext;
 
-use super::ExecCtx;
+use super::{broadcast_error, ExecCtx};
+
+/// Maximum duration a `WAIT` command may block (300 seconds), including when
+/// the client passes `timeout_ms = 0`.
+const MAX_WAIT_TIMEOUT_MS: u64 = 300_000;
 
 pub(in crate::connection) async fn dbsize(cx: &ExecCtx<'_>) -> Frame {
     match cx.engine.broadcast(|| ShardRequest::DbSize).await {
@@ -47,23 +51,14 @@ pub(in crate::connection) async fn config_rewrite(cx: &ExecCtx<'_>) -> Frame {
     let Some(path) = cx.ctx.config_path.clone() else {
         return Frame::Error("ERR The server is running without a config file".into());
     };
-    let snapshot =
-        crate::config::ConfigRegistry::new(cx.ctx.config.get_matching("*").into_iter().collect());
+    let registry = cx.ctx.config.clone();
     // Offload synchronous file I/O + fsync so it never stalls the worker's shard.
-    match tokio::task::spawn_blocking(move || snapshot.rewrite(&path)).await {
+    // `rewrite` reads live params after acquiring the rewrite mutex so concurrent
+    // CONFIG SET + CONFIG REWRITE cannot overwrite newer config with stale values.
+    match tokio::task::spawn_blocking(move || registry.rewrite(&path)).await {
         Ok(Ok(())) => Frame::Simple("OK".into()),
         Ok(Err(e)) => Frame::Error(e),
         Err(e) => Frame::Error(format!("ERR CONFIG REWRITE task failed: {e}")),
-    }
-}
-
-/// Converts a failed `Engine::broadcast_ok` into a RESP error frame.
-fn broadcast_error(e: BroadcastError) -> Frame {
-    match e {
-        BroadcastError::Shard(e) => Frame::Error(format!("ERR {e}")),
-        BroadcastError::Command(msg) => Frame::Error(msg),
-        BroadcastError::OutOfMemory => super::oom_error(),
-        BroadcastError::WrongType => super::wrongtype_error(),
     }
 }
 
@@ -184,11 +179,12 @@ pub(in crate::connection) fn slowlog_reset(cx: &ExecCtx<'_>) -> Frame {
 
 /// Implements the WAIT command: blocks until `needed` replicas have
 /// acknowledged all writes at or before the current primary offset,
-/// or until `timeout_ms` milliseconds elapse. A timeout of 0 waits
-/// without a limit.
+/// or until `timeout_ms` milliseconds elapse (capped at [`MAX_WAIT_TIMEOUT_MS`],
+/// including when `timeout_ms == 0`).
 ///
-/// Returns the count of replicas that acknowledged in time as a
-/// RESP integer. With no replicas connected, returns 0 at once.
+/// Returns the count of replicas that acknowledged in time as a RESP integer.
+/// Returns immediately if no replicas are connected, all replicas disconnect,
+/// or server shutdown begins.
 pub(in crate::connection) async fn handle_wait(
     ctx: &ServerContext,
     engine: &Engine,
@@ -207,38 +203,46 @@ pub(in crate::connection) async fn handle_wait(
     // the shards' offsets, so reaching them means those writes arrived
     let target = engine.replication_offsets();
     let deadline = wait_deadline(tokio::time::Instant::now(), timeout_ms);
+    let shutdown = ctx.wait_shutdown();
+    tokio::pin!(shutdown);
 
     loop {
-        // Register the waiter BEFORE checking offsets so a concurrent replica
-        // ack cannot slip between the check and the await.
+        // Register the waiter BEFORE checking offsets and connected_count so a
+        // concurrent replica ack or disconnect cannot slip between the check
+        // and the await.
         let notified = tracker.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
 
         let count = tracker.count_caught_up(&target);
-        if count >= needed {
+        if count >= needed || tracker.connected_count() == 0 {
             return Frame::Integer(count as i64);
         }
 
-        match deadline {
-            Some(d) => {
-                if tokio::time::timeout_at(d, notified).await.is_err() {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                return Frame::Integer(tracker.count_caught_up(&target) as i64);
+            }
+            res = tokio::time::timeout_at(deadline, notified) => {
+                if res.is_err() {
                     return Frame::Integer(tracker.count_caught_up(&target) as i64);
                 }
             }
-            None => notified.await,
         }
     }
 }
 
-/// Returns when a WAIT started at `now` gives up, or `None` to wait until
-/// enough replicas catch up. As in Redis, a timeout of 0 never expires, and
-/// so does a timeout too large to add to `now`.
-fn wait_deadline(now: tokio::time::Instant, timeout_ms: u64) -> Option<tokio::time::Instant> {
-    if timeout_ms == 0 {
-        return None;
-    }
-    now.checked_add(std::time::Duration::from_millis(timeout_ms))
+/// Returns when a WAIT started at `now` gives up. Both `0` ("indefinite") and
+/// values larger than [`MAX_WAIT_TIMEOUT_MS`] are capped at 300 seconds so a
+/// client cannot pin a worker task forever.
+fn wait_deadline(now: tokio::time::Instant, timeout_ms: u64) -> tokio::time::Instant {
+    let bounded_ms = if timeout_ms == 0 {
+        MAX_WAIT_TIMEOUT_MS
+    } else {
+        timeout_ms.min(MAX_WAIT_TIMEOUT_MS)
+    };
+    now + std::time::Duration::from_millis(bounded_ms)
 }
 
 /// Renders the INFO response with multiple sections.
@@ -437,18 +441,15 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
 
 #[cfg(test)]
 mod tests {
-    use super::wait_deadline;
+    use super::{wait_deadline, MAX_WAIT_TIMEOUT_MS};
     use std::time::Duration;
 
     #[tokio::test]
-    async fn wait_deadline_handles_zero_and_huge_timeouts() {
+    async fn wait_deadline_caps_zero_and_huge_timeouts() {
         let now = tokio::time::Instant::now();
-        assert_eq!(wait_deadline(now, 0), None);
-        // on Linux this still fits; on other platforms it overflows to None
-        assert!(wait_deadline(now, u64::MAX).is_none_or(|d| d > now));
-        assert_eq!(
-            wait_deadline(now, 1500),
-            Some(now + Duration::from_millis(1500))
-        );
+        let max_dur = Duration::from_millis(MAX_WAIT_TIMEOUT_MS);
+        assert_eq!(wait_deadline(now, 0), now + max_dur);
+        assert_eq!(wait_deadline(now, u64::MAX), now + max_dur);
+        assert_eq!(wait_deadline(now, 1500), now + Duration::from_millis(1500));
     }
 }

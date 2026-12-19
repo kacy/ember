@@ -34,6 +34,11 @@ const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 /// Timeout for sending a plaintext protected-mode `-DENIED` rejection.
 const PROTECTED_MODE_REJECT_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum number of concurrent protected-mode rejection tasks across all
+/// workers. Beyond this cap, offending remote sockets are dropped immediately
+/// without spawning a task.
+const MAX_PROTECTED_MODE_REJECTS: usize = 64;
+
 /// Metadata for a connected client. Stored in the client registry.
 #[derive(Debug)]
 pub(crate) struct ClientInfo {
@@ -101,6 +106,21 @@ pub(crate) struct ServerContext {
     /// Keyspace notification event flags. 0 = disabled (common case — zero overhead).
     /// Updated atomically when CONFIG SET notify-keyspace-events is called.
     pub(crate) keyspace_event_flags: AtomicU32,
+    /// Level-triggered shutdown signal shared across connections and blocking commands.
+    pub(crate) shutdown: watch::Receiver<bool>,
+    /// Notified whenever a shard task exits (cleanly or via panic) so connections
+    /// waiting on reusable shard channels wake immediately instead of deadlocking.
+    pub(crate) shard_exit: Arc<tokio::sync::Notify>,
+    /// Caps concurrent plaintext protected-mode rejection tasks.
+    pub(crate) reject_semaphore: Arc<Semaphore>,
+}
+
+impl ServerContext {
+    /// Resolves once server shutdown is signaled (or the shutdown sender drops).
+    pub(crate) async fn wait_shutdown(&self) {
+        let mut rx = self.shutdown.clone();
+        wait_shutdown(&mut rx).await;
+    }
 }
 
 /// Arguments for [`run_threaded`].
@@ -244,6 +264,31 @@ fn on_connection_done(ctx: &ServerContext, client_id: u64) {
     ctx.connections_active.fetch_sub(1, Ordering::Relaxed);
     if ctx.metrics_enabled {
         crate::metrics::on_connection_closed();
+    }
+}
+
+/// RAII guard ensuring connection accounting and semaphore permits are always
+/// released when a connection task exits, even on panic or task cancellation.
+struct ConnectionGuard {
+    ctx: Arc<ServerContext>,
+    client_id: u64,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        on_connection_done(&self.ctx, self.client_id);
+    }
+}
+
+/// RAII guard notifying waiting connections if a shard task exits unexpectedly.
+struct ShardExitGuard {
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ShardExitGuard {
+    fn drop(&mut self) {
+        self.notify.notify_waiters();
     }
 }
 
@@ -455,6 +500,9 @@ pub async fn run_threaded(
         next_client_id: AtomicU64::new(1),
         clients: Mutex::new(HashMap::new()),
         keyspace_event_flags: AtomicU32::new(initial_kn_flags),
+        shutdown: shutdown.clone(),
+        shard_exit: Arc::new(tokio::sync::Notify::new()),
+        reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
     });
 
     // management tasks run on the caller's runtime (not the hot path)
@@ -757,7 +805,11 @@ async fn worker_main(args: WorkerArgs) {
 
     // run the shard task on this worker's runtime, now that its
     // connections have somewhere to arrive
-    tokio::spawn(ember_core::run_prepared(prepared));
+    let shard_exit = Arc::clone(&ctx.shard_exit);
+    tokio::spawn(async move {
+        let _exit_guard = ShardExitGuard { notify: shard_exit };
+        ember_core::run_prepared(prepared).await;
+    });
 
     let shutdown_fut = wait_shutdown(&mut shutdown);
     tokio::pin!(shutdown_fut);
@@ -828,14 +880,18 @@ fn dispatch_accepted(
 
     if is_protected_mode_violation(ctx, Some(peer.ip())) {
         if tls_acceptor.is_none() {
-            // Spawn with a short timeout so a slow client cannot stall the accept loop.
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(
-                    PROTECTED_MODE_REJECT_TIMEOUT,
-                    reject_protected_mode(stream),
-                )
-                .await;
-            });
+            if let Ok(reject_permit) = Arc::clone(&ctx.reject_semaphore).try_acquire_owned() {
+                // Spawn with a short timeout so a slow client cannot stall the accept loop.
+                tokio::spawn(async move {
+                    let _permit = reject_permit;
+                    let _ = tokio::time::timeout(
+                        PROTECTED_MODE_REJECT_TIMEOUT,
+                        reject_protected_mode(stream),
+                    )
+                    .await;
+                });
+            }
+            // If too many rejections are already in flight, drop the socket immediately.
         }
         // On TLS, simply drop the socket — never write plaintext RESP on the TLS port.
         return;
@@ -848,6 +904,11 @@ fn dispatch_accepted(
     let h = ConnectionHandles::new(engine, ctx, slow_log, pubsub);
 
     tokio::spawn(async move {
+        let _guard = ConnectionGuard {
+            ctx: Arc::clone(&h.ctx),
+            client_id,
+            _permit: permit,
+        };
         match tls_acceptor {
             None => {
                 if let Err(e) = connection::handle(
@@ -882,8 +943,6 @@ fn dispatch_accepted(
                 }
             }
         }
-        on_connection_done(&h.ctx, client_id);
-        drop(permit);
     });
 }
 
@@ -929,15 +988,23 @@ pub(crate) async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
 /// Both the RESP listeners and the gRPC service call this. A `None` peer
 /// (address unknown) is treated as remote. Addresses are canonicalized
 /// first, so an IPv4-mapped `::ffff:127.0.0.1` counts as loopback.
+/// Returns whether the `default` user can connect without a password.
+/// Fails closed (`true`) if the ACL lock is poisoned.
+fn default_user_is_open(acl: &SharedAclState) -> bool {
+    match acl.read() {
+        Ok(state) => state
+            .get_user("default")
+            .is_some_and(|user| user.enabled && user.nopass),
+        // Fail closed when the ACL lock is poisoned so remote clients are refused.
+        Err(_) => true,
+    }
+}
+
 pub(crate) fn is_protected_mode_violation(ctx: &ServerContext, peer: Option<IpAddr>) -> bool {
     if !ctx.protected_mode || !is_remote_on_public_bind(ctx.bind_addr.ip(), peer) {
         return false;
     }
-    ctx.acl.read().ok().is_some_and(|state| {
-        state
-            .get_user("default")
-            .is_some_and(|user| user.enabled && user.nopass)
-    })
+    default_user_is_open(&ctx.acl)
 }
 
 /// Returns `true` when `bind` is a non-loopback address and `peer` is remote
@@ -1020,5 +1087,18 @@ mod tests {
     #[test]
     fn protected_mode_treats_an_unknown_peer_as_remote() {
         assert!(protected_mode_rejects(false, ip("0.0.0.0"), None));
+    }
+
+    #[test]
+    fn protected_mode_fails_closed_when_acl_lock_poisoned() {
+        let acl: super::SharedAclState =
+            std::sync::Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(Some("pw"))));
+        assert!(!super::default_user_is_open(&acl));
+
+        acl.poison_for_test();
+        assert!(
+            super::default_user_is_open(&acl),
+            "poisoned ACL lock must fail closed"
+        );
     }
 }

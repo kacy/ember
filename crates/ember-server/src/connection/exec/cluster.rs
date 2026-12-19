@@ -222,6 +222,29 @@ pub(in crate::connection) struct MigrateRequest {
     pub auth: Option<MigrateAuth>,
 }
 
+/// Minimum timeout for a single MIGRATE target round-trip (1 second).
+const MIN_MIGRATE_TIMEOUT_MS: u64 = 1_000;
+
+/// Maximum timeout for a single MIGRATE target round-trip (60 seconds).
+const MAX_MIGRATE_TIMEOUT_MS: u64 = 60_000;
+
+/// Clears a key's in-flight migration marker on drop so cancelled or panicked
+/// `MIGRATE` calls never leave the key permanently stuck.
+struct InFlightGuard<'a> {
+    cluster: &'a ClusterCoordinator,
+    key: &'a [u8],
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.cluster.end_key_transfer(self.key);
+    }
+}
+
+fn migrate_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms.clamp(MIN_MIGRATE_TIMEOUT_MS, MAX_MIGRATE_TIMEOUT_MS))
+}
+
 pub(in crate::connection) async fn migrate(req: MigrateRequest, cx: &ExecCtx<'_>) -> Frame {
     // MIGRATE moves keys between nodes of one cluster. any other target
     // would let a client make the server connect wherever it likes and
@@ -239,9 +262,11 @@ pub(in crate::connection) async fn migrate(req: MigrateRequest, cx: &ExecCtx<'_>
     if !cluster.begin_key_transfer(req.key.as_bytes()) {
         return Frame::Error("ERR the key is already being migrated".into());
     }
-    let reply = transfer_key(&req, target, cx).await;
-    cluster.end_key_transfer(req.key.as_bytes());
-    reply
+    let _guard = InFlightGuard {
+        cluster,
+        key: req.key.as_bytes(),
+    };
+    transfer_key(&req, target, cx).await
 }
 
 /// Resolves the MIGRATE target and checks it is a node of this cluster.
@@ -375,7 +400,7 @@ async fn send_to_target(
     commands.push(Frame::Array(vec![bulk("ASKING")]));
     commands.push(command);
 
-    let timeout = Duration::from_millis(req.timeout_ms.max(1000));
+    let timeout = migrate_timeout(req.timeout_ms);
     let replies = match tokio::time::timeout(timeout, send_commands(target, &commands)).await {
         Ok(Ok(replies)) => replies,
         Ok(Err(e)) => {
@@ -432,4 +457,77 @@ async fn send_commands(addr: std::net::SocketAddr, commands: &[Frame]) -> io::Re
         }
     }
     Ok(replies)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::time::Duration;
+
+    use ember_cluster::{GossipConfig, NodeId};
+
+    use super::{
+        migrate_timeout, ClusterCoordinator, InFlightGuard, MAX_MIGRATE_TIMEOUT_MS,
+        MIN_MIGRATE_TIMEOUT_MS,
+    };
+
+    fn test_cluster() -> ClusterCoordinator {
+        let addr: SocketAddr = "127.0.0.1:6379".parse().unwrap();
+        ClusterCoordinator::new(
+            NodeId::new(),
+            addr,
+            GossipConfig::default(),
+            true,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn in_flight_guard_clears_key_on_normal_drop_and_panic() {
+        let cluster = test_cluster();
+        let key = b"migrating-key";
+
+        assert!(cluster.begin_key_transfer(key));
+        {
+            let _guard = InFlightGuard {
+                cluster: &cluster,
+                key,
+            };
+            assert!(!cluster.begin_key_transfer(key));
+        }
+        // Guard dropped: key is released and can be acquired again.
+        assert!(cluster.begin_key_transfer(key));
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = InFlightGuard {
+                cluster: &cluster,
+                key,
+            };
+            panic!("simulated migrate panic");
+        }));
+        assert!(panicked.is_err());
+        // Guard still ran on unwind: key is not stuck in flight.
+        assert!(cluster.begin_key_transfer(key));
+        cluster.end_key_transfer(key);
+    }
+
+    #[test]
+    fn migrate_timeout_clamps_to_min_and_max() {
+        assert_eq!(
+            migrate_timeout(0),
+            Duration::from_millis(MIN_MIGRATE_TIMEOUT_MS)
+        );
+        assert_eq!(
+            migrate_timeout(500),
+            Duration::from_millis(MIN_MIGRATE_TIMEOUT_MS)
+        );
+        assert_eq!(migrate_timeout(5_000), Duration::from_millis(5_000));
+        assert_eq!(
+            migrate_timeout(u64::MAX),
+            Duration::from_millis(MAX_MIGRATE_TIMEOUT_MS)
+        );
+    }
 }

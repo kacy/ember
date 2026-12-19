@@ -119,10 +119,9 @@ pub(super) fn handle_serialize_snapshot(
     shard_id: u16,
     offset: u64,
 ) -> ShardResponse {
-    let now_ms = ember_persistence::aof::unix_now_ms();
     let entries: Vec<SnapEntry> = keyspace
-        .iter_entries()
-        .map(|(key, value, ttl_ms)| to_snap_entry(key, value, ttl_ms, now_ms))
+        .iter_live_entries()
+        .map(|(key, value, expires_at_ms)| to_snap_entry(key, value, expires_at_ms))
         .collect();
 
     match snapshot::write_snapshot_bytes(shard_id, &entries) {
@@ -190,9 +189,9 @@ pub(super) fn handle_snapshot(
     );
 
     match result {
-        Ok((count, snapshot_crc)) => {
+        Ok((count, snapshot_id)) => {
             if let Some(aof) = aof {
-                if let Err(e) = aof.reset_after_snapshot(snapshot_crc, &schema_records) {
+                if let Err(e) = aof.reset_after_snapshot(snapshot_id, &schema_records) {
                     warn!(shard_id, "{e}");
                     return ShardResponse::Err(format!("ERR {e}"));
                 }
@@ -207,12 +206,16 @@ pub(super) fn handle_snapshot(
     }
 }
 
-/// Builds a [`SnapEntry`] from a live keyspace entry relative to `now_ms`.
-fn to_snap_entry(key: &str, value: &Value, ttl_ms: i64, now_ms: u64) -> SnapEntry {
+/// Builds a [`SnapEntry`] from a live keyspace entry, converting its monotonic
+/// deadline directly to a Unix millisecond timestamp so snapshot duration is
+/// never double-subtracted from TTLs.
+fn to_snap_entry(key: &str, value: &Value, expires_at_ms: u64) -> SnapEntry {
     SnapEntry {
         key: key.to_owned(),
         value: value_to_snap(value),
-        expires_at_ms: u64::try_from(ttl_ms).map_or(0, |ms| now_ms.saturating_add(ms)),
+        expires_at_ms: crate::time::monotonic_to_unix_ms(expires_at_ms)
+            .map(|ms| ms.max(1))
+            .unwrap_or(0),
     }
 }
 
@@ -266,6 +269,9 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
         SnapValue::SortedSet(members) => {
             let mut ss = crate::types::sorted_set::SortedSet::new();
             for (score, member) in members {
+                if score.is_nan() {
+                    return Err(FormatError::InvalidData("sorted set score is NaN".into()));
+                }
                 ss.add(&member, score);
             }
             Value::SortedSet(Box::new(ss))
@@ -289,15 +295,21 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
                     "vector dimension must be non-zero".into(),
                 ));
             }
+            if elements.is_empty() {
+                return Err(FormatError::InvalidData(
+                    "vector set cannot be empty".into(),
+                ));
+            }
             let config = VectorIndexConfig {
                 metric: DistanceMetric::from_u8(metric),
                 quantization: QuantizationType::from_u8(quantization),
                 connectivity: connectivity as usize,
                 expansion_add: expansion_add as usize,
             };
-            let mut vs = VectorSet::new(dim as usize, config).map_err(|e| {
-                FormatError::InvalidData(format!("failed to create vector set: {e}"))
-            })?;
+            let mut vs =
+                VectorSet::with_capacity(dim as usize, config, elements.len()).map_err(|e| {
+                    FormatError::InvalidData(format!("failed to create vector set: {e}"))
+                })?;
             for (name, vec) in elements {
                 vs.add(&name, &vec).map_err(|e| {
                     FormatError::InvalidData(format!("failed to restore vector '{name}': {e}"))
@@ -311,7 +323,7 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
 }
 
 /// Iterates the keyspace and writes all live entries to a snapshot file.
-/// Returns the number of entries written and the snapshot's footer CRC.
+/// Returns the number of entries written and the snapshot's random 64-bit ID.
 pub(super) fn write_snapshot(
     keyspace: &Keyspace,
     path: &Path,
@@ -319,7 +331,7 @@ pub(super) fn write_snapshot(
     #[cfg(feature = "encryption")] encryption_key: Option<
         &ember_persistence::encryption::EncryptionKey,
     >,
-) -> Result<(u32, u32), FormatError> {
+) -> Result<(u32, u64), FormatError> {
     #[cfg(feature = "encryption")]
     let mut writer = if let Some(key) = encryption_key {
         SnapshotWriter::create_encrypted(path, shard_id, key)?
@@ -329,15 +341,14 @@ pub(super) fn write_snapshot(
     #[cfg(not(feature = "encryption"))]
     let mut writer = SnapshotWriter::create(path, shard_id)?;
 
-    let now_ms = ember_persistence::aof::unix_now_ms();
     let mut count = 0u32;
-    for (key, value, ttl_ms) in keyspace.iter_entries() {
-        writer.write_entry(&to_snap_entry(key, value, ttl_ms, now_ms))?;
+    for (key, value, expires_at_ms) in keyspace.iter_live_entries() {
+        writer.write_entry(&to_snap_entry(key, value, expires_at_ms))?;
         count += 1;
     }
 
-    let crc = writer.finish()?;
-    Ok((count, crc))
+    let snapshot_id = writer.finish()?;
+    Ok((count, snapshot_id))
 }
 
 #[cfg(test)]
@@ -594,7 +605,7 @@ mod tests {
         };
         assert!(snap_to_value(bad_dim).is_err());
 
-        // Empty vector set with valid dim preserves its serialized dim.
+        // Empty vector set must be rejected even with a valid dim.
         let empty_valid = SnapValue::Vector {
             metric: 0,
             quantization: 0,
@@ -603,8 +614,22 @@ mod tests {
             dim: 4,
             elements: vec![],
         };
-        match snap_to_value(empty_valid).unwrap() {
-            Value::Vector(vs) => assert_eq!(vs.dim(), 4),
+        assert!(snap_to_value(empty_valid).is_err());
+
+        // Non-empty valid vector set preserves its dim and elements.
+        let non_empty = SnapValue::Vector {
+            metric: 0,
+            quantization: 0,
+            connectivity: 16,
+            expansion_add: 64,
+            dim: 4,
+            elements: vec![("v1".into(), vec![1.0, 2.0, 3.0, 4.0])],
+        };
+        match snap_to_value(non_empty).unwrap() {
+            Value::Vector(vs) => {
+                assert_eq!(vs.dim(), 4);
+                assert_eq!(vs.len(), 1);
+            }
             other => panic!("expected Value::Vector, got {other:?}"),
         }
     }
@@ -754,6 +779,7 @@ mod tests {
         let popped = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("timed out waiting for BLPOP")
+            .unwrap()
             .unwrap();
         assert_eq!(popped.1, Bytes::from("job"));
 

@@ -1,17 +1,19 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ember_cluster::{
-    key_slot, ClusterNode, ClusterState, Election, GossipConfig, GossipEvent, NodeId, NodeRole,
-    SlotRange, DEFAULT_BUS_PORT_OFFSET, MAX_CONFIG_EPOCH,
+    key_slot, ClusterNode, ClusterState, Election, GossipConfig, GossipEvent, GossipMessage,
+    NodeId, NodeRole, PeerRole, SlotRange, DEFAULT_BUS_PORT_OFFSET, MAX_CONFIG_EPOCH,
 };
 use ember_protocol::{Command, Frame};
 
 use super::failover::{FailoverMode, MAX_VOTE_EPOCH_AHEAD};
 use super::gossip::PostAction;
-use super::{ClusterCoordinator, ElectionAttempt, SlotCheck};
+use super::{ClusterCoordinator, ElectionAttempt, SlotCheck, FORGET_BAN_DURATION};
 
 /// Creates a test coordinator with a single node that owns no slots.
 fn test_coordinator() -> ClusterCoordinator {
@@ -59,7 +61,7 @@ fn new_rejects_port_overflow() {
 #[test]
 fn setslot_importing_valid() {
     let coord = test_coordinator();
-    let source = NodeId::new();
+    let source = add_primary(&coord, false);
     let resp = coord.cluster_setslot_importing(100, &source.to_string());
     assert!(matches!(resp, Frame::Simple(_)));
 }
@@ -67,7 +69,7 @@ fn setslot_importing_valid() {
 #[test]
 fn setslot_importing_invalid_slot() {
     let coord = test_coordinator();
-    let source = NodeId::new();
+    let source = add_primary(&coord, false);
     let resp = coord.cluster_setslot_importing(16384, &source.to_string());
     assert!(matches!(resp, Frame::Error(_)));
 }
@@ -83,19 +85,30 @@ fn setslot_importing_self_rejected() {
 }
 
 #[test]
-fn setslot_importing_duplicate_rejected() {
+fn setslot_importing_idempotent_same_source_rejects_different_source() {
     let coord = test_coordinator();
-    let source = NodeId::new();
+    let source = add_primary(&coord, false);
+    let other_source = add_primary(&coord, false);
     let id_str = source.to_string();
-    coord.cluster_setslot_importing(100, &id_str);
-    let resp = coord.cluster_setslot_importing(100, &id_str);
+
+    assert_eq!(
+        coord.cluster_setslot_importing(100, &id_str),
+        Frame::Simple("OK".into())
+    );
+    // Same (slot, source) is idempotent.
+    assert_eq!(
+        coord.cluster_setslot_importing(100, &id_str),
+        Frame::Simple("OK".into())
+    );
+    // Different source for the same slot must be rejected.
+    let resp = coord.cluster_setslot_importing(100, &other_source.to_string());
     assert!(matches!(resp, Frame::Error(_)));
 }
 
 #[test]
 fn setslot_migrating_valid() {
     let coord = test_coordinator_bootstrapped();
-    let target = NodeId::new();
+    let target = add_primary(&coord, false);
     let resp = coord.cluster_setslot_migrating(0, &target.to_string());
     assert!(matches!(resp, Frame::Simple(_)));
 }
@@ -103,7 +116,7 @@ fn setslot_migrating_valid() {
 #[test]
 fn setslot_migrating_not_owner() {
     let coord = test_coordinator(); // no slots owned
-    let target = NodeId::new();
+    let target = add_primary(&coord, false);
     let resp = coord.cluster_setslot_migrating(100, &target.to_string());
     match resp {
         Frame::Error(msg) => assert!(msg.contains("not the owner")),
@@ -146,15 +159,18 @@ async fn setslot_node_completes_migration() {
     let coord = test_coordinator_bootstrapped();
     let target = NodeId::new();
 
-    // start a migration
-    coord.cluster_setslot_migrating(0, &target.to_string());
-
-    // add target to state
+    // add target to state first (required by SETSLOT MIGRATING)
     {
         let mut state = coord.write_state();
         let node = ClusterNode::new_primary(target, "127.0.0.1:6380".parse().unwrap());
         state.add_node(node);
     }
+
+    // start a migration
+    assert_eq!(
+        coord.cluster_setslot_migrating(0, &target.to_string()),
+        Frame::Simple("OK".into())
+    );
 
     // complete with NODE — should clean up migration state
     let resp = coord.cluster_setslot_node(0, &target.to_string()).await;
@@ -167,8 +183,11 @@ async fn setslot_node_completes_migration() {
 #[test]
 fn setslot_stable_aborts_migration() {
     let coord = test_coordinator();
-    let source = NodeId::new();
-    coord.cluster_setslot_importing(100, &source.to_string());
+    let source = add_primary(&coord, false);
+    assert_eq!(
+        coord.cluster_setslot_importing(100, &source.to_string()),
+        Frame::Simple("OK".into())
+    );
 
     let resp = coord.cluster_setslot_stable(100);
     assert!(matches!(resp, Frame::Simple(_)));
@@ -258,12 +277,17 @@ fn a_migrating_slot_asks_for_keys_that_are_gone() {
 #[test]
 fn a_migrating_slot_with_an_unknown_target_is_served_here() {
     let coord = test_coordinator_bootstrapped();
-    let target = NodeId::new();
+    let target = add_primary(&coord, false);
 
     let slot = key_slot(b"foo");
-    coord.cluster_setslot_migrating(slot, &target.to_string());
+    assert_eq!(
+        coord.cluster_setslot_migrating(slot, &target.to_string()),
+        Frame::Simple("OK".into())
+    );
+    // Simulate the target disappearing from cluster state after migration started.
+    coord.write_state().remove_node(target);
 
-    // there is nowhere to send the client yet
+    // there is nowhere to send the client anymore
     let result = coord.check_command(&get("foo"), false);
     assert_eq!(result, SlotCheck::Local);
 }
@@ -271,10 +295,13 @@ fn a_migrating_slot_with_an_unknown_target_is_served_here() {
 #[test]
 fn check_slot_importing_with_asking() {
     let coord = test_coordinator();
-    let source = NodeId::new();
+    let source = add_primary(&coord, false);
 
     let slot = key_slot(b"foo");
-    coord.cluster_setslot_importing(slot, &source.to_string());
+    assert_eq!(
+        coord.cluster_setslot_importing(slot, &source.to_string()),
+        Frame::Simple("OK".into())
+    );
 
     // with asking=true, should allow local access
     let result = coord.check_command(&get("foo"), true);
@@ -671,19 +698,19 @@ async fn a_primary_votes_for_one_replica_of_a_failed_primary() {
     let first = add_replica(&coord, failed);
     let second = add_replica(&coord, failed);
 
-    coord.handle_vote_request(first, failed, 1).await;
+    coord.handle_vote_request(first, failed, 1, 100).await;
     assert_eq!(coord.read_state().last_vote_epoch, 1);
-    coord.handle_vote_request(second, failed, 2).await;
+    coord.handle_vote_request(second, failed, 2, 100).await;
     assert_eq!(coord.read_state().last_vote_epoch, 1);
 
     // the first replica can ask again after a round without a quorum
-    coord.handle_vote_request(first, failed, 3).await;
+    coord.handle_vote_request(first, failed, 3, 100).await;
     assert_eq!(coord.read_state().last_vote_epoch, 3);
 
     // another failed primary is a separate failover
     let other = add_primary(&coord, true);
     let replica = add_replica(&coord, other);
-    coord.handle_vote_request(replica, other, 4).await;
+    coord.handle_vote_request(replica, other, 4, 100).await;
     assert_eq!(coord.read_state().last_vote_epoch, 4);
 }
 
@@ -695,7 +722,7 @@ async fn primary_grants_vote_once_per_epoch() {
     let candidate = add_replica(&coord, failed);
 
     // first request for epoch 5 should be granted
-    coord.handle_vote_request(candidate, failed, 5).await;
+    coord.handle_vote_request(candidate, failed, 5, 100).await;
     assert_eq!(
         coord.read_state().last_vote_epoch,
         5,
@@ -704,7 +731,7 @@ async fn primary_grants_vote_once_per_epoch() {
 
     // second request for epoch 5 should be ignored
     let prev_epoch = coord.read_state().last_vote_epoch;
-    coord.handle_vote_request(candidate, failed, 5).await;
+    coord.handle_vote_request(candidate, failed, 5, 100).await;
     assert_eq!(
         coord.read_state().last_vote_epoch,
         prev_epoch,
@@ -719,7 +746,7 @@ async fn primary_does_not_vote_far_past_the_current_epoch() {
     let candidate = add_replica(&coord, failed);
 
     coord
-        .handle_vote_request(candidate, failed, 1 + MAX_VOTE_EPOCH_AHEAD + 1)
+        .handle_vote_request(candidate, failed, 1 + MAX_VOTE_EPOCH_AHEAD + 1, 100)
         .await;
     assert_eq!(coord.read_state().last_vote_epoch, 0);
 }
@@ -731,9 +758,11 @@ async fn only_known_replicas_of_a_failed_primary_get_votes() {
     let other = add_primary(&coord, false);
 
     // an unknown node, and a replica of another primary
-    coord.handle_vote_request(NodeId::new(), failed, 1).await;
+    coord
+        .handle_vote_request(NodeId::new(), failed, 1, 100)
+        .await;
     let wrong = add_replica(&coord, other);
-    coord.handle_vote_request(wrong, failed, 2).await;
+    coord.handle_vote_request(wrong, failed, 2, 100).await;
     assert_eq!(coord.read_state().last_vote_epoch, 0);
 
     // a suspected primary isn't failed yet
@@ -746,7 +775,7 @@ async fn only_known_replicas_of_a_failed_primary_get_votes() {
         .flags
         .pfail = true;
     let candidate = add_replica(&coord, suspect);
-    coord.handle_vote_request(candidate, suspect, 3).await;
+    coord.handle_vote_request(candidate, suspect, 3, 100).await;
     assert_eq!(coord.read_state().last_vote_epoch, 0);
 }
 
@@ -787,7 +816,7 @@ async fn primary_does_not_vote_to_replace_a_healthy_primary() {
     let healthy = add_primary(&coord, false);
     let candidate = add_replica(&coord, healthy);
 
-    coord.handle_vote_request(candidate, healthy, 4).await;
+    coord.handle_vote_request(candidate, healthy, 4, 100).await;
     assert_eq!(
         coord.read_state().last_vote_epoch,
         0,
@@ -820,7 +849,7 @@ async fn replica_does_not_grant_vote() {
 
     // replica should not update last_vote_epoch
     coord
-        .handle_vote_request(NodeId::new(), primary_id, 3)
+        .handle_vote_request(NodeId::new(), primary_id, 3, 100)
         .await;
     assert_eq!(
         coord.read_state().last_vote_epoch,
@@ -996,7 +1025,7 @@ async fn handle_vote_request_withholds_vote_when_save_fails() {
     let _ = coord.udp_socket.set(local_sock);
     coord.lock_gossip().add_seed(candidate, candidate_addr);
 
-    coord.handle_vote_request(candidate, failed, 5).await;
+    coord.handle_vote_request(candidate, failed, 5, 100).await;
 
     let mut buf = [0u8; 256];
     let recv = tokio::time::timeout(
@@ -1008,4 +1037,419 @@ async fn handle_vote_request_withholds_vote_when_save_fails() {
         recv.is_err(),
         "vote must not be sent over UDP when persisting nodes.conf fails"
     );
+}
+
+// -- hardening tests (C-10, C-11, H-20, M-8, M-14) --
+
+#[tokio::test]
+async fn start_election_is_refused_while_syncing() {
+    let coord = test_coordinator();
+    let primary = add_primary(&coord, true);
+    coord.cluster_replicate(&primary.to_string()).await;
+    coord.repl_syncing.store(true, Ordering::Release);
+
+    coord.start_election(primary).await;
+    assert!(
+        coord.lock_election().is_none(),
+        "must not start an election while full resync is in progress"
+    );
+}
+
+#[tokio::test]
+async fn voter_declines_zero_offset_replica_when_live_sibling_has_higher_offset() {
+    let coord = test_coordinator_bootstrapped();
+    let failed = add_primary(&coord, true);
+    let zero_replica = add_replica(&coord, failed);
+    let caught_up = add_replica(&coord, failed);
+
+    // Seed gossip with the caught-up sibling and feed a Ping advertising offset=500.
+    let sibling_addr: SocketAddr = "127.0.0.1:17101".parse().unwrap();
+    {
+        let mut gossip = coord.lock_gossip();
+        gossip.add_known_node(
+            caught_up,
+            sibling_addr,
+            PeerRole::Replica(Some(failed)),
+            Vec::new(),
+            0,
+        );
+        gossip.handle_message(
+            GossipMessage::Ping {
+                seq: 1,
+                sender: caught_up,
+                repl_offset: 500,
+                updates: Vec::new(),
+            },
+            sibling_addr,
+        );
+    }
+
+    // Zero-offset candidate is declined while caught-up sibling is alive.
+    coord.handle_vote_request(zero_replica, failed, 1, 0).await;
+    assert_eq!(coord.read_state().last_vote_epoch, 0);
+
+    // Caught-up candidate receives the vote.
+    coord.handle_vote_request(caught_up, failed, 1, 500).await;
+    assert_eq!(coord.read_state().last_vote_epoch, 1);
+}
+
+#[tokio::test]
+async fn voter_rejects_vote_after_failed_primary_loses_all_slots() {
+    let coord = test_coordinator_bootstrapped();
+    let failed = add_primary(&coord, true);
+    let first = add_replica(&coord, failed);
+    let second = add_replica(&coord, failed);
+
+    // First replica claims all slots of the failed primary at a newer epoch.
+    {
+        let mut state = coord.write_state();
+        let slots = state.slot_map.slots_for_node(failed);
+        state.apply_slot_claim(first, &slots, 10);
+    }
+
+    // Even if this voter never voted for `first`, `failed` now owns zero slots
+    // so `second` must not receive a vote.
+    coord.handle_vote_request(second, failed, 11, 200).await;
+    assert_eq!(coord.read_state().last_vote_epoch, 0);
+}
+
+#[test]
+fn sibling_replica_follows_new_primary_when_old_primary_loses_all_slots() {
+    let coord = test_coordinator();
+    let old_primary = NodeId::new();
+    let winner = NodeId::new();
+    {
+        let mut state = coord.write_state();
+        let mut old_node = ClusterNode::new_primary(old_primary, "127.0.0.1:6380".parse().unwrap());
+        old_node.slots = vec![SlotRange::new(0, 16383)];
+        state.add_node(old_node);
+        state
+            .slot_map
+            .assign_range(SlotRange::new(0, 16383), old_primary);
+        state.add_node(ClusterNode::new_replica(
+            winner,
+            "127.0.0.1:6381".parse().unwrap(),
+            old_primary,
+            DEFAULT_BUS_PORT_OFFSET,
+        ));
+        if let Some(local) = state.nodes.get_mut(&coord.local_id) {
+            local.role = NodeRole::Replica;
+            local.replicates = Some(old_primary);
+        }
+    }
+
+    let outcome = coord.apply_gossip_event(GossipEvent::SlotsChanged {
+        node: winner,
+        slots: vec![SlotRange::new(0, 16383)],
+        config_epoch: 10,
+    });
+    assert!(outcome.needs_save);
+    assert_eq!(outcome.post_action, PostAction::FollowNewOwner(winner));
+    assert_eq!(coord.replicates(), Some(winner));
+}
+
+#[test]
+fn sibling_replica_does_not_repoint_on_partial_slot_migration() {
+    let coord = test_coordinator();
+    let old_primary = NodeId::new();
+    let other_primary = NodeId::new();
+    {
+        let mut state = coord.write_state();
+        let mut old_node = ClusterNode::new_primary(old_primary, "127.0.0.1:6380".parse().unwrap());
+        old_node.slots = vec![SlotRange::new(0, 100)];
+        state.add_node(old_node);
+        state
+            .slot_map
+            .assign_range(SlotRange::new(0, 100), old_primary);
+        state.add_node(ClusterNode::new_primary(
+            other_primary,
+            "127.0.0.1:6381".parse().unwrap(),
+        ));
+        if let Some(local) = state.nodes.get_mut(&coord.local_id) {
+            local.role = NodeRole::Replica;
+            local.replicates = Some(old_primary);
+        }
+    }
+
+    // Only slot 0 moves; old_primary still owns 1..=100.
+    let outcome = coord.apply_gossip_event(GossipEvent::SlotsChanged {
+        node: other_primary,
+        slots: vec![SlotRange::single(0)],
+        config_epoch: 5,
+    });
+    assert!(outcome.needs_save);
+    assert_eq!(outcome.post_action, PostAction::None);
+    assert_eq!(coord.replicates(), Some(old_primary));
+}
+
+#[tokio::test]
+async fn promotion_aborts_on_stale_epoch_and_awaits_replication_stop() {
+    let primary_id = NodeId::new();
+    let voter1 = NodeId::new();
+    let voter2 = NodeId::new();
+    let replica_id = NodeId::new();
+    let coord = ClusterCoordinator::new(
+        replica_id,
+        "127.0.0.1:6381".parse().unwrap(),
+        GossipConfig::default(),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+
+    {
+        let mut state = coord.write_state();
+        let mut primary = ClusterNode::new_primary(primary_id, "127.0.0.1:6379".parse().unwrap());
+        primary.slots = vec![SlotRange::new(0, 16383)];
+        primary.flags.fail = true;
+        state.add_node(primary);
+        state.add_node(ClusterNode::new_primary(
+            voter1,
+            "127.0.0.1:6382".parse().unwrap(),
+        ));
+        state.add_node(ClusterNode::new_primary(
+            voter2,
+            "127.0.0.1:6383".parse().unwrap(),
+        ));
+        state
+            .slot_map
+            .assign_range(SlotRange::new(0, 16383), primary_id);
+        state.config_epoch = 10;
+        if let Some(local) = state.nodes.get_mut(&replica_id) {
+            local.role = NodeRole::Replica;
+            local.replicates = Some(primary_id);
+        }
+    }
+
+    // Election at stale epoch 5 must fail promotion rather than inventing a new epoch.
+    {
+        let mut guard = coord.lock_election();
+        *guard = Some(ElectionAttempt {
+            inner: Election::new(5),
+            voters: HashSet::from([voter1, voter2]),
+        });
+    }
+    coord.handle_vote_granted(voter1, replica_id, 5).await;
+    coord.handle_vote_granted(voter2, replica_id, 5).await;
+    assert!(
+        coord.is_replica(),
+        "stale election epoch must not promote replica"
+    );
+    assert_eq!(coord.read_state().config_epoch, 10);
+
+    // Attach a dummy replication task and verify promotion stops and awaits it.
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let flag = DropFlag(Arc::clone(&dropped));
+    let task = tokio::spawn(async move {
+        let _flag = flag;
+        std::future::pending::<()>().await;
+    });
+    *coord.lock_replication_task() = Some(task);
+
+    {
+        let mut guard = coord.lock_election();
+        *guard = Some(ElectionAttempt {
+            inner: Election::new(11),
+            voters: HashSet::from([voter1, voter2]),
+        });
+    }
+    coord.handle_vote_granted(voter1, replica_id, 11).await;
+    coord.handle_vote_granted(voter2, replica_id, 11).await;
+    assert!(!coord.is_replica(), "fresh election epoch should promote");
+    assert!(
+        dropped.load(Ordering::Acquire),
+        "replication task must have been aborted and awaited before promotion finished"
+    );
+}
+
+#[tokio::test]
+async fn replica_cannot_addslots_or_delslots() {
+    let coord = test_coordinator();
+    let primary = add_primary(&coord, false);
+    assert_eq!(
+        coord.cluster_replicate(&primary.to_string()).await,
+        Frame::Simple("OK".into())
+    );
+
+    assert_eq!(
+        coord.cluster_addslots(&[0]).await,
+        Frame::Error("ERR Can't change slots on a replica".into())
+    );
+    assert_eq!(
+        coord.cluster_delslots(&[0]).await,
+        Frame::Error("ERR Can't change slots on a replica".into())
+    );
+}
+
+#[test]
+fn setslot_importing_and_migrating_validate_peers_and_ownership() {
+    let coord = test_coordinator_bootstrapped();
+    let unknown = NodeId::new();
+    let primary = add_primary(&coord, false);
+    let replica = add_replica(&coord, primary);
+
+    // IMPORTING: rejects unknown source
+    assert!(matches!(
+        coord.cluster_setslot_importing(0, &unknown.to_string()),
+        Frame::Error(msg) if msg.contains("don't know")
+    ));
+    // IMPORTING: rejects slot already owned locally
+    assert!(matches!(
+        coord.cluster_setslot_importing(0, &primary.to_string()),
+        Frame::Error(msg) if msg.contains("already the owner")
+    ));
+
+    // MIGRATING: rejects unknown target
+    assert!(matches!(
+        coord.cluster_setslot_migrating(0, &unknown.to_string()),
+        Frame::Error(msg) if msg.contains("don't know")
+    ));
+    // MIGRATING: rejects replica target
+    assert!(matches!(
+        coord.cluster_setslot_migrating(0, &replica.to_string()),
+        Frame::Error(msg) if msg.contains("not a master")
+    ));
+}
+
+#[test]
+fn migrate_command_exempt_from_ask_if_missing_and_all_keys_checked_in_flight() {
+    let coord = test_coordinator_bootstrapped();
+    let target = add_primary(&coord, false);
+
+    // Both keys share hash tag `{tag}` so they hash to the same slot.
+    let slot = key_slot(b"{tag}a");
+    assert_eq!(slot, key_slot(b"{tag}b"));
+    assert_eq!(
+        coord.cluster_setslot_migrating(slot, &target.to_string()),
+        Frame::Simple("OK".into())
+    );
+
+    // Normal command on a migrating slot gets AskIfMissing.
+    assert!(matches!(
+        coord.check_command(&get("{tag}a"), false),
+        SlotCheck::AskIfMissing { slot: s, .. } if s == slot
+    ));
+
+    // MIGRATE on a migrating slot is exempt from AskIfMissing so missing/expired
+    // keys reach the handler and return +NOKEY instead of -ASK.
+    let migrate_cmd = Command::Migrate {
+        host: "127.0.0.1".into(),
+        port: 7000,
+        key: "{tag}a".into(),
+        db: 0,
+        timeout_ms: 5000,
+        copy: false,
+        replace: false,
+        auth: None,
+    };
+    assert_eq!(coord.check_command(&migrate_cmd, false), SlotCheck::Local);
+
+    // Marking the SECOND key in a multi-key command as in-flight triggers TRYAGAIN.
+    assert!(coord.begin_key_transfer(b"{tag}b"));
+    let mget = Command::MGet {
+        keys: vec!["{tag}a".into(), "{tag}b".into()],
+    };
+    assert!(matches!(
+        coord.check_command(&mget, false),
+        SlotCheck::Reply(Frame::Error(msg)) if msg.starts_with("TRYAGAIN")
+    ));
+    coord.end_key_transfer(b"{tag}b");
+}
+
+#[tokio::test]
+async fn cluster_meet_accepts_ipv6_and_rolls_back_on_send_error() {
+    // 1. Send failure (IPv4 socket trying to send to IPv6 address) rolls back
+    //    both ClusterState and GossipEngine placeholders.
+    let coord = test_coordinator();
+    let v4_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let _ = coord.udp_socket.set(v4_sock);
+
+    let reply = coord.cluster_meet("::1", 6380).await;
+    assert!(
+        matches!(reply, Frame::Error(ref msg) if msg.contains("failed to send join")),
+        "expected send failure error, got {reply:?}"
+    );
+    assert_eq!(
+        coord.read_state().nodes.len(),
+        1,
+        "failed MEET must roll back handshake node from state"
+    );
+    assert_eq!(
+        coord.lock_gossip().members().count(),
+        0,
+        "failed MEET must roll back seed member from gossip"
+    );
+
+    // 2. Bare IPv6 address (`::1`) parses cleanly and succeeds on an IPv6 socket.
+    if let Ok(v6_sock) = tokio::net::UdpSocket::bind("[::1]:0").await {
+        let local_id = NodeId::new();
+        let coord_v6 = ClusterCoordinator::new(
+            local_id,
+            "[::1]:6379".parse().unwrap(),
+            GossipConfig::default(),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let _ = coord_v6.udp_socket.set(Arc::new(v6_sock));
+
+        let reply = coord_v6.cluster_meet("::1", 6380).await;
+        assert_eq!(reply, Frame::Simple("OK".into()));
+        let state = coord_v6.read_state();
+        assert!(
+            state
+                .nodes
+                .values()
+                .any(|n| n.flags.handshake && n.addr == "[::1]:6380".parse().unwrap()),
+            "expected IPv6 handshake node in cluster state"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cluster_forget_bans_rejoin_until_expiry() {
+    let coord = test_coordinator_bootstrapped();
+    let peer = add_primary(&coord, false);
+    let peer_gossip_addr: SocketAddr = "127.0.0.1:17000".parse().unwrap();
+
+    assert_eq!(
+        coord.cluster_forget(&peer.to_string()).await,
+        Frame::Simple("OK".into())
+    );
+    assert!(!coord.read_state().nodes.contains_key(&peer));
+
+    // Re-announcement during the 60s ban window must be ignored and flagged for
+    // removal from gossip.
+    let outcome = coord.apply_gossip_event(GossipEvent::MemberJoined {
+        node: peer,
+        addr: peer_gossip_addr,
+        slots: Vec::new(),
+        config_epoch: 1,
+    });
+    assert!(!outcome.needs_save);
+    assert_eq!(outcome.gossip_remove, Some(peer));
+    assert!(!coord.read_state().nodes.contains_key(&peer));
+
+    // Once the 60s ban expires, the peer may join again and stale entries are pruned.
+    if let Some(expired) = Instant::now().checked_sub(FORGET_BAN_DURATION + Duration::from_secs(1))
+    {
+        coord.lock_forgotten().insert(peer, expired);
+        let outcome = coord.apply_gossip_event(GossipEvent::MemberJoined {
+            node: peer,
+            addr: peer_gossip_addr,
+            slots: Vec::new(),
+            config_epoch: 1,
+        });
+        assert!(outcome.needs_save);
+        assert!(coord.read_state().nodes.contains_key(&peer));
+        assert!(coord.lock_forgotten().is_empty());
+    }
 }

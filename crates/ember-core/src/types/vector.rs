@@ -142,12 +142,23 @@ impl VectorIndexConfig {
     /// Bytes per graph edge stored by usearch HNSW.
     const GRAPH_EDGE_BYTES: usize = 16;
 
+    /// Returns a copy with `connectivity == 0` normalized to
+    /// [`VectorSet::DEFAULT_CONNECTIVITY`] (matching usearch's default).
+    #[inline]
+    pub fn normalized(mut self) -> Self {
+        if self.connectivity == 0 {
+            self.connectivity = VectorSet::DEFAULT_CONNECTIVITY;
+        }
+        self
+    }
+
     /// Estimated per-element byte cost (vector storage + HNSW graph edges +
     /// element/name map overhead), excluding the variable-length element name.
     #[inline]
     pub fn per_element_bytes(self, dim: usize) -> usize {
-        dim.saturating_mul(self.quantization.bytes_per_element())
-            .saturating_add(self.connectivity.saturating_mul(Self::GRAPH_EDGE_BYTES))
+        let cfg = self.normalized();
+        dim.saturating_mul(cfg.quantization.bytes_per_element())
+            .saturating_add(cfg.connectivity.saturating_mul(Self::GRAPH_EDGE_BYTES))
             .saturating_add(VectorSet::PER_ELEMENT_MAP_OVERHEAD)
     }
 }
@@ -220,11 +231,27 @@ pub struct VectorSet {
 }
 
 impl VectorSet {
+    /// Default HNSW connectivity (`M`) used when `connectivity == 0`, matching
+    /// usearch's internal default.
+    pub const DEFAULT_CONNECTIVITY: usize = 16;
+
     /// Creates a new vector set with the given dimensionality and index config.
     ///
     /// `dim` is the fixed dimensionality for all vectors in this set.
-    /// The usearch index is created eagerly with initial capacity.
+    /// Reserves capacity for a single initial vector to avoid eager
+    /// over-allocation on small sets.
     pub fn new(dim: usize, config: VectorIndexConfig) -> Result<Self, VectorError> {
+        Self::with_capacity(dim, config, 1)
+    }
+
+    /// Creates a new vector set reserving `initial_cap.max(1)` slots in the
+    /// underlying HNSW index upfront.
+    pub fn with_capacity(
+        dim: usize,
+        config: VectorIndexConfig,
+        initial_cap: usize,
+    ) -> Result<Self, VectorError> {
+        let config = config.normalized();
         let options = IndexOptions {
             dimensions: dim,
             metric: config.metric.to_metric_kind(),
@@ -237,7 +264,7 @@ impl VectorSet {
 
         let index = Index::new(&options).map_err(|e| VectorError::Index(e.to_string()))?;
         index
-            .reserve(64)
+            .reserve(initial_cap.max(1))
             .map_err(|e| VectorError::Index(e.to_string()))?;
 
         Ok(Self {
@@ -302,7 +329,7 @@ impl VectorSet {
     fn add_inner(&mut self, element: &str, vector: &[f32]) -> Result<bool, VectorError> {
         // ensure capacity (double when full, amortized O(1))
         if self.index.size() >= self.index.capacity() {
-            let new_cap = (self.index.capacity() * 2).max(64);
+            let new_cap = self.index.capacity().saturating_mul(2).max(2);
             self.index
                 .reserve(new_cap)
                 .map_err(|e| VectorError::Index(e.to_string()))?;
@@ -469,6 +496,13 @@ impl VectorSet {
             // usearch remove marks the entry as deleted (lazy tombstone).
             // the space is reclaimed on subsequent adds.
             let _ = self.index.remove(key);
+            let len = self.elements.len();
+            if self.elements.capacity() > 64 && len * 4 < self.elements.capacity() {
+                self.elements.shrink_to(len.max(16));
+            }
+            if self.names.capacity() > 64 && len * 4 < self.names.capacity() {
+                self.names.shrink_to(len.max(16));
+            }
             true
         } else {
             false
@@ -482,8 +516,11 @@ impl VectorSet {
     ///
     /// `ef_search` controls the search beam width (higher = more accurate,
     /// slower). Pass 0 to use the default (64).
+    ///
+    /// Takes `&mut self` because usearch's `change_expansion_search` mutates
+    /// the underlying C++ index state without internal synchronization.
     pub fn search(
-        &self,
+        &mut self,
         query: &[f32],
         count: usize,
         ef_search: usize,
@@ -615,14 +652,18 @@ impl VectorSet {
 
     /// Estimates memory usage in bytes.
     ///
-    /// O(1) — uses cached `data_bytes` instead of iterating all element names.
-    /// Accounts for: usearch index storage (vectors + HNSW graph),
-    /// element↔key hashmaps, and string names.
+    /// O(1) — combines actual native usearch index memory (covering reserved
+    /// slots, graph links, and lazy `VREM` tombstones) with Rust map overhead
+    /// and cached `data_bytes`.
     #[inline]
     pub fn memory_usage(&self) -> usize {
-        let count = self.elements.len();
+        let map_bytes = self
+            .elements
+            .len()
+            .saturating_mul(Self::PER_ELEMENT_MAP_OVERHEAD);
         Self::BASE_OVERHEAD
-            .saturating_add(count.saturating_mul(self.per_element_bytes()))
+            .saturating_add(self.index.memory_usage())
+            .saturating_add(map_bytes)
             .saturating_add(self.data_bytes)
     }
 
@@ -659,8 +700,7 @@ impl VectorSet {
     /// with the same configuration and re-insert every stored vector. Returns
     /// an error if the index cannot be allocated or populated.
     pub fn try_clone(&self) -> Result<Self, VectorError> {
-        let mut new = Self::new(self.dim, self.config)?;
-        new.reserve(self.elements.len())?;
+        let mut new = Self::with_capacity(self.dim, self.config, self.elements.len())?;
 
         let mut buffer = vec![0.0f32; self.dim];
         for (name, &key) in &self.elements {
@@ -780,14 +820,14 @@ mod tests {
 
     #[test]
     fn search_empty_set() {
-        let vs = make_set(3);
+        let mut vs = make_set(3);
         let results = vs.search(&[1.0, 0.0, 0.0], 5, 0).unwrap();
         assert!(results.is_empty());
     }
 
     #[test]
     fn search_dimension_mismatch() {
-        let vs = make_set(3);
+        let mut vs = make_set(3);
         let err = vs.search(&[1.0, 0.0], 5, 0).unwrap_err();
         assert!(matches!(err, VectorError::DimensionMismatch { .. }));
     }
@@ -1067,14 +1107,50 @@ mod tests {
     fn memory_usage_consistent() {
         let mut vs = make_set(128);
         let base = vs.memory_usage();
-        assert_eq!(base, VectorSet::BASE_OVERHEAD);
+        assert_eq!(base, VectorSet::BASE_OVERHEAD + vs.index.memory_usage());
 
         vs.add("hello", &vec![0.0; 128]).unwrap();
         let expected = VectorSet::BASE_OVERHEAD
-            + 128 * 4   // vector bytes (f32)
-            + 16 * 16   // graph bytes (connectivity=16, 16 bytes per edge)
-            + 5         // "hello".len()
-            + 80; // per-element map overhead
+            + vs.index.memory_usage()
+            + 5 // "hello".len()
+            + VectorSet::PER_ELEMENT_MAP_OVERHEAD;
         assert_eq!(vs.memory_usage(), expected);
+
+        // Removing an element drops its map/name overhead while retaining the
+        // native usearch tombstone memory until the key itself is dropped.
+        assert!(vs.remove("hello"));
+        assert_eq!(
+            vs.memory_usage(),
+            VectorSet::BASE_OVERHEAD + vs.index.memory_usage()
+        );
+    }
+
+    #[test]
+    fn connectivity_zero_normalizes_to_default_and_accounts_native_memory() {
+        let cfg_zero = VectorIndexConfig {
+            connectivity: 0,
+            ..default_config()
+        };
+        let cfg_default = VectorIndexConfig {
+            connectivity: VectorSet::DEFAULT_CONNECTIVITY,
+            ..default_config()
+        };
+        assert_eq!(
+            cfg_zero.per_element_bytes(64),
+            cfg_default.per_element_bytes(64)
+        );
+
+        let vs = VectorSet::new(64, cfg_zero).unwrap();
+        assert_eq!(vs.connectivity(), VectorSet::DEFAULT_CONNECTIVITY);
+        assert_eq!(vs.info().connectivity, VectorSet::DEFAULT_CONNECTIVITY);
+        assert!(vs.index.memory_usage() > 0);
+        assert_eq!(
+            vs.memory_usage(),
+            VectorSet::BASE_OVERHEAD + vs.index.memory_usage()
+        );
+
+        let big = VectorSet::with_capacity(64, cfg_zero, 256).unwrap();
+        assert!(big.index.capacity() >= 256);
+        assert!(big.memory_usage() > vs.memory_usage());
     }
 }

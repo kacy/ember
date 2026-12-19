@@ -8,7 +8,7 @@ use crate::glob::glob_match;
 use crate::memory;
 use crate::types::{SetValue, Value};
 
-use super::{Keyspace, WriteError, WrongType};
+use super::{Keyspace, RandomSampleError, WriteError, WrongType};
 
 fn empty_set() -> Value {
     Value::Set(Box::default())
@@ -314,26 +314,58 @@ impl Keyspace {
     /// - `count < 0`: return `|count|` members, allowing duplicates
     /// - `count == 0`: return empty (still type-checks the key)
     pub fn srandmember(&mut self, key: &str, count: i64) -> Result<Vec<String>, WrongType> {
-        Ok(self
-            .read_typed(key, Value::as_set, |set| {
-                if count == 0 || set.is_empty() {
-                    return Vec::new();
+        match self.srandmember_bounded(key, count, usize::MAX) {
+            Ok(v) => Ok(v),
+            Err(RandomSampleError::WrongType) => Err(WrongType),
+            Err(RandomSampleError::ReplyTooLarge) => Ok(Vec::new()),
+        }
+    }
+
+    /// Like [`srandmember`](Self::srandmember), enforcing a `max_bytes` reply
+    /// budget on negative-count (with-replacement) sampling.
+    pub(crate) fn srandmember_bounded(
+        &mut self,
+        key: &str,
+        count: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<String>, RandomSampleError> {
+        const ENTRY_OVERHEAD: usize = std::mem::size_of::<String>();
+
+        let res = self.read_typed(key, Value::as_set, |set| {
+            if count == 0 || set.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut rng = rand::rng();
+            if count > 0 {
+                let n = (count as usize).min(set.len());
+                Ok(rand::seq::index::sample(&mut rng, set.len(), n)
+                    .into_iter()
+                    .filter_map(|i| set.get_index(i).cloned())
+                    .collect())
+            } else {
+                let n = count.unsigned_abs() as usize;
+                if n.saturating_mul(ENTRY_OVERHEAD) > max_bytes {
+                    return Err(RandomSampleError::ReplyTooLarge);
                 }
-                let mut rng = rand::rng();
-                if count > 0 {
-                    let n = (count as usize).min(set.len());
-                    rand::seq::index::sample(&mut rng, set.len(), n)
-                        .into_iter()
-                        .filter_map(|i| set.get_index(i).cloned())
-                        .collect()
-                } else {
-                    let n = count.unsigned_abs() as usize;
-                    (0..n)
-                        .filter_map(|_| set.get_index(rng.random_range(0..set.len())).cloned())
-                        .collect()
+                let mut out = Vec::with_capacity(n.min(4096));
+                let mut total_bytes = 0usize;
+                for _ in 0..n {
+                    if let Some(member) = set.get_index(rng.random_range(0..set.len())) {
+                        let item_bytes = ENTRY_OVERHEAD.saturating_add(member.len());
+                        total_bytes = total_bytes.saturating_add(item_bytes);
+                        if total_bytes > max_bytes {
+                            return Err(RandomSampleError::ReplyTooLarge);
+                        }
+                        out.push(member.clone());
+                    }
                 }
-            })?
-            .unwrap_or_default())
+                Ok(out)
+            }
+        })?;
+        match res {
+            Some(inner) => inner,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Removes and returns up to `count` random members from a set.

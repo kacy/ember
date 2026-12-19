@@ -107,19 +107,10 @@ impl Keyspace {
             .read_typed(key, Value::as_string, |data| match range {
                 None => data.iter().map(|b| u64::from(b.count_ones())).sum(),
                 Some(r) if r.unit == BitRangeUnit::Bit => {
-                    let len_bits = data.len() as i64 * 8;
-                    let start = normalize_bit_index(r.start, len_bits).min(len_bits);
-                    let end = normalize_bit_index(r.end, len_bits).min(len_bits - 1);
-                    if start > end {
+                    let Some((start_bit, end_bit)) = bit_range(r.start, r.end, data.len()) else {
                         return 0;
-                    }
-                    let mut count = 0u64;
-                    for bit_idx in start..=end {
-                        let byte_idx = (bit_idx / 8) as usize;
-                        let bit_pos = 7 - (bit_idx % 8) as u32;
-                        count += u64::from((data[byte_idx] >> bit_pos) & 1);
-                    }
-                    count
+                    };
+                    bitcount_bit_range(data, start_bit, end_bit)
                 }
                 Some(r) => match byte_range(r.start, r.end, data.len()) {
                     Some(bytes) => data[bytes].iter().map(|b| u64::from(b.count_ones())).sum(),
@@ -131,9 +122,10 @@ impl Keyspace {
 
     /// Returns the position of the first bit equal to `bit` (0 or 1).
     ///
-    /// `range` works the same as for `bitcount`. When no `end` is given for
-    /// `BITPOS 1`, the search covers the whole string; for `BITPOS 0`, it
-    /// also covers the virtual zero bits beyond the string's end.
+    /// `range` works the same as for `bitcount`. When `range` is `None` (no
+    /// explicit range), `BITPOS 0` also covers the virtual zero bits beyond
+    /// the string's end. When `range` is `Some(_)`, `end` is treated as an
+    /// explicit bound (so `BITPOS k 0 0 -1` returns `-1` when all bits are 1).
     ///
     /// Returns -1 if the bit is not found (except for `BITPOS 0` on a missing
     /// key, which returns 0).
@@ -143,28 +135,34 @@ impl Keyspace {
         bit: u8,
         range: Option<BitRange>,
     ) -> Result<i64, WrongType> {
+        self.bitpos_with_explicit_end(key, bit, range, range.is_some())
+    }
+
+    /// Like [`bitpos`](Self::bitpos), with an explicit flag indicating whether
+    /// the caller supplied an `end` bound (`BITPOS k 0 0 -1` has
+    /// `explicit_end = true` while `BITPOS k 0 0` has `explicit_end = false`).
+    pub fn bitpos_with_explicit_end(
+        &mut self,
+        key: &str,
+        bit: u8,
+        range: Option<BitRange>,
+        explicit_end: bool,
+    ) -> Result<i64, WrongType> {
         let missing_default = if bit == 0 { 0 } else { -1 };
         Ok(self
             .read_typed(key, Value::as_string, |data| {
-                let has_explicit_end = range.is_some_and(|r| r.end != -1);
+                if data.is_empty() {
+                    return -1;
+                }
 
                 let (slice, bit_offset) = match range {
                     None => (&data[..], 0i64),
                     Some(r) if r.unit == BitRangeUnit::Bit => {
-                        let len_bits = data.len() as i64 * 8;
-                        let start = normalize_bit_index(r.start, len_bits).min(len_bits);
-                        let end = normalize_bit_index(r.end, len_bits).min(len_bits - 1);
-                        if start > end {
+                        let Some((start_bit, end_bit)) = bit_range(r.start, r.end, data.len())
+                        else {
                             return -1;
-                        }
-                        for bit_idx in start..=end {
-                            let byte_idx = (bit_idx / 8) as usize;
-                            let bit_pos = 7 - (bit_idx % 8) as u32;
-                            if (data[byte_idx] >> bit_pos) & 1 == bit {
-                                return bit_idx;
-                            }
-                        }
-                        return -1;
+                        };
+                        return bitpos_bit_range(data, bit, start_bit, end_bit);
                     }
                     Some(r) => {
                         let Some(bytes) = byte_range(r.start, r.end, data.len()) else {
@@ -185,7 +183,7 @@ impl Keyspace {
 
                 // For BITPOS 0 without an explicit end, return the first virtual
                 // zero bit past the end of the string.
-                if bit == 0 && !has_explicit_end {
+                if bit == 0 && !explicit_end {
                     (data.len() as i64) * 8
                 } else {
                     -1
@@ -205,6 +203,20 @@ impl Keyspace {
         dest: String,
         keys: &[String],
     ) -> Result<usize, WriteError> {
+        self.bitop_bytes(op, dest, keys)
+            .map(|res| res.map_or(0, |b| b.len()))
+    }
+
+    /// Like [`bitop`](Self::bitop), returning the computed destination bytes
+    /// (or `None` when the destination was deleted because all sources were
+    /// empty) so AOF/replication can log `Set`/`Del` instead of re-evaluating
+    /// against source keys that eviction may have dropped.
+    pub(crate) fn bitop_bytes(
+        &mut self,
+        op: BitOpKind,
+        dest: String,
+        keys: &[String],
+    ) -> Result<Option<Bytes>, WriteError> {
         let mut sources: Vec<Bytes> = Vec::with_capacity(keys.len());
         for key in keys {
             match self.live_index(key) {
@@ -219,7 +231,7 @@ impl Keyspace {
         let result_len = sources.iter().map(Bytes::len).max().unwrap_or(0);
         if result_len == 0 {
             self.del(&dest);
-            return Ok(0);
+            return Ok(None);
         }
 
         // Enforce memory limits before allocating the result buffer.
@@ -227,7 +239,7 @@ impl Keyspace {
         let old_dest_size = self
             .entries
             .get(dest.as_str())
-            .map_or(0, |e| e.entry_size(&dest));
+            .map_or(0, |e| e.total_size(&dest));
         let new_dest_size = dest
             .len()
             .saturating_add(result_len)
@@ -272,29 +284,131 @@ impl Keyspace {
             }
         }
 
-        match self.set(dest, Bytes::from(result), None, SetCondition::Always) {
-            SetResult::Ok | SetResult::Blocked => Ok(result_len),
+        let result_bytes = Bytes::from(result);
+        match self.set(dest, result_bytes.clone(), None, SetCondition::Always) {
+            SetResult::Ok | SetResult::Blocked => Ok(Some(result_bytes)),
             SetResult::OutOfMemory => Err(WriteError::OutOfMemory),
         }
     }
 }
 
-/// Resolves a byte range with signed, inclusive ends (negative counts from
-/// the end) against a string of `len` bytes. Returns `None` when the range
-/// is empty.
-fn byte_range(start: i64, end: i64, len: usize) -> Option<RangeInclusive<usize>> {
-    let resolve = |i: i64| if i < 0 { (len as i64 + i).max(0) } else { i } as usize;
-    let (start, end) = (resolve(start), resolve(end).min(len.checked_sub(1)?));
-    (start <= end).then_some(start..=end)
+/// Counts set bits in `data` over inclusive bit indices `[start_bit, end_bit]`
+/// in O(bytes) time (head partial byte + full middle bytes + tail partial byte).
+fn bitcount_bit_range(data: &[u8], start_bit: u64, end_bit: u64) -> u64 {
+    let start_byte = (start_bit / 8) as usize;
+    let end_byte = (end_bit / 8) as usize;
+    let start_offset = (start_bit % 8) as u32;
+    let end_offset = (end_bit % 8) as u32;
+
+    let head_mask = 0xFFu8 >> start_offset;
+    let tail_mask = 0xFFu8 << (7 - end_offset);
+
+    if start_byte == end_byte {
+        return u64::from((data[start_byte] & (head_mask & tail_mask)).count_ones());
+    }
+
+    let mut count = u64::from((data[start_byte] & head_mask).count_ones());
+    if start_byte + 1 < end_byte {
+        count += data[start_byte + 1..end_byte]
+            .iter()
+            .map(|b| u64::from(b.count_ones()))
+            .sum::<u64>();
+    }
+    count += u64::from((data[end_byte] & tail_mask).count_ones());
+    count
 }
 
-/// Resolves a signed bit index against `len_bits` (negative = from end).
-fn normalize_bit_index(idx: i64, len_bits: i64) -> i64 {
-    if idx < 0 {
-        (len_bits + idx).max(0)
-    } else {
-        idx
+/// Finds the first bit equal to `bit` (0 or 1) in `data` over inclusive bit
+/// indices `[start_bit, end_bit]` in O(bytes) time.
+fn bitpos_bit_range(data: &[u8], bit: u8, start_bit: u64, end_bit: u64) -> i64 {
+    let start_byte = (start_bit / 8) as usize;
+    let end_byte = (end_bit / 8) as usize;
+    let start_offset = (start_bit % 8) as u32;
+    let end_offset = (end_bit % 8) as u32;
+
+    let head_mask = 0xFFu8 >> start_offset;
+    let tail_mask = 0xFFu8 << (7 - end_offset);
+
+    let transform = |byte: u8| if bit == 1 { byte } else { !byte };
+
+    if start_byte == end_byte {
+        let masked = transform(data[start_byte]) & (head_mask & tail_mask);
+        return if masked != 0 {
+            (start_byte as i64) * 8 + i64::from(masked.leading_zeros())
+        } else {
+            -1
+        };
     }
+
+    let head = transform(data[start_byte]) & head_mask;
+    if head != 0 {
+        return (start_byte as i64) * 8 + i64::from(head.leading_zeros());
+    }
+
+    for (offset, &byte) in data[start_byte + 1..end_byte].iter().enumerate() {
+        let b = transform(byte);
+        if b != 0 {
+            let byte_idx = start_byte + 1 + offset;
+            return (byte_idx as i64) * 8 + i64::from(b.leading_zeros());
+        }
+    }
+
+    let tail = transform(data[end_byte]) & tail_mask;
+    if tail != 0 {
+        return (end_byte as i64) * 8 + i64::from(tail.leading_zeros());
+    }
+
+    -1
+}
+
+/// Resolves a byte range with signed, inclusive ends (negative counts from
+/// the end) against a string of `len` bytes. Returns `None` when the range
+/// is empty (including when a negative `end` resolves before index 0).
+fn byte_range(start: i64, end: i64, len: usize) -> Option<RangeInclusive<usize>> {
+    if len == 0 {
+        return None;
+    }
+    let len_i128 = len as i128;
+    let s = if start < 0 {
+        (len_i128 + i128::from(start)).max(0)
+    } else {
+        i128::from(start)
+    };
+    let e = if end < 0 {
+        len_i128 + i128::from(end)
+    } else {
+        i128::from(end)
+    };
+    if e < 0 || s >= len_i128 {
+        return None;
+    }
+    let e = e.min(len_i128 - 1);
+    (s <= e).then_some(s as usize..=e as usize)
+}
+
+/// Resolves a signed, inclusive bit range against `len` bytes (`len * 8` bits).
+/// Returns `None` when the range is empty (including when a negative `end`
+/// resolves before bit 0).
+fn bit_range(start: i64, end: i64, len: usize) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let len_bits = (len as i128) * 8;
+    let s = if start < 0 {
+        (len_bits + i128::from(start)).max(0)
+    } else {
+        i128::from(start)
+    };
+    let e = if end < 0 {
+        len_bits + i128::from(end)
+    } else {
+        i128::from(end)
+    };
+    if e < 0 || s >= len_bits {
+        return None;
+    }
+    let e = e.min(len_bits - 1);
+    (s <= e).then_some((s as u64, e as u64))
 }
 
 #[cfg(test)]
@@ -746,5 +860,162 @@ mod tests {
             .bitop(BitOpKind::Or, "dest".into(), &["a".into(), "b".into()])
             .unwrap();
         assert_eq!(len, 3);
+    }
+
+    #[test]
+    fn negative_out_of_range_end_returns_empty() {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0xFF, 0xFF]),
+            None,
+            SetCondition::Always,
+        );
+        // Negative end resolving before index 0 must yield empty (0 / -1),
+        // not clamp to 0 and include byte/bit 0.
+        assert_eq!(
+            ks.bitcount(
+                "k",
+                Some(BitRange {
+                    start: 0,
+                    end: -5,
+                    unit: BitRangeUnit::Byte,
+                })
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            ks.bitcount(
+                "k",
+                Some(BitRange {
+                    start: -10,
+                    end: -5,
+                    unit: BitRangeUnit::Byte,
+                })
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            ks.bitcount(
+                "k",
+                Some(BitRange {
+                    start: 0,
+                    end: -100,
+                    unit: BitRangeUnit::Bit,
+                })
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            ks.bitpos(
+                "k",
+                1,
+                Some(BitRange {
+                    start: 0,
+                    end: -5,
+                    unit: BitRangeUnit::Byte,
+                })
+            )
+            .unwrap(),
+            -1
+        );
+        assert_eq!(
+            ks.bitpos(
+                "k",
+                1,
+                Some(BitRange {
+                    start: 0,
+                    end: -100,
+                    unit: BitRangeUnit::Bit,
+                })
+            )
+            .unwrap(),
+            -1
+        );
+    }
+
+    #[test]
+    fn bitpos_zero_treats_explicit_minus_one_end_as_bounded() {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "k".into(),
+            Bytes::from(vec![0xFF, 0xFF]),
+            None,
+            SetCondition::Always,
+        );
+        // No range at all -> returns first virtual 0 past the end (len * 8).
+        assert_eq!(ks.bitpos("k", 0, None).unwrap(), 16);
+        // Explicit end = -1 -> all bits in [0, -1] are 1 -> returns -1.
+        let r = Some(BitRange {
+            start: 0,
+            end: -1,
+            unit: BitRangeUnit::Byte,
+        });
+        assert_eq!(ks.bitpos("k", 0, r).unwrap(), -1);
+        // Without explicit end (1-arg BITPOS k 0 0) -> returns len * 8.
+        assert_eq!(ks.bitpos_with_explicit_end("k", 0, r, false).unwrap(), 16);
+    }
+
+    #[test]
+    fn bit_unit_fast_path_matches_bitwise_reference_exhaustively() {
+        let mut ks = Keyspace::new();
+        let data = vec![0b1011_0010, 0xFF, 0x00, 0b0000_1101];
+        ks.set(
+            "k".into(),
+            Bytes::from(data.clone()),
+            None,
+            SetCondition::Always,
+        );
+        let nbits = (data.len() * 8) as i64;
+
+        let ref_bit = |idx: i64| -> u8 {
+            let byte_idx = (idx / 8) as usize;
+            let bit_pos = 7 - (idx % 8) as u32;
+            (data[byte_idx] >> bit_pos) & 1
+        };
+
+        for start in -4..=nbits + 2 {
+            for end in -nbits - 2..=nbits + 2 {
+                let s = if start < 0 {
+                    (nbits + start).max(0)
+                } else {
+                    start
+                };
+                let e = if end < 0 { nbits + end } else { end }.min(nbits - 1);
+
+                let (want_count, want_pos0, want_pos1) = if e < 0 || s >= nbits || s > e {
+                    (0u64, -1i64, -1i64)
+                } else {
+                    let count = (s..=e).map(|i| u64::from(ref_bit(i))).sum();
+                    let pos0 = (s..=e).find(|&i| ref_bit(i) == 0).unwrap_or(-1);
+                    let pos1 = (s..=e).find(|&i| ref_bit(i) == 1).unwrap_or(-1);
+                    (count, pos0, pos1)
+                };
+
+                let range = Some(BitRange {
+                    start,
+                    end,
+                    unit: BitRangeUnit::Bit,
+                });
+                assert_eq!(
+                    ks.bitcount("k", range).unwrap(),
+                    want_count,
+                    "bitcount({start}, {end})"
+                );
+                assert_eq!(
+                    ks.bitpos("k", 0, range).unwrap(),
+                    want_pos0,
+                    "bitpos(0, {start}, {end})"
+                );
+                assert_eq!(
+                    ks.bitpos("k", 1, range).unwrap(),
+                    want_pos1,
+                    "bitpos(1, {start}, {end})"
+                );
+            }
+        }
     }
 }

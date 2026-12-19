@@ -61,6 +61,20 @@ pub(super) async fn subscribe(
         )));
     }
 
+    let max_channel_len = svc
+        .ctx
+        .limits
+        .max_key_len
+        .min(crate::connection_common::MAX_CHANNEL_LEN);
+    for ch in &req.channels {
+        if ch.len() > max_channel_len {
+            return Err(Status::invalid_argument(format!(
+                "channel too long ({} bytes), max {max_channel_len}",
+                ch.len()
+            )));
+        }
+    }
+
     for pat in &req.patterns {
         if pat.len() > svc.ctx.limits.max_pattern_len {
             return Err(Status::invalid_argument(format!(

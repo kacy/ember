@@ -15,9 +15,10 @@
 //! The trailer frame's body is sealed like an entry's, so in an encrypted
 //! snapshot it can't be forged or moved:
 //! ```text
-//! [entry_count: 4B][crc32 of the entry frame bodies: 4B][shard_id: 2B]
+//! [entry_count: 4B][crc32 of the entry frame bodies: 4B][shard_id: 2B][snapshot_id: 8B]
 //! ```
-//! It repeats the shard ID, which the header holds in plaintext.
+//! It repeats the shard ID, which the header holds in plaintext, and carries a
+//! random non-zero 64-bit `snapshot_id`.
 //!
 //! Each entry:
 //! ```text
@@ -29,8 +30,8 @@
 //! key expires, or 0 for no expiry, so a snapshot restored later doesn't
 //! bring back keys that expired since.
 //!
-//! The trailing CRC identifies the snapshot: the AOF's checkpoint record
-//! names the snapshot it follows by it.
+//! The random 64-bit `snapshot_id` identifies the snapshot (including empty
+//! snapshots): the AOF's checkpoint record names the snapshot it follows by it.
 
 #[cfg(feature = "encryption")]
 use std::borrow::Borrow;
@@ -43,6 +44,9 @@ use bytes::Bytes;
 
 use crate::format::{self, FormatError};
 use crate::frame::{self, Codec, Frame, Key};
+
+#[cfg(feature = "encryption")]
+use zeroize::{Zeroize, Zeroizing};
 
 /// Type tags for snapshot entries.
 const TYPE_STRING: u8 = 0;
@@ -79,10 +83,8 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
             let mut members = Vec::with_capacity(format::capped_capacity(count));
             for _ in 0..count {
                 let score = format::read_f64(r)?;
-                if !score.is_finite() {
-                    return Err(FormatError::InvalidData(format!(
-                        "sorted set score {score} is not finite"
-                    )));
+                if score.is_nan() {
+                    return Err(FormatError::InvalidData("sorted set score is NaN".into()));
                 }
                 let member = format::read_string(r, "member")?;
                 members.push((score, member));
@@ -119,6 +121,11 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
             let dim = format::read_u32(r)?;
             format::validate_vector_params(metric, quantization, connectivity, expansion_add, dim)?;
             let count = format::read_u32(r)?;
+            if count == 0 {
+                return Err(FormatError::InvalidData(
+                    "vector set cannot be empty".into(),
+                ));
+            }
             if count > format::MAX_PERSISTED_VECTOR_COUNT {
                 return Err(FormatError::InvalidData(format!(
                     "vector element count {count} exceeds max {}",
@@ -365,8 +372,55 @@ pub fn deserialize_snap_value(data: &[u8]) -> Result<SnapValue, FormatError> {
     Ok(value)
 }
 
-/// Length of the trailer fields: entry count, CRC and shard ID.
-const TRAILER_LEN: usize = 10;
+/// Length of the trailer fields: entry count (4B), CRC (4B), shard ID (2B),
+/// and random non-zero snapshot ID (8B).
+const TRAILER_LEN: usize = 18;
+
+/// Length of legacy v6 trailer fields without a snapshot ID: entry count (4B),
+/// CRC (4B), and shard ID (2B).
+const LEGACY_TRAILER_LEN: usize = 10;
+
+/// Generates a random non-zero 64-bit identifier for a new snapshot.
+fn generate_snapshot_id() -> u64 {
+    #[cfg(feature = "encryption")]
+    {
+        use aes_gcm::aead::rand_core::RngCore;
+        use aes_gcm::aead::OsRng;
+        loop {
+            let id = OsRng.next_u64();
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+    #[cfg(not(feature = "encryption"))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        loop {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let pid = std::process::id();
+            let id = RandomState::new().hash_one((now, pid, seq));
+            if id != 0 {
+                return id;
+            }
+        }
+    }
+}
+
+/// Zeroizes and clears `buf` when encryption is enabled.
+fn clear_plain_buf(buf: &mut Vec<u8>) {
+    #[cfg(feature = "encryption")]
+    buf.zeroize();
+    buf.clear();
+}
 
 /// Writes a snapshot to any output: to a file through [`SnapshotWriter`],
 /// or to memory for a replica.
@@ -374,10 +428,14 @@ struct Encoder<W: Write> {
     out: W,
     codec: Codec,
     shard_id: u16,
+    snapshot_id: u64,
     /// Running CRC over the entry frame bodies, for the trailer.
     hasher: crc32fast::Hasher,
     count: u32,
     /// Reusable plaintext encoding buffer across entries.
+    #[cfg(feature = "encryption")]
+    plain: Zeroizing<Vec<u8>>,
+    #[cfg(not(feature = "encryption"))]
     plain: Vec<u8>,
     /// Reusable sealed-body buffer when encryption is enabled.
     sealed: Vec<u8>,
@@ -393,45 +451,60 @@ impl<W: Write> Encoder<W> {
             out,
             codec,
             shard_id,
+            snapshot_id: generate_snapshot_id(),
             hasher: crc32fast::Hasher::new(),
             count: 0,
+            #[cfg(feature = "encryption")]
+            plain: Zeroizing::new(Vec::new()),
+            #[cfg(not(feature = "encryption"))]
             plain: Vec::new(),
             sealed: Vec::new(),
         })
     }
 
     fn write_entry(&mut self, entry: &SnapEntry) -> Result<(), FormatError> {
-        self.plain.clear();
-        encode_entry_into(entry, &mut self.plain)?;
-        let body = self
-            .codec
-            .seal_with_scratch(&self.plain, &mut self.sealed)?;
-        self.hasher.update(body);
-        frame::write_frame_to(&mut self.out, body)?;
+        clear_plain_buf(&mut self.plain);
+        let write_res = (|| -> Result<(), FormatError> {
+            encode_entry_into(entry, &mut self.plain)?;
+            let body = self
+                .codec
+                .seal_with_scratch(&self.plain, &mut self.sealed)?;
+            self.hasher.update(body);
+            frame::write_frame_to(&mut self.out, body)?;
+            Ok(())
+        })();
+        clear_plain_buf(&mut self.plain);
+        write_res?;
         self.count = self.count.checked_add(1).ok_or_else(|| {
             FormatError::InvalidData("snapshot has more than u32::MAX entries".into())
         })?;
         Ok(())
     }
 
-    /// Writes the trailer and returns the output and the snapshot's CRC.
-    fn finish(mut self) -> Result<(W, u32), FormatError> {
+    /// Writes the trailer and returns the output and the snapshot's random ID.
+    fn finish(mut self) -> Result<(W, u64), FormatError> {
         let crc = self.hasher.finalize();
         let mut fields = [0u8; TRAILER_LEN];
         fields[..4].copy_from_slice(&self.count.to_le_bytes());
         fields[4..8].copy_from_slice(&crc.to_le_bytes());
         fields[8..10].copy_from_slice(&self.shard_id.to_le_bytes());
+        fields[10..18].copy_from_slice(&self.snapshot_id.to_le_bytes());
         frame::write_frame_to(&mut self.out, &[])?;
-        let trailer = self.codec.seal_with_scratch(&fields, &mut self.sealed)?;
-        frame::write_frame_to(&mut self.out, trailer)?;
-        Ok((self.out, crc))
+        let trailer_res = self
+            .codec
+            .seal_with_scratch(&fields, &mut self.sealed)
+            .and_then(|trailer| frame::write_frame_to(&mut self.out, trailer));
+        #[cfg(feature = "encryption")]
+        fields.zeroize();
+        trailer_res?;
+        Ok((self.out, self.snapshot_id))
     }
 }
 
 /// Result of advancing a [`Decoder`] by one step.
-enum EntryOrCrc {
+enum EntryOrId {
     Entry(SnapEntry),
-    Done(u32),
+    Done(u64),
 }
 
 /// Reads a snapshot written by [`Encoder`].
@@ -441,9 +514,12 @@ struct Decoder<R: io::Read> {
     shard_id: u16,
     hasher: crc32fast::Hasher,
     count: u32,
-    /// The CRC, once the trailer has been read and checked.
-    crc: Option<u32>,
+    /// The snapshot ID, once the trailer has been read and checked.
+    snapshot_id: Option<u64>,
     /// Reusable buffer for reading and decrypting frame bodies.
+    #[cfg(feature = "encryption")]
+    buf: Zeroizing<Vec<u8>>,
+    #[cfg(not(feature = "encryption"))]
     buf: Vec<u8>,
 }
 
@@ -457,16 +533,20 @@ impl<R: io::Read> Decoder<R> {
             shard_id,
             hasher: crc32fast::Hasher::new(),
             count: 0,
-            crc: None,
+            snapshot_id: None,
+            #[cfg(feature = "encryption")]
+            buf: Zeroizing::new(Vec::new()),
+            #[cfg(not(feature = "encryption"))]
             buf: Vec::new(),
         })
     }
 
-    /// Reads the next entry, or verifies the trailer and returns the snapshot CRC.
-    fn next_entry_or_crc(&mut self) -> Result<EntryOrCrc, FormatError> {
-        if let Some(crc) = self.crc {
-            return Ok(EntryOrCrc::Done(crc));
+    /// Reads the next entry, or verifies the trailer and returns the snapshot ID.
+    fn next_entry_or_id(&mut self) -> Result<EntryOrId, FormatError> {
+        if let Some(id) = self.snapshot_id {
+            return Ok(EntryOrId::Done(id));
         }
+        clear_plain_buf(&mut self.buf);
         match frame::read_frame(&mut self.input, &mut self.buf)? {
             // A snapshot is renamed into place only once it is complete.
             (Frame::End | Frame::Torn, _) => Err(FormatError::UnexpectedEof),
@@ -474,38 +554,59 @@ impl<R: io::Read> Decoder<R> {
                 let (Frame::Body, _) = frame::read_frame(&mut self.input, &mut self.buf)? else {
                     return Err(FormatError::UnexpectedEof);
                 };
-                let fields = self.codec.open(&mut self.buf)?;
-                if fields.len() != TRAILER_LEN {
-                    return Err(FormatError::InvalidData(
-                        "snapshot trailer has the wrong length".into(),
-                    ));
-                }
-                let mut r = fields;
-                let count = format::read_u32(&mut r)?;
-                let stored = format::read_u32(&mut r)?;
-                if format::read_u16(&mut r)? != self.shard_id {
-                    return Err(FormatError::InvalidData(
-                        "snapshot header and trailer name different shards".into(),
-                    ));
-                }
-                if count != self.count {
-                    return Err(FormatError::InvalidData(format!(
-                        "snapshot holds {} entries but its trailer says {count}",
-                        self.count
-                    )));
-                }
-                let crc = self.hasher.clone().finalize();
-                format::verify_crc32_values(crc, stored)?;
-                self.crc = Some(crc);
-                Ok(EntryOrCrc::Done(crc))
+                let parsed = (|| -> Result<u64, FormatError> {
+                    let fields = self.codec.open(&mut self.buf)?;
+                    let has_id = match fields.len() {
+                        TRAILER_LEN => true,
+                        LEGACY_TRAILER_LEN => false,
+                        _ => {
+                            return Err(FormatError::InvalidData(
+                                "snapshot trailer has the wrong length".into(),
+                            ));
+                        }
+                    };
+                    let mut r = fields;
+                    let count = format::read_u32(&mut r)?;
+                    let stored_crc = format::read_u32(&mut r)?;
+                    if format::read_u16(&mut r)? != self.shard_id {
+                        return Err(FormatError::InvalidData(
+                            "snapshot header and trailer name different shards".into(),
+                        ));
+                    }
+                    let snapshot_id = if has_id {
+                        let id = format::read_u64(&mut r)?;
+                        if id == 0 {
+                            return Err(FormatError::InvalidData(
+                                "snapshot trailer has zero snapshot_id".into(),
+                            ));
+                        }
+                        id
+                    } else {
+                        u64::from(stored_crc)
+                    };
+                    if count != self.count {
+                        return Err(FormatError::InvalidData(format!(
+                            "snapshot holds {} entries but its trailer says {count}",
+                            self.count
+                        )));
+                    }
+                    let crc = self.hasher.clone().finalize();
+                    format::verify_crc32_values(crc, stored_crc)?;
+                    Ok(snapshot_id)
+                })();
+                clear_plain_buf(&mut self.buf);
+                let snapshot_id = parsed?;
+                self.snapshot_id = Some(snapshot_id);
+                Ok(EntryOrId::Done(snapshot_id))
             }
             (Frame::Body, _) => {
                 self.hasher.update(&self.buf);
                 self.count = self.count.checked_add(1).ok_or_else(|| {
                     FormatError::InvalidData("snapshot entry count overflow".into())
                 })?;
-                let plain = self.codec.open(&mut self.buf)?;
-                Ok(EntryOrCrc::Entry(decode_entry(plain)?))
+                let entry_res = self.codec.open(&mut self.buf).and_then(decode_entry);
+                clear_plain_buf(&mut self.buf);
+                Ok(EntryOrId::Entry(entry_res?))
             }
         }
     }
@@ -513,17 +614,17 @@ impl<R: io::Read> Decoder<R> {
     /// Reads the next entry, or `None` after the last one, once the
     /// trailer has checked out.
     fn read_entry(&mut self) -> Result<Option<SnapEntry>, FormatError> {
-        match self.next_entry_or_crc()? {
-            EntryOrCrc::Entry(entry) => Ok(Some(entry)),
-            EntryOrCrc::Done(_) => Ok(None),
+        match self.next_entry_or_id()? {
+            EntryOrId::Entry(entry) => Ok(Some(entry)),
+            EntryOrId::Done(_) => Ok(None),
         }
     }
 
-    /// Reads any entries left and returns the snapshot's CRC.
-    fn finish(mut self) -> Result<u32, FormatError> {
+    /// Reads any entries left and returns the snapshot's ID.
+    fn finish(mut self) -> Result<u64, FormatError> {
         loop {
-            if let EntryOrCrc::Done(crc) = self.next_entry_or_crc()? {
-                return Ok(crc);
+            if let EntryOrId::Done(id) = self.next_entry_or_id()? {
+                return Ok(id);
             }
         }
     }
@@ -605,10 +706,10 @@ impl SnapshotWriter {
     }
 
     /// Finalizes the snapshot: writes the trailer, fsyncs, and atomically
-    /// renames the temp file to the final path. Returns the snapshot's CRC,
-    /// which identifies it.
-    pub fn finish(mut self) -> Result<u32, FormatError> {
-        let (out, crc) = self.encoder.finish()?;
+    /// renames the temp file to the final path. Returns the snapshot's random
+    /// non-zero 64-bit ID, which identifies it for AOF checkpointing.
+    pub fn finish(mut self) -> Result<u64, FormatError> {
+        let (out, snapshot_id) = self.encoder.finish()?;
         let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
 
@@ -616,7 +717,7 @@ impl SnapshotWriter {
         self.tmp.disarm();
         // fsync the parent directory so the rename is durable across crashes
         format::sync_parent_dir(&self.final_path);
-        Ok(crc)
+        Ok(snapshot_id)
     }
 }
 
@@ -652,8 +753,8 @@ impl SnapshotReader {
     }
 
     /// Checks the trailer after the last entry and returns the snapshot's
-    /// CRC.
-    pub fn verify_footer(self) -> Result<u32, FormatError> {
+    /// 64-bit ID (or widened footer CRC for legacy snapshots).
+    pub fn verify_footer(self) -> Result<u64, FormatError> {
         self.decoder.finish()
     }
 }
@@ -957,10 +1058,10 @@ mod tests {
         }
 
         // truncate the file mid-way through the second entry, which ends
-        // where the 34-byte trailer starts: an empty frame and a frame
-        // holding 10 bytes
+        // where the 42-byte trailer starts: an empty frame (12B) and a frame
+        // holding 18 bytes (30B)
         let data = fs::read(&path)?;
-        let truncated = &data[..data.len() - 39];
+        let truncated = &data[..data.len() - 47];
         fs::write(&path, truncated)?;
 
         let mut reader = SnapshotReader::open(&path)?;
@@ -1040,35 +1141,54 @@ mod tests {
 
     #[cfg(feature = "vector")]
     #[test]
-    fn vector_empty_set_round_trip() -> Result {
+    fn vector_rejects_empty_set_and_zero_dim() -> Result {
         let dir = temp_dir();
+
+        // Empty vector set (count == 0) must be rejected on decode (both snapshot & RESTORE)
+        let empty = SnapValue::Vector {
+            metric: 2,
+            quantization: 2,
+            connectivity: 8,
+            expansion_add: 32,
+            dim: 128,
+            elements: vec![],
+        };
+        let bytes = serialize_snap_value(&empty)?;
+        assert!(matches!(
+            deserialize_snap_value(&bytes),
+            Err(FormatError::InvalidData(_))
+        ));
+
         let path = dir.path().join("vec_empty.snap");
-
-        let entries = vec![SnapEntry {
-            key: "empty_vecs".into(),
-            value: SnapValue::Vector {
-                metric: 2, // inner product
-                quantization: 2,
-                connectivity: 8,
-                expansion_add: 32,
-                dim: 128,
-                elements: vec![],
-            },
-            expires_at_ms: 5000,
-        }];
-
         {
             let mut writer = SnapshotWriter::create(&path, 0)?;
-            for entry in &entries {
-                writer.write_entry(entry)?;
-            }
+            writer.write_entry(&SnapEntry {
+                key: "empty_vecs".into(),
+                value: empty,
+                expires_at_ms: 5000,
+            })?;
             writer.finish()?;
         }
-
         let mut reader = SnapshotReader::open(&path)?;
-        let got = reader.read_entry()?.unwrap();
-        assert_eq!(entries[0], got);
-        reader.verify_footer()?;
+        assert!(matches!(
+            reader.read_entry(),
+            Err(FormatError::InvalidData(_))
+        ));
+
+        // Zero dim must also be rejected on decode
+        let zero_dim = SnapValue::Vector {
+            metric: 0,
+            quantization: 0,
+            connectivity: 16,
+            expansion_add: 64,
+            dim: 0,
+            elements: vec![("e".into(), vec![])],
+        };
+        let bytes = serialize_snap_value(&zero_dim)?;
+        assert!(matches!(
+            deserialize_snap_value(&bytes),
+            Err(FormatError::InvalidData(_))
+        ));
         Ok(())
     }
 
@@ -1164,6 +1284,7 @@ mod tests {
             fields[..4].copy_from_slice(&0u32.to_le_bytes());
             fields[4..8].copy_from_slice(&crc32fast::Hasher::new().finalize().to_le_bytes());
             fields[8..10].copy_from_slice(&0u16.to_le_bytes());
+            fields[10..18].copy_from_slice(&1u64.to_le_bytes());
             frame::write_frame_to(&mut forged, &fields)?;
             fs::write(&path, forged)?;
             assert!(read_all(&path).is_err());
@@ -1341,12 +1462,97 @@ mod tests {
     }
 
     #[test]
-    fn snap_value_refuses_scores_that_are_not_finite() {
-        for score in [f64::NAN, f64::INFINITY] {
-            let value = SnapValue::SortedSet(vec![(score, "m".into())]);
-            let data = serialize_snap_value(&value).unwrap();
-            assert!(deserialize_snap_value(&data).is_err());
+    fn snap_value_refuses_nan_scores() {
+        let value = SnapValue::SortedSet(vec![(f64::NAN, "m".into())]);
+        let data = serialize_snap_value(&value).unwrap();
+        assert!(matches!(
+            deserialize_snap_value(&data),
+            Err(FormatError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn snap_value_allows_infinite_sorted_set_scores_round_trip() -> Result {
+        let original = SnapValue::SortedSet(vec![
+            (f64::NEG_INFINITY, "neg".into()),
+            (0.0, "zero".into()),
+            (f64::INFINITY, "pos".into()),
+        ]);
+        let data = serialize_snap_value(&original)?;
+        assert_eq!(deserialize_snap_value(&data)?, original);
+
+        let dir = temp_dir();
+        let path = dir.path().join("zset_inf.snap");
+        let entry = SnapEntry {
+            key: "z".into(),
+            value: original,
+            expires_at_ms: 0,
+        };
+        {
+            let mut writer = SnapshotWriter::create(&path, 0)?;
+            writer.write_entry(&entry)?;
+            writer.finish()?;
         }
+        let mut reader = SnapshotReader::open(&path)?;
+        assert_eq!(reader.read_entry()?, Some(entry));
+        reader.verify_footer()?;
+        Ok(())
+    }
+
+    #[test]
+    fn two_empty_snapshots_have_distinct_nonzero_ids() -> Result {
+        let dir = temp_dir();
+        let p1 = dir.path().join("empty1.snap");
+        let p2 = dir.path().join("empty2.snap");
+
+        let id1 = SnapshotWriter::create(&p1, 0)?.finish()?;
+        let id2 = SnapshotWriter::create(&p2, 0)?.finish()?;
+        assert_ne!(id1, 0);
+        assert_ne!(id2, 0);
+        assert_ne!(id1, id2);
+
+        assert_eq!(SnapshotReader::open(&p1)?.verify_footer()?, id1);
+        assert_eq!(SnapshotReader::open(&p2)?.verify_footer()?, id2);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_ten_byte_trailer_still_reads_cleanly_and_zero_v2_id_rejected() -> Result {
+        // Construct a legacy 10-byte trailer snapshot manually
+        let mut raw = Vec::new();
+        frame::write_header(&mut raw, format::SNAP_MAGIC, None)?;
+        format::write_u16(&mut raw, 2)?;
+        frame::write_frame_to(&mut raw, &[])?;
+        let crc = crc32fast::Hasher::new().finalize();
+        let mut legacy = [0u8; LEGACY_TRAILER_LEN];
+        legacy[..4].copy_from_slice(&0u32.to_le_bytes());
+        legacy[4..8].copy_from_slice(&crc.to_le_bytes());
+        legacy[8..10].copy_from_slice(&2u16.to_le_bytes());
+        frame::write_frame_to(&mut raw, &legacy)?;
+
+        let mut decoder = Decoder::new(raw.as_slice(), None)?;
+        assert_eq!(decoder.shard_id, 2);
+        assert_eq!(decoder.read_entry()?, None);
+        assert_eq!(decoder.finish()?, u64::from(crc));
+
+        // Now construct an 18-byte trailer with snapshot_id == 0 -> must be rejected
+        let mut bad = Vec::new();
+        frame::write_header(&mut bad, format::SNAP_MAGIC, None)?;
+        format::write_u16(&mut bad, 2)?;
+        frame::write_frame_to(&mut bad, &[])?;
+        let mut zero_id = [0u8; TRAILER_LEN];
+        zero_id[..4].copy_from_slice(&0u32.to_le_bytes());
+        zero_id[4..8].copy_from_slice(&crc.to_le_bytes());
+        zero_id[8..10].copy_from_slice(&2u16.to_le_bytes());
+        // snapshot_id left as 0
+        frame::write_frame_to(&mut bad, &zero_id)?;
+
+        let mut decoder = Decoder::new(bad.as_slice(), None)?;
+        assert!(matches!(
+            decoder.read_entry(),
+            Err(FormatError::InvalidData(_))
+        ));
+        Ok(())
     }
 
     #[cfg(feature = "vector")]

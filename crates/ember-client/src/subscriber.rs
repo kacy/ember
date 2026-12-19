@@ -17,6 +17,11 @@ use crate::connection::{Client, ClientError};
 use crate::decode::bulk_bytes;
 use crate::frame_builder;
 
+/// Maximum number of pub/sub messages buffered while waiting for subscribe or
+/// unsubscribe confirmations. Caps memory usage if a busy channel floods the
+/// connection before confirmations arrive.
+const MAX_PENDING_MESSAGES: usize = 4096;
+
 /// A message pushed by the server to a subscribed connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -90,20 +95,40 @@ impl Subscriber {
         self.remaining
     }
 
+    /// Whether an earlier failure or cancelled operation left the underlying
+    /// connection unusable.
+    pub fn is_broken(&self) -> bool {
+        self.inner.is_broken()
+    }
+
     /// Blocks until the next message arrives on any subscribed channel or
     /// pattern.
     ///
     /// Subscription confirmation frames are processed silently — only actual
     /// message frames are returned.
     pub async fn recv(&mut self) -> Result<Message, ClientError> {
+        if self.inner.is_broken() {
+            return Err(ClientError::Disconnected);
+        }
         if let Some(msg) = self.pending.pop_front() {
             return Ok(msg);
         }
+        let mut tx = self.inner.begin_exchange()?;
         loop {
-            match parse_push(self.inner.read_message().await?)? {
-                Push::Message(msg) => return Ok(msg),
+            match parse_push(tx.read_message().await?)? {
+                Push::Message(msg) => {
+                    tx.commit();
+                    return Ok(msg);
+                }
                 Push::Confirmation { kind, name, count } => {
-                    self.apply_confirmation(kind.as_ref(), name, count);
+                    apply_confirmation(
+                        &mut self.channels,
+                        &mut self.patterns,
+                        &mut self.remaining,
+                        kind.as_ref(),
+                        name,
+                        count,
+                    );
                 }
             }
         }
@@ -161,6 +186,9 @@ impl Subscriber {
     /// Unsubscribes from all remaining channels and patterns, then returns the
     /// underlying [`Client`] ready for normal request-response commands.
     pub async fn into_client(mut self) -> Result<Client, ClientError> {
+        if self.inner.is_broken() {
+            return Err(ClientError::Disconnected);
+        }
         if !self.channels.is_empty() {
             self.unsubscribe(&[]).await?;
         }
@@ -173,48 +201,74 @@ impl Subscriber {
     /// Sends `command` with `names` and reads replies until `expected`
     /// confirmations have arrived. Messages that arrive in between are kept
     /// for [`recv`](Self::recv), so none is lost or taken for a confirmation.
+    ///
+    /// Holds the connection poisoned across the entire write + confirmation
+    /// loop: cancellation, timeouts, protocol/server errors (including partial
+    /// multi-channel errors), or overflowing `pending` all leave the underlying
+    /// connection marked broken to prevent stream desync.
     async fn send_and_confirm(
         &mut self,
         command: &'static [u8],
         names: &[&str],
         expected: usize,
     ) -> Result<(), ClientError> {
+        let mut tx = self.inner.begin_exchange()?;
         let frame = frame_builder::cmd_args(command, names);
-        self.inner.write_frame(frame).await?;
+        tx.write_frame(frame).await?;
 
         let mut confirmed = 0;
         while confirmed < expected {
-            match parse_push(self.inner.read_message().await?)? {
-                Push::Message(msg) => self.pending.push_back(msg),
+            match parse_push(tx.read_response().await?)? {
+                Push::Message(msg) => {
+                    if self.pending.len() >= MAX_PENDING_MESSAGES {
+                        return Err(ClientError::Protocol(format!(
+                            "pending pub/sub message buffer exceeded limit of {MAX_PENDING_MESSAGES}"
+                        )));
+                    }
+                    self.pending.push_back(msg);
+                }
                 Push::Confirmation { kind, name, count } => {
-                    self.apply_confirmation(kind.as_ref(), name, count);
+                    apply_confirmation(
+                        &mut self.channels,
+                        &mut self.patterns,
+                        &mut self.remaining,
+                        kind.as_ref(),
+                        name,
+                        count,
+                    );
                     confirmed += 1;
                 }
             }
         }
+        tx.commit();
         Ok(())
     }
+}
 
-    fn apply_confirmation(&mut self, kind: &[u8], name: Option<Bytes>, count: Option<usize>) {
-        match (kind, name) {
-            (b"subscribe", Some(name)) => {
-                self.channels.insert(name);
-            }
-            (b"unsubscribe", Some(name)) => {
-                self.channels.remove(&name);
-            }
-            (b"psubscribe", Some(name)) => {
-                self.patterns.insert(name);
-            }
-            (b"punsubscribe", Some(name)) => {
-                self.patterns.remove(&name);
-            }
-            _ => {}
+fn apply_confirmation(
+    channels: &mut HashSet<Bytes>,
+    patterns: &mut HashSet<Bytes>,
+    remaining: &mut usize,
+    kind: &[u8],
+    name: Option<Bytes>,
+    count: usize,
+) {
+    match (kind, name) {
+        (b"subscribe", Some(name)) => {
+            channels.insert(name);
         }
-        if let Some(remaining) = count {
-            self.remaining = remaining;
+        (b"unsubscribe", Some(name)) => {
+            channels.remove(&name);
         }
+        (b"psubscribe", Some(name)) => {
+            patterns.insert(name);
+        }
+        (b"punsubscribe", Some(name)) => {
+            patterns.remove(&name);
+        }
+        _ => {}
     }
+    *remaining = count;
 }
 
 /// A frame pushed to a subscribed connection.
@@ -226,7 +280,7 @@ enum Push {
     Confirmation {
         kind: Bytes,
         name: Option<Bytes>,
-        count: Option<usize>,
+        count: usize,
     },
 }
 
@@ -287,30 +341,44 @@ fn parse_push(frame: Frame) -> Result<Push, ClientError> {
                 pattern: Some(pattern),
             }))
         }
-        // subscribe / unsubscribe / psubscribe / punsubscribe confirmations
-        _ => {
+        b"subscribe" | b"unsubscribe" | b"psubscribe" | b"punsubscribe" => {
             let name = match second {
                 Frame::Bulk(b) => Some(b),
-                _ => None,
+                Frame::Null => None,
+                other => {
+                    return Err(ClientError::Protocol(format!(
+                        "expected bulk or null for confirmation name, got {other:?}"
+                    )));
+                }
             };
             let count = match third {
-                Frame::Integer(n) if n >= 0 => Some(n as usize),
-                _ => None,
+                Frame::Integer(n) if n >= 0 => n as usize,
+                other => {
+                    return Err(ClientError::Protocol(format!(
+                        "expected non-negative integer for subscription count, got {other:?}"
+                    )));
+                }
             };
             Ok(Push::Confirmation { kind, name, count })
         }
+        other => Err(ClientError::Protocol(format!(
+            "unexpected push frame kind: {:?}",
+            String::from_utf8_lossy(other)
+        ))),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use bytes::{Bytes, BytesMut};
     use ember_protocol::types::Frame;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{parse_push, Message, Push};
-    use crate::connection::{Client, ClientError};
+    use super::{parse_push, Message, Push, MAX_PENDING_MESSAGES};
+    use crate::connection::{Client, ClientConfig, ClientError};
 
     fn bulk(b: &[u8]) -> Frame {
         Frame::Bulk(Bytes::copy_from_slice(b))
@@ -371,7 +439,7 @@ mod tests {
             Push::Confirmation { kind, name, count } => {
                 assert_eq!(kind, Bytes::from_static(b"punsubscribe"));
                 assert_eq!(name, Some(Bytes::from_static(b"news:*")));
-                assert_eq!(count, Some(1));
+                assert_eq!(count, 1);
             }
             Push::Message(_) => panic!("expected confirmation"),
         }
@@ -486,5 +554,300 @@ mod tests {
         // into_client cleans up b and returns a working Client.
         let mut client = sub.into_client().await.unwrap();
         client.ping().await.unwrap();
+    }
+
+    #[test]
+    fn parse_push_rejects_unknown_tags_and_invalid_confirmation_fields() {
+        // Unknown 3-element array tag must NOT be silently accepted as a Confirmation.
+        for bad_tag in [b"unknown".as_slice(), b"pong", b"smessage", b"SUBSCRIBE"] {
+            assert!(
+                matches!(
+                    parse_push(Frame::Array(vec![
+                        bulk(bad_tag),
+                        bulk(b"ch"),
+                        Frame::Integer(1),
+                    ])),
+                    Err(ClientError::Protocol(_))
+                ),
+                "tag {:?} should be rejected",
+                String::from_utf8_lossy(bad_tag)
+            );
+        }
+
+        // All four canonical confirmation tags are accepted, including Null channel name.
+        for tag in [
+            b"subscribe".as_slice(),
+            b"unsubscribe",
+            b"psubscribe",
+            b"punsubscribe",
+        ] {
+            let conf = parse_push(Frame::Array(vec![
+                bulk(tag),
+                Frame::Null,
+                Frame::Integer(0),
+            ]))
+            .unwrap();
+            assert!(matches!(
+                conf,
+                Push::Confirmation {
+                    name: None,
+                    count: 0,
+                    ..
+                }
+            ));
+        }
+
+        // Invalid name or negative/non-integer count in a confirmation is rejected.
+        assert!(matches!(
+            parse_push(Frame::Array(vec![
+                bulk(b"subscribe"),
+                Frame::Integer(99),
+                Frame::Integer(1),
+            ])),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_push(Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"ch"),
+                Frame::Integer(-1),
+            ])),
+            Err(ClientError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_push(Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"ch"),
+                bulk(b"1"),
+            ])),
+            Err(ClientError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_and_confirm_caps_pending_messages_and_marks_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+
+            // Confirm initial SUBSCRIBE a.
+            let _ = sock.read(&mut buf).await.unwrap();
+            let out = serialize(&Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"a"),
+                Frame::Integer(1),
+            ]));
+            sock.write_all(&out).await.unwrap();
+
+            // Read SUBSCRIBE b, then flood MAX_PENDING_MESSAGES + 1 messages without confirming.
+            let _ = sock.read(&mut buf).await.unwrap();
+            let msg_bytes = serialize(&Frame::Array(vec![
+                bulk(b"message"),
+                bulk(b"a"),
+                bulk(b"flood"),
+            ]));
+            let mut batch = BytesMut::with_capacity(msg_bytes.len() * 64);
+            for i in 0..=MAX_PENDING_MESSAGES {
+                batch.extend_from_slice(&msg_bytes);
+                if batch.len() >= 16 * 1024 || i == MAX_PENDING_MESSAGES {
+                    if sock.write_all(&batch).await.is_err() {
+                        break;
+                    }
+                    batch.clear();
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = Client::connect("127.0.0.1", port).await.unwrap();
+        let mut sub = client.subscribe(&["a"]).await.unwrap();
+        assert!(!sub.is_broken());
+
+        let err = sub.subscribe(&["b"]).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Protocol(_)),
+            "expected Protocol error on pending overflow, got {err:?}"
+        );
+        assert!(sub.is_broken());
+        assert!(matches!(sub.recv().await, Err(ClientError::Disconnected)));
+        assert!(matches!(
+            sub.subscribe(&["c"]).await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_and_confirm_enforces_read_timeout_and_marks_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+
+            // Confirm initial SUBSCRIBE a.
+            let _ = sock.read(&mut buf).await.unwrap();
+            let out = serialize(&Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"a"),
+                Frame::Integer(1),
+            ]));
+            sock.write_all(&out).await.unwrap();
+
+            // Accept SUBSCRIBE b and stall forever.
+            let _ = sock.read(&mut buf).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let cfg = ClientConfig::new().with_read_timeout(Some(Duration::from_millis(60)));
+        let client = Client::connect_with_config("127.0.0.1", port, &cfg)
+            .await
+            .unwrap();
+        let mut sub = client.subscribe(&["a"]).await.unwrap();
+
+        let err = sub.subscribe(&["b"]).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(sub.is_broken());
+        assert!(matches!(
+            sub.into_client().await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn frame_error_during_multi_channel_subscribe_marks_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+
+            // Confirm initial SUBSCRIBE a.
+            let _ = sock.read(&mut buf).await.unwrap();
+            let out = serialize(&Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"a"),
+                Frame::Integer(1),
+            ]));
+            sock.write_all(&out).await.unwrap();
+
+            // SUBSCRIBE b c d -> confirm b, then send Error for c (and another Error for d).
+            let _ = sock.read(&mut buf).await.unwrap();
+            let mut out = serialize(&Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"b"),
+                Frame::Integer(2),
+            ]));
+            out.extend_from_slice(&serialize(&Frame::Error(
+                "ERR max subscriptions per connection reached".into(),
+            )));
+            out.extend_from_slice(&serialize(&Frame::Error(
+                "ERR max subscriptions per connection reached".into(),
+            )));
+            sock.write_all(&out).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = Client::connect("127.0.0.1", port).await.unwrap();
+        let mut sub = client.subscribe(&["a"]).await.unwrap();
+
+        let err = sub.subscribe(&["b", "c", "d"]).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Server(_)),
+            "expected Server error, got {err:?}"
+        );
+        assert!(sub.is_broken());
+        assert!(matches!(sub.recv().await, Err(ClientError::Disconnected)));
+        assert!(matches!(
+            sub.into_client().await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_send_and_confirm_mid_confirmation_marks_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+
+            // Confirm initial SUBSCRIBE a.
+            let _ = sock.read(&mut buf).await.unwrap();
+            let out = serialize(&Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"a"),
+                Frame::Integer(1),
+            ]));
+            sock.write_all(&out).await.unwrap();
+
+            // Confirm b, then stall before confirming c.
+            let _ = sock.read(&mut buf).await.unwrap();
+            let out = serialize(&Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"b"),
+                Frame::Integer(2),
+            ]));
+            sock.write_all(&out).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = Client::connect("127.0.0.1", port).await.unwrap();
+        let mut sub = client.subscribe(&["a"]).await.unwrap();
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(30), sub.subscribe(&["b", "c"])).await;
+        assert!(cancelled.is_err());
+        assert!(sub.is_broken());
+        assert!(matches!(sub.recv().await, Err(ClientError::Disconnected)));
+        assert!(matches!(
+            sub.into_client().await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_recv_marks_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+
+            let _ = sock.read(&mut buf).await.unwrap();
+            let out = serialize(&Frame::Array(vec![
+                bulk(b"subscribe"),
+                bulk(b"a"),
+                Frame::Integer(1),
+            ]));
+            sock.write_all(&out).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = Client::connect("127.0.0.1", port).await.unwrap();
+        let mut sub = client.subscribe(&["a"]).await.unwrap();
+
+        let cancelled = tokio::time::timeout(Duration::from_millis(30), sub.recv()).await;
+        assert!(cancelled.is_err());
+        assert!(sub.is_broken());
+        assert!(matches!(sub.recv().await, Err(ClientError::Disconnected)));
+        assert!(matches!(
+            sub.into_client().await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
     }
 }

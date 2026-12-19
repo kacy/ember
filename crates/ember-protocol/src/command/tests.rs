@@ -4102,3 +4102,219 @@ fn invalid_command_frame_has_no_double_err_prefix() {
         );
     }
 }
+
+#[test]
+fn acl_name_subcommands_use_pipe_notation() {
+    let cases: &[(&[&str], &str)] = &[
+        // acl
+        (&["ACL", "WHOAMI"], "acl|whoami"),
+        (&["ACL", "LIST"], "acl|list"),
+        (&["ACL", "USERS"], "acl|users"),
+        (&["ACL", "GETUSER", "u"], "acl|getuser"),
+        (&["ACL", "SETUSER", "u"], "acl|setuser"),
+        (&["ACL", "DELUSER", "u"], "acl|deluser"),
+        (&["ACL", "CAT"], "acl|cat"),
+        // config
+        (&["CONFIG", "GET", "*"], "config|get"),
+        (&["CONFIG", "SET", "k", "v"], "config|set"),
+        (&["CONFIG", "REWRITE"], "config|rewrite"),
+        // client
+        (&["CLIENT", "ID"], "client|id"),
+        (&["CLIENT", "GETNAME"], "client|getname"),
+        (&["CLIENT", "SETNAME", "c1"], "client|setname"),
+        (&["CLIENT", "LIST"], "client|list"),
+        // slowlog
+        (&["SLOWLOG", "GET"], "slowlog|get"),
+        (&["SLOWLOG", "LEN"], "slowlog|len"),
+        (&["SLOWLOG", "RESET"], "slowlog|reset"),
+        // cluster
+        (&["CLUSTER", "INFO"], "cluster|info"),
+        (&["CLUSTER", "NODES"], "cluster|nodes"),
+        (&["CLUSTER", "SLOTS"], "cluster|slots"),
+        (&["CLUSTER", "KEYSLOT", "k"], "cluster|keyslot"),
+        (&["CLUSTER", "MYID"], "cluster|myid"),
+        (&["CLUSTER", "MEET", "127.0.0.1", "6379"], "cluster|meet"),
+        (&["CLUSTER", "ADDSLOTS", "0"], "cluster|addslots"),
+        (
+            &["CLUSTER", "ADDSLOTSRANGE", "0", "10"],
+            "cluster|addslotsrange",
+        ),
+        (&["CLUSTER", "DELSLOTS", "0"], "cluster|delslots"),
+        (&["CLUSTER", "FORGET", "node1"], "cluster|forget"),
+        (
+            &["CLUSTER", "SETSLOT", "0", "IMPORTING", "n1"],
+            "cluster|setslot",
+        ),
+        (
+            &["CLUSTER", "SETSLOT", "0", "MIGRATING", "n1"],
+            "cluster|setslot",
+        ),
+        (
+            &["CLUSTER", "SETSLOT", "0", "NODE", "n1"],
+            "cluster|setslot",
+        ),
+        (&["CLUSTER", "SETSLOT", "0", "STABLE"], "cluster|setslot"),
+        (&["CLUSTER", "REPLICATE", "n1"], "cluster|replicate"),
+        (&["CLUSTER", "FAILOVER"], "cluster|failover"),
+        (
+            &["CLUSTER", "COUNTKEYSINSLOT", "0"],
+            "cluster|countkeysinslot",
+        ),
+        (
+            &["CLUSTER", "GETKEYSINSLOT", "0", "10"],
+            "cluster|getkeysinslot",
+        ),
+        // pubsub
+        (&["PUBSUB", "CHANNELS"], "pubsub|channels"),
+        (&["PUBSUB", "NUMSUB", "ch"], "pubsub|numsub"),
+        (&["PUBSUB", "NUMPAT"], "pubsub|numpat"),
+        // object
+        (&["OBJECT", "ENCODING", "k"], "object|encoding"),
+        (&["OBJECT", "REFCOUNT", "k"], "object|refcount"),
+        // memory
+        (&["MEMORY", "USAGE", "k"], "memory|usage"),
+        // command
+        (&["COMMAND"], "command"),
+        (&["COMMAND", "COUNT"], "command|count"),
+        (&["COMMAND", "INFO", "GET"], "command|info"),
+        (&["COMMAND", "DOCS", "GET"], "command|docs"),
+        (&["COMMAND", "LIST"], "command|list"),
+        (&["COMMAND", "GETKEYS"], "command|getkeys"),
+        // top-level commands delegate to command_name()
+        (&["GET", "k"], "get"),
+        (&["SET", "k", "v"], "set"),
+        (&["VADD", "k", "e", "1", "2"], "vadd"),
+        (
+            &["VADD_BATCH", "k", "DIM", "2", "e", "1", "2"],
+            "vadd_batch",
+        ),
+        (&["PROTO.SET", "k", "T", "d"], "proto.set"),
+        (
+            &["MIGRATE", "127.0.0.1", "6379", "k", "0", "100"],
+            "migrate",
+        ),
+        (&["RESTORE", "k", "0", "d"], "restore"),
+        (&["ASKING"], "asking"),
+    ];
+
+    for (parts, expected) in cases {
+        let parsed = Command::from_frame(cmd(parts)).expect("example should parse");
+        assert_eq!(parsed.acl_name(), *expected, "for {parts:?}");
+    }
+
+    // Direct construction with lowercase subcommand on Command::Command works too.
+    let lower_cmd = Command::Command {
+        subcommand: Some("info".into()),
+        args: vec![],
+    };
+    assert_eq!(lower_cmd.acl_name(), "command|info");
+}
+
+#[test]
+fn normalize_acl_command_name_accepts_every_table_example() {
+    let subcommand_parents = [
+        "ACL", "CLIENT", "CLUSTER", "CONFIG", "MEMORY", "OBJECT", "PUBSUB", "SLOWLOG",
+    ];
+    for example in table::examples() {
+        let parsed = table::parse_example(example)
+            .unwrap_or_else(|e| panic!("failed to parse example {example:?}: {e}"));
+        let acl_name = parsed.acl_name();
+
+        assert_eq!(
+            normalize_acl_command_name(acl_name),
+            Some(acl_name),
+            "acl_name {acl_name:?} from {example:?} must normalize to itself"
+        );
+        assert_eq!(
+            normalize_acl_command_name(&acl_name.to_ascii_uppercase()),
+            Some(acl_name),
+            "uppercase acl_name from {example:?} must normalize"
+        );
+        assert!(
+            !acl_name.starts_with("cluster_"),
+            "{example:?} should use cluster|subcmd, not {acl_name:?}"
+        );
+        if let Some(first) = example.split(' ').next() {
+            if subcommand_parents.contains(&first) {
+                assert!(
+                    acl_name.contains('|'),
+                    "{example:?} should have subcommand acl_name, got {acl_name:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn normalize_acl_command_name_handles_aliases_containers_legacy_and_unknown() {
+    // Aliases parsed into another variant
+    for alias in ["setex", "SETEX", "psetex", "PSETEX", "setnx", "SetNx"] {
+        assert_eq!(normalize_acl_command_name(alias), Some("set"));
+    }
+    assert_eq!(normalize_acl_command_name("substr"), Some("getrange"));
+    assert_eq!(normalize_acl_command_name("SUBSTR"), Some("getrange"));
+
+    // Parent container names
+    for parent in [
+        "acl", "client", "cluster", "command", "config", "memory", "object", "pubsub", "slowlog",
+    ] {
+        assert_eq!(normalize_acl_command_name(parent), Some(parent));
+        assert_eq!(
+            normalize_acl_command_name(&parent.to_ascii_uppercase()),
+            Some(parent)
+        );
+    }
+
+    // Legacy underscore cluster command names
+    for (legacy, canonical) in [
+        ("cluster_info", "cluster|info"),
+        ("cluster_nodes", "cluster|nodes"),
+        ("cluster_slots", "cluster|slots"),
+        ("cluster_keyslot", "cluster|keyslot"),
+        ("cluster_myid", "cluster|myid"),
+        ("cluster_setslot", "cluster|setslot"),
+        ("CLUSTER_SETSLOT", "cluster|setslot"),
+        ("cluster_meet", "cluster|meet"),
+        ("cluster_addslots", "cluster|addslots"),
+        ("cluster_addslotsrange", "cluster|addslotsrange"),
+        ("cluster_delslots", "cluster|delslots"),
+        ("cluster_forget", "cluster|forget"),
+        ("cluster_replicate", "cluster|replicate"),
+        ("cluster_failover", "cluster|failover"),
+        ("cluster_countkeysinslot", "cluster|countkeysinslot"),
+        ("cluster_getkeysinslot", "cluster|getkeysinslot"),
+    ] {
+        assert_eq!(normalize_acl_command_name(legacy), Some(canonical));
+    }
+
+    // Vector and protobuf commands
+    assert_eq!(normalize_acl_command_name("vadd"), Some("vadd"));
+    assert_eq!(normalize_acl_command_name("VADD_BATCH"), Some("vadd_batch"));
+    assert_eq!(normalize_acl_command_name("PROTO.SET"), Some("proto.set"));
+    assert_eq!(
+        normalize_acl_command_name("proto.register"),
+        Some("proto.register")
+    );
+
+    // Unknown and invalid names are rejected
+    for bad in [
+        "",
+        "foo",
+        "notacommand",
+        "unknown",
+        "acl|bogus",
+        "config|bogus",
+        "cluster|bogus",
+        "command|bogus",
+        "get|sub",
+        "gët",
+    ] {
+        assert_eq!(
+            normalize_acl_command_name(bad),
+            None,
+            "expected None for {bad:?}"
+        );
+    }
+    let long = "a".repeat(128);
+    assert_eq!(normalize_acl_command_name(&long), None);
+}

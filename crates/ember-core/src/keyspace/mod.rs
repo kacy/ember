@@ -41,6 +41,9 @@ pub use string::{ExpiryUpdate, SetCondition};
 const WRONGTYPE_MSG: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 const OOM_MSG: &str = "OOM command not allowed when used memory > 'maxmemory'";
 
+/// Largest string `APPEND`, `SETRANGE`, and `SETBIT` may build: 512 MB.
+pub(crate) const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
+
 /// Error returned when a command is used against a key holding the wrong type.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{WRONGTYPE_MSG}")]
@@ -128,12 +131,85 @@ impl From<WriteError> for IncrFloatError {
     }
 }
 
-/// Error returned when RENAME fails because the source key doesn't exist.
+/// Error returned when RENAME fails.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RenameError {
     /// The source key does not exist.
     #[error("ERR no such key")]
     NoSuchKey,
+    /// Memory limit reached and eviction couldn't free enough space.
+    #[error("{OOM_MSG}")]
+    OutOfMemory,
+}
+
+/// Errors that can occur during ZADD operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ZAddError {
+    /// Key holds a non-sorted-set type.
+    #[error("{WRONGTYPE_MSG}")]
+    WrongType,
+    /// A score is NaN.
+    #[error("ERR score is not a valid float")]
+    InvalidScore,
+    /// Memory limit reached and eviction couldn't free enough space.
+    #[error("{OOM_MSG}")]
+    OutOfMemory,
+}
+
+impl From<WrongType> for ZAddError {
+    fn from(_: WrongType) -> Self {
+        ZAddError::WrongType
+    }
+}
+
+impl From<WriteError> for ZAddError {
+    fn from(e: WriteError) -> Self {
+        match e {
+            WriteError::WrongType => ZAddError::WrongType,
+            WriteError::OutOfMemory => ZAddError::OutOfMemory,
+        }
+    }
+}
+
+/// Errors that can occur during APPEND operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AppendError {
+    /// Key holds a non-string type.
+    #[error("{WRONGTYPE_MSG}")]
+    WrongType,
+    /// Resulting string would exceed the 512 MB limit.
+    #[error("ERR string exceeds maximum allowed size (512MB)")]
+    ExceedsMaxSize,
+    /// Memory limit reached and eviction couldn't free enough space.
+    #[error("{OOM_MSG}")]
+    OutOfMemory,
+}
+
+impl From<WriteError> for AppendError {
+    fn from(e: WriteError) -> Self {
+        match e {
+            WriteError::WrongType => AppendError::WrongType,
+            WriteError::OutOfMemory => AppendError::OutOfMemory,
+        }
+    }
+}
+
+/// Errors that can occur during bounded random sampling (`HRANDFIELD`,
+/// `SRANDMEMBER`, `ZRANDMEMBER`).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RandomSampleError {
+    /// Key holds a different type than expected.
+    #[error("{WRONGTYPE_MSG}")]
+    WrongType,
+    /// Sampled output would exceed the per-reply byte budget.
+    #[error("ERR random sample reply exceeds maximum size")]
+    ReplyTooLarge,
+}
+
+impl From<WrongType> for RandomSampleError {
+    fn from(_: WrongType) -> Self {
+        RandomSampleError::WrongType
+    }
 }
 
 /// Error returned by COPY.
@@ -227,6 +303,10 @@ pub enum VectorWriteError {
     /// usearch index error (dimension mismatch, non-finite value, capacity, etc).
     #[error("ERR vector index: {0}")]
     IndexError(String),
+    /// usearch index error while updating an existing element; the old element
+    /// was removed from memory so the AOF/replicas must record a `VRem`.
+    #[error("ERR vector index: {0}")]
+    IndexErrorRemoved(String),
 }
 
 /// Errors from vector similarity search (`VSIM`).
@@ -369,10 +449,23 @@ impl Entry {
     }
 
     /// Returns the estimated memory footprint of this entry: key, value,
-    /// and overhead. Every value type counts its own size, so this is O(1).
+    /// and overhead (excluding any auxiliary expiry-set tracking). Every value
+    /// type counts its own size, so this is O(1).
     #[inline]
     pub(super) fn entry_size(&self, key: &str) -> usize {
         key.len() + self.value_size() + memory::ENTRY_OVERHEAD
+    }
+
+    /// Returns the total tracked memory footprint of this entry, including its
+    /// entry in `Keyspace::expiring` when a TTL is set.
+    #[inline]
+    pub(super) fn total_size(&self, key: &str) -> usize {
+        let expiry_size = if self.expires_at_ms != time::NO_EXPIRY {
+            memory::expiry_entry_size(key)
+        } else {
+            0
+        };
+        self.entry_size(key).saturating_add(expiry_size)
     }
 
     /// Returns the estimated size of the value.
@@ -424,6 +517,18 @@ const EVICTION_SAMPLE_SIZE: usize = 16;
 /// over.
 const MAX_TRACKED_VERSIONS: usize = 1 << 20;
 
+/// Maximum combined bytes tracked in [`Keyspace::versions`] (16 MiB).
+/// Prevents watching large nonexistent keys from consuming unbounded memory.
+const MAX_TRACKED_VERSION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Fixed per-entry overhead in `Keyspace::versions` (`CompactString` + `u64`).
+const VERSION_ENTRY_OVERHEAD: usize = 32;
+
+#[inline]
+fn version_entry_bytes(key: &str) -> usize {
+    key.len().saturating_add(VERSION_ENTRY_OVERHEAD)
+}
+
 /// The core key-value store.
 ///
 /// All operations are single-threaded per shard — no internal locking.
@@ -459,6 +564,8 @@ pub struct Keyspace {
     /// Side table for WATCH/EXEC version tracking. Only populated for
     /// keys that have been WATCHed.
     versions: AHashMap<CompactString, u64>,
+    /// Approximate tracked bytes across `versions`.
+    version_bytes: usize,
     /// Whether to update `last_access_secs` on every access (`AllKeysLru`).
     track_access: bool,
 }
@@ -487,6 +594,7 @@ impl Keyspace {
             drop_handle: None,
             next_version: 0,
             versions: AHashMap::new(),
+            version_bytes: 0,
             track_access,
         }
     }
@@ -520,15 +628,21 @@ impl Keyspace {
     /// too, so creating a watched key counts as a change.
     pub fn key_version(&mut self, key: &str) -> u64 {
         self.remove_if_expired(key);
-        if self.versions.len() >= MAX_TRACKED_VERSIONS && !self.versions.contains_key(key) {
+        if let Some(&ver) = self.versions.get(key) {
+            return ver;
+        }
+        let entry_bytes = version_entry_bytes(key);
+        if self.versions.len() >= MAX_TRACKED_VERSIONS
+            || self.version_bytes.saturating_add(entry_bytes) > MAX_TRACKED_VERSION_BYTES
+        {
             // Forgetting every version changes them all, so open WATCHes
             // abort instead of missing a write.
             self.forget_versions();
         }
-        *self
-            .versions
-            .entry(CompactString::from(key))
-            .or_insert(self.next_version)
+        let ver = self.next_version;
+        self.versions.insert(CompactString::from(key), ver);
+        self.version_bytes = self.version_bytes.saturating_add(entry_bytes);
+        ver
     }
 
     /// Returns the tracked WATCH version of `key` without starting to track
@@ -548,7 +662,11 @@ impl Keyspace {
             return;
         }
         if self.versions.remove(key).is_some() {
+            self.version_bytes = self.version_bytes.saturating_sub(version_entry_bytes(key));
             self.next_version += 1;
+            if self.versions.is_empty() && self.versions.capacity() > 64 {
+                self.versions.shrink_to(0);
+            }
         }
     }
 
@@ -557,6 +675,8 @@ impl Keyspace {
     fn forget_versions(&mut self) {
         if !self.versions.is_empty() {
             self.versions.clear();
+            self.versions.shrink_to(0);
+            self.version_bytes = 0;
             self.next_version += 1;
         }
     }
@@ -709,7 +829,7 @@ impl Keyspace {
     ) -> Result<(), WriteError> {
         let existing_idx = self.live_index(key);
         if let Some(ref value) = value {
-            let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(key));
+            let old_size = existing_idx.map_or(0, |idx| self.entries[idx].total_size(key));
             let new_size = memory::entry_size(key, value);
             if !self.enforce_memory_limit(key, new_size.saturating_sub(old_size)) {
                 return Err(WriteError::OutOfMemory);
@@ -735,15 +855,18 @@ impl Keyspace {
     }
 
     /// Updates the set of keys with a TTL when `key` goes from having one
-    /// or not (`had_expiry`) to having one or not (`has_expiry`).
+    /// or not (`had_expiry`) to having one or not (`has_expiry`), charging or
+    /// releasing the expiry-set entry's memory footprint accordingly.
     #[inline]
     pub(super) fn track_expiry(&mut self, key: &str, had_expiry: bool, has_expiry: bool) {
         match (had_expiry, has_expiry) {
             (false, true) => {
-                self.expiring.insert(key.into());
+                if self.expiring.insert(key.into()) {
+                    self.memory.add_bytes(memory::expiry_entry_size(key));
+                }
             }
-            (true, false) => {
-                self.expiring.swap_remove(key);
+            (true, false) if self.expiring.swap_remove(key) => {
+                self.memory.remove_bytes(memory::expiry_entry_size(key));
             }
             _ => {}
         }
@@ -848,7 +971,7 @@ impl Keyspace {
             .iter()
             .enumerate()
             .filter(|&(i, key)| !protect[..i].contains(key))
-            .filter_map(|(_, &key)| self.entries.get(key).map(|e| e.entry_size(key)))
+            .filter_map(|(_, &key)| self.entries.get(key).map(|e| e.total_size(key)))
             .fold(0usize, usize::saturating_add);
         if evict && protected.saturating_add(estimated_increase) <= limit {
             while self.memory.used_bytes().saturating_add(estimated_increase) > limit {
@@ -882,6 +1005,9 @@ impl Keyspace {
         let old = std::mem::take(&mut self.entries);
         self.memory.reset();
         self.expiring.clear();
+        if self.expiring.capacity() > 1024 {
+            self.expiring.shrink_to(0);
+        }
         self.forget_versions();
         if let Some(ref handle) = self.drop_handle {
             handle.defer_entries(old);
@@ -933,8 +1059,14 @@ impl Keyspace {
     /// Removes all keys from the keyspace.
     pub fn clear(&mut self) {
         self.entries.clear();
+        if self.entries.capacity() > 1024 {
+            self.entries.shrink_to(0);
+        }
         self.memory.reset();
         self.expiring.clear();
+        if self.expiring.capacity() > 1024 {
+            self.expiring.shrink_to(0);
+        }
         self.forget_versions();
     }
 
@@ -946,7 +1078,7 @@ impl Keyspace {
 
     /// Iterates over all live (non-expired) entries, yielding the key, a
     /// reference to the value, and the remaining TTL in milliseconds (`-1` for
-    /// entries with no expiration). Used by snapshot and AOF rewrite.
+    /// entries with no expiration).
     pub fn iter_entries(&self) -> impl Iterator<Item = (&str, &Value, i64)> {
         self.entries.iter().filter_map(move |(key, entry)| {
             if entry.is_expired() {
@@ -957,6 +1089,20 @@ impl Keyspace {
                 None => -1,
             };
             Some((&**key, &entry.value, ttl_ms))
+        })
+    }
+
+    /// Iterates over all live (non-expired) entries, yielding the key, a
+    /// reference to the value, and the raw monotonic expiry deadline
+    /// (`time::NO_EXPIRY` when persistent). Used by snapshot serialization to
+    /// convert monotonic deadlines directly to Unix timestamps without
+    /// double-subtracting snapshot duration.
+    pub(crate) fn iter_live_entries(&self) -> impl Iterator<Item = (&str, &Value, u64)> {
+        self.entries.iter().filter_map(|(key, entry)| {
+            if entry.is_expired() {
+                return None;
+            }
+            Some((&**key, &entry.value, entry.expires_at_ms))
         })
     }
 

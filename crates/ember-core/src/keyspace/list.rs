@@ -2,12 +2,14 @@
 //! LTRIM, LINSERT, LREM, LPOS, and LMOVE.
 
 use bytes::Bytes;
+use compact_str::CompactString;
 
 use crate::memory;
+use crate::time;
 use crate::types::list::{InsertPosition, ListSide, ListValue};
 use crate::types::{normalize_range, Value};
 
-use super::{Keyspace, LsetError, WriteError, WrongType};
+use super::{Entry, Keyspace, LsetError, WriteError, WrongType};
 
 /// Resolves a signed index into a list position.
 /// Negative indices count from the end (-1 = last element).
@@ -31,8 +33,10 @@ pub(crate) enum PopIfOutcome {
     Empty,
     /// List has elements, but the caller declined to pop.
     Skipped,
-    /// One element was popped from the list.
-    Popped(Bytes),
+    /// One element was popped from the list, alongside the key's prior
+    /// monotonic expiry deadline (so a rolled-back pop on a 1-element list can
+    /// restore the key's TTL too).
+    Popped { data: Bytes, expires_at_ms: u64 },
 }
 
 fn empty_list() -> Value {
@@ -88,6 +92,7 @@ impl Keyspace {
         let track_access = self.track_access;
         let entry = &mut self.entries[idx];
         let old_size = entry.entry_size(key);
+        let expires_at_ms = entry.expires_at_ms;
         let list = entry.value.as_list_mut().ok_or(WrongType)?;
         let Some(data) = list.pop(side) else {
             return Ok(PopIfOutcome::Empty);
@@ -104,7 +109,44 @@ impl Keyspace {
             self.memory.adjust(old_size, new_size);
             self.bump_version(key);
         }
-        Ok(PopIfOutcome::Popped(data))
+        Ok(PopIfOutcome::Popped {
+            data,
+            expires_at_ms,
+        })
+    }
+
+    /// Restores an element popped by `BLPOP`/`BRPOP` after an AOF write/flush
+    /// failure, bypassing `max_memory` so rollback cannot fail with OOM.
+    /// Re-creates the key (with its original `expires_at_ms`) if popping had
+    /// auto-deleted a single-element list.
+    pub(crate) fn rollback_list_pop(
+        &mut self,
+        key: &str,
+        side: ListSide,
+        value: Bytes,
+        expires_at_ms: u64,
+    ) {
+        if let Some(idx) = self.entries.get_index_of(key) {
+            let entry = &mut self.entries[idx];
+            let old_size = entry.entry_size(key);
+            if let Some(list) = entry.value.as_list_mut() {
+                list.push(side, value);
+                let new_size = entry.entry_size(key);
+                self.memory.adjust(old_size, new_size);
+                self.bump_version(key);
+            }
+            return;
+        }
+        let mut list = ListValue::default();
+        list.push(side, value);
+        let val = Value::List(list);
+        self.memory.add(key, &val);
+        self.track_expiry(key, false, expires_at_ms != time::NO_EXPIRY);
+        self.entries.insert(
+            CompactString::from(key),
+            Entry::new_tracked(val, expires_at_ms, self.track_access),
+        );
+        self.bump_version(key);
     }
 
     /// Pops up to `count` values from the head of a list.

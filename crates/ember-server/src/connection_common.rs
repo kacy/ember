@@ -12,9 +12,19 @@ use ember_protocol::Command;
 use ember_core::{Engine, ShardRequest};
 
 use crate::acl::AclUser;
+use crate::config::ConnectionLimits;
 use crate::metrics::on_auth_failure;
 use crate::server::ServerContext;
 use crate::slowlog::SlowLog;
+
+/// Maximum byte length allowed for a pub/sub channel name.
+pub(crate) const MAX_CHANNEL_LEN: usize = 4096;
+
+/// Maximum byte length retained for a single argument in a MONITOR event.
+const MAX_MONITOR_ARG_BYTES: usize = 1024;
+
+/// Maximum number of arguments retained in a single MONITOR event.
+const MAX_MONITOR_ARGS: usize = 64;
 
 /// Converts a remaining TTL to a reply integer. A TTL past `i64::MAX`
 /// becomes `i64::MAX` instead of wrapping to a negative value, which a
@@ -72,6 +82,7 @@ pub struct Session {
     user: Option<Arc<AclUser>>,
     username: String,
     generation: u64,
+    credential_epoch: u64,
     /// Set when `refresh` reloads the user. See
     /// [`users_changed_since_check`](Self::users_changed_since_check).
     users_changed: bool,
@@ -89,11 +100,13 @@ impl Session {
                 .filter(|user| user.enabled && user.nopass)
                 .cloned()
         });
+        let credential_epoch = user.as_ref().map_or(0, |u| u.credential_epoch);
         let username = if user.is_some() { "default" } else { "" };
         Self {
             user: user.map(Arc::new),
             username: username.into(),
             generation,
+            credential_epoch,
             users_changed: false,
         }
     }
@@ -105,6 +118,7 @@ impl Session {
             user: None,
             username: String::new(),
             generation: 0,
+            credential_epoch: 0,
             users_changed: false,
         }
     }
@@ -114,12 +128,16 @@ impl Session {
     pub fn login(ctx: &ServerContext, username: &str, password: &str) -> Result<Self, String> {
         let generation = ctx.acl.generation();
         match crate::acl::authenticate(&ctx.acl, username, password) {
-            Ok(user) => Ok(Self {
-                user: Some(Arc::new(user)),
-                username: username.into(),
-                generation,
-                users_changed: false,
-            }),
+            Ok(user) => {
+                let credential_epoch = user.credential_epoch;
+                Ok(Self {
+                    user: Some(Arc::new(user)),
+                    username: username.into(),
+                    generation,
+                    credential_epoch,
+                    users_changed: false,
+                })
+            }
             Err(msg) => {
                 if msg.starts_with("WRONGPASS") {
                     on_auth_failure("wrongpass");
@@ -161,8 +179,8 @@ impl Session {
     }
 
     /// Reloads the user if the ACL users changed since it was loaded. A
-    /// user that was deleted or switched off leaves the session
-    /// unauthenticated, so its next command gets NOAUTH.
+    /// user that was deleted, switched off, or had its credentials rotated
+    /// leaves the session unauthenticated, so its next command gets NOAUTH.
     pub fn refresh(&mut self, ctx: &ServerContext) {
         let generation = ctx.acl.generation();
         if generation == self.generation {
@@ -174,11 +192,24 @@ impl Session {
             self.user = ctx.acl.read().ok().and_then(|state| {
                 state
                     .get_user(&self.username)
-                    .filter(|user| user.enabled)
+                    .filter(|user| user.enabled && user.credential_epoch == self.credential_epoch)
                     .cloned()
                     .map(Arc::new)
             });
         }
+    }
+
+    /// Returns whether this session's user has permission to access `key`.
+    #[cfg_attr(not(feature = "protobuf"), allow(dead_code))]
+    pub fn allows_key(&self, key: &str) -> bool {
+        let Some(user) = self.user.as_ref() else {
+            return false;
+        };
+        user.allkeys
+            || user
+                .key_patterns
+                .iter()
+                .any(|pat| ember_core::glob_match(pat, key))
     }
 
     /// Whether [`refresh`](Self::refresh) reloaded the user since this was
@@ -200,7 +231,7 @@ impl Session {
         if user.allcommands && user.allkeys && user.allchannels {
             return None;
         }
-        crate::acl::check_permission(user, cmd, cmd.command_name(), cmd.acl_categories())
+        crate::acl::check_permission(user, cmd, cmd.acl_name(), cmd.acl_categories())
     }
 
     /// Reloads the user if the ACL users changed, then returns whether it
@@ -320,18 +351,20 @@ pub async fn config_set(
     Frame::Simple("OK".into())
 }
 
-/// Validates key and value sizes for a parsed command.
+/// Validates key, pattern, channel, and value sizes for a parsed command.
 ///
-/// Returns an error frame if any key exceeds `max_key_len`, any value exceeds
-/// `max_value_len`, or the combined payload of a bulk command exceeds
-/// `max_command_memory`. Returns `None` when the command passes validation.
-/// Every key from [`Command::keys`] is checked.
-pub fn validate_command_sizes(
-    cmd: &Command,
-    max_key_len: usize,
-    max_value_len: usize,
-    max_command_memory: usize,
-) -> Option<Frame> {
+/// Returns an error frame if any key exceeds `limits.max_key_len`, any glob
+/// pattern exceeds `limits.max_pattern_len`, any pub/sub channel exceeds the
+/// channel limit, any value or computed target size exceeds
+/// `limits.max_value_len`, or the combined payload of a bulk command exceeds
+/// `limits.max_command_memory`. Returns `None` when the command passes.
+pub fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -> Option<Frame> {
+    let max_key_len = limits.max_key_len;
+    let max_value_len = limits.max_value_len;
+    let max_command_memory = limits.max_command_memory;
+    let max_pattern_len = limits.max_pattern_len;
+    let max_channel_len = max_key_len.min(MAX_CHANNEL_LEN);
+
     for key in cmd.keys().iter() {
         if key.len() > max_key_len {
             return Some(Frame::Error(format!(
@@ -355,19 +388,101 @@ pub fn validate_command_sizes(
             ))
         })
     };
+    let check_pattern = |pat: &str| {
+        (pat.len() > max_pattern_len).then(|| {
+            Frame::Error(format!(
+                "ERR pattern length {} exceeds limit of {max_pattern_len} bytes",
+                pat.len()
+            ))
+        })
+    };
+    let check_channel = |ch: &str| {
+        (ch.len() > max_channel_len).then(|| {
+            Frame::Error(format!(
+                "ERR channel length {} exceeds limit of {max_channel_len} bytes",
+                ch.len()
+            ))
+        })
+    };
 
-    // check value sizes for commands that carry payloads
+    // check glob patterns, channels, offsets, and payload sizes
     match cmd {
+        Command::Keys { pattern } | Command::ConfigGet { pattern } => {
+            if let Some(err) = check_pattern(pattern) {
+                return Some(err);
+            }
+        }
+        Command::Scan {
+            pattern: Some(pat), ..
+        }
+        | Command::HScan {
+            pattern: Some(pat), ..
+        }
+        | Command::SScan {
+            pattern: Some(pat), ..
+        }
+        | Command::ZScan {
+            pattern: Some(pat), ..
+        }
+        | Command::PubSubChannels { pattern: Some(pat) }
+        | Command::ProtoScan {
+            pattern: Some(pat), ..
+        }
+        | Command::ProtoFind {
+            pattern: Some(pat), ..
+        } => {
+            if let Some(err) = check_pattern(pat) {
+                return Some(err);
+            }
+        }
+        Command::Publish { channel, message } => {
+            if let Some(err) = check_channel(channel).or_else(|| check_val(message.len())) {
+                return Some(err);
+            }
+        }
+        Command::Subscribe { channels }
+        | Command::Unsubscribe { channels }
+        | Command::PubSubNumSub { channels } => {
+            for ch in channels {
+                if let Some(err) = check_channel(ch) {
+                    return Some(err);
+                }
+            }
+        }
+        Command::PSubscribe { patterns } => {
+            for pat in patterns {
+                if let Some(err) = check_pattern(pat) {
+                    return Some(err);
+                }
+            }
+        }
+        Command::PUnsubscribe { patterns } => {
+            for pat in patterns {
+                if let Some(err) = check_channel(pat) {
+                    return Some(err);
+                }
+            }
+        }
         Command::Set { value, .. }
         | Command::Append { value, .. }
         | Command::GetSet { value, .. }
-        | Command::SetRange { value, .. }
         | Command::LSet { value, .. }
         | Command::Restore { data: value, .. }
-        | Command::Publish { message: value, .. }
         | Command::ProtoSet { data: value, .. } => {
             if let Some(err) = check_val(value.len()) {
                 return Some(err);
+            }
+        }
+        Command::SetRange { offset, value, .. } => {
+            if let Some(err) = check_val(offset.saturating_add(value.len())) {
+                return Some(err);
+            }
+        }
+        Command::SetBit { offset, .. } => {
+            if (*offset / 8) >= max_value_len as u64 {
+                return Some(Frame::Error(format!(
+                    "ERR bit offset {offset} exceeds value length limit of {max_value_len} bytes"
+                )));
             }
         }
         Command::LInsert { pivot, value, .. } => {
@@ -435,6 +550,50 @@ pub fn validate_command_sizes(
                 return Some(err);
             }
         }
+        Command::VAdd {
+            element, vector, ..
+        } => {
+            let vec_bytes = vector.len().saturating_mul(std::mem::size_of::<f32>());
+            if let Some(err) = check_val(element.len())
+                .or_else(|| check_val(vec_bytes))
+                .or_else(|| check_total(element.len().saturating_add(vec_bytes)))
+            {
+                return Some(err);
+            }
+        }
+        Command::VAddBatch { entries, .. } => {
+            let mut total = 0usize;
+            for (element, vector) in entries {
+                let vec_bytes = vector.len().saturating_mul(std::mem::size_of::<f32>());
+                if let Some(err) = check_val(element.len()).or_else(|| check_val(vec_bytes)) {
+                    return Some(err);
+                }
+                total = total
+                    .saturating_add(element.len())
+                    .saturating_add(vec_bytes);
+            }
+            if let Some(err) = check_total(total) {
+                return Some(err);
+            }
+        }
+        Command::ProtoSetField {
+            field_path, value, ..
+        } => {
+            if let Some(err) = check_val(field_path.len()).or_else(|| check_val(value.len())) {
+                return Some(err);
+            }
+        }
+        Command::ProtoRegister { name, descriptor } => {
+            if name.len() > max_key_len {
+                return Some(Frame::Error(format!(
+                    "ERR key length {} exceeds limit of {max_key_len} bytes",
+                    name.len()
+                )));
+            }
+            if let Some(err) = check_val(descriptor.len()) {
+                return Some(err);
+            }
+        }
         _ => {}
     }
 
@@ -478,16 +637,40 @@ pub fn format_monitor_event(event: &MonitorEvent) -> String {
 /// Extracts command arguments from a raw frame as strings for MONITOR.
 ///
 /// Returns an empty vec for non-array frames. Binary data is lossy-converted
-/// to UTF-8 (matching Redis behavior for MONITOR output).
+/// to UTF-8 (matching Redis behavior for MONITOR output). Each argument is
+/// truncated to [`MAX_MONITOR_ARG_BYTES`] bytes and at most
+/// [`MAX_MONITOR_ARGS`] arguments are retained so MONITOR broadcasts stay
+/// bounded in memory.
 pub fn frame_to_monitor_args(frame: &Frame) -> Vec<String> {
     let Frame::Array(parts) = frame else {
         return Vec::new();
     };
     let mut args: Vec<String> = parts
         .iter()
+        .take(MAX_MONITOR_ARGS)
         .map(|p| match p {
-            Frame::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
-            Frame::Simple(s) => s.clone(),
+            Frame::Bulk(b) => {
+                if b.len() > MAX_MONITOR_ARG_BYTES {
+                    let mut s = String::from_utf8_lossy(&b[..MAX_MONITOR_ARG_BYTES]).into_owned();
+                    s.push_str("...");
+                    s
+                } else {
+                    String::from_utf8_lossy(b).into_owned()
+                }
+            }
+            Frame::Simple(s) => {
+                if s.len() > MAX_MONITOR_ARG_BYTES {
+                    let mut end = MAX_MONITOR_ARG_BYTES;
+                    while !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let mut out = s[..end].to_owned();
+                    out.push_str("...");
+                    out
+                } else {
+                    s.clone()
+                }
+            }
             Frame::Integer(n) => n.to_string(),
             _ => String::new(),
         })
@@ -616,6 +799,28 @@ mod tests {
     use super::*;
     use bytes::Bytes;
 
+    fn test_limits(
+        max_key_len: usize,
+        max_value_len: usize,
+        max_command_memory: usize,
+    ) -> ConnectionLimits {
+        let mut limits = crate::config::EmberConfig::default()
+            .connection_limits()
+            .unwrap();
+        limits.max_key_len = max_key_len;
+        limits.max_value_len = max_value_len;
+        limits.max_command_memory = max_command_memory;
+        limits
+    }
+
+    fn default_limits() -> ConnectionLimits {
+        test_limits(
+            DEFAULT_MAX_KEY_LEN,
+            DEFAULT_MAX_VALUE_LEN,
+            DEFAULT_MAX_COMMAND_MEMORY,
+        )
+    }
+
     #[test]
     fn normal_set_passes_validation() {
         let cmd = Command::Set {
@@ -625,26 +830,14 @@ mod tests {
             nx: false,
             xx: false,
         };
-        assert!(validate_command_sizes(
-            &cmd,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY
-        )
-        .is_none());
+        assert!(validate_command_sizes(&cmd, &default_limits()).is_none());
     }
 
     #[test]
     fn oversized_key_rejected() {
         let big_key = "x".repeat(DEFAULT_MAX_KEY_LEN + 1);
         let cmd = Command::Get { key: big_key };
-        let err = validate_command_sizes(
-            &cmd,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY,
-        )
-        .unwrap();
+        let err = validate_command_sizes(&cmd, &default_limits()).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("key length")));
     }
 
@@ -652,13 +845,7 @@ mod tests {
     fn key_at_limit_passes() {
         let key = "k".repeat(DEFAULT_MAX_KEY_LEN);
         let cmd = Command::Get { key };
-        assert!(validate_command_sizes(
-            &cmd,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY
-        )
-        .is_none());
+        assert!(validate_command_sizes(&cmd, &default_limits()).is_none());
     }
 
     #[test]
@@ -672,7 +859,8 @@ mod tests {
             nx: false,
             xx: false,
         };
-        let err = validate_command_sizes(&cmd, DEFAULT_MAX_KEY_LEN, max_val, 1024).unwrap();
+        let limits = test_limits(DEFAULT_MAX_KEY_LEN, max_val, 1024);
+        let err = validate_command_sizes(&cmd, &limits).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("value length")));
     }
 
@@ -682,13 +870,7 @@ mod tests {
         let cmd = Command::MSet {
             pairs: vec![(big_key, Bytes::from_static(b"v"))],
         };
-        let err = validate_command_sizes(
-            &cmd,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY,
-        )
-        .unwrap();
+        let err = validate_command_sizes(&cmd, &default_limits()).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("key length")));
     }
 
@@ -700,7 +882,8 @@ mod tests {
             key: "mylist".into(),
             values: vec![Bytes::from_static(b"ok"), big_val],
         };
-        let err = validate_command_sizes(&cmd, DEFAULT_MAX_KEY_LEN, max_val, 1024).unwrap();
+        let limits = test_limits(DEFAULT_MAX_KEY_LEN, max_val, 1024);
+        let err = validate_command_sizes(&cmd, &limits).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("value length")));
     }
 
@@ -717,6 +900,20 @@ mod tests {
             Command::SetRange {
                 key: "k".into(),
                 offset: 0,
+                value: big.clone(),
+            },
+            Command::SetRange {
+                key: "k".into(),
+                offset: max_val,
+                value: Bytes::from_static(b"x"),
+            },
+            Command::SetBit {
+                key: "k".into(),
+                offset: (max_val as u64) * 8,
+                value: 1,
+            },
+            Command::Append {
+                key: "k".into(),
                 value: big.clone(),
             },
             Command::LSet {
@@ -737,7 +934,34 @@ mod tests {
             Command::ZAdd {
                 key: "k".into(),
                 flags: Default::default(),
-                members: vec![(1.0, big_str)],
+                members: vec![(1.0, big_str.clone())],
+            },
+            Command::VAdd {
+                key: "k".into(),
+                element: "e".into(),
+                vector: vec![0.0; 5], // 20 bytes > 16
+                metric: 0,
+                quantization: 0,
+                connectivity: 16,
+                expansion_add: 64,
+            },
+            Command::VAddBatch {
+                key: "k".into(),
+                entries: vec![("e".into(), vec![0.0; 5])],
+                dim: 5,
+                metric: 0,
+                quantization: 0,
+                connectivity: 16,
+                expansion_add: 64,
+            },
+            Command::ProtoSetField {
+                key: "k".into(),
+                field_path: "f".into(),
+                value: big_str,
+            },
+            Command::ProtoRegister {
+                name: "s".into(),
+                descriptor: big.clone(),
             },
             Command::ProtoSet {
                 key: "k".into(),
@@ -748,11 +972,92 @@ mod tests {
                 xx: false,
             },
         ];
+        let limits = test_limits(64, max_val, 1024);
         for cmd in &cmds {
-            let err = validate_command_sizes(cmd, 64, max_val, 1024);
+            let err = validate_command_sizes(cmd, &limits);
             assert!(
                 matches!(err, Some(Frame::Error(ref msg)) if msg.contains("value length")),
-                "{}",
+                "{}: {err:?}",
+                cmd.command_name()
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_glob_patterns_rejected() {
+        let limits = default_limits();
+        let long_pat = "*".repeat(limits.max_pattern_len + 1);
+        let cmds = [
+            Command::Keys {
+                pattern: long_pat.clone(),
+            },
+            Command::ConfigGet {
+                pattern: long_pat.clone(),
+            },
+            Command::Scan {
+                cursor: 0,
+                pattern: Some(long_pat.clone()),
+                count: None,
+            },
+            Command::HScan {
+                key: "h".into(),
+                cursor: 0,
+                pattern: Some(long_pat.clone()),
+                count: None,
+            },
+            Command::SScan {
+                key: "s".into(),
+                cursor: 0,
+                pattern: Some(long_pat.clone()),
+                count: None,
+            },
+            Command::ZScan {
+                key: "z".into(),
+                cursor: 0,
+                pattern: Some(long_pat.clone()),
+                count: None,
+            },
+            Command::PubSubChannels {
+                pattern: Some(long_pat.clone()),
+            },
+            Command::PSubscribe {
+                patterns: vec![long_pat],
+            },
+        ];
+        for cmd in &cmds {
+            let err = validate_command_sizes(cmd, &limits);
+            assert!(
+                matches!(err, Some(Frame::Error(ref msg)) if msg.contains("pattern length")),
+                "{}: {err:?}",
+                cmd.command_name()
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_pubsub_channels_rejected() {
+        let limits = default_limits();
+        let long_ch = "c".repeat(MAX_CHANNEL_LEN + 1);
+        let cmds = [
+            Command::Subscribe {
+                channels: vec![long_ch.clone()],
+            },
+            Command::Unsubscribe {
+                channels: vec![long_ch.clone()],
+            },
+            Command::PUnsubscribe {
+                patterns: vec![long_ch.clone()],
+            },
+            Command::Publish {
+                channel: long_ch,
+                message: Bytes::from_static(b"hi"),
+            },
+        ];
+        for cmd in &cmds {
+            let err = validate_command_sizes(cmd, &limits);
+            assert!(
+                matches!(err, Some(Frame::Error(ref msg)) if msg.contains("channel length")),
+                "{}: {err:?}",
                 cmd.command_name()
             );
         }
@@ -764,13 +1069,7 @@ mod tests {
         let cmd = Command::Del {
             keys: vec!["ok".into(), big_key],
         };
-        let err = validate_command_sizes(
-            &cmd,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY,
-        )
-        .unwrap();
+        let err = validate_command_sizes(&cmd, &default_limits()).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("key length")));
     }
 
@@ -790,13 +1089,9 @@ mod tests {
                 newkey: big_key,
             },
         ];
+        let limits = default_limits();
         for cmd in &cmds {
-            let err = validate_command_sizes(
-                cmd,
-                DEFAULT_MAX_KEY_LEN,
-                DEFAULT_MAX_VALUE_LEN,
-                DEFAULT_MAX_COMMAND_MEMORY,
-            );
+            let err = validate_command_sizes(cmd, &limits);
             assert!(
                 matches!(err, Some(Frame::Error(ref msg)) if msg.contains("key length")),
                 "{}",
@@ -807,20 +1102,9 @@ mod tests {
 
     #[test]
     fn commands_without_keys_pass() {
-        assert!(validate_command_sizes(
-            &Command::Ping(None),
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY
-        )
-        .is_none());
-        assert!(validate_command_sizes(
-            &Command::DbSize,
-            DEFAULT_MAX_KEY_LEN,
-            DEFAULT_MAX_VALUE_LEN,
-            DEFAULT_MAX_COMMAND_MEMORY
-        )
-        .is_none());
+        let limits = default_limits();
+        assert!(validate_command_sizes(&Command::Ping(None), &limits).is_none());
+        assert!(validate_command_sizes(&Command::DbSize, &limits).is_none());
     }
 
     #[test]
@@ -912,5 +1196,52 @@ mod tests {
     fn frame_to_monitor_args_non_array_is_empty() {
         let frame = Frame::Simple("OK".into());
         assert!(frame_to_monitor_args(&frame).is_empty());
+    }
+
+    #[test]
+    fn frame_to_monitor_args_truncates_large_args_and_caps_count() {
+        let huge = Bytes::from(vec![b'a'; MAX_MONITOR_ARG_BYTES + 500]);
+        let mut parts = vec![Frame::Bulk(Bytes::from_static(b"MSET")), Frame::Bulk(huge)];
+        for i in 0..100 {
+            parts.push(Frame::Bulk(Bytes::from(format!("k{i}"))));
+        }
+        let args = frame_to_monitor_args(&Frame::Array(parts));
+        assert_eq!(args.len(), MAX_MONITOR_ARGS);
+        assert_eq!(args[1].len(), MAX_MONITOR_ARG_BYTES + 3);
+        assert!(args[1].ends_with("..."));
+    }
+
+    #[test]
+    fn session_allows_key_enforces_patterns_and_unauthenticated_denial() {
+        let unauth = Session {
+            user: None,
+            username: String::new(),
+            generation: 0,
+            credential_epoch: 0,
+            users_changed: false,
+        };
+        assert!(!unauth.allows_key("tenant:1"));
+
+        let mut user = AclUser::unrestricted();
+        crate::acl::apply_rule(&mut user, "resetkeys").unwrap();
+        crate::acl::apply_rule(&mut user, "~tenant_a:*").unwrap();
+        let scoped = Session {
+            credential_epoch: user.credential_epoch,
+            user: Some(Arc::new(user)),
+            username: "a".into(),
+            generation: 0,
+            users_changed: false,
+        };
+        assert!(scoped.allows_key("tenant_a:profile:1"));
+        assert!(!scoped.allows_key("tenant_b:profile:1"));
+
+        let all = Session {
+            user: Some(Arc::new(AclUser::unrestricted())),
+            username: "default".into(),
+            generation: 0,
+            credential_epoch: 0,
+            users_changed: false,
+        };
+        assert!(all.allows_key("anything"));
     }
 }

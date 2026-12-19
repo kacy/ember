@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,10 @@ pub(crate) use self::failover::FailoverMode;
 
 /// Minimum gossip protocol period passed to `tokio::time::interval`.
 const MIN_PROTOCOL_PERIOD: Duration = Duration::from_millis(1);
+
+/// How long a node removed with `CLUSTER FORGET` is ignored if re-announced
+/// over gossip (matching Redis Cluster's 60-second blacklist).
+pub(super) const FORGET_BAN_DURATION: Duration = Duration::from_secs(60);
 
 /// Where a command's keys are served, from [`ClusterCoordinator::check_command`].
 #[derive(Debug, PartialEq)]
@@ -90,10 +94,18 @@ pub struct ClusterCoordinator {
     /// shards. gossip advertises it so replicas of a failed primary can
     /// rank themselves in an election.
     repl_offset: Arc<AtomicU64>,
+    /// `true` while this replica is executing a full resync (or if one
+    /// failed mid-way without completing). automatic failover refuses to
+    /// promote a replica while syncing.
+    repl_syncing: Arc<AtomicBool>,
     /// the replica this node last voted for to replace each failed
     /// primary, and when. it votes for one replica per failed primary at a
     /// time, so two replicas of the same primary can't both win.
     failover_votes: Mutex<HashMap<NodeId, (NodeId, Instant)>>,
+    /// nodes recently removed via `CLUSTER FORGET`, mapped to when they were
+    /// forgotten. re-announcements over gossip are ignored for
+    /// [`FORGET_BAN_DURATION`].
+    forgotten: Mutex<HashMap<NodeId, Instant>>,
     /// optional shared secret for authenticating cluster transport messages.
     secret: Option<Arc<ClusterSecret>>,
     /// the task pulling data from our primary, while this node is a replica
@@ -268,7 +280,9 @@ impl ClusterCoordinator {
             electing: AtomicBool::new(false),
             election_notify: Notify::new(),
             repl_offset: Arc::default(),
+            repl_syncing: Arc::new(AtomicBool::new(false)),
             failover_votes: Mutex::new(HashMap::new()),
+            forgotten: Mutex::new(HashMap::new()),
             secret,
             replication_task: Mutex::new(None),
         }
@@ -302,6 +316,24 @@ impl ClusterCoordinator {
         self.failover_votes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn lock_forgotten(&self) -> MutexGuard<'_, HashMap<NodeId, Instant>> {
+        self.forgotten.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns `true` if `id` was recently removed via `CLUSTER FORGET` and
+    /// its ban window has not yet elapsed, pruning expired entries along the way.
+    pub(super) fn is_forgotten(&self, id: NodeId) -> bool {
+        let mut forgotten = self.lock_forgotten();
+        forgotten.retain(|_, at| at.elapsed() < FORGET_BAN_DURATION);
+        forgotten.contains_key(&id)
+    }
+
+    /// Returns `true` if a full replication sync is currently in progress (or
+    /// ended mid-way without completing).
+    pub fn is_syncing(&self) -> bool {
+        self.repl_syncing.load(Ordering::Acquire)
     }
 
     pub(super) fn lock_replication_task(

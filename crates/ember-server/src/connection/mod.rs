@@ -19,8 +19,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::connection_common::{
-    is_allowed_before_auth, is_auth_frame, is_command_frame, is_monitor_frame, Session,
-    TransactionState,
+    is_allowed_before_auth, is_auth_frame, is_command_frame, is_monitor_frame,
+    validate_command_sizes, Session, TransactionState,
 };
 use crate::metrics::on_auth_failure;
 use crate::pubsub::PubSubManager;
@@ -48,6 +48,29 @@ const RETAINED_BUFFER_MAX: usize = 1024 * 1024;
 /// Default write timeout when idle timeout is disabled (`None`).
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Maximum time allowed to complete a partial RESP frame once its first byte
+/// arrives when `idle_timeout` is disabled (`None`).
+pub(super) const DEFAULT_PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Serializes `frame` into `out`, capping its encoded wire size to
+/// `max_reply_bytes` via [`Frame::serialize_bounded`]. If the reply exceeds
+/// the cap, writes a protocol error frame instead.
+pub(super) fn serialize_reply(frame: &Frame, out: &mut BytesMut, max_reply_bytes: usize) {
+    if frame.serialize_bounded(out, max_reply_bytes).is_err() {
+        Frame::Error("ERR reply exceeds maximum allowed size".into()).serialize(out);
+    }
+}
+
+/// Reclaims excess capacity from a connection buffer that grew for a large
+/// request or reply, preserving any buffered live bytes.
+pub(super) fn maybe_shrink_buf(buf: &mut BytesMut, min_cap: usize) {
+    if buf.capacity() > RETAINED_BUFFER_MAX && buf.len() <= RETAINED_BUFFER_MAX / 4 {
+        let mut fresh = BytesMut::with_capacity(min_cap.max(buf.len()));
+        fresh.extend_from_slice(buf);
+        *buf = fresh;
+    }
+}
+
 /// Shared per-connection dependencies bundled to avoid long parameter lists.
 #[derive(Clone, Copy)]
 pub(super) struct ConnDeps<'a> {
@@ -61,12 +84,13 @@ pub(super) struct ConnDeps<'a> {
 
 impl<'a> ConnDeps<'a> {
     #[inline]
-    pub(super) fn as_exec(&self) -> exec::ExecCtx<'a> {
+    pub(super) fn as_exec<'b>(&'b self, session: &'b Session) -> exec::ExecCtx<'b> {
         exec::ExecCtx {
             engine: self.engine,
             ctx: self.ctx,
             pubsub: self.pubsub,
             slow_log: self.slow_log,
+            session,
         }
     }
 }
@@ -195,7 +219,16 @@ where
     // per-connection reusable reply channel for the P=1 fast path.
     // avoids allocating a new oneshot::channel() on every single command
     // when the client isn't pipelining.
-    let (reusable_tx, mut reusable_rx) = mpsc::channel::<ShardResponse>(1);
+    let (mut reusable_tx, mut reusable_rx) = mpsc::channel::<ShardResponse>(1);
+    let mut shutdown = ctx.shutdown.clone();
+    let max_reply_bytes = ctx.limits.max_command_memory;
+    let partial_frame_timeout = ctx
+        .limits
+        .idle_timeout
+        .unwrap_or(DEFAULT_PARTIAL_FRAME_TIMEOUT);
+    // Armed while `buf` contains an incomplete frame so trickling 1 byte per
+    // second cannot extend the read timeout indefinitely (Slowloris defense).
+    let mut partial_frame_deadline: Option<tokio::time::Instant> = None;
 
     // set when the buffer already holds work for the next iteration: the
     // parse loop stopped at the pipeline depth limit, or try_read grabbed
@@ -209,21 +242,27 @@ where
             return Ok(());
         }
 
-        if buf.is_empty() && buf.capacity() > RETAINED_BUFFER_MAX {
-            buf = BytesMut::with_capacity(ctx.limits.buf_capacity);
-        }
+        maybe_shrink_buf(&mut buf, ctx.limits.buf_capacity);
 
         if !skip_read {
             // read some data — returns 0 on clean disconnect, times out
-            // after idle_timeout (when configured) to reclaim resources
-            let read_result = match ctx.limits.idle_timeout {
-                Some(timeout) => {
-                    match tokio::time::timeout(timeout, stream.read_buf(&mut buf)).await {
-                        Ok(res) => res,
-                        Err(_) => return Ok(()), // idle timeout — close silently
-                    }
+            // after partial_frame_deadline (when a partial frame is in progress)
+            // or idle_timeout (when idle between commands)
+            let read_result = if let Some(deadline) = partial_frame_deadline {
+                match tokio::time::timeout_at(deadline, stream.read_buf(&mut buf)).await {
+                    Ok(res) => res,
+                    Err(_) => return Ok(()), // slow partial frame — close silently
                 }
-                None => stream.read_buf(&mut buf).await,
+            } else {
+                match ctx.limits.idle_timeout {
+                    Some(timeout) => {
+                        match tokio::time::timeout(timeout, stream.read_buf(&mut buf)).await {
+                            Ok(res) => res,
+                            Err(_) => return Ok(()), // idle timeout — close silently
+                        }
+                    }
+                    None => stream.read_buf(&mut buf).await,
+                }
             };
             if read_result? == 0 {
                 return Ok(());
@@ -258,9 +297,7 @@ where
         frames.clear();
         // a buffer that grew for one large request or reply goes back to
         // its normal size instead of keeping its peak for the connection
-        if out.capacity() > RETAINED_BUFFER_MAX {
-            out = BytesMut::with_capacity(ctx.limits.buf_capacity);
-        }
+        maybe_shrink_buf(&mut out, ctx.limits.buf_capacity);
         // set when the parse loop stops before the end of `buf`
         let mut cut_short = false;
         loop {
@@ -293,6 +330,16 @@ where
         // waiting for replies before it sends more, so blocking on a read
         // here would stall the connection.
         skip_read = cut_short;
+        if cut_short || buf.is_empty() {
+            partial_frame_deadline = None;
+        } else if !frames.is_empty() {
+            // completed at least one frame; start a fresh deadline for the trailing partial frame
+            partial_frame_deadline = Some(tokio::time::Instant::now() + partial_frame_timeout);
+        } else {
+            // still accumulating the same partial frame — keep existing deadline if already armed
+            partial_frame_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + partial_frame_timeout);
+        }
 
         // commands after a QUIT are never run
         if let Some(quit_at) = frames.iter().position(|f| is_command_frame(f, &[b"QUIT"])) {
@@ -316,7 +363,7 @@ where
                     // AUTH uses up ASKING like any other command
                     asking = false;
                     let (reply, ok) = session.auth(frame, ctx);
-                    reply.serialize(&mut out);
+                    serialize_reply(&reply, &mut out, max_reply_bytes);
                     if !ok {
                         auth_failures = auth_failures.saturating_add(1);
                         if auth_failures >= ctx.limits.max_auth_failures {
@@ -335,13 +382,19 @@ where
                         &mut watched_keys,
                         &deps,
                         &mut asking,
-                        &session,
+                        &mut session,
                     )
                     .await;
-                    response.serialize(&mut out);
+                    session.refresh(ctx);
+                    serialize_reply(&response, &mut out, max_reply_bytes);
                 } else {
                     on_auth_failure("noauth");
                     Frame::Error("NOAUTH Authentication required.".into()).serialize(&mut out);
+                }
+                if out.len() >= OUTPUT_FLUSH_BYTES {
+                    stream.write_all(&out).await?;
+                    out.clear();
+                    maybe_shrink_buf(&mut out, ctx.limits.buf_capacity);
                 }
             }
         }
@@ -360,16 +413,22 @@ where
             if needs_serial {
                 // serial path: required during transactions
                 for frame in frames.drain(..) {
+                    session.refresh(ctx);
                     let response = handler::handle_frame_with_tx(
                         frame,
                         &mut tx_state,
                         &mut watched_keys,
                         &deps,
                         &mut asking,
-                        &session,
+                        &mut session,
                     )
                     .await;
-                    response.serialize(&mut out);
+                    serialize_reply(&response, &mut out, max_reply_bytes);
+                    if out.len() >= OUTPUT_FLUSH_BYTES {
+                        stream.write_all(&out).await?;
+                        out.clear();
+                        maybe_shrink_buf(&mut out, ctx.limits.buf_capacity);
+                    }
                 }
             } else if frames.len() == 1 {
                 // P=1 fast path: single non-transactional command. uses the
@@ -384,7 +443,7 @@ where
                     PreparedDispatch::Immediate(pr) => {
                         let response = response::resolve_response(pr, ctx, slow_log, pubsub).await;
                         ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-                        response.serialize(&mut out);
+                        serialize_reply(&response, &mut out, max_reply_bytes);
                     }
                     PreparedDispatch::Execute {
                         cmd,
@@ -392,10 +451,10 @@ where
                         cmd_name,
                     } => {
                         let response =
-                            execute::execute_other(cmd, &deps.as_exec(), client_id).await;
+                            execute::execute_other(cmd, &deps.as_exec(&session), client_id).await;
                         dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &response);
                         ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-                        response.serialize(&mut out);
+                        serialize_reply(&response, &mut out, max_reply_bytes);
                     }
                     PreparedDispatch::Routed {
                         route,
@@ -410,9 +469,40 @@ where
                             )
                             .await
                         {
-                            Ok(()) => match reusable_rx.recv().await {
-                                Some(resp) => response::resolve_shard_response(resp, route.tag),
-                                None => Frame::Error("ERR shard unavailable".into()),
+                            Ok(()) => loop {
+                                if let Ok(resp) = reusable_rx.try_recv() {
+                                    break response::resolve_shard_response(resp, route.tag);
+                                }
+                                let shard_exited = ctx.shard_exit.notified();
+                                tokio::pin!(shard_exited);
+                                shard_exited.as_mut().enable();
+                                // Check strong_count only BEFORE try_recv so a shard that
+                                // sends and immediately drops its tx clone cannot be
+                                // mistaken for a dropped request.
+                                if reusable_tx.strong_count() == 1 {
+                                    break match reusable_rx.try_recv() {
+                                        Ok(resp) => {
+                                            response::resolve_shard_response(resp, route.tag)
+                                        }
+                                        Err(_) => Frame::Error("ERR shard unavailable".into()),
+                                    };
+                                }
+                                tokio::select! {
+                                    biased;
+                                    resp = reusable_rx.recv() => {
+                                        break match resp {
+                                            Some(resp) => response::resolve_shard_response(resp, route.tag),
+                                            None => Frame::Error("ERR shard unavailable".into()),
+                                        };
+                                    }
+                                    _ = crate::server::wait_shutdown(&mut shutdown) => {
+                                        let (new_tx, new_rx) = mpsc::channel::<ShardResponse>(1);
+                                        reusable_tx = new_tx;
+                                        reusable_rx = new_rx;
+                                        break Frame::Error("ERR server shutting down".into());
+                                    }
+                                    _ = shard_exited => {}
+                                }
                             },
                             Err(e) => Frame::Error(format!("ERR {e}")),
                         };
@@ -421,7 +511,7 @@ where
                         }
                         dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &frame);
                         ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-                        frame.serialize(&mut out);
+                        serialize_reply(&frame, &mut out, max_reply_bytes);
                     }
                 }
             } else {
@@ -480,7 +570,9 @@ where
                                 }
                             }
                             let response =
-                                execute::execute_other(cmd, &deps.as_exec(), client_id).await;
+                                execute::execute_other(cmd, &deps.as_exec(&session), client_id)
+                                    .await;
+                            session.refresh(ctx);
                             dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &response);
                             result.push(PendingResponse::Immediate(response));
                             resolved = result.len();
@@ -497,10 +589,11 @@ where
                 for p in result {
                     let response = response::resolve_response(p, ctx, slow_log, pubsub).await;
                     ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-                    response.serialize(&mut out);
+                    serialize_reply(&response, &mut out, max_reply_bytes);
                     if out.len() >= OUTPUT_FLUSH_BYTES {
                         stream.write_all(&out).await?;
                         out.clear();
+                        maybe_shrink_buf(&mut out, ctx.limits.buf_capacity);
                     }
                 }
             }
@@ -509,29 +602,31 @@ where
         // MONITOR, SUBSCRIBE and blocking pops run after the frames before
         // them, and enter their own loops instead of normal dispatch
         if let Some(frame) = mode_frame {
+            session.refresh(ctx);
             if !session.is_authenticated() {
                 on_auth_failure("noauth");
                 Frame::Error("NOAUTH Authentication required.".into()).serialize(&mut out);
             } else if !matches!(tx_state, TransactionState::None) {
                 // inside MULTI they are queued like any other command
-                handler::handle_frame_with_tx(
+                let resp = handler::handle_frame_with_tx(
                     frame,
                     &mut tx_state,
                     &mut watched_keys,
                     &deps,
                     &mut asking,
-                    &session,
+                    &mut session,
                 )
-                .await
-                .serialize(&mut out);
+                .await;
+                serialize_reply(&resp, &mut out, max_reply_bytes);
             } else {
                 match session.parse_and_check(frame) {
-                    Err(err) => err.serialize(&mut out),
+                    Err(err) => serialize_reply(&err, &mut out, max_reply_bytes),
                     Ok(cmd) => {
                         // replies to the earlier frames go out first
                         if !out.is_empty() {
                             stream.write_all(&out).await?;
                             out.clear();
+                            maybe_shrink_buf(&mut out, ctx.limits.buf_capacity);
                         }
                         match cmd {
                             Command::Monitor => {
@@ -549,27 +644,46 @@ where
                             | Command::Unsubscribe { .. }
                             | Command::PSubscribe { .. }
                             | Command::PUnsubscribe { .. } => {
-                                let exit = handler::handle_subscriber_mode(
-                                    &mut stream,
-                                    &mut buf,
-                                    &mut out,
-                                    ctx,
-                                    pubsub,
-                                    &mut session,
-                                    cmd,
-                                )
-                                .await?;
-                                if let handler::SubscriberExit::Close = exit {
-                                    return Ok(());
+                                if let Some(err) = validate_command_sizes(&cmd, &ctx.limits) {
+                                    serialize_reply(&err, &mut out, max_reply_bytes);
+                                } else {
+                                    let exit = handler::handle_subscriber_mode(
+                                        &mut stream,
+                                        &mut buf,
+                                        &mut out,
+                                        ctx,
+                                        pubsub,
+                                        &mut session,
+                                        cmd,
+                                    )
+                                    .await?;
+                                    if let handler::SubscriberExit::Close = exit {
+                                        return Ok(());
+                                    }
+                                    // commands sent after the last UNSUBSCRIBE may
+                                    // already be in the buffer
+                                    skip_read = !buf.is_empty();
                                 }
-                                // commands sent after the last UNSUBSCRIBE may
-                                // already be in the buffer
-                                skip_read = !buf.is_empty();
                             }
                             cmd => {
-                                handler::handle_blocking_pop_cmd(cmd, &deps, &mut asking)
-                                    .await
-                                    .serialize(&mut out);
+                                match handler::handle_blocking_pop_cmd(
+                                    cmd,
+                                    &deps,
+                                    &mut asking,
+                                    &mut session,
+                                    &mut stream,
+                                    &mut buf,
+                                )
+                                .await
+                                {
+                                    handler::BlockingPopExit::Reply(reply) => {
+                                        serialize_reply(&reply, &mut out, max_reply_bytes);
+                                        skip_read |= !buf.is_empty();
+                                    }
+                                    handler::BlockingPopExit::Disconnected => {
+                                        return Ok(());
+                                    }
+                                }
                             }
                         }
                     }
@@ -718,4 +832,41 @@ pub(super) fn is_subscribe_frame(frame: &Frame) -> bool {
         frame,
         &[b"SUBSCRIBE", b"PSUBSCRIBE", b"UNSUBSCRIBE", b"PUNSUBSCRIBE"],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn serialize_reply_replaces_oversized_frame_with_error() {
+        let small = Frame::Simple("OK".into());
+        let mut out = BytesMut::new();
+        serialize_reply(&small, &mut out, 64);
+        assert_eq!(&out[..], b"+OK\r\n");
+
+        let huge = Frame::Bulk(Bytes::from(vec![b'x'; 128]));
+        out.clear();
+        serialize_reply(&huge, &mut out, 64);
+        assert_eq!(&out[..], b"-ERR reply exceeds maximum allowed size\r\n");
+    }
+
+    #[test]
+    fn maybe_shrink_buf_reclaims_oversized_capacity_and_preserves_live_bytes() {
+        let mut buf = BytesMut::with_capacity(RETAINED_BUFFER_MAX * 2);
+        buf.extend_from_slice(b"partial");
+        assert!(buf.capacity() > RETAINED_BUFFER_MAX);
+
+        maybe_shrink_buf(&mut buf, 4096);
+        assert_eq!(&buf[..], b"partial");
+        assert!(buf.capacity() <= RETAINED_BUFFER_MAX);
+
+        // When live data exceeds RETAINED_BUFFER_MAX / 4, do not churn capacity.
+        let mut busy = BytesMut::with_capacity(RETAINED_BUFFER_MAX * 2);
+        busy.resize(RETAINED_BUFFER_MAX / 2, b'x');
+        let cap_before = busy.capacity();
+        maybe_shrink_buf(&mut busy, 4096);
+        assert_eq!(busy.capacity(), cap_before);
+    }
 }

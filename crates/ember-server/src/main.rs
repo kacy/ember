@@ -137,7 +137,7 @@ struct Args {
     tls_ca_cert_file: Option<String>,
 
     /// require client certificates when CA cert is configured.
-    /// accepts: yes, no
+    /// accepts: yes, no, auto (default: auto — yes when tls-ca-cert-file is set)
     #[arg(long, env = "EMBER_TLS_AUTH_CLIENTS")]
     tls_auth_clients: Option<String>,
 
@@ -152,14 +152,12 @@ struct Args {
     /// accepts 32 raw bytes or 64 hex characters. when set, new persistence
     /// files use AES-256-GCM encryption. existing plaintext files are read
     /// normally and migrated on the next BGREWRITEAOF/BGSAVE.
-    #[cfg(feature = "encryption")]
     #[arg(long, env = "EMBER_ENCRYPTION_KEY_FILE")]
     encryption_key_file: Option<PathBuf>,
 
     // -- protobuf support --
     /// enable protobuf value storage. when set, PROTO.* commands become
     /// available for schema-validated structured data.
-    #[cfg(feature = "protobuf")]
     #[arg(long, env = "EMBER_PROTOBUF")]
     protobuf: bool,
 
@@ -318,11 +316,9 @@ fn apply_args(cfg: &mut EmberConfig, args: &Args) {
     if let Some(ref pass) = args.cluster_auth_pass {
         cfg.cluster.auth_pass = pass.clone();
     }
-    #[cfg(feature = "encryption")]
     if let Some(ref path) = args.encryption_key_file {
         cfg.encryption_key_file = path.to_string_lossy().into_owned();
     }
-    #[cfg(feature = "protobuf")]
     if args.protobuf {
         cfg.protobuf = true;
     }
@@ -529,17 +525,15 @@ fn init_tls(cfg: &EmberConfig) -> Option<(SocketAddr, tls::TlsConfig)> {
         exit_err("tls-port requires tls-cert-file and tls-key-file");
     }
 
-    let auth_clients = parse_yes_no(&cfg.tls_auth_clients, "tls-auth-clients");
-    if auth_clients && cfg.tls_ca_cert_file.is_empty() {
-        // without a CA there is nothing to verify client certificates
-        // against, so TLS would quietly accept every client
-        exit_err("tls-auth-clients requires tls-ca-cert-file");
-    }
+    let has_ca = !cfg.tls_ca_cert_file.is_empty();
+    let auth_clients = config::resolve_tls_auth_clients(&cfg.tls_auth_clients, has_ca)
+        .unwrap_or_else(|e| exit_err(e));
 
     let tls_addr = parse_bind_addr(&cfg.bind, tls_port, "TLS");
     info!(
         tls_port = tls_port,
         cert = %cfg.tls_cert_file,
+        mtls = auth_clients,
         "TLS enabled"
     );
 
@@ -692,6 +686,42 @@ fn healthcheck(addr: SocketAddr) -> i32 {
     }
 }
 
+/// Acquires an exclusive non-blocking lock on `data_dir/.lock` so two
+/// `ember-server` processes cannot corrupt the same data directory.
+/// The returned `File` must stay open for the lifetime of the server.
+fn acquire_data_dir_lock(data_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| {
+        format!(
+            "error: failed to create data directory '{}': {e}",
+            data_dir.display()
+        )
+    })?;
+    let lock_path = data_dir.join(".lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "error: failed to open data directory lock '{}': {e}",
+                lock_path.display()
+            )
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "error: data directory '{}' is already locked by another ember-server process",
+            data_dir.display()
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!(
+            "error: failed to lock data directory '{}': {e}",
+            data_dir.display()
+        )),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -734,6 +764,9 @@ async fn main() {
     if shard_count == 0 {
         exit_err("shards must be at least 1");
     }
+    if shard_count > usize::from(u16::MAX) {
+        exit_err(format!("shards ({shard_count}) cannot exceed {}", u16::MAX));
+    }
 
     #[cfg(feature = "encryption")]
     let encryption_key = if !cfg.encryption_key_file.is_empty() {
@@ -757,6 +790,11 @@ async fn main() {
         #[cfg(feature = "encryption")]
         encryption_key,
     );
+
+    // Keep the exclusive data-dir lock alive for the entire server lifetime.
+    let _data_dir_lock = persistence
+        .as_ref()
+        .map(|pcfg| acquire_data_dir_lock(&pcfg.data_dir).unwrap_or_else(|e| exit_err(e)));
 
     if let Some(ref pcfg) = persistence {
         if let Err(e) = ember_persistence::manifest::check_shard_count(&pcfg.data_dir, shard_count)
@@ -928,4 +966,21 @@ async fn main() {
 fn thp_always() -> bool {
     std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
         .is_ok_and(|mode| mode.contains("[always]"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::acquire_data_dir_lock;
+
+    #[test]
+    fn data_dir_lock_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = acquire_data_dir_lock(dir.path()).unwrap();
+
+        let err = acquire_data_dir_lock(dir.path()).unwrap_err();
+        assert!(err.contains("already locked"), "{err}");
+
+        drop(lock);
+        assert!(acquire_data_dir_lock(dir.path()).is_ok());
+    }
 }

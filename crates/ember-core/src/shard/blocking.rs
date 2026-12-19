@@ -8,12 +8,115 @@ use bytes::Bytes;
 use ember_persistence::aof::AofRecord;
 use tokio::sync::mpsc;
 
-use crate::keyspace::{ListSide, PopIfOutcome, WrongType};
+use crate::keyspace::{Keyspace, ListSide, PopIfOutcome, WrongType};
 
-use super::{ReplySender, ShardResponse, ShardState, AOF_WRITE_FAILED};
+use super::{aof, ReplySender, ShardResponse, ShardState, AOF_REJECTING_WRITES, AOF_WRITE_FAILED};
 
-/// Unified per-key FIFO waiter queue shared by `BLPOP` and `BRPOP`.
-pub(super) type WaiterMap = HashMap<String, VecDeque<(ListSide, PopWaiter)>>;
+/// Delivered `(key, value)` pair from a blocking list pop.
+pub type PopDelivery = (String, Bytes);
+
+/// Maximum total waiter entries retained per shard.
+pub(super) const MAX_SHARD_WAITERS: usize = 65_536;
+
+/// Unified per-key FIFO waiter queues shared by `BLPOP` and `BRPOP`, with an
+/// O(1) tracked entry total so per-shard memory stays bounded.
+#[derive(Default)]
+pub(super) struct WaiterMap {
+    queues: HashMap<String, VecDeque<(ListSide, PopWaiter)>>,
+    total: usize,
+}
+
+impl WaiterMap {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.queues.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, key: &str) -> bool {
+        self.queues.contains_key(key)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.queues.clear();
+        self.queues.shrink_to(0);
+        self.total = 0;
+    }
+
+    /// Registers a waiter on `key`. Returns `false` if the shard waiter cap
+    /// (`MAX_SHARD_WAITERS`) is still reached even after pruning dead waiters.
+    /// Already-claimed or closed waiters are ignored and return `true`.
+    pub(super) fn push(&mut self, key: String, side: ListSide, waiter: PopWaiter) -> bool {
+        if !waiter.waiting() {
+            return true;
+        }
+        if self.total >= MAX_SHARD_WAITERS {
+            self.prune();
+            if self.total >= MAX_SHARD_WAITERS {
+                return false;
+            }
+        }
+        self.queues
+            .entry(key)
+            .or_default()
+            .push_back((side, waiter));
+        self.total += 1;
+        true
+    }
+
+    pub(super) fn take_queue(&mut self, key: &str) -> Option<VecDeque<(ListSide, PopWaiter)>> {
+        let queue = self.queues.remove(key)?;
+        self.total = self.total.saturating_sub(queue.len());
+        Some(queue)
+    }
+
+    pub(super) fn put_queue(&mut self, key: String, mut queue: VecDeque<(ListSide, PopWaiter)>) {
+        if queue.is_empty() {
+            return;
+        }
+        shrink_queue_if_sparse(&mut queue);
+        self.total += queue.len();
+        self.queues.insert(key, queue);
+    }
+
+    /// Drops waiters whose clients stopped waiting, removes keys left with
+    /// none, and shrinks backing map/queue capacity when empty or sparse.
+    pub(super) fn prune(&mut self) {
+        let mut live_total = 0usize;
+        self.queues.retain(|_, queue| {
+            queue.retain(|(_, waiter)| waiter.waiting());
+            if queue.is_empty() {
+                false
+            } else {
+                shrink_queue_if_sparse(queue);
+                live_total += queue.len();
+                true
+            }
+        });
+        self.total = live_total;
+        if self.queues.is_empty() {
+            if self.queues.capacity() > 0 {
+                self.queues.shrink_to(0);
+            }
+        } else if self.queues.capacity() > 64 && self.queues.len() * 4 < self.queues.capacity() {
+            let target = self.queues.len().max(16);
+            self.queues.shrink_to(target);
+        }
+    }
+}
+
+#[inline]
+fn shrink_queue_if_sparse(queue: &mut VecDeque<(ListSide, PopWaiter)>) {
+    let cap = queue.capacity();
+    let len = queue.len();
+    if cap > 64 && len * 4 < cap {
+        queue.shrink_to(len.max(16));
+    }
+}
 
 /// A client blocked in `BLPOP` or `BRPOP`, shared across every shard it waits on.
 ///
@@ -21,15 +124,21 @@ pub(super) type WaiterMap = HashMap<String, VecDeque<(ListSide, PopWaiter)>>;
 /// before popping, and the client claims itself when it stops waiting (timeout
 /// or error). Whoever claims first wins, so an element is never popped for a
 /// client that has stopped waiting.
+///
+/// The channel carries `Option<PopDelivery>`: `Some((key, data))` on commit,
+/// or `None` if a claimed delivery is rolled back (e.g. AOF write failure) so
+/// a client that already observed `claim() == false` and entered `rx.recv().await`
+/// wakes immediately instead of hanging forever.
 #[derive(Clone, Debug)]
 pub struct PopWaiter {
-    tx: mpsc::Sender<(String, Bytes)>,
+    tx: mpsc::Sender<Option<PopDelivery>>,
     claimed: Arc<AtomicBool>,
 }
 
 impl PopWaiter {
-    /// Creates a waiter and the receiver its element arrives on.
-    pub fn new() -> (Self, mpsc::Receiver<(String, Bytes)>) {
+    /// Creates a waiter and the receiver its element (or cancellation `None`)
+    /// arrives on.
+    pub fn new() -> (Self, mpsc::Receiver<Option<PopDelivery>>) {
         let (tx, rx) = mpsc::channel(1);
         let waiter = Self {
             tx,
@@ -45,12 +154,6 @@ impl PopWaiter {
             .is_ok()
     }
 
-    /// Releases a claim when an AOF failure prevents delivering the popped item,
-    /// so the client's timeout path can exit cleanly without hanging.
-    fn unclaim(&self) {
-        self.claimed.store(false, Ordering::Release);
-    }
-
     /// Whether the client is still waiting for an element.
     fn waiting(&self) -> bool {
         !self.claimed.load(Ordering::Acquire) && !self.tx.is_closed()
@@ -59,23 +162,25 @@ impl PopWaiter {
 
 /// A blocking-pop delivery held until the burst's AOF flush reaches the OS.
 pub(super) struct HeldDelivery {
-    permit: mpsc::OwnedPermit<(String, Bytes)>,
-    waiter: PopWaiter,
+    permit: mpsc::OwnedPermit<Option<PopDelivery>>,
     key: String,
     data: Bytes,
+    side: ListSide,
+    expires_at_ms: u64,
 }
 
 impl HeldDelivery {
     /// Sends the popped element to the waiting client.
     pub(super) fn deliver(self) {
-        let _ = self.permit.send((self.key, self.data));
+        let _ = self.permit.send(Some((self.key, self.data)));
     }
 
-    /// Cancels delivery when the AOF flush failed so the client never sees an
-    /// unpersisted pop.
-    pub(super) fn cancel(self) {
-        self.waiter.unclaim();
-        drop(self.permit);
+    /// Cancels delivery when the AOF flush failed: restores the popped element
+    /// to `keyspace` and sends `None` so any client awaiting `rx.recv()` wakes
+    /// cleanly instead of deadlocking.
+    pub(super) fn cancel(self, keyspace: &mut Keyspace) {
+        keyspace.rollback_list_pop(&self.key, self.side, self.data, self.expires_at_ms);
+        let _ = self.permit.send(None);
     }
 }
 
@@ -97,6 +202,15 @@ pub(super) fn handle_blocking_pop(
     reply: ReplySender,
     state: &mut ShardState,
 ) {
+    if state
+        .aof
+        .as_ref()
+        .is_some_and(aof::AofLog::is_rejecting_writes)
+    {
+        state.respond(reply, ShardResponse::Err(AOF_REJECTING_WRITES.into()));
+        return;
+    }
+
     let mut permit = None;
     let outcome = state.keyspace.pop_list_if(&key, side, || {
         let Ok(p) = waiter.tx.clone().try_reserve_owned() else {
@@ -112,23 +226,30 @@ pub(super) fn handle_blocking_pop(
     match outcome {
         Err(WrongType) => state.respond(reply, ShardResponse::WrongType),
         Ok(PopIfOutcome::Empty) => {
-            state
-                .waiters
-                .entry(key)
-                .or_default()
-                .push_back((side, waiter));
-            drop(reply);
+            if !waiter.waiting() {
+                state.respond(reply, ShardResponse::Ok);
+            } else if !state.waiters.push(key, side, waiter) {
+                state.respond(
+                    reply,
+                    ShardResponse::Err("ERR max number of blocked clients reached".into()),
+                );
+            } else {
+                drop(reply);
+            }
         }
         Ok(PopIfOutcome::Skipped) => {
             // Another shard served the client, or it disconnected.
             state.respond(reply, ShardResponse::Ok);
         }
-        Ok(PopIfOutcome::Popped(data)) => {
+        Ok(PopIfOutcome::Popped {
+            data,
+            expires_at_ms,
+        }) => {
             let Some(permit) = permit else {
                 state.respond(reply, ShardResponse::Ok);
                 return;
             };
-            let log = finish_pop(key, data, side, permit, waiter, state);
+            let log = finish_pop(key, data, side, expires_at_ms, permit, state);
             if log.aof_ok {
                 state.respond_logged(reply, ShardResponse::Ok, log.logged);
             } else {
@@ -141,13 +262,29 @@ pub(super) fn handle_blocking_pop(
 /// Wakes blocked `BLPOP`/`BRPOP` waiters on `key` in strict FIFO order until
 /// either no live waiters remain, the list is empty, or the AOF fails.
 pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
-    let Some(mut queue) = state.waiters.remove(key) else {
+    if state
+        .aof
+        .as_ref()
+        .is_some_and(aof::AofLog::is_rejecting_writes)
+    {
+        return;
+    }
+
+    let Some(mut queue) = state.waiters.take_queue(key) else {
         return;
     };
 
     while let Some((side, waiter)) = queue.pop_front() {
         if !waiter.waiting() {
             continue;
+        }
+        if state
+            .aof
+            .as_ref()
+            .is_some_and(aof::AofLog::is_rejecting_writes)
+        {
+            queue.push_front((side, waiter));
+            break;
         }
         let mut permit = None;
         let outcome = state.keyspace.pop_list_if(key, side, || {
@@ -162,11 +299,14 @@ pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
         });
 
         match outcome {
-            Ok(PopIfOutcome::Popped(data)) => {
+            Ok(PopIfOutcome::Popped {
+                data,
+                expires_at_ms,
+            }) => {
                 let Some(permit) = permit else {
                     continue;
                 };
-                let log = finish_pop(key.to_owned(), data, side, permit, waiter, state);
+                let log = finish_pop(key.to_owned(), data, side, expires_at_ms, permit, state);
                 if !log.aof_ok {
                     break;
                 }
@@ -179,9 +319,7 @@ pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
         }
     }
 
-    if !queue.is_empty() {
-        state.waiters.insert(key.to_owned(), queue);
-    }
+    state.waiters.put_queue(key.to_owned(), queue);
 }
 
 /// Logs a popped element to the AOF and replication stream (when configured)
@@ -190,12 +328,12 @@ fn finish_pop(
     key: String,
     data: Bytes,
     side: ListSide,
-    permit: mpsc::OwnedPermit<(String, Bytes)>,
-    waiter: PopWaiter,
+    expires_at_ms: u64,
+    permit: mpsc::OwnedPermit<Option<PopDelivery>>,
     state: &mut ShardState,
 ) -> PopLogOutcome {
     if state.aof.is_none() && state.replication.is_none() {
-        let _ = permit.send((key, data));
+        let _ = permit.send(Some((key, data)));
         return PopLogOutcome {
             logged: false,
             aof_ok: true,
@@ -213,28 +351,32 @@ fn finish_pop(
         logged = true;
         aof_ok = aof.append(std::slice::from_ref(&record));
     }
-    if let Some(ref mut replication) = state.replication {
-        replication.push([record]);
-    }
 
     if !aof_ok {
-        waiter.unclaim();
-        drop(permit);
+        state
+            .keyspace
+            .rollback_list_pop(&key, side, data, expires_at_ms);
+        let _ = permit.send(None);
         return PopLogOutcome {
             logged,
             aof_ok: false,
         };
     }
 
+    if let Some(ref mut replication) = state.replication {
+        replication.push([record]);
+    }
+
     if state.hold_replies() {
         state.hold_delivery(HeldDelivery {
             permit,
-            waiter,
             key,
             data,
+            side,
+            expires_at_ms,
         });
     } else {
-        let _ = permit.send((key, data));
+        let _ = permit.send(Some((key, data)));
     }
     PopLogOutcome {
         logged,
@@ -244,10 +386,7 @@ fn finish_pop(
 
 /// Drops waiters whose clients stopped waiting, and removes keys left with none.
 pub(super) fn prune_waiters(waiters: &mut WaiterMap) {
-    waiters.retain(|_, queue| {
-        queue.retain(|(_, waiter)| waiter.waiting());
-        !queue.is_empty()
-    });
+    waiters.prune();
 }
 
 #[cfg(test)]
@@ -272,19 +411,90 @@ mod tests {
         let mut waiters = WaiterMap::new();
         let (live, _live_rx) = PopWaiter::new();
         let (gone, gone_rx) = PopWaiter::new();
+        assert!(waiters.push("kept".into(), ListSide::Left, live));
+        assert!(waiters.push("kept".into(), ListSide::Right, gone.clone()));
+        assert!(waiters.push("dropped".into(), ListSide::Left, gone));
         drop(gone_rx);
-        waiters
-            .entry("kept".into())
-            .or_default()
-            .extend([(ListSide::Left, live), (ListSide::Right, gone.clone())]);
-        waiters
-            .entry("dropped".into())
-            .or_default()
-            .push_back((ListSide::Left, gone));
 
         prune_waiters(&mut waiters);
-        assert_eq!(waiters.len(), 1);
-        assert_eq!(waiters["kept"].len(), 1);
+        assert_eq!(waiters.queues.len(), 1);
+        assert_eq!(waiters.queues["kept"].len(), 1);
+        assert_eq!(waiters.total, 1);
+    }
+
+    #[test]
+    fn waiter_map_skips_dead_waiters_and_shrinks_when_empty() {
+        let mut waiters = WaiterMap::new();
+        let (dead, dead_rx) = PopWaiter::new();
+        drop(dead_rx);
+        assert!(waiters.push("k".into(), ListSide::Left, dead));
+        assert!(waiters.is_empty());
+        assert_eq!(waiters.total, 0);
+
+        let mut receivers = Vec::new();
+        for i in 0..200 {
+            let (w, rx) = PopWaiter::new();
+            assert!(waiters.push(format!("k{i}"), ListSide::Left, w));
+            receivers.push(rx);
+        }
+        assert!(waiters.queues.capacity() >= 200);
+        drop(receivers);
+        prune_waiters(&mut waiters);
+        assert!(waiters.is_empty());
+        assert_eq!(waiters.total, 0);
+        assert_eq!(waiters.queues.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn held_delivery_cancel_rolls_back_list_and_wakes_receiver_with_none() {
+        let mut ks = Keyspace::new();
+        ks.rpush("q", &[Bytes::from("a"), Bytes::from("b")])
+            .unwrap();
+        ks.expire("q", 60);
+
+        let (waiter, mut rx) = PopWaiter::new();
+        // Hold another clone (as a second shard would) so dropping the permit
+        // without sending would hang `rx.recv().await` forever.
+        let _other_shard_clone = waiter.clone();
+
+        let permit = waiter.tx.clone().try_reserve_owned().unwrap();
+        assert!(waiter.claim());
+        let PopIfOutcome::Popped {
+            data,
+            expires_at_ms,
+        } = ks.pop_list_if("q", ListSide::Left, || true).unwrap()
+        else {
+            panic!("expected Popped");
+        };
+        assert_eq!(data, Bytes::from("a"));
+        assert_eq!(ks.lrange("q", 0, -1).unwrap(), vec![Bytes::from("b")]);
+
+        // Client timeout observes claim() == false, then enters rx.recv().await.
+        assert!(!waiter.claim());
+
+        let delivery = HeldDelivery {
+            permit,
+            key: "q".into(),
+            data,
+            side: ListSide::Left,
+            expires_at_ms,
+        };
+        delivery.cancel(&mut ks);
+
+        // Element restored at head in original order, TTL intact.
+        assert_eq!(
+            ks.lrange("q", 0, -1).unwrap(),
+            vec![Bytes::from("a"), Bytes::from("b")]
+        );
+        assert!(matches!(
+            ks.ttl("q"),
+            crate::keyspace::TtlResult::Seconds(_)
+        ));
+        // Receiver wakes immediately with `Some(None)` rather than hanging.
+        let received = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("cancel must wake receiver without deadlock");
+        assert_eq!(received, Some(None));
     }
 
     #[tokio::test]
@@ -313,6 +523,7 @@ mod tests {
         let (key, data) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("timed out waiting for BLPop")
+            .unwrap()
             .unwrap();
         assert_eq!(key, "mylist");
         assert_eq!(data, Bytes::from("hello"));
@@ -343,6 +554,7 @@ mod tests {
         let (key, _) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("timed out waiting for BLPop")
+            .unwrap()
             .unwrap();
         assert_eq!(key, "a");
 
@@ -386,6 +598,7 @@ mod tests {
         let (key, data) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("LMOVE did not wake the blocked client")
+            .unwrap()
             .unwrap();
         assert_eq!((key.as_str(), data), ("dst", Bytes::from("job")));
     }
@@ -450,6 +663,7 @@ mod tests {
         let (key, data) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("not woken")
+            .unwrap()
             .unwrap();
         assert_eq!((key.as_str(), &data[..]), ("q", &b"x"[..]));
     }
@@ -533,6 +747,7 @@ mod tests {
         let (key, data) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
             .expect("timed out waiting for BLPop")
+            .unwrap()
             .unwrap();
         assert_eq!(key, "q");
         assert_eq!(data, Bytes::from("task1"));
@@ -563,6 +778,7 @@ mod tests {
         let (key, data) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("timed out waiting for BRPop")
+            .unwrap()
             .unwrap();
         assert_eq!(key, "mylist");
         assert_eq!(data, Bytes::from("b"));
@@ -630,6 +846,7 @@ mod tests {
         let (_, data) = tokio::time::timeout(Duration::from_secs(5), br_rx.recv())
             .await
             .expect("BRPOP should wake first")
+            .unwrap()
             .unwrap();
         assert_eq!(data, Bytes::from("first"));
         assert!(bl_rx.try_recv().is_err(), "BLPOP should still be waiting");
@@ -646,6 +863,7 @@ mod tests {
         let (_, data) = tokio::time::timeout(Duration::from_secs(5), bl_rx.recv())
             .await
             .expect("BLPOP should wake second")
+            .unwrap()
             .unwrap();
         assert_eq!(data, Bytes::from("second"));
     }
@@ -685,7 +903,10 @@ mod tests {
             .unwrap();
         assert!(matches!(reply, ShardResponse::Ok));
         assert!(!rx.is_empty(), "item must be delivered before Ok reply");
-        assert_eq!(rx.try_recv().unwrap(), ("q".into(), Bytes::from("item")));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Some(("q".into(), Bytes::from("item")))
+        );
 
         drop(handle);
         task.await.unwrap();

@@ -1,6 +1,7 @@
 //! The CLUSTER subcommands and the per-command slot checks.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Instant;
 
 use bytes::Bytes;
 use ember_cluster::{
@@ -10,7 +11,7 @@ use ember_cluster::{
 use ember_protocol::{Command, Frame};
 use tracing::warn;
 
-use super::{ClusterCoordinator, SlotCheck};
+use super::{ClusterCoordinator, SlotCheck, FORGET_BAN_DURATION};
 
 /// Operation applied to a list of local slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,10 +77,11 @@ impl ClusterCoordinator {
 
     /// CLUSTER MEET ip port
     pub async fn cluster_meet(&self, ip: &str, port: u16) -> Frame {
-        let addr: SocketAddr = match format!("{ip}:{port}").parse() {
+        let ip_addr: IpAddr = match ip.parse() {
             Ok(a) => a,
             Err(e) => return Frame::Error(format!("ERR invalid address: {e}")),
         };
+        let addr = SocketAddr::new(ip_addr, port);
 
         let Some(sock) = self.udp_socket.get() else {
             return Frame::Error("ERR gossip socket not ready".into());
@@ -114,6 +116,8 @@ impl ClusterCoordinator {
 
         if let Err(e) = sock.send_to(&encoded, gossip_addr).await {
             warn!("failed to send join to {gossip_addr}: {e}");
+            self.write_state().remove_node(new_id);
+            self.lock_gossip().remove_member(new_id);
             return Frame::Error(format!("ERR failed to send join: {e}"));
         }
 
@@ -140,6 +144,12 @@ impl ClusterCoordinator {
     async fn change_local_slots(&self, slots: &[u16], op: SlotOp) -> Frame {
         let (new_slots, epoch) = {
             let mut state = self.write_state();
+            if state
+                .local_node()
+                .is_some_and(|n| n.role == NodeRole::Replica)
+            {
+                return Frame::Error("ERR Can't change slots on a replica".into());
+            }
             for &slot in slots {
                 if slot >= SLOT_COUNT {
                     return Frame::Error(format!("ERR Invalid or out of range slot {slot}"));
@@ -196,6 +206,11 @@ impl ClusterCoordinator {
             state.update_health();
         }
         self.lock_gossip().remove_member(node_id);
+        {
+            let mut forgotten = self.lock_forgotten();
+            forgotten.retain(|_, at| at.elapsed() < FORGET_BAN_DURATION);
+            forgotten.insert(node_id, Instant::now());
+        }
         let _ = self.save_config().await;
         Frame::Simple("OK".into())
     }
@@ -216,6 +231,14 @@ impl ClusterCoordinator {
             return Frame::Error("ERR can't import from myself".into());
         }
 
+        // Preserve `state -> migration` lock order used by `check_command`.
+        let state = self.read_state();
+        if !state.nodes.contains_key(&source_id) {
+            return Frame::Error(format!("ERR I don't know about node {source_id}"));
+        }
+        if state.owns_slot(slot) {
+            return Frame::Error(format!("ERR I'm already the owner of hash slot {slot}"));
+        }
         let mut migration = self.write_migration();
         match migration.start_import(slot, source_id, self.local_id) {
             Ok(_) => Frame::Simple("OK".into()),
@@ -245,6 +268,13 @@ impl ClusterCoordinator {
         let state = self.read_state();
         if !state.owns_slot(slot) {
             return Frame::Error(format!("ERR I'm not the owner of hash slot {slot}"));
+        }
+        match state.nodes.get(&target_id) {
+            None => return Frame::Error(format!("ERR I don't know about node {target_id}")),
+            Some(node) if node.role != NodeRole::Primary => {
+                return Frame::Error("ERR Target node is not a master".into());
+            }
+            Some(_) => {}
         }
         let mut migration = self.write_migration();
         if let Err(e) = migration.start_migrate(slot, self.local_id, target_id) {
@@ -381,7 +411,14 @@ impl ClusterCoordinator {
             };
         }
         let migration = self.read_migration();
-        slot_check(&state, &migration, first.as_bytes(), slot, asking)
+        slot_check(
+            &state,
+            &migration,
+            keys.iter(),
+            slot,
+            asking,
+            matches!(cmd, Command::Migrate { .. }),
+        )
     }
 
     /// Whether this node can reach a majority of the cluster's primaries,
@@ -460,6 +497,10 @@ impl ClusterCoordinator {
             state.update_health();
         }
 
+        // Cancel any in-progress election for a previous primary.
+        *self.lock_election() = None;
+        self.election_notify.notify_waiters();
+
         // Queue the role change for gossip under a new incarnation so peers
         // do not discard it as already seen.
         {
@@ -482,35 +523,44 @@ impl ClusterCoordinator {
                 .await;
         }
 
-        // Connect to the primary's replication port and start streaming.
+        // Stop any previous replication stream before connecting to the new
+        // primary so two streams cannot interleave mutations or FlushDb.
+        self.stop_replication_client().await;
         self.start_replication_client(primary_id);
 
         Ok(())
     }
 }
 
-/// Where the key `key` in `slot` is served, for a node that may serve it.
+/// Where the keys in `slot` are served, for a node that may serve them.
 ///
 /// During a migration, as in Redis Cluster:
 /// - the source serves the keys it still has, and sends a client whose
 ///   keys are gone to the target with ASK ([`SlotCheck::AskIfMissing`]).
-///   Keys written during the move so land on the target too
+///   Keys written during the move so land on the target too. `MIGRATE`
+///   itself is exempted from `AskIfMissing` so missing/expired keys reach
+///   the handler and return `+NOKEY` instead of `-ASK`
 /// - the target serves the slot to a client that sent ASKING
-/// - a key MIGRATE is copying right now gets TRYAGAIN
-fn slot_check(
+/// - a key MIGRATE is copying right now gets TRYAGAIN (checked across all
+///   keys in the command)
+fn slot_check<'a>(
     state: &ClusterState,
     migration: &MigrationManager,
-    key: &[u8],
+    mut keys: impl Iterator<Item = &'a str>,
     slot: u16,
     asking: bool,
+    is_migrate: bool,
 ) -> SlotCheck {
     if state.owns_slot(slot) {
-        // MIGRATE is copying this key: a write now would be lost when the
-        // local copy is deleted, so the client retries shortly
-        if migration.is_key_in_flight(key) {
+        // MIGRATE is copying one of these keys: a write now would be lost
+        // when the local copy is deleted, so the client retries shortly
+        if keys.any(|key| migration.is_key_in_flight(key.as_bytes())) {
             return SlotCheck::Reply(Frame::Error(
                 "TRYAGAIN the key is being migrated, retry shortly".into(),
             ));
+        }
+        if is_migrate {
+            return SlotCheck::Local;
         }
         let target = migration
             .get_outgoing(slot)

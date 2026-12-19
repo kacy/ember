@@ -5,14 +5,17 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ember_persistence::aof::AofRecord;
-use ember_persistence::snapshot;
+use ember_persistence::snapshot::{self, SnapValue};
 
 use crate::keyspace::{
-    CopyError, ExpiryUpdate, IncrError, IncrFloatError, InsertPosition, Keyspace, ListSide,
-    LsetError, RenameError, SetCondition, SetResult, SortError, TtlResult, WriteError, WrongType,
+    AppendError, CopyError, ExpiryUpdate, IncrError, IncrFloatError, InsertPosition, Keyspace,
+    ListSide, LsetError, RandomSampleError, RenameError, SetCondition, SetResult, SortError,
+    WriteError, WrongType, ZAddError, MAX_STRING_LEN,
 };
 #[cfg(feature = "vector")]
 use crate::keyspace::{VectorSearchError, VectorWriteError};
+use crate::memory;
+use crate::types::sorted_set::SortedSet;
 use crate::types::Value;
 
 use super::request::{LInsertRequest, ScoreSide};
@@ -22,11 +25,13 @@ use super::request::{ProtoFindRequest, ProtoSetRequest};
 use super::request::{VAddBatchRequest, VAddRequest};
 use super::{aof, persistence, ShardRequest, ShardResponse};
 
-/// Largest string `SETRANGE` and `SETBIT` may build: 512 MB.
-const MAX_STRING_LEN: usize = 512 * 1024 * 1024;
-
-/// Largest reply `SRANDMEMBER`, `ZRANDMEMBER`, and `HRANDFIELD` may return.
+/// Largest element count `SRANDMEMBER`, `ZRANDMEMBER`, and `HRANDFIELD` may return.
 const MAX_RANDOM_COUNT: u64 = 10_000_000;
+
+/// Largest estimated reply size in bytes (64 MiB) for negative-count
+/// (with-replacement) random sampling commands (`HRANDFIELD`, `SRANDMEMBER`,
+/// `ZRANDMEMBER`).
+const MAX_RANDOM_BYTES: usize = 64 * 1024 * 1024;
 
 impl From<WrongType> for ShardResponse {
     fn from(_: WrongType) -> Self {
@@ -65,7 +70,39 @@ impl From<IncrFloatError> for ShardResponse {
 
 impl From<RenameError> for ShardResponse {
     fn from(err: RenameError) -> Self {
-        Self::Err(err.to_string())
+        match err {
+            RenameError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<ZAddError> for ShardResponse {
+    fn from(err: ZAddError) -> Self {
+        match err {
+            ZAddError::WrongType => Self::WrongType,
+            ZAddError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<AppendError> for ShardResponse {
+    fn from(err: AppendError) -> Self {
+        match err {
+            AppendError::WrongType => Self::WrongType,
+            AppendError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<RandomSampleError> for ShardResponse {
+    fn from(err: RandomSampleError) -> Self {
+        match err {
+            RandomSampleError::WrongType => Self::WrongType,
+            other => Self::Err(other.to_string()),
+        }
     }
 }
 
@@ -238,12 +275,18 @@ pub(super) fn dispatch(
         }
         ShardRequest::BitOp { op, dest, keys } => {
             let aof_dest = aof.as_ref().map(|_| dest.clone());
-            respond(ks.bitop(op, dest, &keys), |len| {
-                record_aof(aof, || AofRecord::BitOp {
-                    op: u8::from(op),
-                    dest: aof_dest.unwrap_or_default(),
-                    keys,
-                });
+            respond(ks.bitop_bytes(op, dest, &keys), |result| {
+                let len = result.as_ref().map_or(0, Bytes::len);
+                if let (Some(records), Some(key)) = (aof, aof_dest) {
+                    match result {
+                        Some(value) => records.push(AofRecord::Set {
+                            key,
+                            value,
+                            expire_ms: -1,
+                        }),
+                        None => records.push(AofRecord::Del { key }),
+                    }
+                }
                 ShardResponse::Integer(len as i64)
             })
         }
@@ -373,7 +416,16 @@ pub(super) fn dispatch(
             ttl_ms,
             data,
             replace,
-        } => dispatch_restore(ks, key, ttl_ms, data, replace, aof),
+        } => dispatch_restore(
+            ks,
+            key,
+            ttl_ms,
+            data,
+            replace,
+            aof,
+            #[cfg(feature = "protobuf")]
+            schema_registry,
+        ),
 
         // List operations
         ShardRequest::LPush { key, values } => respond(ks.lpush(&key, &values), |len| {
@@ -561,7 +613,7 @@ pub(super) fn dispatch(
                 return ShardResponse::Err("ERR value is out of range".into());
             }
             respond(
-                ks.zrandmember(&key, count, with_scores),
+                ks.zrandmember_bounded(&key, count, with_scores, MAX_RANDOM_BYTES),
                 ShardResponse::ZRandMemberResult,
             )
         }
@@ -638,7 +690,7 @@ pub(super) fn dispatch(
                 return ShardResponse::Err("ERR value is out of range".into());
             }
             respond(
-                ks.hrandfield(&key, count, with_values),
+                ks.hrandfield_bounded(&key, count, with_values, MAX_RANDOM_BYTES),
                 ShardResponse::HRandFieldResult,
             )
         }
@@ -699,7 +751,10 @@ pub(super) fn dispatch(
             if count.unsigned_abs() > MAX_RANDOM_COUNT {
                 return ShardResponse::Err("ERR value is out of range".into());
             }
-            respond(ks.srandmember(&key, count), ShardResponse::StringArray)
+            respond(
+                ks.srandmember_bounded(&key, count, MAX_RANDOM_BYTES),
+                ShardResponse::StringArray,
+            )
         }
         ShardRequest::SPop { key, count } => respond(ks.spop(&key, count), |members| {
             if !members.is_empty() {
@@ -720,6 +775,12 @@ pub(super) fn dispatch(
         } => respond(ks.smove(&source, &destination, &member), |moved| {
             if moved {
                 if let Some(records) = aof {
+                    let self_move_expiry = if source == destination {
+                        ks.entry_expiry_unix_ms(&source)
+                    } else {
+                        None
+                    };
+                    let expire_key = self_move_expiry.map(|_| destination.clone());
                     records.push(AofRecord::SRem {
                         key: source,
                         members: vec![member.clone()],
@@ -728,6 +789,9 @@ pub(super) fn dispatch(
                         key: destination,
                         members: vec![member],
                     });
+                    if let (Some(key), Some(timestamp_ms)) = (expire_key, self_move_expiry) {
+                        records.push(AofRecord::Pexpireat { key, timestamp_ms });
+                    }
                 }
             }
             ShardResponse::Bool(moved)
@@ -868,26 +932,29 @@ fn dispatch_incr_by_float(
     delta: f64,
     aof: Option<&mut aof::AofBatch>,
 ) -> ShardResponse {
-    respond(ks.incr_by_float(&key, delta), |val| {
-        if let Some(records) = aof {
-            // Logged as SET to avoid float drift on replay; re-attach remaining TTL
-            // because SET without expiry clears any existing deadline.
-            let ttl_ms = match ks.pttl(&key) {
-                TtlResult::Milliseconds(ms) => Some(ms),
-                _ => None,
-            };
-            let expire_key = ttl_ms.map(|_| key.clone());
-            records.push(AofRecord::Set {
-                key,
-                value: Bytes::from(val.clone()),
-                expire_ms: -1,
-            });
-            if let (Some(k), Some(ms)) = (expire_key, ttl_ms) {
-                records.push(aof::expire_at(k, Duration::from_millis(ms)));
+    respond(
+        ks.incr_by_float_with_expiry(&key, delta),
+        |(val, expires_unix_ms)| {
+            if let Some(records) = aof {
+                // Logged as SET to avoid float drift on replay; re-attach the
+                // expiry deadline captured atomically inside incr_by_float so
+                // a key expiring right after the write never loses its TTL.
+                let expire_key = expires_unix_ms.map(|_| key.clone());
+                records.push(AofRecord::Set {
+                    key,
+                    value: Bytes::from(val.clone()),
+                    expire_ms: -1,
+                });
+                if let (Some(k), Some(timestamp_ms)) = (expire_key, expires_unix_ms) {
+                    records.push(AofRecord::Pexpireat {
+                        key: k,
+                        timestamp_ms,
+                    });
+                }
             }
-        }
-        ShardResponse::BulkString(val)
-    })
+            ShardResponse::BulkString(val)
+        },
+    )
 }
 
 fn dispatch_getex(
@@ -926,6 +993,120 @@ fn dispatch_dump(ks: &mut Keyspace, key: &str) -> ShardResponse {
     }
 }
 
+/// Estimates the in-memory footprint of a [`SnapValue`] BEFORE constructing
+/// heavy structures (such as C++ HNSW vector indexes or large collections).
+fn estimate_snap_value_size(snap: &SnapValue) -> usize {
+    match snap {
+        SnapValue::String(data) => data.len(),
+        SnapValue::List(deque) => {
+            let elems = deque.iter().fold(0usize, |acc, v| {
+                acc.saturating_add(memory::VECDEQUE_ELEMENT_OVERHEAD)
+                    .saturating_add(v.len())
+            });
+            memory::VECDEQUE_BASE_OVERHEAD.saturating_add(elems)
+        }
+        SnapValue::SortedSet(members) => {
+            let elems = members.iter().fold(0usize, |acc, (_, m)| {
+                acc.saturating_add(SortedSet::estimated_member_cost(m))
+            });
+            SortedSet::BASE_OVERHEAD.saturating_add(elems)
+        }
+        SnapValue::Hash(map) => {
+            let elems = map.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(memory::HASHMAP_ENTRY_OVERHEAD)
+                    .saturating_add(k.len())
+                    .saturating_add(v.len())
+            });
+            memory::HASHMAP_BASE_OVERHEAD.saturating_add(elems)
+        }
+        SnapValue::Set(set) => {
+            let elems = set.iter().fold(0usize, |acc, m| {
+                acc.saturating_add(memory::HASHSET_MEMBER_OVERHEAD)
+                    .saturating_add(m.len())
+            });
+            memory::HASHSET_BASE_OVERHEAD.saturating_add(elems)
+        }
+        #[cfg(feature = "vector")]
+        SnapValue::Vector {
+            metric,
+            quantization,
+            connectivity,
+            expansion_add,
+            dim,
+            elements,
+        } => {
+            use crate::types::vector::{
+                DistanceMetric, QuantizationType, VectorIndexConfig, VectorSet,
+            };
+            let config = VectorIndexConfig {
+                metric: DistanceMetric::from_u8(*metric),
+                quantization: QuantizationType::from_u8(*quantization),
+                connectivity: *connectivity as usize,
+                expansion_add: *expansion_add as usize,
+            };
+            let dim_usize = *dim as usize;
+            let per_elem = config.per_element_bytes(dim_usize);
+            let names_bytes = elements
+                .iter()
+                .fold(0usize, |acc, (name, _)| acc.saturating_add(name.len()));
+            VectorSet::BASE_OVERHEAD
+                .saturating_add(elements.len().saturating_mul(per_elem))
+                .saturating_add(dim_usize.saturating_mul(4))
+                .saturating_add(names_bytes)
+        }
+        #[cfg(feature = "protobuf")]
+        SnapValue::Proto { type_name, data } => type_name
+            .len()
+            .saturating_add(data.len())
+            .saturating_add(48),
+    }
+}
+
+/// Validates structural invariants of a deserialized [`SnapValue`] cheaply
+/// before reserving memory or triggering LRU eviction.
+fn validate_snap_for_restore(
+    snap: &SnapValue,
+    #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
+) -> Result<(), String> {
+    match snap {
+        SnapValue::SortedSet(members) if members.iter().any(|(score, _)| score.is_nan()) => {
+            return Err("ERR DUMP payload corrupted: sorted set score is NaN".into());
+        }
+        #[cfg(feature = "vector")]
+        SnapValue::Vector { dim, elements, .. } => {
+            if *dim == 0 {
+                return Err("ERR DUMP payload corrupted: vector dimension must be non-zero".into());
+            }
+            if elements.is_empty() {
+                return Err("ERR DUMP payload corrupted: vector set cannot be empty".into());
+            }
+            let expected = *dim as usize;
+            for (name, vec) in elements {
+                if vec.len() != expected || vec.iter().any(|v| !v.is_finite()) {
+                    return Err(format!(
+                        "ERR DUMP payload corrupted: invalid vector '{name}'"
+                    ));
+                }
+            }
+        }
+        #[cfg(feature = "protobuf")]
+        SnapValue::Proto { data, .. } => {
+            if schema_registry.is_none() {
+                return Err("ERR protobuf support is not enabled".into());
+            }
+            if data.len() > crate::schema::MAX_PROTO_VALUE_BYTES {
+                return Err(format!(
+                    "ERR proto value too large: {} bytes (max {})",
+                    data.len(),
+                    crate::schema::MAX_PROTO_VALUE_BYTES
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn dispatch_restore(
     ks: &mut Keyspace,
     key: String,
@@ -933,6 +1114,7 @@ fn dispatch_restore(
     data: Bytes,
     replace: bool,
     aof: Option<&mut aof::AofBatch>,
+    #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
 ) -> ShardResponse {
     let snap = match snapshot::deserialize_snap_value(&data) {
         Ok(s) => s,
@@ -940,6 +1122,17 @@ fn dispatch_restore(
     };
     if !replace && ks.exists(&key) {
         return ShardResponse::Err("ERR Target key name already exists".into());
+    }
+    if let Err(msg) = validate_snap_for_restore(
+        &snap,
+        #[cfg(feature = "protobuf")]
+        schema_registry,
+    ) {
+        return ShardResponse::Err(msg);
+    }
+    let estimated = estimate_snap_value_size(&snap);
+    if !ks.reserve_restore_memory(&key, estimated, ttl_ms > 0) {
+        return ShardResponse::OutOfMemory;
     }
     let value = match persistence::snap_to_value(snap) {
         Ok(v) => v,
@@ -1039,6 +1232,12 @@ fn dispatch_lmove(
     respond(ks.lmove(&source, &destination, src_side, dst_side), |val| {
         if let Some(ref moved) = val {
             if let Some(records) = aof {
+                let self_move_expiry = if source == destination {
+                    ks.entry_expiry_unix_ms(&source)
+                } else {
+                    None
+                };
+                let expire_key = self_move_expiry.map(|_| destination.clone());
                 records.push(match src_side {
                     ListSide::Left => AofRecord::LPop { key: source },
                     ListSide::Right => AofRecord::RPop { key: source },
@@ -1053,6 +1252,9 @@ fn dispatch_lmove(
                         values: vec![moved.clone()],
                     },
                 });
+                if let (Some(key), Some(timestamp_ms)) = (expire_key, self_move_expiry) {
+                    records.push(AofRecord::Pexpireat { key, timestamp_ms });
+                }
             }
         }
         ShardResponse::Value(val.map(Value::String))
@@ -1142,18 +1344,28 @@ fn dispatch_vadd(
         connectivity: connectivity as usize,
         expansion_add: expansion_add as usize,
     };
-    respond(ks.vadd(&key, element, vector, config), |result| {
-        record_aof(aof, || AofRecord::VAdd {
-            key,
-            element: result.element,
-            vector: result.vector,
-            metric,
-            quantization,
-            connectivity,
-            expansion_add,
-        });
-        ShardResponse::Bool(result.added)
-    })
+    let aof_elem = aof.as_ref().map(|_| element.clone());
+    match ks.vadd(&key, element, vector, config) {
+        Ok(result) => {
+            record_aof(aof, || AofRecord::VAdd {
+                key,
+                element: result.element,
+                vector: result.vector,
+                metric,
+                quantization,
+                connectivity,
+                expansion_add,
+            });
+            ShardResponse::Bool(result.added)
+        }
+        Err(VectorWriteError::IndexErrorRemoved(msg)) => {
+            if let (Some(records), Some(element)) = (aof, aof_elem) {
+                records.push(AofRecord::VRem { key, element });
+            }
+            ShardResponse::Err(format!("ERR vector index: {msg}"))
+        }
+        Err(err) => err.into(),
+    }
 }
 
 #[cfg(feature = "vector")]
@@ -1384,6 +1596,8 @@ mod tests {
     use ember_persistence::snapshot::SnapValue;
 
     use super::*;
+    use crate::keyspace::{EvictionPolicy, ShardConfig, TtlResult};
+    use crate::types::sorted_set::ZAddFlags;
 
     fn test_dispatch(ks: &mut Keyspace, req: ShardRequest) -> ShardResponse {
         dispatch(
@@ -2114,5 +2328,212 @@ mod tests {
         );
         assert!(matches!(resp, ShardResponse::Err(msg) if msg.starts_with("ERR ")));
         assert!(records.is_empty());
+    }
+
+    #[test]
+    fn bitop_logs_computed_set_or_del_instead_of_bitop() {
+        let mut ks = Keyspace::new();
+        ks.set(
+            "a".into(),
+            Bytes::from_static(&[0xF0]),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "b".into(),
+            Bytes::from_static(&[0x0F]),
+            None,
+            SetCondition::Always,
+        );
+
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::BitOp {
+                op: ember_protocol::command::BitOpKind::Or,
+                dest: "dest".into(),
+                keys: vec!["a".into(), "b".into()],
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Integer(1)));
+        assert_eq!(
+            &records[..],
+            &[AofRecord::Set {
+                key: "dest".into(),
+                value: Bytes::from_static(&[0xFF]),
+                expire_ms: -1,
+            }]
+        );
+
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::BitOp {
+                op: ember_protocol::command::BitOpKind::Or,
+                dest: "dest".into(),
+                keys: vec!["missing".into()],
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Integer(0)));
+        assert_eq!(&records[..], &[AofRecord::Del { key: "dest".into() }]);
+    }
+
+    #[test]
+    fn self_move_lmove_and_smove_emit_pexpireat_preserving_ttl() {
+        let mut ks = Keyspace::new();
+        ks.rpush("l", &[Bytes::from("only")]).unwrap();
+        ks.expire("l", 60);
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::LMove {
+                source: "l".into(),
+                destination: "l".into(),
+                src_side: ListSide::Left,
+                dst_side: ListSide::Right,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Value(Some(_))));
+        assert!(matches!(
+            &records[..],
+            [
+                AofRecord::LPop { .. },
+                AofRecord::RPush { .. },
+                AofRecord::Pexpireat { .. }
+            ]
+        ));
+
+        ks.sadd("s", &["only".into()]).unwrap();
+        ks.expire("s", 60);
+        let (resp, records) = test_dispatch_logged(
+            &mut ks,
+            ShardRequest::SMove {
+                source: "s".into(),
+                destination: "s".into(),
+                member: "only".into(),
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Bool(true)));
+        assert!(matches!(
+            &records[..],
+            [
+                AofRecord::SRem { .. },
+                AofRecord::SAdd { .. },
+                AofRecord::Pexpireat { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn random_sample_negative_count_enforces_max_random_bytes() {
+        let mut ks = Keyspace::new();
+        let big = "a".repeat(128 * 1024); // 128 KiB
+        ks.sadd("s", std::slice::from_ref(&big)).unwrap();
+        ks.zadd("z", &[(1.0, big.clone())], &ZAddFlags::default())
+            .unwrap();
+        ks.hset("h", &[("f".into(), Bytes::from(big.clone()))])
+            .unwrap();
+
+        // 1000 * 128 KiB = 128 MiB > MAX_RANDOM_BYTES (64 MiB).
+        for req in [
+            ShardRequest::SRandMember {
+                key: "s".into(),
+                count: -1000,
+            },
+            ShardRequest::ZRandMember {
+                key: "z".into(),
+                count: Some(-1000),
+                with_scores: false,
+            },
+            ShardRequest::HRandField {
+                key: "h".into(),
+                count: Some(-1000),
+                with_values: true,
+            },
+        ] {
+            assert!(matches!(
+                test_dispatch(&mut ks, req),
+                ShardResponse::Err(msg) if msg == "ERR random sample reply exceeds maximum size"
+            ));
+        }
+    }
+
+    #[test]
+    fn zadd_nan_returns_err_and_rename_oom_returns_out_of_memory() {
+        let mut ks = Keyspace::new();
+        let resp = test_dispatch(
+            &mut ks,
+            ShardRequest::ZAdd {
+                key: "z".into(),
+                members: vec![(f64::NAN, "m".into())],
+                flags: ZAddFlags::default(),
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Err(msg) if msg.starts_with("ERR ")));
+
+        let mut ks = Keyspace::with_config(ShardConfig {
+            max_memory: Some(256),
+            eviction_policy: EvictionPolicy::NoEviction,
+            ..ShardConfig::default()
+        });
+        ks.set("a".into(), Bytes::from("v"), None, SetCondition::Always);
+        let resp = test_dispatch(
+            &mut ks,
+            ShardRequest::Rename {
+                key: "a".into(),
+                newkey: "x".repeat(512),
+            },
+        );
+        assert!(matches!(resp, ShardResponse::OutOfMemory));
+        assert!(ks.exists("a"));
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[test]
+    fn restore_rejects_proto_when_schema_registry_missing() {
+        let mut ks = Keyspace::new();
+        let payload = snapshot::serialize_snap_value(&SnapValue::Proto {
+            type_name: "pkg.Msg".into(),
+            data: Bytes::from_static(b"abc"),
+        })
+        .unwrap();
+        let resp = test_dispatch(
+            &mut ks,
+            ShardRequest::RestoreKey {
+                key: "p".into(),
+                ttl_ms: 0,
+                data: Bytes::from(payload),
+                replace: false,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Err(msg) if msg.contains("protobuf")));
+        assert!(!ks.exists("p"));
+    }
+
+    #[cfg(feature = "vector")]
+    #[test]
+    fn restore_rejects_huge_vector_before_constructing_index() {
+        let mut ks = Keyspace::with_config(ShardConfig {
+            max_memory: Some(512),
+            eviction_policy: EvictionPolicy::NoEviction,
+            ..ShardConfig::default()
+        });
+        let payload = snapshot::serialize_snap_value(&SnapValue::Vector {
+            metric: 0,
+            quantization: 0,
+            connectivity: 16,
+            expansion_add: 64,
+            dim: 256,
+            elements: vec![("v1".into(), vec![0.0; 256])],
+        })
+        .unwrap();
+        let resp = test_dispatch(
+            &mut ks,
+            ShardRequest::RestoreKey {
+                key: "v".into(),
+                ttl_ms: 0,
+                data: Bytes::from(payload),
+                replace: false,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::OutOfMemory));
+        assert!(!ks.exists("v"));
     }
 }

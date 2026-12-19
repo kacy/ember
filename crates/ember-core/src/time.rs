@@ -63,7 +63,7 @@ fn wall_offset_ms() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64;
-    let measured = unix_ms - now_ms() as i64;
+    let measured = unix_ms.saturating_sub(now_ms().min(i64::MAX as u64) as i64);
     let cached = WALL_OFFSET_MS.load(Ordering::Relaxed);
     let offset = next_offset(cached, measured);
     if offset != cached {
@@ -75,7 +75,7 @@ fn wall_offset_ms() -> i64 {
 /// The offset to use, given the `cached` one and one just `measured`: the
 /// cached one unless there is none yet or the clocks drifted too far.
 fn next_offset(cached: i64, measured: i64) -> i64 {
-    if cached != i64::MIN && (measured - cached).abs() <= MAX_CLOCK_DRIFT_MS {
+    if cached != i64::MIN && measured.abs_diff(cached) <= MAX_CLOCK_DRIFT_MS as u64 {
         cached
     } else {
         measured
@@ -207,6 +207,14 @@ mod tests {
         let unix_ms = 4_000_000_000_000;
         let mono = unix_ms_to_monotonic_ms(unix_ms);
         assert_eq!(monotonic_to_unix_ms(mono), Some(unix_ms));
+    }
+
+    #[test]
+    fn next_offset_handles_extreme_values_without_overflow() {
+        assert_eq!(next_offset(i64::MAX, i64::MIN + 1), i64::MIN + 1);
+        assert_eq!(next_offset(i64::MIN + 1, i64::MAX), i64::MAX);
+        assert_eq!(next_offset(i64::MAX, i64::MAX - 500), i64::MAX);
+        assert_eq!(next_offset(i64::MIN + 1, i64::MIN + 501), i64::MIN + 1);
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub enum ConfigParseError {
     InvalidVarsLine(String),
     #[error("no node with 'myself' flag found")]
     NoMyselfNode,
+    #[error("multiple nodes with 'myself' flag found")]
+    DuplicateMyselfNode,
     #[error("invalid node line: {0}")]
     InvalidNodeLine(String),
     #[error("invalid node id: {0}")]
@@ -93,10 +95,17 @@ impl ClusterState {
 
             let mut is_myself = false;
             let mut is_replica = false;
+            let mut is_handshake = false;
             for flag in parts[2].split(',') {
                 match flag {
-                    "myself" => is_myself = true,
+                    "myself" => {
+                        if is_myself {
+                            return Err(ConfigParseError::DuplicateMyselfNode);
+                        }
+                        is_myself = true;
+                    }
                     "slave" => is_replica = true,
+                    "handshake" => is_handshake = true,
                     _ => {}
                 }
             }
@@ -114,11 +123,9 @@ impl ClusterState {
                 .parse()
                 .map_err(|_| ConfigParseError::InvalidNodeLine(line.to_string()))?;
 
-            let mut slot_ranges = Vec::with_capacity(parts.len() - 8);
             for part in &parts[8..] {
                 let range = parse_slot_range(part)?;
                 slot_map.assign_range(range, node_id);
-                slot_ranges.push(range);
             }
 
             let node = ClusterNode {
@@ -130,16 +137,20 @@ impl ClusterState {
                 } else {
                     NodeRole::Primary
                 },
-                slots: slot_ranges,
+                slots: Vec::new(),
                 replicates,
                 flags: NodeFlags {
                     myself: is_myself,
+                    handshake: is_handshake,
                     ..NodeFlags::default()
                 },
                 config_epoch: node_config_epoch,
             };
 
             if is_myself {
+                if local_id.is_some() {
+                    return Err(ConfigParseError::DuplicateMyselfNode);
+                }
                 local_id = Some(node_id);
             }
 
@@ -160,6 +171,7 @@ impl ClusterState {
             slot_map,
             state: ClusterHealth::Unknown,
         };
+        state.rebuild_slot_lists();
         state.update_health();
 
         Ok((state, incarnation))
@@ -346,5 +358,72 @@ mod tests {
             .unwrap_err(),
             ConfigParseError::NoMyselfNode
         );
+    }
+
+    #[test]
+    fn duplicate_myself_flags_are_rejected() {
+        let id1 = NodeId::new();
+        let id2 = NodeId::new();
+
+        let two_myself_lines = format!(
+            "vars currentEpoch 1 lastIncarnation 1\n\
+             {id1} 127.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-8191\n\
+             {id2} 127.0.0.1:6380@16380 myself,master - 0 0 1 connected 8192-16383\n"
+        );
+        assert_eq!(
+            ClusterState::from_nodes_conf(&two_myself_lines).unwrap_err(),
+            ConfigParseError::DuplicateMyselfNode
+        );
+
+        let repeated_myself_flag = format!(
+            "vars currentEpoch 1 lastIncarnation 1\n\
+             {id1} 127.0.0.1:6379@16379 myself,myself,master - 0 0 1 connected 0-16383\n"
+        );
+        assert_eq!(
+            ClusterState::from_nodes_conf(&repeated_myself_flag).unwrap_err(),
+            ConfigParseError::DuplicateMyselfNode
+        );
+    }
+
+    #[test]
+    fn overlapping_slot_ranges_keep_node_slot_lists_in_sync_with_slot_map() {
+        let id1 = NodeId::new();
+        let id2 = NodeId::new();
+        let conf = format!(
+            "vars currentEpoch 2 lastIncarnation 1\n\
+             {id1} 127.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-100\n\
+             {id2} 127.0.0.1:6380@16380 master - 0 0 2 connected 50-150\n"
+        );
+
+        let (state, _) = ClusterState::from_nodes_conf(&conf).unwrap();
+        assert_eq!(state.slot_map.owner(49), Some(id1));
+        assert_eq!(state.slot_map.owner(50), Some(id2));
+        assert_eq!(state.nodes[&id1].slots, vec![SlotRange::new(0, 49)]);
+        assert_eq!(state.nodes[&id2].slots, vec![SlotRange::new(50, 150)]);
+    }
+
+    #[test]
+    fn handshake_flag_roundtrips_through_nodes_conf() {
+        let local_id = NodeId::new();
+        let peer_id = NodeId::new();
+
+        let mut local = ClusterNode::new_primary(local_id, test_addr(6379));
+        local.set_myself();
+        let mut peer = ClusterNode::new_primary(peer_id, test_addr(6380));
+        peer.flags.handshake = true;
+
+        let mut state = ClusterState::single_node(local);
+        state.add_node(peer);
+
+        let conf = state.to_nodes_conf(5);
+        assert!(conf.contains("master,handshake"));
+
+        let (restored, incarnation) = ClusterState::from_nodes_conf(&conf).unwrap();
+        assert_eq!(incarnation, 5);
+        assert!(!restored.nodes[&local_id].flags.handshake);
+        assert!(restored.nodes[&peer_id].flags.handshake);
+
+        // Second serialization matches the first.
+        assert_eq!(restored.to_nodes_conf(5), conf);
     }
 }

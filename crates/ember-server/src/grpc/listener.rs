@@ -152,6 +152,9 @@ pub(crate) async fn incoming(
                     continue;
                 }
             };
+            if crate::server::is_protected_mode_violation(&ctx, Some(peer.ip())) {
+                continue;
+            }
             let Ok(permit) = Arc::clone(&clients).try_acquire_owned() else {
                 warn!("connection limit reached, dropping gRPC connection from {peer}");
                 if ctx.metrics_enabled {
