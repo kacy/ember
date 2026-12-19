@@ -51,10 +51,10 @@ impl GossipEngine {
             sender.short(),
             target.short()
         );
-        if !self
+        if self
             .members
             .get(&target)
-            .is_some_and(|m| m.addr == target_addr)
+            .is_none_or(|m| m.addr != target_addr)
         {
             debug!(
                 "dropping ping-req from {}: unknown target {} or mismatched addr {target_addr}",

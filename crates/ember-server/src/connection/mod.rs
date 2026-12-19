@@ -473,12 +473,12 @@ where
                                 if let Ok(resp) = reusable_rx.try_recv() {
                                     break response::resolve_shard_response(resp, route.tag);
                                 }
-                                if reusable_tx.strong_count() == 1 {
-                                    break Frame::Error("ERR shard unavailable".into());
-                                }
                                 let shard_exited = ctx.shard_exit.notified();
                                 tokio::pin!(shard_exited);
                                 shard_exited.as_mut().enable();
+                                // Check strong_count only BEFORE try_recv so a shard that
+                                // sends and immediately drops its tx clone cannot be
+                                // mistaken for a dropped request.
                                 if reusable_tx.strong_count() == 1 {
                                     break match reusable_rx.try_recv() {
                                         Ok(resp) => {
