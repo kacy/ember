@@ -20,16 +20,24 @@ use crate::frame_builder;
 #[cfg(feature = "tls")]
 use crate::tls::TlsClientConfig;
 
-/// Largest reply the client buffers (1 GiB), above the server's 512 MiB
-/// limit on a value. Stops unbounded memory growth if the server sends a
-/// reply that never completes.
-const MAX_READ_BUF: usize = 1024 * 1024 * 1024;
+/// Default maximum number of bytes buffered while reading a single response
+/// frame (64 MiB), matching the server's default `max_buf_size`. Stops
+/// unbounded memory growth if the server sends a reply that never completes.
+const DEFAULT_MAX_READ_BUF: usize = 64 * 1024 * 1024;
+
+/// Maximum buffer capacity retained across requests (1 MiB). Once an oversized
+/// read or write buffer drains back down, it is replaced with a fresh default
+/// buffer so a single large payload does not permanently pin memory.
+const RETAINED_BUF_MAX: usize = 1024 * 1024;
 
 /// Default timeout for establishing the TCP connection (and TLS handshake).
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default timeout for reading a response frame from the server.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for writing and flushing a request to the server.
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default initial buffer capacity for reads and writes (4 KiB).
 const DEFAULT_BUF_CAPACITY: usize = 4096;
@@ -56,7 +64,7 @@ pub enum ClientError {
     #[error("connection timed out")]
     Timeout,
 
-    #[error("response too large (exceeded {MAX_READ_BUF} bytes)")]
+    #[error("response too large (exceeded max read buffer limit)")]
     ResponseTooLarge,
 
     #[error("invalid argument: {0}")]
@@ -78,11 +86,22 @@ pub struct ClientConfig {
     /// long-running operations). Defaults to `Some(10s)`.
     pub read_timeout: Option<Duration>,
 
+    /// Overall timeout for writing and flushing a request (or batch) to the server.
+    ///
+    /// `None` disables the write timeout. Defaults to `Some(30s)`.
+    pub write_timeout: Option<Duration>,
+
     /// Initial capacity of the internal read buffer in bytes.
     ///
     /// Larger buffers (for example 256 KiB) reduce read syscalls under heavy
     /// pipelining. Defaults to 4 KiB.
     pub read_buf_capacity: usize,
+
+    /// Maximum number of bytes buffered while reading a single response frame.
+    ///
+    /// Replies larger than this cap fail with [`ClientError::ResponseTooLarge`]
+    /// and mark the connection broken. Defaults to 64 MiB.
+    pub max_read_buf: usize,
 
     /// Optional TLS configuration. When `None`, plain TCP is used.
     #[cfg(feature = "tls")]
@@ -94,7 +113,9 @@ impl Default for ClientConfig {
         Self {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: Some(DEFAULT_READ_TIMEOUT),
+            write_timeout: Some(DEFAULT_WRITE_TIMEOUT),
             read_buf_capacity: DEFAULT_BUF_CAPACITY,
+            max_read_buf: DEFAULT_MAX_READ_BUF,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -119,9 +140,23 @@ impl ClientConfig {
         self
     }
 
+    /// Sets the per-request write timeout (`None` disables write timeouts).
+    pub fn with_write_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.write_timeout = timeout;
+        self
+    }
+
     /// Sets the initial capacity of the internal read buffer in bytes.
     pub fn with_read_buf_capacity(mut self, capacity: usize) -> Self {
         self.read_buf_capacity = capacity;
+        self
+    }
+
+    /// Sets the maximum read buffer size in bytes.
+    ///
+    /// Replies exceeding this limit fail with [`ClientError::ResponseTooLarge`].
+    pub fn with_max_read_buf(mut self, max_bytes: usize) -> Self {
+        self.max_read_buf = max_bytes;
         self
     }
 
@@ -195,10 +230,14 @@ pub struct Client {
     transport: Transport,
     read_buf: BytesMut,
     write_buf: BytesMut,
+    read_buf_capacity: usize,
+    read_buf_oversized: bool,
+    max_read_buf: usize,
     read_timeout: Option<Duration>,
-    /// A read, write, or explicit disconnect left this stream unusable.
-    /// Every subsequent call fails with `Disconnected` instead of returning
-    /// leftover bytes for the wrong command.
+    write_timeout: Option<Duration>,
+    /// A read, write, cancelled exchange, or explicit disconnect left this
+    /// stream unusable. Every subsequent call fails with `Disconnected`
+    /// instead of returning leftover bytes for the wrong command.
     broken: bool,
 }
 
@@ -214,8 +253,153 @@ impl fmt::Debug for Client {
             .field("read_buffered", &self.read_buf.len())
             .field("write_buffered", &self.write_buf.len())
             .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("max_read_buf", &self.max_read_buf)
             .field("broken", &self.broken)
             .finish()
+    }
+}
+
+/// Poisons `client.broken` for the entire duration of an I/O exchange.
+///
+/// Created via [`Client::begin_exchange`], which rejects already-broken
+/// connections and sets `broken = true` before any `.await`. If the future is
+/// dropped mid-`.await` (e.g., via `tokio::select!` or `tokio::time::timeout`)
+/// or returns an error before [`commit`](Self::commit) is called, the
+/// connection stays permanently broken rather than returning desynced bytes to
+/// later callers.
+pub(crate) struct ExchangeGuard<'a> {
+    client: &'a mut Client,
+}
+
+impl<'a> ExchangeGuard<'a> {
+    fn start(client: &'a mut Client) -> Result<Self, ClientError> {
+        if client.broken {
+            return Err(ClientError::Disconnected);
+        }
+        client.broken = true;
+        Ok(Self { client })
+    }
+
+    /// Marks the exchange cleanly completed and restores `broken = false`.
+    pub(crate) fn commit(self) {
+        self.client.broken = false;
+    }
+
+    /// Serializes and writes a single frame into the transport.
+    pub(crate) async fn write_frame(&mut self, frame: Frame) -> Result<(), ClientError> {
+        self.client.write_buf.clear();
+        frame.serialize(&mut self.client.write_buf);
+        self.write_out().await
+    }
+
+    /// Serializes and writes a slice of frames in a single coalesced flush.
+    async fn write_frames(&mut self, frames: &[Frame]) -> Result<(), ClientError> {
+        self.client.write_buf.clear();
+        for frame in frames {
+            frame.serialize(&mut self.client.write_buf);
+        }
+        self.write_out().await
+    }
+
+    /// Coalesces pre-serialized command slices into `write_buf` and flushes once.
+    async fn write_raw_batch<B: AsRef<[u8]>>(&mut self, commands: &[B]) -> Result<(), ClientError> {
+        let total_len: usize = commands.iter().map(|c| c.as_ref().len()).sum();
+        self.client.write_buf.clear();
+        self.client.write_buf.reserve(total_len);
+        for cmd in commands {
+            self.client.write_buf.extend_from_slice(cmd.as_ref());
+        }
+        self.write_out().await
+    }
+
+    /// Writes and flushes `write_buf` under `write_timeout`, then shrinks any
+    /// oversized write buffer.
+    async fn write_out(&mut self) -> Result<(), ClientError> {
+        let write_op = async {
+            self.client
+                .transport
+                .write_all(&self.client.write_buf)
+                .await?;
+            self.client.transport.flush().await
+        };
+        let result = match self.client.write_timeout {
+            Some(limit) => match tokio::time::timeout(limit, write_op).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(ClientError::Io(e)),
+                Err(_) => Err(ClientError::Timeout),
+            },
+            None => write_op.await.map_err(ClientError::Io),
+        };
+        self.client.write_buf.clear();
+        self.client.shrink_write_buf();
+        result
+    }
+
+    /// Reads one complete RESP3 frame using the configured read timeout.
+    pub(crate) async fn read_response(&mut self) -> Result<Frame, ClientError> {
+        self.read_frame(self.client.read_timeout).await
+    }
+
+    /// Reads the next frame with no time limit, for a subscriber waiting for
+    /// messages on a quiet channel.
+    pub(crate) async fn read_message(&mut self) -> Result<Frame, ClientError> {
+        self.read_frame(None).await
+    }
+
+    async fn read_frame(&mut self, timeout: Option<Duration>) -> Result<Frame, ClientError> {
+        let mut deadline = None;
+        let retained_limit = self.client.retained_read_limit();
+        loop {
+            if !self.client.read_buf.is_empty() {
+                match parse_frame(&self.client.read_buf) {
+                    Ok(Some((frame, consumed))) => {
+                        if consumed > self.client.max_read_buf {
+                            return Err(ClientError::ResponseTooLarge);
+                        }
+                        if self.client.read_buf.capacity() > retained_limit {
+                            self.client.read_buf_oversized = true;
+                        }
+                        let _ = self.client.read_buf.split_to(consumed);
+                        self.client.shrink_read_buf();
+                        return Ok(frame);
+                    }
+                    Ok(None) => {
+                        // incomplete frame — need more data
+                    }
+                    Err(e) => {
+                        return Err(ClientError::Protocol(e.to_string()));
+                    }
+                }
+            }
+
+            if self.client.read_buf.len() >= self.client.max_read_buf {
+                return Err(ClientError::ResponseTooLarge);
+            }
+
+            let read = self.client.transport.read_buf(&mut self.client.read_buf);
+            let read_result = match timeout {
+                Some(limit) => {
+                    // Enforce one overall deadline for the entire frame rather
+                    // than restarting the timer on each partial chunk.
+                    let deadline = *deadline.get_or_insert_with(|| Instant::now() + limit);
+                    tokio::time::timeout_at(deadline, read)
+                        .await
+                        .map_err(|_| ClientError::Timeout)?
+                }
+                None => read.await,
+            };
+
+            match read_result {
+                Ok(0) => return Err(ClientError::Disconnected),
+                Ok(_) => {
+                    if self.client.read_buf.capacity() > retained_limit {
+                        self.client.read_buf_oversized = true;
+                    }
+                }
+                Err(e) => return Err(ClientError::Io(e)),
+            }
+        }
     }
 }
 
@@ -255,12 +439,17 @@ impl Client {
         #[cfg(not(feature = "tls"))]
         let transport = connect_tcp(host, port, config.connect_timeout).await?;
 
+        let initial_read_cap = config.read_buf_capacity.min(config.max_read_buf);
         tracing::debug!(host, port, "connected to ember server");
         Ok(Self {
             transport,
-            read_buf: BytesMut::with_capacity(config.read_buf_capacity),
+            read_buf: BytesMut::with_capacity(initial_read_cap),
             write_buf: BytesMut::with_capacity(DEFAULT_BUF_CAPACITY),
+            read_buf_capacity: initial_read_cap,
+            read_buf_oversized: false,
+            max_read_buf: config.max_read_buf,
             read_timeout: config.read_timeout,
+            write_timeout: config.write_timeout,
             broken: false,
         })
     }
@@ -271,6 +460,18 @@ impl Client {
     /// command).
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         self.read_timeout = timeout;
+    }
+
+    /// Updates the per-request write timeout for subsequent commands.
+    ///
+    /// Pass `None` to disable write timeouts.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+        self.write_timeout = timeout;
+    }
+
+    /// Begins a cancellation-safe I/O exchange on this connection.
+    pub(crate) fn begin_exchange(&mut self) -> Result<ExchangeGuard<'_>, ClientError> {
+        ExchangeGuard::start(self)
     }
 
     /// Sends a command and returns the server's RESP3 response.
@@ -304,12 +505,14 @@ impl Client {
         if commands.is_empty() {
             return Ok(Vec::new());
         }
-        self.write_raw_batch(commands).await?;
+        let mut tx = self.begin_exchange()?;
+        tx.write_raw_batch(commands).await?;
 
         let mut results = Vec::with_capacity(commands.len());
         for _ in 0..commands.len() {
-            results.push(self.read_response().await?);
+            results.push(tx.read_response().await?);
         }
+        tx.commit();
         Ok(results)
     }
 
@@ -327,32 +530,38 @@ impl Client {
         if commands.is_empty() {
             return Ok(0);
         }
-        self.write_raw_batch(commands).await?;
+        let mut tx = self.begin_exchange()?;
+        tx.write_raw_batch(commands).await?;
 
         for _ in 0..commands.len() {
-            let _ = self.read_response().await?;
+            let _ = tx.read_response().await?;
         }
+        tx.commit();
         Ok(commands.len())
     }
 
     /// Sends a single pre-built frame and returns the response.
     pub(crate) async fn send_frame(&mut self, frame: Frame) -> Result<Frame, ClientError> {
-        self.write_frame(frame).await?;
-        self.read_response().await
+        let mut tx = self.begin_exchange()?;
+        tx.write_frame(frame).await?;
+        let response = tx.read_response().await?;
+        tx.commit();
+        Ok(response)
     }
 
     /// Writes all frames in a single flush, then reads one response per frame.
     pub(crate) async fn send_batch(&mut self, frames: &[Frame]) -> Result<Vec<Frame>, ClientError> {
-        self.write_buf.clear();
-        for frame in frames {
-            frame.serialize(&mut self.write_buf);
+        if frames.is_empty() {
+            return Ok(Vec::new());
         }
-        self.write_out().await?;
+        let mut tx = self.begin_exchange()?;
+        tx.write_frames(frames).await?;
 
         let mut results = Vec::with_capacity(frames.len());
         for _ in 0..frames.len() {
-            results.push(self.read_response().await?);
+            results.push(tx.read_response().await?);
         }
+        tx.commit();
         Ok(results)
     }
 
@@ -377,129 +586,61 @@ impl Client {
     /// Gracefully disconnects from the server and marks the client closed.
     ///
     /// Sends `QUIT` so the server can clean up, then shuts down the transport.
+    /// Bounded by `write_timeout` so a blackholed server cannot hang cleanup.
     /// Errors are ignored — this is best-effort cleanup. Subsequent commands
     /// on this client fail with [`ClientError::Disconnected`].
     pub async fn disconnect(&mut self) {
         let was_broken = self.broken;
         self.broken = true;
-        if !was_broken {
-            let quit = frame_builder::cmd1(b"QUIT");
-            self.write_buf.clear();
-            quit.serialize(&mut self.write_buf);
-            let _ = self.transport.write_all(&self.write_buf).await;
-            let _ = self.transport.flush().await;
+        let cleanup = async {
+            if !was_broken {
+                let quit = frame_builder::cmd1(b"QUIT");
+                self.write_buf.clear();
+                quit.serialize(&mut self.write_buf);
+                if self.transport.write_all(&self.write_buf).await.is_ok() {
+                    let _ = self.transport.flush().await;
+                }
+            }
+            let _ = self.transport.shutdown().await;
+        };
+        match self.write_timeout {
+            Some(limit) => {
+                let _ = tokio::time::timeout(limit, cleanup).await;
+            }
+            None => cleanup.await,
         }
-        let _ = self.transport.shutdown().await;
+        self.write_buf = BytesMut::new();
+        self.read_buf = BytesMut::new();
+        self.read_buf_oversized = false;
         tracing::debug!("disconnected from ember server");
     }
 
-    /// Serializes and writes a single frame without waiting for a response.
-    ///
-    /// Used by [`Subscriber`](crate::Subscriber) to send subscribe/unsubscribe
-    /// frames before draining confirmation replies separately.
-    pub(crate) async fn write_frame(&mut self, frame: Frame) -> Result<(), ClientError> {
-        self.write_buf.clear();
-        frame.serialize(&mut self.write_buf);
-        self.write_out().await
-    }
-
-    /// Coalesces pre-serialized command slices into `write_buf` and flushes once.
-    async fn write_raw_batch<B: AsRef<[u8]>>(&mut self, commands: &[B]) -> Result<(), ClientError> {
-        let total_len: usize = commands.iter().map(|c| c.as_ref().len()).sum();
-        self.write_buf.clear();
-        self.write_buf.reserve(total_len);
-        for cmd in commands {
-            self.write_buf.extend_from_slice(cmd.as_ref());
-        }
-        self.write_out().await
-    }
-
-    /// Writes and flushes `write_buf`. A failure marks the connection broken.
-    async fn write_out(&mut self) -> Result<(), ClientError> {
-        if self.broken {
-            return Err(ClientError::Disconnected);
-        }
-        let result = async {
-            self.transport.write_all(&self.write_buf).await?;
-            self.transport.flush().await
-        }
-        .await;
-        if result.is_err() {
-            self.broken = true;
-        }
-        Ok(result?)
-    }
-
-    /// Whether an earlier failure or [`disconnect`](Self::disconnect) left
-    /// this connection unusable. Reconnect to keep going.
+    /// Whether an earlier failure, cancelled I/O exchange, or
+    /// [`disconnect`](Self::disconnect) left this connection unusable.
+    /// Reconnect to keep going.
     pub fn is_broken(&self) -> bool {
         self.broken
     }
 
-    /// Reads a complete RESP3 frame using the configured read timeout.
-    pub(crate) async fn read_response(&mut self) -> Result<Frame, ClientError> {
-        self.read_frame(self.read_timeout).await
+    fn retained_read_limit(&self) -> usize {
+        RETAINED_BUF_MAX.max(self.read_buf_capacity)
     }
 
-    /// Reads the next frame with no time limit, for a subscriber waiting for
-    /// messages on a quiet channel.
-    pub(crate) async fn read_message(&mut self) -> Result<Frame, ClientError> {
-        self.read_frame(None).await
-    }
-
-    /// Reads one complete frame. Any failure marks the connection broken,
-    /// since part of the reply may still be on its way.
-    async fn read_frame(&mut self, timeout: Option<Duration>) -> Result<Frame, ClientError> {
-        if self.broken {
-            return Err(ClientError::Disconnected);
+    fn shrink_read_buf(&mut self) {
+        if self.read_buf.capacity() > self.retained_read_limit() {
+            self.read_buf_oversized = true;
         }
-        let result = self.try_read_frame(timeout).await;
-        if result.is_err() {
-            self.broken = true;
+        if self.read_buf_oversized && self.read_buf.len() <= self.read_buf_capacity {
+            let mut fresh = BytesMut::with_capacity(self.read_buf_capacity);
+            fresh.extend_from_slice(&self.read_buf);
+            self.read_buf = fresh;
+            self.read_buf_oversized = false;
         }
-        result
     }
 
-    async fn try_read_frame(&mut self, timeout: Option<Duration>) -> Result<Frame, ClientError> {
-        let mut deadline = None;
-        loop {
-            if !self.read_buf.is_empty() {
-                match parse_frame(&self.read_buf) {
-                    Ok(Some((frame, consumed))) => {
-                        let _ = self.read_buf.split_to(consumed);
-                        return Ok(frame);
-                    }
-                    Ok(None) => {
-                        // incomplete frame — need more data
-                    }
-                    Err(e) => {
-                        return Err(ClientError::Protocol(e.to_string()));
-                    }
-                }
-            }
-
-            if self.read_buf.len() >= MAX_READ_BUF {
-                return Err(ClientError::ResponseTooLarge);
-            }
-
-            let read = self.transport.read_buf(&mut self.read_buf);
-            let read_result = match timeout {
-                Some(limit) => {
-                    // Enforce one overall deadline for the entire frame rather
-                    // than restarting the timer on each partial chunk.
-                    let deadline = *deadline.get_or_insert_with(|| Instant::now() + limit);
-                    tokio::time::timeout_at(deadline, read)
-                        .await
-                        .map_err(|_| ClientError::Timeout)?
-                }
-                None => read.await,
-            };
-
-            match read_result {
-                Ok(0) => return Err(ClientError::Disconnected),
-                Ok(_) => {}
-                Err(e) => return Err(ClientError::Io(e)),
-            }
+    fn shrink_write_buf(&mut self) {
+        if self.write_buf.is_empty() && self.write_buf.capacity() > RETAINED_BUF_MAX {
+            self.write_buf = BytesMut::with_capacity(DEFAULT_BUF_CAPACITY);
         }
     }
 }
@@ -532,7 +673,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{Client, ClientConfig, ClientError};
+    use super::{
+        Client, ClientConfig, ClientError, DEFAULT_BUF_CAPACITY, DEFAULT_MAX_READ_BUF,
+        DEFAULT_WRITE_TIMEOUT, RETAINED_BUF_MAX,
+    };
+    use crate::Pipeline;
 
     #[tokio::test]
     async fn trickle_reply_enforces_single_overall_read_deadline() {
@@ -650,5 +795,374 @@ mod tests {
 
         let reply = client.send(&[b"ECHO" as &[u8], b"\x00\xff"]).await.unwrap();
         assert_eq!(reply, Frame::Bulk(Bytes::from_static(b"\x00\xff")));
+    }
+
+    #[test]
+    fn client_config_defaults_and_builders() {
+        let defaults = ClientConfig::default();
+        assert_eq!(defaults.write_timeout, Some(DEFAULT_WRITE_TIMEOUT));
+        assert_eq!(defaults.write_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(defaults.max_read_buf, DEFAULT_MAX_READ_BUF);
+        assert_eq!(defaults.max_read_buf, 64 * 1024 * 1024);
+
+        let custom = ClientConfig::new()
+            .with_write_timeout(Some(Duration::from_secs(2)))
+            .with_max_read_buf(8192);
+        assert_eq!(custom.write_timeout, Some(Duration::from_secs(2)));
+        assert_eq!(custom.max_read_buf, 8192);
+    }
+
+    #[tokio::test]
+    async fn cancelling_send_mid_read_marks_client_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            // Reply arrives after the caller cancels its future.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = sock.write_all(b"+PONG\r\n").await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+        assert!(!client.is_broken());
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(25), client.send(&["PING"])).await;
+        assert!(cancelled.is_err(), "expected caller timeout to drop future");
+        assert!(client.is_broken());
+
+        // Even after the late reply lands on the socket, the connection stays broken.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert!(matches!(
+            client.send(&["PING"]).await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_pipeline_mid_batch_marks_client_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 128];
+            let _ = sock.read(&mut buf).await;
+            // Only send 1 of 2 expected replies, then stall.
+            sock.write_all(b"+PONG\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(30),
+            client.execute_pipeline(Pipeline::new().ping().ping()),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert!(client.is_broken());
+        assert!(matches!(
+            client.send(&["PING"]).await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_raw_batch_and_discard_mid_batch_marks_client_broken() {
+        for discard in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 128];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(b"+PONG\r\n").await.unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+
+            let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+            let ping: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+            let cancelled = if discard {
+                tokio::time::timeout(
+                    Duration::from_millis(30),
+                    client.send_raw_batch_discard(&[ping, ping]),
+                )
+                .await
+                .is_err()
+            } else {
+                tokio::time::timeout(
+                    Duration::from_millis(30),
+                    client.send_raw_batch(&[ping, ping]),
+                )
+                .await
+                .is_err()
+            };
+            assert!(cancelled);
+            assert!(client.is_broken());
+            assert!(matches!(
+                client.send(&["PING"]).await,
+                Err(ClientError::Disconnected)
+            ));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_auth_mid_read_marks_client_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 128];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(25), client.auth("secret")).await;
+        assert!(cancelled.is_err());
+        assert!(client.is_broken());
+        assert!(matches!(
+            client.auth("secret").await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_mid_write_marks_client_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Accept and never read so loopback TCP buffers fill and write_all suspends.
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let cfg = ClientConfig::new().with_write_timeout(None);
+        let mut client = Client::connect_with_config("127.0.0.1", port, &cfg)
+            .await
+            .unwrap();
+        let big = vec![b'x'; 32 * 1024 * 1024];
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(40),
+            client.send(&[b"SET" as &[u8], b"k", &big]),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "expected write to block until cancelled"
+        );
+        assert!(client.is_broken());
+        assert!(matches!(
+            client.send(&["PING"]).await,
+            Err(ClientError::Disconnected)
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn write_timeout_aborts_stalled_write_and_marks_broken() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Accept and never read so the client's write blocks until write_timeout fires.
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let cfg = ClientConfig::new().with_write_timeout(Some(Duration::from_millis(50)));
+        let mut client = Client::connect_with_config("127.0.0.1", port, &cfg)
+            .await
+            .unwrap();
+        let big = vec![b'y'; 32 * 1024 * 1024];
+
+        let err = client
+            .send(&[b"SET" as &[u8], b"k", &big])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(client.is_broken());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disconnect_enforces_write_timeout_when_peer_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+        client.set_write_timeout(Some(Duration::from_millis(50)));
+
+        // Fill the loopback socket buffers so QUIT's write_all blocks until write_timeout fires.
+        let chunk = vec![0u8; 64 * 1024];
+        match &client.transport {
+            super::Transport::Tcp(tcp) => loop {
+                match tcp.try_write(&chunk) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected try_write error: {e}"),
+                }
+            },
+            #[cfg(feature = "tls")]
+            super::Transport::Tls(_) => unreachable!("expected plain TCP transport"),
+        }
+
+        let started = tokio::time::Instant::now();
+        client.disconnect().await;
+        assert!(client.is_broken());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "disconnect took {:?}, write_timeout did not fire",
+            started.elapsed()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn max_read_buf_rejects_oversized_response_and_allows_exact_fit() {
+        // 1. Oversized incomplete/complete frame fails with ResponseTooLarge.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            let payload = vec![b'a'; 128];
+            let mut resp = format!("${}\r\n", payload.len()).into_bytes();
+            resp.extend_from_slice(&payload);
+            resp.extend_from_slice(b"\r\n");
+            let _ = sock.write_all(&resp).await;
+        });
+
+        let cfg = ClientConfig::new().with_max_read_buf(64);
+        let mut client = Client::connect_with_config("127.0.0.1", port, &cfg)
+            .await
+            .unwrap();
+        let err = client.send(&["GET", "big"]).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::ResponseTooLarge),
+            "expected ResponseTooLarge, got {err:?}"
+        );
+        assert!(client.is_broken());
+        server.abort();
+
+        // 2. Frame of exact size == max_read_buf succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // "$57\r\n" (5) + 57 bytes + "\r\n" (2) = 64 bytes exact.
+        let exact_body = vec![b'z'; 57];
+        let exact_body_clone = exact_body.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+            let mut resp = b"$57\r\n".to_vec();
+            resp.extend_from_slice(&exact_body_clone);
+            resp.extend_from_slice(b"\r\n");
+            assert_eq!(resp.len(), 64);
+            sock.write_all(&resp).await.unwrap();
+        });
+
+        let cfg = ClientConfig::new().with_max_read_buf(64);
+        let mut client = Client::connect_with_config("127.0.0.1", port, &cfg)
+            .await
+            .unwrap();
+        let reply = client.send(&["GET", "exact"]).await.unwrap();
+        assert_eq!(reply, Frame::Bulk(Bytes::from(exact_body)));
+        assert!(!client.is_broken());
+    }
+
+    #[tokio::test]
+    async fn large_request_and_reply_shrink_internal_buffers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let payload_len = RETAINED_BUF_MAX + 256 * 1024; // 1.25 MiB (> 1 MiB threshold)
+        let server_reply_len = payload_len;
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Drain the full SET request (header + payload + CRLF).
+            let mut received = Vec::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            while received.len() < server_reply_len {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&chunk[..n]);
+            }
+            // Reply with a 1.25 MiB bulk string followed immediately by a pipelined +PONG.
+            let mut resp = format!("${server_reply_len}\r\n").into_bytes();
+            resp.resize(resp.len() + server_reply_len, b'r');
+            resp.extend_from_slice(b"\r\n");
+            sock.write_all(&resp).await.unwrap();
+
+            // Second pipelined test: large reply + trailing small reply in one burst.
+            let mut small = [0u8; 128];
+            let _ = sock.read(&mut small).await.unwrap();
+            resp.extend_from_slice(b"+PONG\r\n");
+            sock.write_all(&resp).await.unwrap();
+        });
+
+        let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+        let big_val = vec![b'w'; payload_len];
+        let reply = client
+            .send(&[b"SET" as &[u8], b"k", &big_val])
+            .await
+            .unwrap();
+        match reply {
+            Frame::Bulk(b) => assert_eq!(b.len(), payload_len),
+            other => panic!("expected Bulk, got {other:?}"),
+        }
+
+        // Both buffers should have shrunk back down to default capacity.
+        assert!(
+            client.write_buf.capacity() <= DEFAULT_BUF_CAPACITY,
+            "write_buf capacity not shrunk: {}",
+            client.write_buf.capacity()
+        );
+        assert!(
+            client.read_buf.capacity() <= DEFAULT_BUF_CAPACITY,
+            "read_buf capacity not shrunk: {}",
+            client.read_buf.capacity()
+        );
+
+        // Now verify pipelined large frame + trailing small frame also shrinks read_buf.
+        let frames = client
+            .execute_pipeline(Pipeline::new().ping().ping())
+            .await
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1], Frame::Simple("PONG".into()));
+        assert!(
+            client.read_buf.capacity() <= DEFAULT_BUF_CAPACITY,
+            "read_buf capacity not shrunk after pipelined large frame: {}",
+            client.read_buf.capacity()
+        );
     }
 }

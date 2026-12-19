@@ -16,7 +16,7 @@ mod watch;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -35,9 +35,15 @@ struct Args {
     #[arg(short, long, default_value_t = 6379)]
     port: u16,
 
-    /// Password for AUTH.
-    #[arg(short = 'a', long)]
+    /// Password for AUTH. Prefer EMBER_PASSWORD or --password-file to avoid
+    /// exposing credentials in process arguments.
+    #[arg(short = 'a', long, env = "EMBER_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+
+    /// Path to a file containing the AUTH password (alternative to --password).
+    /// Avoids exposing the password in process arguments; trailing CR/LF are trimmed.
+    #[arg(long, env = "EMBER_PASSWORD_FILE")]
+    password_file: Option<PathBuf>,
 
     /// Enable TLS for the connection.
     #[arg(long)]
@@ -86,6 +92,13 @@ enum Mode {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    let password = match resolve_password(args.password, args.password_file.as_deref()) {
+        Ok(pw) => pw,
+        Err(msg) => {
+            eprintln!("{}", format!("error: {msg}").red());
+            return ExitCode::FAILURE;
+        }
+    };
     let tls =
         match connect::build_tls_config(args.tls, args.tls_ca_cert.as_deref(), args.tls_insecure) {
             Ok(tls) => tls,
@@ -94,7 +107,7 @@ fn main() -> ExitCode {
 
     let host = &args.host;
     let port = args.port;
-    let password = args.password.as_deref();
+    let password = password.as_deref();
     let tls_ref = tls.as_ref();
 
     match args.mode {
@@ -150,4 +163,136 @@ fn run_oneshot(
         conn.disconnect().await;
         exit_code
     })
+}
+
+/// Resolves the AUTH password from `--password` / `EMBER_PASSWORD` or
+/// `--password-file` / `EMBER_PASSWORD_FILE`.
+///
+/// The two sources are mutually exclusive. Trailing `\r` and `\n` characters
+/// are trimmed from password files (matching `ember-server`'s
+/// `--requirepass-file`), while preserving trailing spaces if part of a
+/// password.
+fn resolve_password(
+    password: Option<String>,
+    password_file: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if password.is_some() && password_file.is_some() {
+        return Err("--password and --password-file are mutually exclusive".to_string());
+    }
+    if let Some(pw) = password {
+        return Ok(Some(pw));
+    }
+    if let Some(path) = password_file {
+        let contents = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --password-file '{}': {e}", path.display()))?;
+        let trimmed = contents.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return Err(format!("--password-file is empty: {}", path.display()));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use clap::{CommandFactory, Parser};
+
+    use super::{resolve_password, Args};
+
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn write(contents: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("ember-cli-test-pw-{}-{n}.txt", std::process::id()));
+            std::fs::write(&path, contents).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[test]
+    fn clap_exposes_password_env_and_password_file_flags() {
+        let cmd = Args::command();
+        let pw_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "password")
+            .unwrap();
+        assert_eq!(pw_arg.get_env(), Some(OsStr::new("EMBER_PASSWORD")));
+        assert!(pw_arg.is_hide_env_values_set());
+
+        let file_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "password_file")
+            .unwrap();
+        assert_eq!(file_arg.get_env(), Some(OsStr::new("EMBER_PASSWORD_FILE")));
+
+        let parsed = Args::try_parse_from(["ember-cli", "--password-file", "/tmp/secret"]).unwrap();
+        assert_eq!(
+            parsed.password_file.as_deref(),
+            Some(Path::new("/tmp/secret"))
+        );
+
+        let parsed_pw = Args::try_parse_from(["ember-cli", "-a", "hunter2"]).unwrap();
+        assert_eq!(parsed_pw.password.as_deref(), Some("hunter2"));
+    }
+
+    #[test]
+    fn resolve_password_none_and_direct() {
+        assert_eq!(resolve_password(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_password(Some("secret".into()), None).unwrap(),
+            Some("secret".into())
+        );
+    }
+
+    #[test]
+    fn resolve_password_reads_file_and_trims_crlf() {
+        let lf = TempFile::write("s3cr3t\n");
+        assert_eq!(
+            resolve_password(None, Some(&lf.path)).unwrap(),
+            Some("s3cr3t".into())
+        );
+
+        let crlf = TempFile::write("s3cr3t\r\n");
+        assert_eq!(
+            resolve_password(None, Some(&crlf.path)).unwrap(),
+            Some("s3cr3t".into())
+        );
+
+        let trailing_space = TempFile::write("s3cr3t \r\n\n");
+        assert_eq!(
+            resolve_password(None, Some(&trailing_space.path)).unwrap(),
+            Some("s3cr3t ".into())
+        );
+    }
+
+    #[test]
+    fn resolve_password_rejects_both_empty_and_missing_file() {
+        let f = TempFile::write("from-file\n");
+        let err = resolve_password(Some("from-flag".into()), Some(&f.path)).unwrap_err();
+        assert!(err.contains("mutually exclusive"), "{err}");
+
+        let empty = TempFile::write("\r\n");
+        let err = resolve_password(None, Some(&empty.path)).unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+
+        let missing = Path::new("/nonexistent/ember-cli-missing-password-file");
+        let err = resolve_password(None, Some(missing)).unwrap_err();
+        assert!(err.contains("failed to read"), "{err}");
+    }
 }

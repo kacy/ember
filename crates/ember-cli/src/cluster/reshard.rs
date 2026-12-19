@@ -76,6 +76,30 @@ pub(super) async fn run_cluster_reshard(
         return ExitCode::FAILURE;
     }
 
+    if !source.is_healthy_primary() {
+        eprintln!(
+            "{}",
+            format!(
+                "source node '{}' is not a healthy primary",
+                truncate_id(&source.id, 8)
+            )
+            .red()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if !target.is_healthy_primary() {
+        eprintln!(
+            "{}",
+            format!(
+                "target node '{}' is not a healthy primary",
+                truncate_id(&target.id, 8)
+            )
+            .red()
+        );
+        return ExitCode::FAILURE;
+    }
+
     if source.slots.is_empty() {
         eprintln!("{}", "source node has no slots to move".red());
         return ExitCode::FAILURE;
@@ -162,10 +186,7 @@ pub(super) async fn migrate_slots(
     // Connect to all remaining healthy primary nodes so SETSLOT NODE updates
     // propagate across the whole cluster immediately.
     let mut other_primaries: Vec<(&str, Client)> = Vec::new();
-    for node in all_nodes
-        .iter()
-        .filter(|n| n.is_primary && !n.is_fail && n.id != source.id && n.id != target.id)
-    {
+    for node in other_healthy_primaries(all_nodes, &source.id, &target.id) {
         let (h, p) = match parse_host_port(&node.addr) {
             Ok(hp) => hp,
             Err(e) => {
@@ -248,32 +269,19 @@ pub(super) async fn migrate_slots(
             break;
         }
 
-        // 4. Propagate SETSLOT NODE to target, source, and all other primaries.
-        let mut assigned = true;
-        let targets = [
+        // 4. Commit ownership on target first; abort immediately if target
+        //    rejects SETSLOT NODE so source and peers never point at target
+        //    while target still points at source (preventing MOVED ping-pong).
+        if !broadcast_setslot_node(
+            slot,
+            &slot_s,
+            &target.id,
             (target.addr.as_str(), &mut target_conn),
             (source.addr.as_str(), &mut source_conn),
-        ];
-        for (addr, conn) in targets
-            .into_iter()
-            .chain(other_primaries.iter_mut().map(|(a, c)| (*a, c)))
+            &mut other_primaries,
+        )
+        .await
         {
-            let r = conn
-                .send(&["CLUSTER", "SETSLOT", &slot_s, "NODE", &target.id])
-                .await;
-            if !matches!(&r, Ok(f) if is_ok(f)) {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "SETSLOT NODE failed for slot {slot} on {addr}: {}",
-                        result_msg(&r)
-                    )
-                    .red()
-                );
-                assigned = false;
-            }
-        }
-        if !assigned {
             break;
         }
 
@@ -383,5 +391,235 @@ async fn disconnect_clients(
     target.disconnect().await;
     for (_, conn) in others {
         conn.disconnect().await;
+    }
+}
+
+/// Returns all healthy primary nodes other than `source_id` and `target_id`.
+fn other_healthy_primaries<'a>(
+    all_nodes: &'a [NodeInfo],
+    source_id: &str,
+    target_id: &str,
+) -> Vec<&'a NodeInfo> {
+    all_nodes
+        .iter()
+        .filter(|n| n.is_healthy_primary() && n.id != source_id && n.id != target_id)
+        .collect()
+}
+
+/// Broadcasts `CLUSTER SETSLOT <slot> NODE <target_id>` to `target` first,
+/// then to `source` and all `other_primaries`.
+///
+/// If `target` returns an error or disconnects, aborts immediately without
+/// notifying `source` or other primaries so the cluster never enters a
+/// permanent `MOVED` ping-pong loop between `source` and `target`.
+async fn broadcast_setslot_node(
+    slot: u16,
+    slot_s: &str,
+    target_id: &str,
+    (target_addr, target_conn): (&str, &mut Client),
+    (source_addr, source_conn): (&str, &mut Client),
+    other_primaries: &mut [(&str, Client)],
+) -> bool {
+    let r = target_conn
+        .send(&["CLUSTER", "SETSLOT", slot_s, "NODE", target_id])
+        .await;
+    if !matches!(&r, Ok(f) if is_ok(f)) {
+        eprintln!(
+            "{}",
+            format!(
+                "SETSLOT NODE failed for slot {slot} on target {target_addr}: {}",
+                result_msg(&r)
+            )
+            .red()
+        );
+        return false;
+    }
+
+    let mut assigned = true;
+    for (addr, conn) in std::iter::once((source_addr, source_conn))
+        .chain(other_primaries.iter_mut().map(|(a, c)| (*a, c)))
+    {
+        let r = conn
+            .send(&["CLUSTER", "SETSLOT", slot_s, "NODE", target_id])
+            .await;
+        if !matches!(&r, Ok(f) if is_ok(f)) {
+            eprintln!(
+                "{}",
+                format!(
+                    "SETSLOT NODE failed for slot {slot} on {addr}: {}",
+                    result_msg(&r)
+                )
+                .red()
+            );
+            assigned = false;
+        }
+    }
+    assigned
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use ember_client::Client;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{broadcast_setslot_node, other_healthy_primaries};
+    use crate::cluster::parse::parse_nodes_output;
+
+    #[test]
+    fn other_healthy_primaries_excludes_unhealthy_and_endpoints() {
+        let output = "\
+src111 127.0.0.1:7001@17001 myself,master - 0 0 1 connected 0-5460\n\
+dst222 127.0.0.1:7002@17002 master - 0 0 2 connected 5461-10922\n\
+ok3333 127.0.0.1:7003@17003 master - 0 0 3 connected 10923-16383\n\
+fail44 127.0.0.1:7004@17004 master,fail - 0 0 4 disconnected\n\
+pfail5 127.0.0.1:7005@17005 master,fail? - 0 0 5 disconnected\n\
+hs6666 127.0.0.1:7006@17006 master,handshake - 0 0 6 disconnected\n\
+rep777 127.0.0.1:7007@17007 slave ok3333 0 0 3 connected\n";
+
+        let nodes = parse_nodes_output(output);
+        let others = other_healthy_primaries(&nodes, "src111", "dst222");
+        let ids: Vec<&str> = others.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["ok3333"]);
+    }
+
+    async fn spawn_mock_node(
+        label: &'static str,
+        reply: Option<&'static [u8]>,
+        log: Arc<Mutex<Vec<(&'static str, String)>>>,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            if let Ok(n) = sock.read(&mut buf).await {
+                if n > 0 {
+                    let cmd = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if !cmd.contains("QUIT") {
+                        log.lock().unwrap().push((label, cmd));
+                    }
+                    if let Some(bytes) = reply {
+                        let _ = sock.write_all(bytes).await;
+                    }
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn broadcast_setslot_node_aborts_on_target_error_without_notifying_source_or_peers() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (target_port, target_task) = spawn_mock_node(
+            "target",
+            Some(b"-ERR slot is not importing\r\n"),
+            Arc::clone(&log),
+        )
+        .await;
+        let (source_port, source_task) =
+            spawn_mock_node("source", Some(b"+OK\r\n"), Arc::clone(&log)).await;
+        let (peer_port, peer_task) =
+            spawn_mock_node("peer", Some(b"+OK\r\n"), Arc::clone(&log)).await;
+
+        let mut target_conn = Client::connect("127.0.0.1", target_port).await.unwrap();
+        let mut source_conn = Client::connect("127.0.0.1", source_port).await.unwrap();
+        let peer_conn = Client::connect("127.0.0.1", peer_port).await.unwrap();
+        let mut others = vec![("127.0.0.1:peer", peer_conn)];
+
+        let ok = broadcast_setslot_node(
+            42,
+            "42",
+            "target-id",
+            ("127.0.0.1:target", &mut target_conn),
+            ("127.0.0.1:source", &mut source_conn),
+            &mut others,
+        )
+        .await;
+        assert!(!ok);
+
+        target_conn.disconnect().await;
+        source_conn.disconnect().await;
+        others[0].1.disconnect().await;
+        target_task.await.unwrap();
+        source_task.await.unwrap();
+        peer_task.await.unwrap();
+
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "target");
+        assert!(recorded[0].1.contains("SETSLOT"));
+        assert!(recorded[0].1.contains("target-id"));
+    }
+
+    #[tokio::test]
+    async fn broadcast_setslot_node_aborts_on_target_disconnect() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (target_port, target_task) = spawn_mock_node("target", None, Arc::clone(&log)).await;
+        let (source_port, source_task) =
+            spawn_mock_node("source", Some(b"+OK\r\n"), Arc::clone(&log)).await;
+
+        let mut target_conn = Client::connect("127.0.0.1", target_port).await.unwrap();
+        let mut source_conn = Client::connect("127.0.0.1", source_port).await.unwrap();
+        let mut others = Vec::new();
+
+        let ok = broadcast_setslot_node(
+            7,
+            "7",
+            "target-id",
+            ("127.0.0.1:target", &mut target_conn),
+            ("127.0.0.1:source", &mut source_conn),
+            &mut others,
+        )
+        .await;
+        assert!(!ok);
+
+        target_conn.disconnect().await;
+        source_conn.disconnect().await;
+        target_task.await.unwrap();
+        source_task.await.unwrap();
+
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "target");
+    }
+
+    #[tokio::test]
+    async fn broadcast_setslot_node_notifies_target_then_source_then_peers() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (target_port, target_task) =
+            spawn_mock_node("target", Some(b"+OK\r\n"), Arc::clone(&log)).await;
+        let (source_port, source_task) =
+            spawn_mock_node("source", Some(b"+OK\r\n"), Arc::clone(&log)).await;
+        let (peer_port, peer_task) =
+            spawn_mock_node("peer", Some(b"+OK\r\n"), Arc::clone(&log)).await;
+
+        let mut target_conn = Client::connect("127.0.0.1", target_port).await.unwrap();
+        let mut source_conn = Client::connect("127.0.0.1", source_port).await.unwrap();
+        let peer_conn = Client::connect("127.0.0.1", peer_port).await.unwrap();
+        let mut others = vec![("127.0.0.1:peer", peer_conn)];
+
+        let ok = broadcast_setslot_node(
+            42,
+            "42",
+            "target-id",
+            ("127.0.0.1:target", &mut target_conn),
+            ("127.0.0.1:source", &mut source_conn),
+            &mut others,
+        )
+        .await;
+        assert!(ok);
+
+        target_conn.disconnect().await;
+        source_conn.disconnect().await;
+        others[0].1.disconnect().await;
+        target_task.await.unwrap();
+        source_task.await.unwrap();
+        peer_task.await.unwrap();
+
+        let labels: Vec<&'static str> = log.lock().unwrap().iter().map(|(l, _)| *l).collect();
+        assert_eq!(labels, vec!["target", "source", "peer"]);
     }
 }

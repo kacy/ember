@@ -366,8 +366,8 @@ All pipeline methods mirror the async API. The builder is chainable and zero-all
 | `Server` | server returned an error reply (`WRONGTYPE`, `NOAUTH`, etc.) |
 | `Disconnected` | server closed the connection or client was disconnected |
 | `AuthFailed` | `AUTH` rejected the provided credentials |
-| `Timeout` | connect or per-frame read timed out (5 s / 10 s defaults) |
-| `ResponseTooLarge` | reply exceeded the 1 GiB safety cap |
+| `Timeout` | connect, write, or per-frame read timed out (5 s / 30 s / 10 s defaults) |
+| `ResponseTooLarge` | reply exceeded the configurable read buffer safety cap (64 MiB default) |
 | `InvalidArgument` | caller passed invalid command arguments |
 
 ## tls

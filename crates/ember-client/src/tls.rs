@@ -33,7 +33,9 @@ pub struct TlsClientConfig {
     /// Path to a custom CA certificate (PEM format) for verifying the server.
     ///
     /// When `None`, the platform's native root certificate store is used.
-    pub ca_cert: Option<PathBuf>,
+    /// Private so mutations must go through [`with_ca_cert`](Self::with_ca_cert),
+    /// which invalidates any cached `rustls::ClientConfig`.
+    ca_cert: Option<PathBuf>,
 
     /// Optional TLS server name (SNI) override.
     ///
@@ -43,11 +45,13 @@ pub struct TlsClientConfig {
     /// name.
     pub domain_name: Option<String>,
 
-    /// Skip server certificate verification entirely.
+    /// Skip server certificate chain and hostname verification.
     ///
-    /// Logs a warning via `tracing::warn!` when built. Only use in development
+    /// Logs a warning via `tracing::warn!` when built. Private so mutations
+    /// must go through [`with_insecure`](Self::with_insecure), which
+    /// invalidates any cached `rustls::ClientConfig`. Only use in development
     /// with self-signed certificates — never in production.
-    pub insecure: bool,
+    insecure: bool,
 
     /// Pre-built rustls configuration cached by [`prepare`](Self::prepare) or
     /// [`from_rustls_config`](Self::from_rustls_config).
@@ -72,6 +76,17 @@ impl TlsClientConfig {
         }
     }
 
+    /// Returns the custom CA certificate path, if configured.
+    pub fn ca_cert(&self) -> Option<&Path> {
+        self.ca_cert.as_deref()
+    }
+
+    /// Returns `true` if server certificate chain and hostname verification is
+    /// disabled.
+    pub fn is_insecure(&self) -> bool {
+        self.insecure
+    }
+
     /// Sets a custom PEM-encoded CA certificate path for server verification.
     pub fn with_ca_cert(mut self, path: impl Into<PathBuf>) -> Self {
         self.ca_cert = Some(path.into());
@@ -87,8 +102,9 @@ impl TlsClientConfig {
 
     /// Enables or disables server certificate verification.
     ///
-    /// Setting this to `true` skips all certificate checks and should only be
-    /// used in development or testing.
+    /// Setting this to `true` skips CA chain and hostname checks (while still
+    /// verifying TLS handshake signatures against the presented certificate)
+    /// and should only be used in development or testing.
     pub fn with_insecure(mut self, insecure: bool) -> Self {
         self.insecure = insecure;
         self.cached = None;
@@ -115,7 +131,9 @@ impl TlsClientConfig {
     /// connects (including via cloned configs) do not re-read PEM files or the
     /// OS certificate store.
     ///
-    /// Do not mutate `ca_cert` or `insecure` directly after calling `prepare`.
+    /// Subsequent calls to [`with_ca_cert`](Self::with_ca_cert) or
+    /// [`with_insecure`](Self::with_insecure) automatically invalidate the
+    /// cached configuration.
     pub fn prepare(mut self) -> io::Result<Self> {
         let config = build_client_config(&self)?;
         self.cached = Some(Arc::new(config));
@@ -228,8 +246,10 @@ fn load_root_certs(ca_cert_path: Option<&Path>) -> io::Result<rustls::RootCertSt
     Ok(roots)
 }
 
-/// A certificate verifier that accepts any server certificate. Used only when
-/// `TlsClientConfig::insecure` is `true`.
+/// A certificate verifier that skips CA chain and hostname checks while still
+/// verifying TLS handshake signatures against the presented certificate's
+/// public key. Used only when [`TlsClientConfig::with_insecure`] is set to
+/// `true`.
 #[derive(Debug)]
 struct NoVerifier {
     provider: Arc<CryptoProvider>,
@@ -255,20 +275,30 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -281,10 +311,136 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use super::TlsClientConfig;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::sign::{CertifiedKey, Signer, SigningKey};
+    use rustls::{
+        CertificateError, ClientConnection, Error as TlsError, ServerConfig, ServerConnection,
+        SignatureAlgorithm, SignatureScheme, SupportedProtocolVersion,
+    };
+
+    use super::{crypto_provider, TlsClientConfig};
+
+    /// Public-only self-signed Ed25519 X.509 certificate (CN=ember-test) used
+    /// solely to verify that `with_insecure(true)` still rejects forged TLS
+    /// handshake signatures from a peer that does not possess the private key.
+    const TEST_ED25519_CERT_DER: &[u8] = &[
+        0x30, 0x82, 0x01, 0x1d, 0x30, 0x81, 0xd0, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x44,
+        0xff, 0x03, 0xda, 0xd2, 0x62, 0x1c, 0x50, 0x5c, 0x71, 0x04, 0x53, 0xb9, 0x45, 0xd1, 0xac,
+        0x90, 0x53, 0xa9, 0xb0, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x30, 0x15, 0x31, 0x13,
+        0x30, 0x11, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0a, 0x65, 0x6d, 0x62, 0x65, 0x72, 0x2d,
+        0x74, 0x65, 0x73, 0x74, 0x30, 0x1e, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x31, 0x39, 0x30,
+        0x32, 0x31, 0x31, 0x34, 0x32, 0x5a, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x32, 0x30, 0x30,
+        0x32, 0x31, 0x31, 0x34, 0x32, 0x5a, 0x30, 0x15, 0x31, 0x13, 0x30, 0x11, 0x06, 0x03, 0x55,
+        0x04, 0x03, 0x0c, 0x0a, 0x65, 0x6d, 0x62, 0x65, 0x72, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x30,
+        0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x59, 0x02, 0x59, 0x25,
+        0x33, 0xfd, 0xa1, 0xf4, 0x36, 0x42, 0x4e, 0xa6, 0x76, 0x64, 0x45, 0xf6, 0x29, 0x64, 0xd7,
+        0xd1, 0x8e, 0xcf, 0xfe, 0xe0, 0x4d, 0xef, 0x61, 0x28, 0x3b, 0x41, 0xc9, 0x26, 0xa3, 0x32,
+        0x30, 0x30, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0x22, 0x3a,
+        0x99, 0x95, 0xa0, 0xd4, 0xad, 0xd3, 0x43, 0x69, 0x42, 0x0c, 0x62, 0x1d, 0xce, 0x98, 0x87,
+        0x30, 0x93, 0xc9, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05,
+        0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x41, 0x00,
+        0xd8, 0x6b, 0xf8, 0x7b, 0x42, 0x6e, 0xe6, 0x41, 0xd3, 0xfe, 0x58, 0x13, 0xa3, 0xe6, 0x69,
+        0x79, 0xad, 0xe4, 0x96, 0x9e, 0xb6, 0x05, 0x36, 0xc2, 0x5d, 0x3b, 0xc4, 0x76, 0xa6, 0x3d,
+        0x83, 0x07, 0x9a, 0x3f, 0xf5, 0xed, 0x74, 0xcc, 0x5e, 0xc2, 0xe5, 0x45, 0x2e, 0xf3, 0xe8,
+        0x09, 0x41, 0x84, 0x46, 0x9c, 0x20, 0x2f, 0xf5, 0x30, 0xde, 0x40, 0x58, 0x9c, 0x04, 0xd6,
+        0xdc, 0x7c, 0xa8, 0x05,
+    ];
+
+    #[derive(Debug)]
+    struct ForgedEd25519Key;
+
+    #[derive(Debug)]
+    struct ForgedEd25519Signer;
+
+    impl SigningKey for ForgedEd25519Key {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            offered
+                .contains(&SignatureScheme::ED25519)
+                .then(|| Box::new(ForgedEd25519Signer) as Box<dyn Signer>)
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            SignatureAlgorithm::ED25519
+        }
+    }
+
+    impl Signer for ForgedEd25519Signer {
+        fn sign(&self, _message: &[u8]) -> Result<Vec<u8>, TlsError> {
+            Ok(vec![0xAA; 64])
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            SignatureScheme::ED25519
+        }
+    }
+
+    fn run_forged_handshake(version: &'static SupportedProtocolVersion) -> Result<(), TlsError> {
+        let provider = crypto_provider();
+        let certified = Arc::new(CertifiedKey::new(
+            vec![CertificateDer::from(TEST_ED25519_CERT_DER)],
+            Arc::new(ForgedEd25519Key),
+        ));
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(SingleCertResolver(certified))),
+        );
+        let client_cfg = TlsClientConfig::new()
+            .with_insecure(true)
+            .build_rustls_config()
+            .unwrap();
+
+        let server_name = ServerName::try_from("ember-test").unwrap();
+        let mut client = ClientConnection::new(client_cfg, server_name).unwrap();
+        let mut server = ServerConnection::new(server_cfg).unwrap();
+
+        let mut c_to_s = Vec::new();
+        let mut s_to_c = Vec::new();
+
+        for _ in 0..8 {
+            c_to_s.clear();
+            while client.wants_write() {
+                client.write_tls(&mut c_to_s).unwrap();
+            }
+            if !c_to_s.is_empty() {
+                let mut slice = c_to_s.as_slice();
+                server.read_tls(&mut slice).unwrap();
+                let _ = server.process_new_packets();
+            }
+
+            s_to_c.clear();
+            while server.wants_write() {
+                server.write_tls(&mut s_to_c).unwrap();
+            }
+            if !s_to_c.is_empty() {
+                let mut slice = s_to_c.as_slice();
+                client.read_tls(&mut slice).unwrap();
+                client.process_new_packets()?;
+            }
+
+            if !client.is_handshaking() {
+                return Ok(());
+            }
+        }
+        panic!("handshake did not terminate");
+    }
+
+    #[derive(Debug)]
+    struct SingleCertResolver(Arc<CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for SingleCertResolver {
+        fn resolve(
+            &self,
+            _client_hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<CertifiedKey>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
 
     #[test]
     fn missing_ca_file_preserves_not_found_kind() {
@@ -324,6 +480,36 @@ mod tests {
         let modified = prepared
             .with_insecure(false)
             .with_ca_cert(PathBuf::from("/nonexistent/ca.pem"));
+        assert!(!modified.is_insecure());
+        assert_eq!(modified.ca_cert(), Some(Path::new("/nonexistent/ca.pem")));
         assert!(modified.build_rustls_config().is_err());
+    }
+
+    #[test]
+    fn getters_reflect_configured_tls_settings() {
+        let default_cfg = TlsClientConfig::new();
+        assert_eq!(default_cfg.ca_cert(), None);
+        assert!(!default_cfg.is_insecure());
+
+        let custom = default_cfg
+            .with_ca_cert("/etc/ssl/ember-ca.pem")
+            .with_insecure(true);
+        assert_eq!(custom.ca_cert(), Some(Path::new("/etc/ssl/ember-ca.pem")));
+        assert!(custom.is_insecure());
+    }
+
+    #[test]
+    fn insecure_mode_still_rejects_forged_tls12_and_tls13_handshake_signatures() {
+        for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
+            let err = run_forged_handshake(version).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TlsError::InvalidCertificate(CertificateError::BadSignature)
+                        | TlsError::DecryptError
+                ),
+                "expected BadSignature/DecryptError for {version:?}, got {err:?}"
+            );
+        }
     }
 }

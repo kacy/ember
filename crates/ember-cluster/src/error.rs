@@ -16,4 +16,9 @@ pub enum ClusterError {
     /// A replica has no primary node configured.
     #[error("replica {0} has no primary configured")]
     NoPrimaryConfigured(NodeId),
+
+    /// The requested promotion epoch is stale (not greater than the current
+    /// cluster epoch) or exceeds [`MAX_CONFIG_EPOCH`](crate::MAX_CONFIG_EPOCH).
+    #[error("invalid promotion epoch {requested} (current epoch {current})")]
+    InvalidEpoch { requested: u64, current: u64 },
 }

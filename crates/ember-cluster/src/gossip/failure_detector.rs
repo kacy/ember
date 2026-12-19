@@ -51,6 +51,18 @@ impl GossipEngine {
             sender.short(),
             target.short()
         );
+        if !self
+            .members
+            .get(&target)
+            .is_some_and(|m| m.addr == target_addr)
+        {
+            debug!(
+                "dropping ping-req from {}: unknown target {} or mismatched addr {target_addr}",
+                sender.short(),
+                target.short()
+            );
+            return Vec::new();
+        }
         self.ensure_member(sender, from);
         if self.relay_pending.len() >= MAX_RELAYS {
             debug!(
@@ -105,10 +117,11 @@ impl GossipEngine {
         }
     }
 
-    /// Transitions a suspected member back to `Alive`.
+    /// Transitions a suspected or dead member back to `Alive` after it answers
+    /// a probe.
     pub(super) fn mark_alive(&mut self, node: NodeId, now: Instant) {
         if let Some(member) = self.members.get_mut(&node) {
-            if member.state == MemberStatus::Suspect {
+            if member.state != MemberStatus::Alive {
                 member.state = MemberStatus::Alive;
                 member.state_change = now;
                 self.emit(GossipEvent::MemberAlive { node });

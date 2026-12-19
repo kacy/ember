@@ -46,5 +46,5 @@ pub use nodes_conf::ConfigParseError;
 pub use slots::{key_slot, SlotMap, SlotRange, SLOT_COUNT};
 pub use topology::{
     gossip_port, ClusterHealth, ClusterNode, ClusterState, NodeFlags, NodeId, NodeRole,
-    SlotClaimResult, DEFAULT_BUS_PORT_OFFSET, MAX_CONFIG_EPOCH,
+    SlotClaimResult, DEFAULT_BUS_PORT_OFFSET, MAX_CLUSTER_NODES, MAX_CONFIG_EPOCH,
 };

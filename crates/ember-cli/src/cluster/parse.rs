@@ -13,7 +13,16 @@ pub(super) struct NodeInfo {
     pub(super) is_primary: bool,
     pub(super) is_fail: bool,
     pub(super) is_pfail: bool,
+    pub(super) is_handshake: bool,
     pub(super) slots: Vec<u16>,
+}
+
+impl NodeInfo {
+    /// Returns `true` if the node is a healthy primary (not in `fail`,
+    /// `fail?`/`pfail`, or `handshake` state).
+    pub fn is_healthy_primary(&self) -> bool {
+        self.is_primary && !self.is_fail && !self.is_pfail && !self.is_handshake
+    }
 }
 
 /// Parses `CLUSTER NODES` output into structured [`NodeInfo`] records.
@@ -39,6 +48,7 @@ pub(super) fn parse_nodes_output(output: &str) -> Vec<NodeInfo> {
         let is_primary = flags.split(',').any(|f| f == "master");
         let is_fail = flags.split(',').any(|f| f == "fail");
         let is_pfail = flags.split(',').any(|f| f == "fail?" || f == "pfail");
+        let is_handshake = flags.split(',').any(|f| f == "handshake");
 
         let mut slots = Vec::new();
         for slot_spec in &parts[8..] {
@@ -66,6 +76,7 @@ pub(super) fn parse_nodes_output(output: &str) -> Vec<NodeInfo> {
             is_primary,
             is_fail,
             is_pfail,
+            is_handshake,
             slots,
         });
     }
@@ -268,33 +279,55 @@ ccc333 127.0.0.1:7003@17003 slave bbb222 0 0 2 connected\n\
 ddd444 127.0.0.1:7004@17004 master,fail? - 0 0 3 disconnected\n\
 eee555 127.0.0.1:7005@17005 master,fail - 0 0 4 disconnected\n\
 fff666 127.0.0.1:7006@17006 handshake - 0 0 0 disconnected\n\
-ggg777 :0@0 noaddr - 0 0 0 disconnected\n";
+ggg777 :0@0 noaddr - 0 0 0 disconnected\n\
+hhh888 127.0.0.1:7008@17008 master,handshake - 0 0 5 disconnected\n";
 
         let nodes = parse_nodes_output(output);
-        assert_eq!(nodes.len(), 7);
+        assert_eq!(nodes.len(), 8);
 
         // myself,master
-        assert!(nodes[0].is_primary && !nodes[0].is_fail && !nodes[0].is_pfail);
+        assert!(
+            nodes[0].is_primary
+                && !nodes[0].is_fail
+                && !nodes[0].is_pfail
+                && !nodes[0].is_handshake
+        );
+        assert!(nodes[0].is_healthy_primary());
         assert_eq!(nodes[0].addr, "127.0.0.1:7001");
         assert_eq!(nodes[0].slots.len(), 5461);
 
         // master,nofailover must NOT match fail
-        assert!(nodes[1].is_primary && !nodes[1].is_fail && !nodes[1].is_pfail);
+        assert!(
+            nodes[1].is_primary
+                && !nodes[1].is_fail
+                && !nodes[1].is_pfail
+                && !nodes[1].is_handshake
+        );
+        assert!(nodes[1].is_healthy_primary());
         assert_eq!(nodes[1].slots.len(), 5462);
 
         // slave
         assert!(!nodes[2].is_primary && !nodes[2].is_fail && !nodes[2].is_pfail);
+        assert!(!nodes[2].is_healthy_primary());
         assert!(nodes[2].slots.is_empty());
 
-        // master,fail? -> pfail, NOT fail
+        // master,fail? -> pfail, NOT fail, NOT healthy primary
         assert!(nodes[3].is_primary && !nodes[3].is_fail && nodes[3].is_pfail);
+        assert!(!nodes[3].is_healthy_primary());
 
-        // master,fail -> fail, NOT pfail
+        // master,fail -> fail, NOT pfail, NOT healthy primary
         assert!(nodes[4].is_primary && nodes[4].is_fail && !nodes[4].is_pfail);
+        assert!(!nodes[4].is_healthy_primary());
 
         // handshake and noaddr must NOT be classified as primaries
-        assert!(!nodes[5].is_primary && !nodes[5].is_fail);
-        assert!(!nodes[6].is_primary && !nodes[6].is_fail);
+        assert!(!nodes[5].is_primary && !nodes[5].is_fail && nodes[5].is_handshake);
+        assert!(!nodes[5].is_healthy_primary());
+        assert!(!nodes[6].is_primary && !nodes[6].is_fail && !nodes[6].is_handshake);
+        assert!(!nodes[6].is_healthy_primary());
+
+        // master,handshake -> handshake, NOT healthy primary
+        assert!(nodes[7].is_primary && nodes[7].is_handshake);
+        assert!(!nodes[7].is_healthy_primary());
     }
 
     #[test]

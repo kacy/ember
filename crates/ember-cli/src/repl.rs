@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use colored::Colorize;
 use ember_client::{ClientError, TlsClientConfig};
+use ember_protocol::Frame;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
@@ -22,7 +23,7 @@ use rustyline::{CompletionType, Config, Context, Editor, Helper};
 use crate::commands::{
     command_names, commands_by_group, find_command, has_subcommands, subcommands,
 };
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 use crate::format::format_response;
 
 const RESET: &str = "\x1b[0m";
@@ -75,6 +76,7 @@ pub(crate) fn run_repl(
 
     let prompt = format!("{host}:{port}> ");
     let reconnect_cfg = connect::client_config(tls);
+    let mut reconnect_auth = password.map(AuthCredentials::password_only);
 
     loop {
         match rl.readline(&prompt) {
@@ -117,6 +119,7 @@ pub(crate) fn run_repl(
 
                 match rt.block_on(conn.send(&tokens)) {
                     Ok(frame) => {
+                        update_reconnect_auth(&mut reconnect_auth, &tokens, &frame);
                         println!("{}", format_response(&frame));
                     }
                     // A failure partway through a reply leaves the connection
@@ -126,10 +129,10 @@ pub(crate) fn run_repl(
                             eprintln!("{}", format!("error: {e}").red());
                         }
                         eprintln!("{}", "connection lost, reconnecting...".yellow());
-                        match rt.block_on(connect::connect_raw(
+                        match rt.block_on(connect::connect_raw_with_auth(
                             host,
                             port,
-                            password,
+                            reconnect_auth.as_ref(),
                             &reconnect_cfg,
                         )) {
                             Ok(new_conn) => {
@@ -543,36 +546,84 @@ fn push_highlighted_quotes(out: &mut String, s: &str) {
 
 impl Validator for EmberHelper {}
 
+/// Updates stored reconnect credentials when an interactive `AUTH <password>`
+/// or `AUTH <username> <password>` command succeeds with `+OK`.
+fn update_reconnect_auth(
+    reconnect_auth: &mut Option<AuthCredentials>,
+    tokens: &[String],
+    response: &Frame,
+) {
+    if !matches!(response, Frame::Simple(s) if s == "OK") {
+        return;
+    }
+    let Some(cmd) = tokens.first() else {
+        return;
+    };
+    if !cmd.eq_ignore_ascii_case("auth") {
+        return;
+    }
+    match tokens.len() {
+        2 => *reconnect_auth = Some(AuthCredentials::password_only(&tokens[1])),
+        3 => *reconnect_auth = Some(AuthCredentials::user_and_password(&tokens[1], &tokens[2])),
+        _ => {}
+    }
+}
+
 /// Whether a command line may hold a password: `AUTH`, `HELLO` or `MIGRATE`
 /// with `AUTH`/`AUTH2`, `ACL SETUSER`, or `CONFIG SET` of a password/auth
 /// setting (`requirepass`, `masterauth`, etc.).
+///
+/// Uses [`tokenize`] so adjacent-quoted tokens (e.g. `"au"th secret`,
+/// `CONFIG SET "req"uirepass pw`, `MIGRATE h p k 0 5000 "AU"TH pw`) are
+/// resolved identically to what gets sent over the wire. If tokenization
+/// fails (e.g. unclosed quotes), fails closed when the quote-stripped text
+/// mentions any auth/password keyword.
 fn has_secret(line: &str) -> bool {
-    let words: Vec<&str> = line
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
-        .collect();
-    let word = |i: usize| words.get(i).copied().unwrap_or("");
-    let w0 = word(0);
-    if w0.eq_ignore_ascii_case("auth") {
+    let tokens = match tokenize(line.trim()) {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            let normalized: String = line
+                .chars()
+                .filter(|&c| c != '"' && c != '\'' && c != '\\')
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            return normalized.contains("auth")
+                || normalized.contains("pass")
+                || normalized.contains("setuser");
+        }
+    };
+
+    let tok = |i: usize| tokens.get(i).map(String::as_str).unwrap_or("");
+    let t0 = tok(0);
+    if t0.eq_ignore_ascii_case("auth") {
         return true;
     }
-    if w0.eq_ignore_ascii_case("acl") {
-        return word(1).eq_ignore_ascii_case("setuser");
+    if t0.eq_ignore_ascii_case("acl") {
+        return tok(1).eq_ignore_ascii_case("setuser");
     }
-    if w0.eq_ignore_ascii_case("hello") || w0.eq_ignore_ascii_case("migrate") {
-        return words
+    if t0.eq_ignore_ascii_case("hello") || t0.eq_ignore_ascii_case("migrate") {
+        return tokens
             .iter()
+            .skip(1)
             .any(|w| w.eq_ignore_ascii_case("auth") || w.eq_ignore_ascii_case("auth2"));
     }
-    if w0.eq_ignore_ascii_case("config") && word(1).eq_ignore_ascii_case("set") {
-        let param = word(2).to_ascii_lowercase();
-        return param.contains("pass") || param.contains("auth");
+    if t0.eq_ignore_ascii_case("config") && tok(1).eq_ignore_ascii_case("set") {
+        return tokens
+            .get(2..)
+            .unwrap_or_default()
+            .iter()
+            .step_by(2)
+            .any(|param| {
+                let param = param.to_ascii_lowercase();
+                param.contains("pass") || param.contains("auth")
+            });
     }
     false
 }
 
 #[cfg(test)]
 mod tests {
+    use ember_protocol::Frame;
     use rustyline::completion::Completer;
     use rustyline::highlight::Highlighter;
     use rustyline::hint::Hinter;
@@ -580,26 +631,104 @@ mod tests {
     use rustyline::Context;
 
     use super::{
-        has_secret, push_highlighted_quotes, tokenize, EmberHelper, BOLD_CYAN, GREEN, RED,
+        has_secret, push_highlighted_quotes, tokenize, update_reconnect_auth, EmberHelper,
+        BOLD_CYAN, GREEN, RED,
     };
+    use crate::connect::AuthCredentials;
 
     #[test]
     fn commands_with_passwords_stay_out_of_history() {
         for line in [
             "AUTH secret",
             "\"auth\" secret",
+            "\"au\"th secret",
+            "'au'\"th\" secret",
             "ACL SETUSER alice on >pw",
+            "ACL \"SET\"USER alice on >pw",
             "MIGRATE host 6379 k 0 5000 AUTH pw",
+            "MIGRATE host 6379 k 0 5000 \"AU\"TH pw",
+            "MIGRATE host 6379 k 0 5000 \"AU\"TH2 user pw",
             "HELLO 3 AUTH user pw",
+            "HELLO 3 \"au\"th user pw",
             "CONFIG SET requirepass pw",
+            "CONFIG SET \"req\"uirepass pw",
+            "CONFIG SET maxmemory 1gb \"req\"uirepass pw",
             "CONFIG SET masterauth pw",
             "config set MASTERAUTH pw",
+            // Unclosed quotes / malformed lines containing sensitive keywords fail closed.
+            "AUTH \"secret",
+            "\"au\"th 'secret",
+            "AUTH \"secret\\",
+            "ACL SETUSER alice on >\"secret",
+            "CONFIG SET \"req\"uirepass \"secret",
+            "SET note \"my password",
         ] {
             assert!(has_secret(line), "{line}");
         }
-        for line in ["GET k", "ACL LIST", "CONFIG SET maxmemory 1gb"] {
+        for line in [
+            "GET k",
+            "GET auth",
+            "ACL LIST",
+            "CONFIG SET maxmemory 1gb",
+            "SET key \"unclosed",
+        ] {
             assert!(!has_secret(line), "{line}");
         }
+    }
+
+    #[test]
+    fn update_reconnect_auth_tracks_successful_interactive_auth() {
+        let mut creds = None;
+
+        // Failed AUTH must not store credentials.
+        update_reconnect_auth(
+            &mut creds,
+            &["AUTH".into(), "wrong".into()],
+            &Frame::Error("WRONGPASS invalid".into()),
+        );
+        assert!(creds.is_none());
+
+        // Non-AUTH command with +OK must not modify credentials.
+        update_reconnect_auth(
+            &mut creds,
+            &["SET".into(), "k".into(), "v".into()],
+            &Frame::Simple("OK".into()),
+        );
+        assert!(creds.is_none());
+
+        // AUTH <pw> with +OK stores password-only credentials.
+        update_reconnect_auth(
+            &mut creds,
+            &["auth".into(), "pw1".into()],
+            &Frame::Simple("OK".into()),
+        );
+        assert_eq!(creds, Some(AuthCredentials::password_only("pw1")));
+
+        // Failed subsequent AUTH keeps the previously working credentials.
+        update_reconnect_auth(
+            &mut creds,
+            &["AUTH".into(), "alice".into(), "bad".into()],
+            &Frame::Error("WRONGPASS".into()),
+        );
+        assert_eq!(creds, Some(AuthCredentials::password_only("pw1")));
+
+        // AUTH <user> <pw> with +OK updates to ACL credentials.
+        update_reconnect_auth(
+            &mut creds,
+            &["AUTH".into(), "alice".into(), "pw2".into()],
+            &Frame::Simple("OK".into()),
+        );
+        assert_eq!(
+            creds,
+            Some(AuthCredentials::user_and_password("alice", "pw2"))
+        );
+
+        // Wrong arity AUTH does not corrupt stored credentials.
+        update_reconnect_auth(&mut creds, &["AUTH".into()], &Frame::Simple("OK".into()));
+        assert_eq!(
+            creds,
+            Some(AuthCredentials::user_and_password("alice", "pw2"))
+        );
     }
 
     #[test]
