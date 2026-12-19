@@ -471,28 +471,22 @@ crates/
 
 ## benchmarks
 
-tested on GCP c2-standard-8 (8 vCPU Intel Xeon @ 3.10GHz). see [bench/README.md](bench/README.md) for full results.
+tested locally head-to-head on AMD Ryzen 9 9950X (16 cores / 32 threads, Linux 7.3) against Redis 7.4.12, Dragonfly 2.2.1 (`io_uring`), ChromaDB, pgvector (PostgreSQL 18), and Qdrant v1.20.4. see [bench/README.md](bench/README.md) for full tables, methodology, and Criterion micro-benchmarks.
 
-| | vs redis | vs dragonfly |
-|------|----------|--------------|
-| SET | **1.9x faster** | **2.2x faster** |
-| GET | **1.8x faster** | **2.2x faster** |
+| 64B, P=16 | vs redis 7.4 | vs dragonfly 2.2 (`io_uring`) |
+|-----------|-------------:|------------------------------:|
+| **SET** (`memtier_benchmark`, 48c, 5s) | **1.47x faster** (`3.86M` vs `2.63M`) | **1.10x faster** (`3.86M` vs `3.51M`) |
+| **GET** (`memtier_benchmark`, 48c, 5s) | **1.35x faster** (`4.14M` vs `3.07M`) | **1.07x faster** (`4.14M` vs `3.87M`) |
+| **SET / GET** (`ember-cli`, 50c, 32 shards) | **2.1x / 2.0x faster** (`4.72M / 4.97M`) | **1.11x / 1.02x** (`4.26M / 4.88M`) |
 
-redis-benchmark, 64B values, P=16, 8 threads. take these comparisons with a grain of salt — ember is a small indie project; Redis and Dragonfly are battle-tested systems built by large teams over many years. see [bench/README.md](bench/README.md) for important caveats.
+take these comparisons with a grain of salt — ember is a small indie project; Redis and Dragonfly are battle-tested systems built by large teams over many years (and Dragonfly pulls ahead at extreme pipeline depths P≥64). see [bench/README.md](bench/README.md) for full caveats.
 
-**highlights** (GCP c2-standard-8, 8 vCPU):
-- 1.79M SET/sec, 2.00M GET/sec (redis-benchmark, 64B, P=16)
-- p99 latency: 1.25ms SET, 1.17ms GET (P=1)
-- vector insert: 5.5k vectors/sec (8-shard), 2.4k vectors/sec (single key); query: 1.8k queries/sec, p99=0.62ms
-- vector memory: 4-6x less than chromadb/pgvector/qdrant (29-31 MB vs 139-178 MB for 100k vectors)
-- memory: 180 bytes/key for strings, 215 bytes/key for hashes (redis: 173/170 bytes/key)
-
-**latest local suite** (AMD Ryzen 9 9950X, 16c/32t, `ember-cli benchmark`, 64B values, 50 clients — see [bench/README.md](bench/README.md) for full tables and Criterion micro-benchmarks):
-- 4.59M SET/sec, 5.22M GET/sec at P=16 (p99: 28µs / 26µs); peaks at 6.02M SET/sec and 5.94M GET/sec at P=64
-- 918k SET/sec, 902k GET/sec at P=1 (p50: 50µs, p99: 116µs)
-- 4.37M–4.91M ops/sec across all data types at P=16 (`SET`, `GET`, `LPUSH`, `SADD`, `ZADD`, `HSET`, `HGET`)
-- AES-256-GCM encrypted AOF (`everysec`, P=16): 4.38M SET/sec (~9% overhead vs plaintext AOF), 4.96M GET/sec (0% overhead)
-- vector similarity (100k × 128-dim, cosine, k=10): 8.3k inserts/sec, 3.6k queries/sec (RESP) / 4.4k queries/sec (gRPC, p99=0.28ms)
+**highlights**:
+- **throughput & latency**: beats both Redis and Dragonfly on all 8 steady-state `memtier_benchmark` workloads (`3.86M` SET/s, `4.14M` GET/s, `4.09M` mixed 1:10/s at P=16 with `0.45–0.48ms` p99; `689k–696k` ops/s at P=1). peaks at **6.96M SET/s / 6.73M GET/s** (`11µs` p99) with `--shards 8` on `ember-cli benchmark`
+- **data types & transactions**: `4.10M–4.70M` ops/s across `LPUSH`, `SADD`, `ZADD`, `HSET`, `HGET` at P=16 (2.4x–6.4x Redis); `864k` `MULTI/SET/EXEC`/s at P=1 (6.4% overhead, 2.2x Redis)
+- **persistence & encryption**: `4.58M` SET/s with plaintext AOF `everysec` (-2.9%) and **4.42M SET/s** with AES-256-GCM encrypted AOF (-3.5% vs plaintext AOF, 0% GET overhead, **3.7x** Redis plaintext AOF)
+- **vector similarity** (100k × 128-dim, cosine, k=10, M=16, ef=64): **4,066 queries/sec** (`0.345ms` p99, gRPC) / `3,434 qps` (RESP) — **2.1x pgvector**, **3.2x ChromaDB**, and **6.1x Qdrant** — in **111–112 MB** loaded RSS (~10x less than Qdrant's 1.11 GB)
+- **memory**: `200 B/key` strings, `235 B/key` 5-field hashes, `115 B/member` sorted sets (Redis: `157 / 147 / 97 B`)
 
 ```bash
 ./bench/bench-quick.sh       # quick sanity check

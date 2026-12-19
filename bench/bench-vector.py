@@ -98,12 +98,30 @@ class EmberClient(VectorClient):
         self.conn.execute_command("VADD_BATCH", *args)
 
     def query(self, vector: np.ndarray, k: int) -> list:
-        args = [self.keys[0]] + [str(float(v)) for v in vector]
-        args += ["COUNT", str(k)]
-        result = self.conn.execute_command("VSIM", *args)
-        if result is None:
-            return []
-        return [r.decode() if isinstance(r, bytes) else str(r) for r in result]
+        vec_args = [str(float(v)) for v in vector]
+        if self.shards == 1:
+            args = [self.keys[0]] + vec_args + ["COUNT", str(k)]
+            result = self.conn.execute_command("VSIM", *args)
+            if result is None:
+                return []
+            return [r.decode() if isinstance(r, bytes) else str(r) for r in result]
+
+        # fan out across every shard key in one pipeline and merge top-k by distance
+        pipe = self.conn.pipeline(transaction=False)
+        for key in self.keys:
+            pipe.execute_command("VSIM", key, *vec_args, "COUNT", str(k), "WITHSCORES")
+        shard_results = pipe.execute()
+
+        candidates = []
+        for res in shard_results:
+            if not res:
+                continue
+            for j in range(0, len(res) - 1, 2):
+                elem = res[j].decode() if isinstance(res[j], bytes) else str(res[j])
+                dist = float(res[j + 1])
+                candidates.append((dist, elem))
+        candidates.sort(key=lambda pair: pair[0])
+        return [elem for _, elem in candidates[:k]]
 
     def teardown(self):
         for key in self.keys:
@@ -158,8 +176,10 @@ class ChromaClient(VectorClient):
         self.client = chromadb.HttpClient(host=host, port=port)
         self.collection = None
         self.collection_name = "bench_vectors"
+        self._next_id = 0
 
     def setup(self, dim: int, metric: str = "cosine"):
+        self._next_id = 0
         # delete if exists
         try:
             self.client.delete_collection(self.collection_name)
@@ -277,8 +297,10 @@ class QdrantClient_(VectorClient):
         self._VectorParams = VectorParams
         self._HnswConfigDiff = HnswConfigDiff
         self.collection_name = "bench_vectors"
+        self._next_id = 0
 
     def setup(self, dim: int, metric: str = "cosine"):
+        self._next_id = 0
         # delete if exists
         try:
             self._qc.delete_collection(self.collection_name)
@@ -297,9 +319,11 @@ class QdrantClient_(VectorClient):
         )
 
     def insert_batch(self, ids: list, vectors: np.ndarray):
+        base_id = self._next_id
+        self._next_id += len(ids)
         points = [
             self._PointStruct(
-                id=idx,
+                id=base_id + idx,
                 vector=vectors[idx].tolist(),
                 payload={"name": vid},
             )
@@ -395,7 +419,9 @@ def benchmark_insert(client: VectorClient, vectors: np.ndarray,
         client._create_index()
         index_time = time.perf_counter() - idx_start
 
+    total_elapsed = elapsed + index_time
     throughput = n / elapsed if elapsed > 0 else 0
+    total_throughput = n / total_elapsed if total_elapsed > 0 else 0
 
     return {
         "vectors": n,
@@ -404,6 +430,7 @@ def benchmark_insert(client: VectorClient, vectors: np.ndarray,
         "elapsed_sec": round(elapsed, 3),
         "index_time_sec": round(index_time, 3),
         "throughput": round(throughput, 1),
+        "total_throughput": round(total_throughput, 1),
     }
 
 
@@ -487,6 +514,8 @@ def main():
     parser.add_argument("--qdrant-port", type=int, default=6333)
     parser.add_argument("--sift-dir", default="bench/vector_data")
     parser.add_argument("--output", help="JSON output file")
+    parser.add_argument("--keep-data", action="store_true",
+                        help="skip teardown so caller can measure loaded memory/RSS")
     args = parser.parse_args()
 
     # create client
@@ -538,7 +567,8 @@ def main():
         print(f"  recall@{args.k} = {recall_result['recall_at_k']:.4f}", file=sys.stderr)
 
     # cleanup
-    client.teardown()
+    if not args.keep_data:
+        client.teardown()
 
     # output
     result = {

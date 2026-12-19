@@ -1,14 +1,238 @@
 # benchmarks
 
-performance benchmarks for ember comparing against Redis and Dragonfly.
+performance benchmarks for ember comparing against Redis, Dragonfly, ChromaDB, pgvector, and Qdrant.
 
-## latest full-suite results (local)
+## test environment
 
-tested on AMD Ryzen 9 9950X (16 cores / 32 threads, Linux 7.3), built with `cargo build --release -p ember-server --features jemalloc,vector,grpc,protobuf,encryption` and `ember-cli` (December 2026).
+all head-to-head results below were measured on the same machine with one server running at a time (zero background contention):
 
-### criterion micro-benchmarks (before vs. after cleanup)
+- **hardware**: AMD Ryzen 9 9950X (16 cores / 32 threads), Linux 7.3
+- **ember**: v0.4.10 (`cargo build --release -p ember-server --features jemalloc,vector,grpc,protobuf,encryption`)
+- **redis**: v7.4.12 (`jemalloc-5.3.0`, `--save "" --appendonly no`)
+- **dragonfly**: v2.2.1 (native `io_uring`, 32 I/O threads, `--dbfilename ""`)
+- **vector dbs**: ChromaDB (`chromadb/chroma:latest`), pgvector (PostgreSQL 18, `shared_buffers=256MB`, `maintenance_work_mem=256MB`), Qdrant v1.20.4
+- **clients**: `memtier_benchmark` v2.6.2 (5s steady-state per test), `ember-cli benchmark`, Python 3 (`redis-py`, `ember-py`, `chromadb`, `psycopg2`, `qdrant-client`)
+- **networking**: competitor containers run via rootless Podman with `--network=host` (direct host kernel loopback, zero bridge NAT overhead)
 
-measured with `cargo bench -p ember-protocol` and `cargo bench -p emberkv-core` (`--baseline before`).
+---
+
+## throughput & latency (ember vs redis vs dragonfly)
+
+### memtier_benchmark (4 threads × 12 clients = 48 connections, 5s steady-state)
+
+ember beats both Redis 7.4.12 and Dragonfly 2.2.1 (`io_uring`) across all 8 workloads:
+
+| workload | ember (ops/s) | ember p99 | redis (ops/s) | redis p99 | dragonfly (ops/s) | dragonfly p99 |
+|----------|--------------:|----------:|--------------:|----------:|------------------:|--------------:|
+| SET (64B, P=16) | **3,858,329** | 0.48ms | 2,631,339 | **0.46ms** | 3,514,452 | 0.56ms |
+| GET (64B, P=16) | **4,142,475** | 0.45ms | 3,070,734 | **0.37ms** | 3,872,402 | 0.50ms |
+| mixed 1:10 (64B, P=16) | **4,092,826** | 0.45ms | 2,835,394 | **0.39ms** | 3,800,631 | 0.52ms |
+| mixed 1:1 (64B, P=16) | **4,029,994** | 0.46ms | 2,846,707 | **0.38ms** | 3,420,445 | 0.88ms |
+| SET (1KB, P=16) | **2,465,345** | 0.97ms | 1,991,063 | **0.53ms** | 2,350,309 | 1.01ms |
+| GET (1KB, P=16) | **2,947,076** | 0.70ms | 2,136,708 | **0.61ms** | 2,590,597 | 0.90ms |
+| SET (64B, P=1) | **689,381** | 0.62ms | 514,594 | **0.18ms** | 616,512 | 0.73ms |
+| GET (64B, P=1) | **695,847** | 0.62ms | 525,678 | **0.18ms** | 624,000 | 0.73ms |
+
+### ember-cli benchmark (50 clients, 2M req P≥16 / 1M req P=4 & 1KB / 500k req P=1)
+
+| test | ember | redis | dragonfly |
+|------|------:|------:|----------:|
+| SET (3B, P=16) | **4,736,295** | 2,423,658 | 4,684,840 |
+| GET (3B, P=16) | **5,058,192** | 2,789,230 | 4,895,357 |
+| SET (64B, P=16) | **4,719,379** | 2,213,924 | 4,261,168 |
+| GET (64B, P=16) | **4,973,962** | 2,426,409 | 4,877,052 |
+| SET (1KB, P=16) | 3,135,654 | 1,228,588 | **3,391,084** |
+| GET (1KB, P=16) | **4,261,280** | 1,292,452 | 3,888,566 |
+| SET (64B, P=1) | **869,152** | 499,352 | 727,070 |
+| GET (64B, P=1) | **879,489** | 517,390 | 743,277 |
+
+*(note: Redis 7's `redis-benchmark` uses a 250ms timer loop that clips throughput above ~1–2M ops/sec on fast multi-core CPUs, so steady-state `memtier_benchmark` and `ember-cli benchmark` are used above.)*
+
+### vs redis & dragonfly summary (64B, P=16)
+
+| benchmark | SET vs redis | GET vs redis | SET vs dragonfly | GET vs dragonfly |
+|-----------|-------------:|-------------:|-----------------:|-----------------:|
+| `memtier_benchmark` (48c, 5s) | **1.47x** | **1.35x** | **1.10x** | **1.07x** |
+| `ember-cli benchmark` (50c, 32 shards) | **2.13x** | **2.05x** | **1.11x** | **1.02x** |
+| `ember-cli benchmark` (50c, 8 shards) | **3.14x** | **2.77x** | **1.63x** | **1.38x** |
+
+**important caveat**: take these comparisons with a grain of salt. ember is a small indie project built for learning and experimentation. Redis and Dragonfly are production-grade systems developed by large teams over many years, battle-tested at massive scale.
+
+dragonfly in particular offers features ember doesn't have:
+
+- full Redis API compatibility (200+ commands vs ember's ~190)
+- sophisticated memory management (dashtable for lower memory usage)
+- Lua scripting, fork-free snapshotting, streams, and modules
+- very high throughput at extreme pipeline depths (P≥64 with `io_uring`, see pipeline table below)
+
+for production workloads, Redis and Dragonfly remain the battle-tested defaults.
+
+---
+
+## pipeline & shard scaling
+
+### pipeline depth sweep (`ember-cli benchmark`, 64B, 50 clients)
+
+| pipeline | ember SET | ember GET | redis SET | redis GET | dragonfly SET | dragonfly GET |
+|----------|----------:|----------:|----------:|----------:|--------------:|--------------:|
+| P=1 | **869,152** | **879,489** | 499,352 | 517,390 | 727,070 | 743,277 |
+| P=4 | **2,443,810** | **2,522,590** | 1,356,733 | 1,413,542 | 2,025,146 | 2,163,690 |
+| P=16 | **4,719,379** | **4,973,962** | 2,213,924 | 2,426,409 | 4,261,168 | 4,877,052 |
+| P=64 | 6,709,382 | 6,133,777 | 2,775,947 | 3,098,767 | **7,743,020** | **8,830,593** |
+| P=256 | 1,963,320 | 3,318,881 | 2,822,826 | 3,357,993 | **12,027,563** | **14,357,771** |
+
+ember leads at typical application pipeline depths (P=1 through P=16). at P=64–256, Dragonfly's `io_uring` proactors pull ahead significantly, while ember's 32-shard fan-out hits channel-batching overhead at P=256.
+
+### shard scaling (`ember-cli benchmark`, 64B, P=16, 2M req, 50 clients)
+
+| shards | SET (ops/s) | GET (ops/s) | SET p99 | GET p99 | vs 1 shard |
+|-------:|------------:|------------:|--------:|--------:|-----------:|
+| 1 | 1,797,106 | 1,971,991 | 35µs | 30µs | 1.0x |
+| 4 | 4,972,747 | 4,997,282 | 16µs | 15µs | 2.8x |
+| 8 | **6,957,523** | **6,730,192** | **11µs** | **11µs** | **3.9x** |
+| 16 | 4,296,256 | 6,118,739 | 16µs | 13µs | 2.4x–3.1x |
+| 32 (default) | 4,780,221 | 5,061,629 | 30µs | 31µs | 2.7x |
+
+on a dual-CCD Ryzen 9 9950X (8 physical cores per CCD), `--shards 8` peaks near **7M ops/sec** with **11µs p99** because all shard threads stay within a single L3 cache domain without cross-CCD or SMT contention against the benchmark client.
+
+---
+
+## data type throughput & transactions
+
+### data types (`ember-cli benchmark`, 64B, P=16, 1M req, 50 clients)
+
+each data-type workload uses its own key prefix (`key:`, `list:`, `set:`, `zset:`, `hash:`):
+
+| command | ember | redis | dragonfly | ember vs redis |
+|---------|------:|------:|----------:|---------------:|
+| SET | **4,719,379** | 2,213,924 | 4,261,168 | 2.1x |
+| GET | **4,973,962** | 2,426,409 | 4,877,052 | 2.0x |
+| LPUSH | **4,695,745** | 1,225,017 | 4,501,339 | 3.8x |
+| SADD | **4,581,582** | 1,659,411 | 4,548,111 | 2.8x |
+| ZADD | 4,104,059 | 637,403 | **4,220,970** | 6.4x |
+| HSET | 4,478,821 | 1,770,383 | **4,673,647** | 2.5x |
+| HGET | **4,699,263** | 1,984,363 | 4,561,381 | 2.4x |
+
+### transaction overhead (`ember-cli benchmark -t set,multi`, 200k req, 50 clients, P=1, 64B)
+
+| test | ember | redis | dragonfly |
+|------|------:|------:|----------:|
+| bare SET (P=1) | **923,318** | 485,496 | 713,575 |
+| MULTI/SET/EXEC (P=1) | **864,252** | 387,822 | 642,213 |
+| overhead | **6.4%** | 20.1% | 10.0% |
+
+ember is **2.2x faster than Redis** and **1.35x faster than Dragonfly** on pipelined `MULTI/SET/EXEC` transactions at P=1.
+
+---
+
+## persistence & encryption at rest
+
+AOF with `appendfsync everysec` (`ember-cli benchmark`, 64B, 50 clients, 1M req at P=16 / 300k req at P=1):
+
+| mode | SET P=16 | GET P=16 | SET vs no-persistence | SET P=1 | GET P=1 |
+|------|---------:|---------:|----------------------:|--------:|--------:|
+| ember (no persistence) | **4,710,689** | **5,172,318** | 100% | **876,680** | 884,591 |
+| ember (plaintext AOF `everysec`) | **4,576,108** | 4,900,912 | 97.1% (-2.9%) | 873,151 | **894,592** |
+| ember (AES-256-GCM encrypted AOF) | **4,417,554** | 4,983,848 | 93.8% (-3.5% vs plain AOF) | 837,149 | 891,185 |
+| redis (no persistence) | 2,198,434 | 2,393,196 | 100% | — | — |
+| redis (plaintext AOF `everysec`) | 1,194,195 | 2,361,768 | 54.3% (-45.7%) | — | — |
+
+ember's per-shard AOF with direct `pending` buffer encoding and in-place AES-256-GCM encryption adds only **3.5% overhead** over plaintext AOF at P=16 (with 0% impact on GET), running **3.7x faster** than Redis with plaintext AOF.
+
+---
+
+## memory usage
+
+per-item memory overhead measured via `INFO memory` delta divided by key/member count (1M random 64B string writes → ~632k unique keys; 100k 5-field hashes; 100k sorted-set members; 100k 128-dim vectors):
+
+| data type | ember | redis 7.4.12 |
+|-----------|------:|-------------:|
+| string (64B) | 200 B/key | **157 B/key** |
+| hash (5 fields) | 235 B/key | **147 B/key** |
+| sorted set | 115 B/member | **97 B/member** |
+| vector (128-dim, cosine, M=16) | 853 B/vector | — |
+
+redis is more memory-efficient for small strings and hashes due to its compact `listpack` / `embstr` encodings and single-threaded structure, whereas ember stores per-entry metadata (expiry, LRU timestamp, cached size) and 32 shard tables.
+
+---
+
+## vector similarity
+
+ember vs ChromaDB vs pgvector (PostgreSQL 18) vs Qdrant v1.20.4. 100k random 128-dim unit vectors, cosine metric, k=10 kNN search, HNSW parameters `M=16`, `ef_construction=64` for all systems. memory is measured **with all 100k vectors and HNSW index loaded in RAM** (`--keep-data`, before teardown).
+
+| metric | ember (1 key, gRPC) | ember (1 key, RESP p=4) | ember (8 shards, RESP) | ember (16 shards, RESP) | chromadb | pgvector (pg18) | qdrant v1.20.4 |
+|--------|--------------------:|------------------------:|-----------------------:|------------------------:|---------:|----------------:|---------------:|
+| insert (vectors/sec) | 7,640 | 7,118 | 16,410 | 20,994 | 14,552 | 388 *(376 w/ idx)* | **41,327** |
+| query (queries/sec) | **4,066** | 3,434 | 763 | 539 | 1,271 | 1,939 | 670 |
+| query p50 (ms) | **0.241** | 0.287 | 1.251 | 1.821 | 0.793 | 0.500 | 1.511 |
+| query p99 (ms) | **0.345** | 0.373 | 2.082 | 2.413 | 1.114 | 0.739 | 1.983 |
+| loaded memory (MB) | **112 MB** | **111 MB** | 118 MB | 131 MB | 159 MB | 194 MB | 1,106 MB |
+
+key takeaways:
+
+- **query speed**: single-key ember (gRPC) leads at **4,066 qps** (`0.345ms` p99) — **2.1x faster than pgvector**, **3.2x faster than ChromaDB**, and **6.1x faster than Qdrant**.
+- **memory**: ember holds 100k × 128-dim vectors + HNSW index in **111–112 MB RSS** — **1.4x less than ChromaDB**, **1.7x less than pgvector**, and **~10x less than Qdrant** (`1.11 GB`).
+- **insert scaling**: sharding vectors across 8–16 keys parallelizes HNSW graph construction across CPU cores (`7.1k → 21.0k vec/s`), at the cost of client-side fan-out latency on full-dataset queries. Qdrant's `41.3k vec/s` insert reflects async background HNSW segment indexing; pgvector builds HNSW after inserts (`8.6s` index build on top of row inserts).
+- **recall**: on SIFT1M (1M × 128-dim, 10k queries, same `M=16, ef_construction=64` parameters), ember achieves **0.9339 recall@10**.
+
+---
+
+## gRPC vs RESP3, pub/sub, protobuf & stress
+
+### gRPC vs RESP3 (`bench/bench-grpc.py`, 100k req, 64B, Python clients)
+
+| test | ops/sec | p50 (ms) | p99 (ms) |
+|------|--------:|---------:|---------:|
+| RESP3 SET (sequential) | 47,628 | 0.021 | 0.028 |
+| RESP3 GET (sequential) | 53,730 | 0.019 | 0.023 |
+| RESP3 SET (pipelined, batch=100) | 194,830 | 0.005 | 0.006 |
+| RESP3 GET (pipelined, batch=100) | **281,934** | 0.004 | 0.004 |
+| gRPC SET (unary) | 23,514 | 0.041 | 0.064 |
+| gRPC GET (unary) | 23,782 | 0.041 | 0.059 |
+
+### pub/sub fan-out (`bench/bench-pubsub.py`, 10k msgs)
+
+| test | pub msg/s | fanout msg/s | p99 (ms) |
+|------|----------:|-------------:|---------:|
+| 1 sub, 64B, SUBSCRIBE | 28,837 | 28,837 | 0.081 |
+| 10 sub, 64B, SUBSCRIBE | 7,465 | 74,651 | 0.739 |
+| 100 sub, 64B, SUBSCRIBE | 766 | 76,574 | 9.547 |
+| 1 sub, 1KB, SUBSCRIBE | 29,663 | 29,663 | 0.078 |
+| 10 sub, 1KB, SUBSCRIBE | 7,065 | 70,649 | 0.803 |
+| 100 sub, 1KB, SUBSCRIBE | 724 | 72,404 | 10.420 |
+| 10 sub, 64B, PSUBSCRIBE | 7,935 | 79,351 | 0.719 |
+| 100 sub, 64B, PSUBSCRIBE | 737 | 73,675 | 10.145 |
+
+### protobuf storage overhead (`bench/bench-proto.py`, 100k req, 28B `bench.User`)
+
+| test | ops/sec | p50 (ms) | p99 (ms) |
+|------|--------:|---------:|---------:|
+| raw SET | 48,847 | 0.021 | 0.025 |
+| PROTO.SET | 51,982 | 0.020 | 0.024 |
+| raw GET | 53,135 | 0.019 | 0.024 |
+| PROTO.GET | 51,888 | 0.020 | 0.024 |
+| PROTO.GETFIELD | 51,962 | 0.020 | 0.024 |
+| PROTO.SETFIELD | 48,827 | 0.021 | 0.025 |
+
+### large values, eviction & connection storm (`ember-cli benchmark`, P=16, 50 clients)
+
+| test | SET (ops/sec) | GET (ops/sec) |
+|------|--------------:|--------------:|
+| 64B (P=16) | 4,546,290 | 5,147,491 |
+| 256B (P=16) | 4,723,758 | 4,470,724 |
+| 1KB (P=16) | 3,043,479 | 4,311,196 |
+| 4KB (P=16) | 1,310,432 | 2,594,215 |
+| 16KB (P=16) | 389,894 | 832,094 |
+| 64KB (P=16) | 81,260 | 98,815 |
+| 32MB `allkeys-lru` eviction (256B, P=16) | 4,648,718 | 4,878,873 |
+| 32MB `allkeys-lru` eviction (256B, P=1) | 873,573 | — |
+| 100 / 500 / 1,000 clients SET (64B, P=16) | 4.00M / 1.19M / 1.20M | — |
+
+---
+
+## criterion micro-benchmarks (before vs. after cleanup)
+
+measured with `cargo bench -p ember-protocol` and `cargo bench -p emberkv-core` (`--baseline before`):
 
 | benchmark | before | after | change |
 |-----------|-------:|------:|-------:|
@@ -35,486 +259,53 @@ measured with `cargo bench -p ember-protocol` and `cargo bench -p emberkv-core` 
 | `engine/route_get` | 2.99 µs | 2.77 µs | -3.0% |
 | `engine/route_set_64B` | 3.11 µs | **2.83 µs** | **-7.6%** |
 
-### throughput & pipeline scaling (`ember-cli benchmark`, 500k req, 50 clients)
-
-| test | ops/sec | p50 | p99 | p99.9 |
-|------|--------:|----:|----:|------:|
-| SET (3B, P=16) | 4,870,172 | 7µs | 33µs | 46µs |
-| GET (3B, P=16) | 5,149,417 | 6µs | 28µs | 56µs |
-| SET (64B, P=16) | 4,589,654 | 7µs | 28µs | 37µs |
-| GET (64B, P=16) | 5,223,164 | 6µs | 26µs | 39µs |
-| SET (1KB, P=16) | 3,365,910 | 11µs | 34µs | 59µs |
-| GET (1KB, P=16) | 4,314,117 | 8µs | 37µs | 62µs |
-| SET (64B, P=1) | 917,937 | 50µs | 116µs | 180µs |
-| GET (64B, P=1) | 901,658 | 50µs | 122µs | 475µs |
-
-pipeline sweep (64B values, 500k req, 50 clients):
-
-| pipeline depth | SET (ops/sec) | GET (ops/sec) | SET p99 | GET p99 |
-|----------------|--------------:|--------------:|--------:|--------:|
-| P=1 | 906,405 | 920,272 | 120µs | 112µs |
-| P=4 | 2,539,553 | 2,605,429 | 40µs | 43µs |
-| P=16 | 4,529,434 | 4,944,567 | 34µs | 38µs |
-| P=64 | **6,016,999** | **5,939,896** | 36µs | 34µs |
-| P=256 | 1,885,141 | 2,271,375 | 47µs | 44µs |
-
-### data type throughput & transactions (`ember-cli benchmark`, 64B, 50 clients)
-
-each data-type workload uses its own key prefix (`key:`, `list:`, `set:`, `zset:`, `hash:`).
-
-| command | P=1 (200k req) | P=1 p99 | P=16 (500k req) | P=16 p99 |
-|---------|---------------:|--------:|----------------:|---------:|
-| SET | 913,038 | 113µs | 4,727,832 | 28µs |
-| GET | 924,900 | 113µs | 4,906,902 | 32µs |
-| LPUSH | 918,446 | 114µs | 4,903,571 | 37µs |
-| SADD | 912,324 | 119µs | 4,520,460 | 22µs |
-| ZADD | 854,714 | 131µs | 4,367,061 | 22µs |
-| HSET | 904,934 | 116µs | 4,773,622 | 36µs |
-| HGET | 910,264 | 116µs | 4,511,376 | 25µs |
-| MULTI/SET/EXEC | 882,741 | 117µs | — | — |
-
-bare `SET` vs `MULTI/SET/EXEC` (200k req, P=1): 903,540 vs 882,741 rps (~2.3% overhead when pipelining `MULTI`+`SET`+`EXEC` in one round-trip).
-
-### persistence & encryption at rest (`ember-cli benchmark`, 200k req, 50 clients, 64B)
-
-AOF with `appendfsync everysec`, plaintext vs AES-256-GCM in-place encryption:
-
-| mode | SET P=16 | GET P=16 | SET P=1 | GET P=1 |
-|------|---------:|---------:|--------:|--------:|
-| no persistence | 4,410,492 | 4,958,750 | 919,625 | 932,236 |
-| plaintext AOF (`everysec`) | 4,814,023 | 4,969,834 | 928,853 | 932,949 |
-| encrypted AOF (AES-256-GCM) | 4,377,576 | 4,958,760 | 902,087 | 909,369 |
-
-encrypted AOF overhead is ~9% vs plaintext AOF at P=16 (~3% at P=1), with 0% impact on GET.
-
-### memory usage, stress & eviction (local)
-
-memory per item (1M strings of 64B, 100k 5-field hashes, 100k sorted-set members, 100k 128-dim vectors):
-
-| data type | ember |
-|-----------|------:|
-| string (64B, 14B key) | 198 B/key |
-| hash (5 fields) | 235 B/key |
-| sorted set | 115 B/member |
-| vector (128-dim, cosine, M=16) | 853 B/vector |
-
-large values (P=16, 50 clients) and eviction/connection stress:
-
-| test | SET (ops/sec) | GET (ops/sec) |
-|------|--------------:|--------------:|
-| 64B (P=16) | 4,546,290 | 5,147,491 |
-| 256B (P=16) | 4,723,758 | 4,470,724 |
-| 1KB (P=16) | 3,043,479 | 4,311,196 |
-| 4KB (P=16) | 1,310,432 | 2,594,215 |
-| 16KB (P=16) | 389,894 | 832,094 |
-| 64KB (P=16) | 81,260 | 98,815 |
-| 32MB `allkeys-lru` eviction (256B, P=16) | 4,648,718 | 4,878,873 |
-| 32MB `allkeys-lru` eviction (256B, P=1) | 873,573 | — |
-| 100 / 500 / 1,000 clients SET (64B, P=16) | 4.00M / 1.19M / 1.20M | — |
-
-### gRPC vs RESP3, pub/sub, protobuf & vector (local)
-
-gRPC vs RESP3 (`bench/bench-grpc.py`, 100k req, 64B, Python clients):
-
-| test | ops/sec | p50 (ms) | p99 (ms) |
-|------|--------:|---------:|---------:|
-| RESP3 SET (sequential) | 47,628 | 0.021 | 0.028 |
-| RESP3 GET (sequential) | 53,730 | 0.019 | 0.023 |
-| RESP3 SET (pipelined, batch=100) | 194,830 | 0.005 | 0.006 |
-| RESP3 GET (pipelined, batch=100) | **281,934** | 0.004 | 0.004 |
-| gRPC SET (unary) | 23,514 | 0.041 | 0.064 |
-| gRPC GET (unary) | 23,782 | 0.041 | 0.059 |
-
-pub/sub fan-out (`bench/bench-pubsub.py`, 10k msgs):
-
-| test | pub msg/s | fanout msg/s | p99 (ms) |
-|------|----------:|-------------:|---------:|
-| 1 sub, 64B, SUBSCRIBE | 28,837 | 28,837 | 0.081 |
-| 10 sub, 64B, SUBSCRIBE | 7,465 | 74,651 | 0.739 |
-| 100 sub, 64B, SUBSCRIBE | 766 | 76,574 | 9.547 |
-| 1 sub, 1KB, SUBSCRIBE | 29,663 | 29,663 | 0.078 |
-| 10 sub, 1KB, SUBSCRIBE | 7,065 | 70,649 | 0.803 |
-| 100 sub, 1KB, SUBSCRIBE | 724 | 72,404 | 10.420 |
-| 10 sub, 64B, PSUBSCRIBE | 7,935 | 79,351 | 0.719 |
-| 100 sub, 64B, PSUBSCRIBE | 737 | 73,675 | 10.145 |
-
-protobuf storage overhead (`bench/bench-proto.py`, 100k req, 28B `bench.User`):
-
-| test | ops/sec | p50 (ms) | p99 (ms) |
-|------|--------:|---------:|---------:|
-| raw SET | 48,847 | 0.021 | 0.025 |
-| PROTO.SET | 51,982 | 0.020 | 0.024 |
-| raw GET | 53,135 | 0.019 | 0.024 |
-| PROTO.GET | 51,888 | 0.020 | 0.024 |
-| PROTO.GETFIELD | 51,962 | 0.020 | 0.024 |
-| PROTO.SETFIELD | 48,827 | 0.021 | 0.025 |
-
-vector similarity (`bench/bench-vector.py`, 100k random 128-dim vectors, cosine, k=10, M=16, ef=64):
-
-| metric | ember (RESP, p=4) | ember (gRPC) |
-|--------|------------------:|-------------:|
-| insert (vectors/sec) | **8,344** | 7,959 |
-| query (queries/sec) | 3,571 | **4,393** |
-| query p50 (ms) | 0.277 | **0.225** |
-| query p99 (ms) | 0.336 | **0.284** |
-| memory (RSS) | **40 MB** | 45 MB |
-
 ---
-
-## comparison benchmarks (GCP c2-standard-8)
-
-head-to-head comparisons against Redis, Dragonfly, ChromaDB, pgvector, and Qdrant tested on GCP c2-standard-8 (8 vCPU Intel Xeon @ 3.10GHz), Ubuntu 22.04.
-
-### throughput (requests/sec)
-
-#### redis-benchmark (100k requests, 50 clients, 8 threads)
-
-| test | ember | redis | dragonfly |
-|------|-------|-------|-----------|
-| SET (3B, P=16) | **1,791,142** | 991,366 | 931,259 |
-| GET (3B, P=16) | **2,138,893** | 1,151,632 | 1,081,290 |
-| SET (64B, P=16) | **1,789,428** | 962,615 | 829,487 |
-| GET (64B, P=16) | **2,004,480** | 1,112,355 | 896,857 |
-| SET (1KB, P=16) | **984,009** | 592,514 | 688,438 |
-| GET (1KB, P=16) | **1,699,762** | 695,638 | 339,087 |
-| SET (64B, P=1) | **199,203** | 99,900 | 199,203 |
-| GET (64B, P=1) | **199,600** | 99,900 | 199,600 |
-
-#### memtier_benchmark (4 threads, 12 clients/thread, 10k req/client)
-
-| test | ember | redis | dragonfly |
-|------|-------|-------|-----------|
-| SET (64B, P=16) | **1,071,443** | 1,022,491 | 971,076 |
-| GET (64B, P=16) | **1,154,265** | 350,831 | 327,923 |
-| mixed 1:10 (64B, P=16) | 1,123,225 | **1,149,125** | 325,731 |
-| mixed 1:1 (64B, P=16) | 1,084,817 | **1,152,945** | 970,160 |
-| SET (1KB, P=16) | **813,809** | 733,819 | 279,004 |
-| GET (1KB, P=16) | 472,169 | **655,053** | 190,791 |
-| SET (64B, P=1) | **164,560** | 136,723 | 150,964 |
-| GET (64B, P=1) | **164,395** | 109,042 | 145,118 |
-
-### vs redis (redis-benchmark, 64B P=16)
-
-| | SET | GET | notes |
-|------|-----|-----|-------|
-| ember | **1.9x** | **1.8x** | beats redis at all value sizes and pipeline depths |
-
-### vs dragonfly (redis-benchmark, 64B P=16)
-
-| | SET | GET | notes |
-|------|-----|-----|-------|
-| ember | **2.2x** | **2.2x** | consistent wins across value sizes |
-
-**important caveat**: these benchmarks should be taken with a grain of salt. ember is a small indie project built for learning and experimentation. Redis and Dragonfly are production-grade systems developed by large teams over many years, battle-tested at massive scale.
-
-dragonfly in particular offers features ember simply doesn't have:
-
-- full Redis API compatibility (200+ commands vs ember's ~150)
-- sophisticated memory management (dashtable for ~25% of Redis memory usage)
-- Lua scripting
-- fork-free snapshotting
-- streams, modules, and much more
-
-for anything resembling production use, Redis and Dragonfly are the sensible choices. ember exists primarily as a learning project and for workloads where simplicity matters more than features.
-
-### latency (P=16, 48 clients, memtier_benchmark)
-
-| server | p99 SET | p99 GET |
-|--------|---------|---------|
-| ember | 1.343ms | 1.223ms |
-| redis | 1.295ms | 0.935ms |
-| dragonfly | 1.543ms | 1.431ms |
-
-### latency (P=1, 48 clients, memtier_benchmark)
-
-| server | p99 SET | p99 GET |
-|--------|---------|---------|
-| ember | 1.247ms | 1.167ms |
-| redis | 0.647ms | 0.623ms |
-| dragonfly | 1.263ms | 1.279ms |
-
-### memory usage (~1M keys, 64B values)
-
-| server | per key |
-|--------|---------|
-| ember | 180 B |
-| redis | 173 B |
-
-per-entry metadata (expiry, LRU timestamp, cached value size) accounts for the small overhead relative to redis.
-
-### with persistence enabled
-
-AOF with `appendfsync everysec` (default), SET at P=16:
-
-| server | SET throughput | vs no-persistence |
-|--------|----------------|-------------------|
-| ember | ~1.24M/s | ~70% of baseline |
-| redis | ~667K/s | ~69% of baseline |
-
-both systems show ~30% throughput reduction with AOF enabled at high pipeline depths, where sustained write volume stresses disk I/O. `appendfsync always` has even more significant impact.
-
-### with encryption enabled
-
-AES-256-GCM encryption at rest (AOF and snapshots). requires building with `--features encryption`:
-
-| test | pipeline | plaintext | encrypted | overhead |
-|------|----------|-----------|-----------|----------|
-| SET | P=16 | 1.16M/s | 463k/s | 60% |
-| GET | P=16 | 2.04M/s | 2.00M/s | 1% |
-| SET | P=1 | 160k/s | 160k/s | 0% |
-| GET | P=1 | 200k/s | 200k/s | 0% |
-
-encryption only affects persistence writes — GET throughput is unchanged since reads come from the in-memory keyspace. SET overhead at P=16 reflects AES-256-GCM cost on the AOF write path under sustained load.
-
-### vector similarity
-
-ember vs chromadb vs pgvector vs qdrant. 100k random vectors, 128 dimensions, cosine metric, k=10 kNN search.
-HNSW index: M=16, ef_construction=64 for all systems. tested on GCP c2-standard-8.
-
-| metric | ember (1 key) | ember (8 shards) | chromadb | pgvector | qdrant |
-|--------|--------------|------------------|----------|----------|--------|
-| insert (vectors/sec) | 2,432 | 5,482 | 4,879 | 1,702 | **7,699** |
-| query (queries/sec) | 1,217 | **1,793** | 381 | 782 | 560 |
-| query p50 (ms) | 0.82ms | **0.56ms** | 2.61ms | 1.26ms | 1.77ms |
-| query p99 (ms) | 0.99ms | **0.62ms** | 2.91ms | 1.67ms | 2.00ms |
-| memory (MB) | **29 MB** | ~31 MB | 139 MB | 178 MB | 168 MB |
-
-ember's query throughput is 4.7x chromadb, 2.3x pgvector, and 3.2x qdrant (8-shard mode), with 4-6x lower memory. insert throughput uses binary-encoded VADD_BATCH (packed LE f32 blobs + parallel HNSW construction). sharding distributes vectors across multiple keys so each shard builds an independent HNSW index in parallel — this is where ember's thread-per-core architecture pays off for vector workloads.
-
-#### insert scaling by shard count
-
-shows how vector insert throughput scales when distributing vectors across multiple keys (each key maps to an independent HNSW index on a separate shard). binary-encoded VADD_BATCH, pipeline depth = shard count.
-
-| shards | insert (vectors/sec) | query (queries/sec) | query p99 (ms) |
-|--------|---------------------|---------------------|----------------|
-| 1 | 2,432 | 1,217 | 0.99ms |
-| 4 | 3,742 | 1,175 | 0.97ms |
-| 8 | 5,482 | 1,793 | 0.62ms |
-
-insert throughput scales nearly linearly with shard count since each shard does its own HNSW graph construction independently. query latency also improves with sharding — smaller per-shard indexes mean faster kNN graph traversal.
-
-#### SIFT1M (1M vectors, 128-dim, 10k queries)
-
-real-world accuracy and throughput on the standard SIFT1M benchmark dataset. tested on GCP c2-standard-8.
-
-| metric | ember |
-|--------|-------|
-| insert (vectors/sec) | 3,755 |
-| query (queries/sec) | 1,596 |
-| query p99 (ms) | 0.78ms |
-| recall@10 | **0.9339** |
-
-93.4% recall@10 with M=16, ef_construction=64 — competitive with dedicated vector databases at the same HNSW parameters. insert throughput is higher than random vectors because SIFT features are integer-valued and sparser, making HNSW graph construction cheaper.
-
-### pipeline scaling
-
-throughput vs pipeline depth, showing how the dispatch-collect pattern scales with batching. tested with redis-benchmark, 50 clients, 8 threads.
-
-| pipeline depth | SET (ops/sec) | GET (ops/sec) |
-|----------------|---------------|---------------|
-| P=1 | 200,000 | 199,800 |
-| P=4 | 757,924 | 752,346 |
-| P=16 | 1,804,108 | 2,108,969 |
-| P=64 | 2,860,252 | 3,476,000 |
-| P=256 | 2,431,340 | 4,247,832 |
-
-GET throughput scales monotonically with pipeline depth. SET peaks around P=64 then slightly decreases at P=256 due to write-path contention. the batch dispatch optimization (PR #232) groups commands by target shard and sends one channel message per shard, eliminating head-of-line blocking at high pipeline depths.
-
-### data type throughput
-
-per-command throughput across data types. redis-benchmark, 100k requests, 50 clients, pipeline depth 1.
-
-| command | ops/sec |
-|---------|---------|
-| SET | 455,677 |
-| GET | 501,924 |
-| LPUSH | 465,777 |
-| SADD | 462,665 |
-| ZADD | 450,479 |
-| HSET | 462,443 |
-| HGET | 473,517 |
-
-all data types achieve similar throughput at P=1, showing consistent per-command overhead regardless of the underlying data structure.
-
-### transaction overhead
-
-MULTI/SET/EXEC vs bare SET to quantify the cost of transaction wrapping. measured with ember's built-in CLI benchmark (50 clients, 100k requests, P=1).
-
-| test | ember | redis |
-|------|-------|-------|
-| bare SET (P=1) | **167,064** | 108,698 |
-| MULTI/SET/EXEC (P=1) | **111,195** | 76,798 |
-| overhead | 33% | 29% |
-
-both systems show ~30% overhead from transaction wrapping. ember is 1.5x faster than redis for both bare SET and MULTI/SET/EXEC at P=1.
-
-the built-in CLI benchmark also supports transaction workloads:
-
-```bash
-# compare SET vs MULTI/SET/EXEC
-ember-cli benchmark -t set,multi -n 100000 -c 50
-```
-
-### scaling efficiency
-
-| cores | ember SET (P=16) | scaling factor |
-|-------|------------------|----------------|
-| 1 | ~200k | 1.0x |
-| 8 | ~1.8M | 9x |
-
-ember scales well with cores for pipelined workloads thanks to the dispatch-collect pipeline pattern, where each CPU core owns a keyspace partition and processes its shard's commands independently.
-
-### gRPC vs RESP3
-
-standard SET/GET operations comparing RESP3 (redis-py) against gRPC (ember-py). 100k requests, 64B values.
-
-| test | ops/sec | p50 (ms) | p99 (ms) |
-|------|---------|----------|----------|
-| RESP3 SET (sequential) | 11,361 | 0.087 | 0.116 |
-| RESP3 GET (sequential) | 12,244 | 0.081 | 0.108 |
-| RESP3 SET (pipelined) | 75,726 | 0.013 | 0.015 |
-| RESP3 GET (pipelined) | **106,422** | 0.009 | 0.011 |
-| gRPC SET (unary) | 5,031 | 0.190 | 0.267 |
-| gRPC GET (unary) | 5,119 | 0.187 | 0.262 |
-
-RESP3 pipelining is the fastest option for bulk operations (7-9x over sequential, 15-21x over gRPC unary). gRPC unary calls have higher per-request overhead from HTTP/2 framing but provide type-safe APIs. for vector queries where gRPC uses streaming RPCs, it's 16% faster than RESP (see vector table above).
-
-### pub/sub throughput
-
-publish throughput and fan-out delivery rate across subscriber counts and message sizes. 10k messages per test.
-
-| test | pub msg/s | fanout msg/s | p99 (ms) |
-|------|-----------|--------------|----------|
-| 1 sub, 64B, SUBSCRIBE | 8,639 | 8,639 | 0.23 |
-| 10 sub, 64B, SUBSCRIBE | 1,751 | 17,511 | 3.39 |
-| 100 sub, 64B, SUBSCRIBE | 396 | 24,731 | 29.58 |
-| 1 sub, 1KB, SUBSCRIBE | 9,265 | 9,265 | 0.24 |
-| 10 sub, 1KB, SUBSCRIBE | 1,712 | 17,117 | 3.50 |
-| 100 sub, 1KB, SUBSCRIBE | 399 | 23,779 | 31.33 |
-| 10 sub, 64B, PSUBSCRIBE | 1,702 | 17,023 | 3.53 |
-| 100 sub, 64B, PSUBSCRIBE | 397 | 23,768 | 30.94 |
-
-fan-out throughput scales well — total message delivery rate increases from 8.6k to 24.7k msg/s as subscribers grow from 1 to 100. per-publisher throughput drops proportionally since each message fans out to more receivers. PSUBSCRIBE performs nearly identically to SUBSCRIBE. message size (64B vs 1KB) has minimal impact.
-
-### protobuf storage overhead
-
-PROTO.* commands vs raw SET/GET with identical data. measures the cost of server-side schema validation and field-level access. 100k requests, bench.User message (28 bytes).
-
-| test | ops/sec | p50 (ms) | p99 (ms) |
-|------|---------|----------|----------|
-| raw SET | 11,591 | 0.085 | 0.117 |
-| PROTO.SET | 12,612 | 0.079 | 0.101 |
-| raw GET | 12,755 | 0.078 | 0.102 |
-| PROTO.GET | 12,250 | 0.081 | 0.104 |
-| PROTO.GETFIELD | 12,522 | 0.079 | 0.102 |
-| PROTO.SETFIELD | 11,926 | 0.083 | 0.109 |
-
-schema validation overhead is within noise (~0-10%). PROTO.SET is actually slightly faster than raw SET in this run (within variance). field-level access (GETFIELD/SETFIELD) adds negligible overhead vs full message operations.
-
-### memory by data type
-
-per-key memory overhead across data types. string: 1M keys, 64B values. hash: 100k keys, 5 fields each. sorted set: 100k members. vector: 100k 128-dim vectors.
-
-| data type | ember | redis |
-|-----------|-------|-------|
-| string (64B) | 180 B/key | **173 B/key** |
-| hash (5 fields) | 215 B/key | **170 B/key** |
-| sorted set | **115 B/member** | 111 B/member |
-| vector (128-dim) | 853 B/vector | — |
-
-redis is slightly more memory-efficient for string and hash types thanks to ziplist/listpack compact encodings. ember's per-entry metadata (expiry, LRU timestamp, cached value size) accounts for the small overhead. hash memory was reduced from 451 to 215 B/key by replacing per-field `(CompactString, Bytes)` tuples (48 bytes overhead each) with a packed byte buffer and moving version tracking to a lazy side table.
 
 ## running benchmarks
 
-### quick start (local)
+### local (zero cloud cost)
+
+you can run the full head-to-head suite locally with rootless Podman or Docker (`--network=host` for zero container NAT overhead):
 
 ```bash
-# build with jemalloc for best performance
-cargo build --release -p ember-server --features jemalloc
+# build server and CLI with all features
+cargo build --release -p ember-server --features jemalloc,vector,grpc,protobuf,encryption
+cargo build --release -p emberkv-cli
 
-# for encryption benchmarks, also enable the encryption feature
-cargo build --release -p ember-server --features jemalloc,encryption
+# built-in benchmark against ember, redis, or dragonfly
+./target/release/ember-cli -p 6379 benchmark -n 2000000 -c 50 -P 16 -d 64
 
-# quick sanity check (ember only)
-./bench/bench-quick.sh
+# run redis or dragonfly locally for apples-to-apples comparison
+podman run --rm --network=host redis:7-alpine redis-server --port 6399 --save "" --appendonly no
+podman run --rm --network=host --security-opt seccomp=unconfined --ulimit memlock=-1 \
+  docker.dragonflydb.io/dragonflydb/dragonfly:latest --port 6389 --dbfilename ""
 
-# full comparison vs redis
-./bench/bench.sh
-
-# memory usage test
-./bench/bench-memory.sh
-
-# encryption overhead (requires --features encryption)
-./bench/bench-encryption.sh
-
-# comprehensive comparison using redis-benchmark (redis + dragonfly)
-./bench/compare-redis.sh
-
-# comprehensive comparison using memtier_benchmark (redis + dragonfly)
-./bench/bench-memtier.sh
-
-# vector similarity benchmark (requires --features vector, docker for full comparison)
-cargo build --release -p ember-server --features jemalloc,vector
-./bench/bench-vector.sh
-
-# vector benchmark (ember only, no docker required)
-./bench/bench-vector.sh --ember-only
-
-# vector benchmark with qdrant
-./bench/bench-vector.sh --qdrant
-
-# SIFT1M recall accuracy
-./bench/bench-vector.sh --sift
-
-# gRPC vs RESP3 comparison (requires --features grpc + ember-py)
-cargo build --release -p ember-server --features jemalloc,grpc
-./bench/bench-grpc.sh
-
-# pub/sub throughput
-./bench/bench-pubsub.sh
-
-# protobuf storage overhead (requires --features protobuf + protoc)
-cargo build --release -p ember-server --features jemalloc,protobuf
-./bench/bench-proto.sh
-
-# run everything (builds with all features automatically)
-./bench/bench-all.sh
+# steady-state memtier_benchmark (5s per test)
+podman run --rm --network=host redislabs/memtier_benchmark:latest \
+  -s 127.0.0.1 -p 6379 --threads=4 --clients=12 --test-time=5 \
+  --pipeline=16 --data-size=64 --ratio=1:10 --key-minimum=1 --key-maximum=1000000 --hide-histogram
 ```
 
-### cloud VM benchmarking
-
-for reproducible results, use a dedicated VM:
+or run the included shell scripts directly (when `redis-server`, `redis-benchmark`, `memtier_benchmark`, `dragonfly`, and Docker are installed):
 
 ```bash
-# create GCP instance
-gcloud compute instances create ember-bench \
-  --zone=us-central1-a \
-  --machine-type=c2-standard-8 \
-  --image-family=ubuntu-2204-lts \
-  --image-project=ubuntu-os-cloud
+./bench/bench-quick.sh           # quick sanity check (~10s)
+./bench/compare-redis.sh         # redis-benchmark comparison
+./bench/bench-memtier.sh         # memtier_benchmark comparison
+./bench/bench-memory.sh --vector # memory comparison
+./bench/bench-encryption.sh      # plaintext vs AES-256-GCM AOF
+./bench/bench-vector.sh --qdrant --ember-grpc  # vector comparison
+./bench/bench-grpc.sh            # gRPC vs RESP3
+./bench/bench-pubsub.sh          # pub/sub fan-out
+./bench/bench-proto.sh           # protobuf storage overhead
+./bench/bench-all.sh             # run all scripts sequentially
+```
 
-# bootstrap (installs rust, redis, memtier_benchmark, dragonfly)
-gcloud compute ssh ember-bench --zone=us-central1-a -- 'bash -s' < ./bench/setup-vm.sh
+### micro-benchmarks
 
-# setup for vector benchmarks (docker, python deps, qdrant)
-gcloud compute ssh ember-bench --zone=us-central1-a -- 'bash -s' < ./bench/setup-vm-vector.sh
-
-# run all benchmarks
-gcloud compute ssh ember-bench --zone=us-central1-a
-cd ember
-./bench/bench-all.sh          # runs everything sequentially
-
-# or run individual suites
-./bench/compare-redis.sh      # redis-benchmark suite
-./bench/bench-memtier.sh      # memtier_benchmark suite
-./bench/bench-memory.sh       # memory comparison
-./bench/bench-vector.sh --qdrant  # vector comparison
-./bench/bench-grpc.sh         # gRPC vs RESP3
-./bench/bench-pubsub.sh       # pub/sub
-./bench/bench-proto.sh        # protobuf overhead
-
-# cleanup
-gcloud compute instances delete ember-bench --zone=us-central1-a
+```bash
+cargo bench -p emberkv-core   # keyspace + engine
+cargo bench -p ember-protocol # RESP3 parse/serialize
 ```
 
 ## scripts
@@ -536,71 +327,3 @@ gcloud compute instances delete ember-bench --zone=us-central1-a
 | `bench-stress.sh` | stress tests: large values, eviction, connection storm |
 | `setup-vm.sh` | bootstrap dependencies on fresh ubuntu VM |
 | `setup-vm-vector.sh` | additional dependencies for vector benchmarks |
-
-## configuration
-
-```bash
-# customize redis-benchmark parameters
-BENCH_REQUESTS=1000000 BENCH_THREADS=16 ./bench/compare-redis.sh
-
-# customize memtier_benchmark parameters
-MEMTIER_THREADS=8 MEMTIER_CLIENTS=16 MEMTIER_REQUESTS=20000 ./bench/bench-memtier.sh
-
-# customize memory test
-STRING_KEYS=5000000 VALUE_SIZE=128 ./bench/bench-memory.sh
-```
-
-## environment variables
-
-### compare-redis.sh (redis-benchmark)
-
-| variable | default | description |
-|----------|---------|-------------|
-| `EMBER_SHARDED_PORT` | 6380 | ember port |
-| `REDIS_PORT` | 6399 | redis port |
-| `DRAGONFLY_PORT` | 6389 | dragonfly port |
-| `BENCH_REQUESTS` | 100000 | requests per test |
-| `BENCH_CLIENTS` | 50 | concurrent connections |
-| `BENCH_PIPELINE` | 16 | pipeline depth |
-| `BENCH_THREADS` | CPU cores | redis-benchmark threads |
-
-### bench-memtier.sh (memtier_benchmark)
-
-| variable | default | description |
-|----------|---------|-------------|
-| `EMBER_SHARDED_PORT` | 6380 | ember port |
-| `REDIS_PORT` | 6399 | redis port |
-| `DRAGONFLY_PORT` | 6389 | dragonfly port |
-| `MEMTIER_THREADS` | 4 | memtier threads |
-| `MEMTIER_CLIENTS` | 12 | clients per thread (48 total) |
-| `MEMTIER_REQUESTS` | 10000 | requests per client (480k total) |
-| `MEMTIER_PIPELINE` | 16 | pipeline depth |
-
-## built-in benchmark
-
-ember also ships a built-in benchmark tool that doesn't require external dependencies:
-
-```bash
-# basic benchmark (100k requests, 50 clients)
-ember-cli benchmark
-
-# high-throughput with pipelining
-ember-cli benchmark -n 1000000 -c 50 -P 16
-
-# specific workloads
-ember-cli benchmark -t set,get,ping -d 128
-
-# transaction overhead (MULTI/SET/EXEC vs bare SET)
-ember-cli benchmark -t set,multi -n 100000 -c 50
-```
-
-see `ember-cli benchmark --help` for all options.
-
-## micro-benchmarks
-
-for criterion micro-benchmarks:
-
-```bash
-cargo bench -p emberkv-core   # keyspace + engine
-cargo bench -p ember-protocol # RESP3 parse/serialize
-```
