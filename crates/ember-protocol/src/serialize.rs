@@ -11,6 +11,9 @@ use crate::types::{wire, Frame};
 /// Maximum nesting depth for serialization. Matches the parser's limit.
 const MAX_SERIALIZE_DEPTH: usize = 64;
 
+/// Wire length of the nesting-too-deep fallback error frame.
+const NESTING_ERROR_LEN: usize = b"-ERR nesting too deep\r\n".len();
+
 impl Frame {
     /// Serializes this frame into the provided buffer.
     ///
@@ -71,6 +74,90 @@ impl Frame {
         match self {
             Frame::Array(_) | Frame::Map(_) => self.serialize_nested(dst, depth),
             _ => self.serialize(dst),
+        }
+    }
+
+    /// Returns the exact number of bytes that [`Self::serialize`] will write
+    /// for this frame (saturating at `usize::MAX`).
+    pub fn encoded_len(&self) -> usize {
+        self.encoded_len_bounded(0, usize::MAX)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Serializes this frame into `dst` only if its encoded wire length does
+    /// not exceed `max_bytes`.
+    ///
+    /// On overflow, `dst` is left unchanged (truncated back to its starting
+    /// length, without pre-allocating for the oversized frame) and
+    /// `Err(attempted_bytes)` is returned with `attempted_bytes > max_bytes`.
+    pub fn serialize_bounded(&self, dst: &mut BytesMut, max_bytes: usize) -> Result<(), usize> {
+        let len = self.encoded_len_bounded(0, max_bytes)?;
+        let start = dst.len();
+        dst.reserve(len);
+        self.serialize(dst);
+        let written = dst.len() - start;
+        if written > max_bytes {
+            dst.truncate(start);
+            return Err(written);
+        }
+        debug_assert_eq!(written, len);
+        Ok(())
+    }
+
+    fn encoded_len_bounded(&self, depth: usize, limit: usize) -> Result<usize, usize> {
+        let len = match self {
+            Frame::Simple(s) | Frame::Error(s) => s.len().saturating_add(3),
+            Frame::Integer(n) => {
+                let mut buf = itoa::Buffer::new();
+                buf.format(*n).len() + 3
+            }
+            Frame::Bulk(data) => {
+                let mut buf = itoa::Buffer::new();
+                let digits = buf.format(data.len()).len();
+                digits.saturating_add(5).saturating_add(data.len())
+            }
+            Frame::Null => wire::NULL.len(),
+            Frame::Array(_) | Frame::Map(_) if depth >= MAX_SERIALIZE_DEPTH => NESTING_ERROR_LEN,
+            Frame::Array(items) => {
+                let mut buf = itoa::Buffer::new();
+                let mut total = buf.format(items.len()).len() + 3;
+                if total > limit {
+                    return Err(total);
+                }
+                for item in items {
+                    let remaining = limit - total;
+                    match item.encoded_len_bounded(depth + 1, remaining) {
+                        Ok(item_len) => total += item_len,
+                        Err(over) => return Err(total.saturating_add(over)),
+                    }
+                }
+                return Ok(total);
+            }
+            Frame::Map(pairs) => {
+                let mut buf = itoa::Buffer::new();
+                let mut total = buf.format(pairs.len()).len() + 3;
+                if total > limit {
+                    return Err(total);
+                }
+                for (key, val) in pairs {
+                    let remaining = limit - total;
+                    match key.encoded_len_bounded(depth + 1, remaining) {
+                        Ok(key_len) => total += key_len,
+                        Err(over) => return Err(total.saturating_add(over)),
+                    }
+                    let remaining = limit - total;
+                    match val.encoded_len_bounded(depth + 1, remaining) {
+                        Ok(val_len) => total += val_len,
+                        Err(over) => return Err(total.saturating_add(over)),
+                    }
+                }
+                return Ok(total);
+            }
+        };
+        if len > limit {
+            Err(len)
+        } else {
+            Ok(len)
         }
     }
 }
@@ -243,5 +330,104 @@ mod tests {
             assert_eq!(&parsed, original, "round-trip failed for {original:?}");
             assert_eq!(consumed, buf.len(), "should consume entire buffer");
         }
+    }
+
+    #[test]
+    fn encoded_len_matches_serialize_for_all_frame_types() {
+        // Build a 65-level nested array and map to exercise MAX_SERIALIZE_DEPTH fallback too.
+        let mut deep_array = Frame::Integer(1);
+        for _ in 0..=MAX_SERIALIZE_DEPTH {
+            deep_array = Frame::Array(vec![deep_array]);
+        }
+        let mut deep_map = Frame::Null;
+        for _ in 0..=MAX_SERIALIZE_DEPTH {
+            deep_map = Frame::Map(vec![(Frame::Simple("k".into()), deep_map)]);
+        }
+
+        let frames = vec![
+            Frame::Simple("OK".into()),
+            Frame::Simple("PONG".into()),
+            Frame::Simple("hello\r\nworld".into()),
+            Frame::Error("ERR bad\ninput".into()),
+            Frame::Integer(0),
+            Frame::Integer(1),
+            Frame::Integer(-1),
+            Frame::Integer(42),
+            Frame::Integer(i64::MAX),
+            Frame::Integer(i64::MIN),
+            Frame::Bulk(Bytes::from_static(b"")),
+            Frame::Bulk(Bytes::from_static(b"hello")),
+            Frame::Bulk(Bytes::from(vec![0xab; 1024])),
+            Frame::Null,
+            Frame::Array(vec![]),
+            Frame::Array(vec![
+                Frame::Integer(1),
+                Frame::Bulk(Bytes::from_static(b"two")),
+                Frame::Null,
+            ]),
+            Frame::Map(vec![]),
+            Frame::Map(vec![
+                (Frame::Simple("a".into()), Frame::Integer(1)),
+                (
+                    Frame::Bulk(Bytes::from_static(b"nested")),
+                    Frame::Array(vec![Frame::Simple("x".into())]),
+                ),
+            ]),
+            deep_array,
+            deep_map,
+        ];
+
+        for frame in &frames {
+            let wire = serialize(frame);
+            assert_eq!(
+                frame.encoded_len(),
+                wire.len(),
+                "encoded_len mismatch for {frame:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serialize_bounded_accepts_up_to_exact_limit_and_preserves_prefix() {
+        let frame = Frame::Array(vec![
+            Frame::Simple("OK".into()),
+            Frame::Bulk(Bytes::from_static(b"hello")),
+        ]);
+        let expected = serialize(&frame);
+        let exact = frame.encoded_len();
+        assert_eq!(exact, expected.len());
+
+        let mut buf = BytesMut::from(&b"PREFIX"[..]);
+        frame.serialize_bounded(&mut buf, exact).unwrap();
+        assert_eq!(&buf[..6], b"PREFIX");
+        assert_eq!(&buf[6..], &expected[..]);
+    }
+
+    #[test]
+    fn serialize_bounded_rejects_overflow_without_modifying_or_growing_buffer() {
+        let frame = Frame::Array(vec![
+            Frame::Bulk(Bytes::from(vec![b'a'; 64])),
+            Frame::Bulk(Bytes::from(vec![b'b'; 64])),
+        ]);
+        let exact = frame.encoded_len();
+
+        // One byte shy of the exact wire length must fail and leave existing data intact.
+        let mut buf = BytesMut::from(&b"KEEP"[..]);
+        let err = frame.serialize_bounded(&mut buf, exact - 1).unwrap_err();
+        assert!(err > exact - 1);
+        assert_eq!(&buf[..], b"KEEP");
+
+        // Zero budget rejects even tiny frames.
+        let mut empty = BytesMut::new();
+        assert_eq!(Frame::Null.serialize_bounded(&mut empty, 0), Err(3));
+        assert!(empty.is_empty());
+
+        // Oversized bulk frame must not pre-allocate buffer capacity on rejection.
+        let huge = Frame::Bulk(Bytes::from(vec![0u8; 1024 * 1024]));
+        let mut untouched = BytesMut::new();
+        let attempted = huge.serialize_bounded(&mut untouched, 1024).unwrap_err();
+        assert!(attempted > 1024);
+        assert!(untouched.is_empty());
+        assert_eq!(untouched.capacity(), 0);
     }
 }

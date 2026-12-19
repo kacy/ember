@@ -56,6 +56,10 @@ pub enum FormatError {
     #[error("decryption failed (wrong key or tampered data)")]
     DecryptionFailed,
 
+    /// Encryption-layer policy or operational error (e.g., frame limit reached).
+    #[error("encryption error: {0}")]
+    Encryption(String),
+
     /// Underlying filesystem or stream I/O error.
     #[error("io error: {0}")]
     Io(#[from] io::Error),
@@ -100,6 +104,11 @@ pub(crate) fn write_u16(w: &mut impl Write, val: u16) -> io::Result<()> {
 
 /// Writes a `u32` in little-endian.
 pub(crate) fn write_u32(w: &mut impl Write, val: u32) -> io::Result<()> {
+    w.write_all(&val.to_le_bytes())
+}
+
+/// Writes a `u64` in little-endian.
+pub(crate) fn write_u64(w: &mut impl Write, val: u64) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
@@ -161,6 +170,13 @@ pub(crate) fn read_u32(r: &mut impl Read) -> Result<u32, FormatError> {
     let mut buf = [0u8; 4];
     read_exact(r, &mut buf)?;
     Ok(u32::from_le_bytes(buf))
+}
+
+/// Reads a `u64` in little-endian.
+pub(crate) fn read_u64(r: &mut impl Read) -> Result<u64, FormatError> {
+    let mut buf = [0u8; 8];
+    read_exact(r, &mut buf)?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// Reads an `i64` in little-endian.
@@ -303,6 +319,11 @@ pub(crate) fn validate_vector_params(
              exceeds max {MAX_PERSISTED_HNSW_PARAM}"
         )));
     }
+    if dim == 0 {
+        return Err(FormatError::InvalidData(
+            "vector dimension must be non-zero".into(),
+        ));
+    }
     if dim > MAX_PERSISTED_VECTOR_DIMS {
         return Err(FormatError::InvalidData(format!(
             "vector dimension {dim} exceeds max {MAX_PERSISTED_VECTOR_DIMS}"
@@ -341,10 +362,19 @@ pub(crate) fn open_private_file(path: &Path, opts: &mut OpenOptions) -> io::Resu
     opts.open(path)
 }
 
+/// Resolves the parent directory to fsync for `path`, mapping an empty parent
+/// (for bare relative filenames like `"shard-0.aof"`) to `"."`.
+fn parent_dir_for_sync(path: &Path) -> Option<&Path> {
+    match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Some(Path::new(".")),
+        other => other,
+    }
+}
+
 /// Fsyncs the directory holding `path` so a rename into it survives a crash.
 /// Best effort: some platforms cannot open a directory for syncing.
 pub(crate) fn sync_parent_dir(path: &Path) {
-    if let Some(dir) = path.parent().and_then(|p| File::open(p).ok()) {
+    if let Some(dir) = parent_dir_for_sync(path).and_then(|p| File::open(p).ok()) {
         let _ = dir.sync_all();
     }
 }
@@ -477,5 +507,40 @@ mod tests {
         write_u32(&mut buf, bogus_len).unwrap();
         let err = read_bytes(&mut Cursor::new(&buf)).unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)));
+    }
+
+    #[test]
+    fn u64_round_trip() {
+        let mut buf = Vec::new();
+        write_u64(&mut buf, 0x0123_4567_89AB_CDEF).unwrap();
+        assert_eq!(
+            read_u64(&mut Cursor::new(&buf)).unwrap(),
+            0x0123_4567_89AB_CDEF
+        );
+    }
+
+    #[cfg(feature = "vector")]
+    #[test]
+    fn validate_vector_params_rejects_zero_dim() {
+        let err = validate_vector_params(0, 0, 16, 64, 0).unwrap_err();
+        assert!(matches!(err, FormatError::InvalidData(_)));
+        validate_vector_params(0, 0, 16, 64, 1).unwrap();
+    }
+
+    #[test]
+    fn parent_dir_for_sync_maps_bare_relative_path_to_dot() {
+        assert_eq!(
+            parent_dir_for_sync(Path::new("shard-0.aof")),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            parent_dir_for_sync(Path::new("dir/shard-0.aof")),
+            Some(Path::new("dir"))
+        );
+        assert_eq!(
+            parent_dir_for_sync(Path::new("/data/shard-0.aof")),
+            Some(Path::new("/data"))
+        );
+        assert_eq!(parent_dir_for_sync(Path::new("/")), None);
     }
 }

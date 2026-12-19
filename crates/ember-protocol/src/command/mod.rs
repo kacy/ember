@@ -1069,7 +1069,7 @@ pub struct ZAddFlags {
 }
 
 mod attributes;
-pub use attributes::{category, CommandKeys};
+pub use attributes::{category, normalize_acl_command_name, CommandKeys};
 mod parse;
 pub use parse::table;
 #[cfg(test)]

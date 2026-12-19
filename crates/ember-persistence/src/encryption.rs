@@ -30,6 +30,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::format::{self, FormatError};
 
+pub use crate::frame::{MAX_ENCRYPTED_FRAMES, REKEY_THRESHOLD_FRAMES};
+
 /// AES-256-GCM nonce size in bytes.
 pub(crate) const NONCE_SIZE: usize = 12;
 
@@ -38,6 +40,10 @@ pub(crate) const TAG_SIZE: usize = 16;
 
 /// Size of the random salt in each encrypted file's header.
 pub(crate) const SALT_SIZE: usize = 16;
+
+/// Maximum permitted encryption key file size in bytes.
+/// Valid key files are 32 raw bytes or 64 hex bytes plus optional whitespace.
+const MAX_KEY_FILE_LEN: u64 = 4096;
 
 /// A 256-bit master key for AES-256-GCM.
 ///
@@ -67,8 +73,11 @@ impl EncryptionKey {
     /// The file may contain either:
     /// - exactly 32 raw bytes, or
     /// - 64 hex characters (with optional trailing whitespace/newline)
+    ///
+    /// Rejects files larger than 4096 bytes and, on Unix, files readable or
+    /// writable by group or others (`mode & 0o077 != 0`).
     pub fn from_file(path: &Path) -> Result<Self, FormatError> {
-        let data = Zeroizing::new(std::fs::read(path).map_err(|e| {
+        let map_io = |e: io::Error| {
             FormatError::Io(io::Error::new(
                 e.kind(),
                 format!(
@@ -76,7 +85,41 @@ impl EncryptionKey {
                     path.display()
                 ),
             ))
-        })?);
+        };
+        let file = std::fs::File::open(path).map_err(map_io)?;
+        let metadata = file.metadata().map_err(map_io)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(FormatError::InvalidData(format!(
+                    "encryption key file '{}' has overly permissive mode {mode:04o}; \
+                     must not be accessible by group or others (use chmod 0600)",
+                    path.display()
+                )));
+            }
+        }
+
+        if metadata.len() > MAX_KEY_FILE_LEN {
+            return Err(FormatError::InvalidData(format!(
+                "encryption key file '{}' is too large ({} bytes, max {MAX_KEY_FILE_LEN})",
+                path.display(),
+                metadata.len()
+            )));
+        }
+
+        let mut data = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+        file.take(MAX_KEY_FILE_LEN + 1)
+            .read_to_end(&mut data)
+            .map_err(map_io)?;
+        if data.len() as u64 > MAX_KEY_FILE_LEN {
+            return Err(FormatError::InvalidData(format!(
+                "encryption key file '{}' exceeds maximum size of {MAX_KEY_FILE_LEN} bytes",
+                path.display()
+            )));
+        }
 
         // try raw 32 bytes first
         let mut key = Self { bytes: [0; 32] };
@@ -200,6 +243,7 @@ impl FileCipher {
                 Ok(())
             }
             Err(e) => {
+                out[start..].zeroize();
                 out.truncate(start);
                 Err(FormatError::Io(io::Error::other(format!(
                     "encryption failed: {e}"
@@ -350,12 +394,24 @@ mod tests {
         assert_ne!(&s1[NONCE_SIZE..], &s2[NONCE_SIZE..]);
     }
 
+    fn write_key_file(path: &Path, contents: impl AsRef<[u8]>) {
+        let mut f = format::open_private_file(
+            path,
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true),
+        )
+        .unwrap();
+        f.write_all(contents.as_ref()).unwrap();
+    }
+
     #[test]
     fn key_from_raw_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("key.bin");
         let raw = [0xAB; 32];
-        std::fs::write(&path, raw).unwrap();
+        write_key_file(&path, raw);
 
         let key = EncryptionKey::from_file(&path).unwrap();
         assert_eq!(*key.as_bytes(), raw);
@@ -366,7 +422,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("key.hex");
         let hex = "ab".repeat(32);
-        std::fs::write(&path, format!("{hex}\n")).unwrap();
+        write_key_file(&path, format!("{hex}\n"));
 
         let key = EncryptionKey::from_file(&path).unwrap();
         assert_eq!(*key.as_bytes(), [0xAB; 32]);
@@ -376,7 +432,7 @@ mod tests {
     fn key_from_bad_file_fails() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("key.bad");
-        std::fs::write(&path, "too short").unwrap();
+        write_key_file(&path, "too short");
 
         let err = EncryptionKey::from_file(&path).unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)));
@@ -387,10 +443,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("key.hex");
         // 64 bytes with a two-byte character at an odd offset
-        std::fs::write(&path, format!("a{}{}", "é", "b".repeat(61))).unwrap();
+        write_key_file(&path, format!("a{}{}", "é", "b".repeat(61)));
 
         let err = EncryptionKey::from_file(&path).unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)));
+    }
+
+    #[test]
+    fn key_from_oversized_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.huge");
+        write_key_file(&path, vec![b'a'; (MAX_KEY_FILE_LEN as usize) + 1]);
+
+        let err = EncryptionKey::from_file(&path).unwrap_err();
+        assert!(matches!(err, FormatError::InvalidData(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_from_permissive_file_fails_and_strict_modes_succeed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.bin");
+        let raw = [0xCD; 32];
+        write_key_file(&path, raw);
+
+        for mode in [0o644, 0o640, 0o604, 0o660, 0o606] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = EncryptionKey::from_file(&path).unwrap_err();
+            assert!(
+                matches!(err, FormatError::InvalidData(_)),
+                "mode {mode:04o} should be rejected, got {err:?}"
+            );
+        }
+
+        for mode in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let key = EncryptionKey::from_file(&path).unwrap();
+            assert_eq!(*key.as_bytes(), raw, "mode {mode:04o} should be accepted");
+        }
     }
 
     #[test]

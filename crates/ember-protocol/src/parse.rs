@@ -37,6 +37,18 @@ const PREALLOC_CAP: usize = 1024;
 /// have at most 8 arguments, avoiding a heap allocation for the span table.
 const INLINE_ARG_SPANS: usize = 8;
 
+/// Longest simple string or error line accepted before `\r\n`.
+const MAX_SIMPLE_LINE: usize = 64 * 1024;
+
+/// Minimum wire bytes for a single RESP bulk string (`$0\r\n\r\n`).
+const MIN_BULK_BYTES: usize = 6;
+
+/// Minimum wire bytes for a single RESP3 array element (e.g. `_\r\n`).
+const MIN_ARRAY_ELEM_BYTES: usize = 3;
+
+/// Minimum wire bytes for a single RESP3 map entry (e.g. `_\r\n_\r\n`).
+const MIN_MAP_ENTRY_BYTES: usize = 6;
+
 /// Internal parser error distinguishing incomplete input from malformed frames.
 enum ParseError {
     Incomplete,
@@ -65,7 +77,8 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolError> 
     }
 
     let mut pos = 0;
-    match try_parse(buf, &mut pos, 0) {
+    let mut remaining_elements = MAX_ARRAY_ELEMENTS;
+    match try_parse(buf, &mut pos, 0, &mut remaining_elements) {
         Ok(frame) => Ok(Some((frame, pos))),
         Err(ParseError::Incomplete) => Ok(None),
         Err(ParseError::Protocol(e)) => Err(e),
@@ -165,10 +178,14 @@ fn scan_bulk_span(buf: &[u8], pos: &mut usize) -> Result<Option<(usize, usize)>,
     Ok(Some((start, len)))
 }
 
-/// Parses a request sent as a RESP array of bulk strings. The first pass
-/// validates completeness and records each bulk string's `(start, len)` span
-/// (on the stack for up to 8 arguments), so incomplete requests allocate
-/// nothing and pass 2 copies each bulk string directly without re-parsing.
+/// Parses a request sent as a RESP array of bulk strings.
+///
+/// For commands with up to [`INLINE_ARG_SPANS`] arguments (the common hot
+/// path), pass 1 records each bulk string's `(start, len)` span on the stack
+/// and pass 2 copies the payloads directly. For larger arrays, pass 1 performs
+/// a zero-allocation validation scan (rejecting under-sized buffers in O(1)
+/// before scanning) and pass 2 materializes `Vec<Frame>` directly without an
+/// intermediate spans allocation.
 fn parse_command_array(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolError> {
     let mut pos = 0;
     let Some(count) = length_line(buf, &mut pos, b'*')? else {
@@ -192,19 +209,37 @@ fn parse_command_array(buf: &[u8]) -> Result<Option<(Frame, usize)>, ProtocolErr
         }
         build_bulk_frames(buf, &spans[..count])
     } else {
-        // Bound initial capacity by both PREALLOC_CAP and what could fit in buf
-        // (each bulk string is at least "$0\r\n\r\n" = 6 bytes).
-        let est = count
-            .min(buf.len().saturating_sub(pos) / 6)
-            .min(PREALLOC_CAP);
-        let mut spans = Vec::with_capacity(est);
+        // Every bulk string is at least "$0\r\n\r\n" (6 bytes). Reject
+        // incomplete buffers in O(1) with zero allocations.
+        if buf.len().saturating_sub(pos) < count.saturating_mul(MIN_BULK_BYTES) {
+            return Ok(None);
+        }
+
+        // Pass 1: zero-allocation validation scan to verify the entire array
+        // is present and well-formed before allocating anything.
+        let mut scan_pos = pos;
+        for remaining in (1..=count).rev() {
+            if buf.len().saturating_sub(scan_pos) < remaining.saturating_mul(MIN_BULK_BYTES) {
+                return Ok(None);
+            }
+            if scan_bulk_span(buf, &mut scan_pos)?.is_none() {
+                return Ok(None);
+            }
+        }
+
+        // Pass 2: the full array is verified present in `buf[pos..scan_pos]`.
+        // Materialize frames directly without an intermediate spans Vec.
+        let mut frames = Vec::with_capacity(count);
         for _ in 0..count {
-            let Some(span) = scan_bulk_span(buf, &mut pos)? else {
+            let Some((start, len)) = scan_bulk_span(buf, &mut pos)? else {
                 return Ok(None);
             };
-            spans.push(span);
+            frames.push(Frame::Bulk(Bytes::copy_from_slice(
+                &buf[start..start + len],
+            )));
         }
-        build_bulk_frames(buf, &spans)
+        debug_assert_eq!(pos, scan_pos);
+        frames
     };
 
     Ok(Some((Frame::Array(args), pos)))
@@ -325,12 +360,17 @@ fn inline_error(msg: &str) -> ProtocolError {
 
 /// Parses a complete RESP3 frame starting at `buf[*pos]`, returning
 /// [`ParseError::Incomplete`] if more data is needed.
-fn try_parse(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Frame, ParseError> {
+fn try_parse(
+    buf: &[u8],
+    pos: &mut usize,
+    depth: usize,
+    remaining_elements: &mut usize,
+) -> Result<Frame, ParseError> {
     let prefix = read_byte(buf, pos)?;
 
     match prefix {
         b'+' | b'-' => {
-            let line = read_line(buf, pos)?;
+            let line = read_line(buf, pos, MAX_SIMPLE_LINE)?;
             let kind = if prefix == b'+' { "simple" } else { "error" };
             let s = std::str::from_utf8(line).map_err(|_| {
                 ProtocolError::InvalidCommandFrame(format!("invalid utf-8 in {kind} string"))
@@ -375,29 +415,49 @@ fn try_parse(buf: &[u8], pos: &mut usize, depth: usize) -> Result<Frame, ParseEr
             if count < 0 {
                 return Err(ProtocolError::InvalidFrameLength(count).into());
             }
-            if count as usize > MAX_ARRAY_ELEMENTS {
-                return Err(ProtocolError::TooManyElements(count as usize).into());
-            }
             let count = count as usize;
+            if count > MAX_ARRAY_ELEMENTS {
+                return Err(ProtocolError::TooManyElements(count).into());
+            }
 
+            // Enforce a shared element budget across all nested arrays and maps.
+            // Each map entry holds two child frames (key and value).
+            let needed = if prefix == b'%' {
+                count.saturating_mul(2)
+            } else {
+                count
+            };
+            if needed > *remaining_elements {
+                let total = (MAX_ARRAY_ELEMENTS - *remaining_elements).saturating_add(needed);
+                return Err(ProtocolError::TooManyElements(total).into());
+            }
+            *remaining_elements -= needed;
+
+            let remaining_bytes = buf.len().saturating_sub(*pos);
             if prefix == b'*' {
-                let mut frames = Vec::with_capacity(count.min(PREALLOC_CAP));
+                let cap = count
+                    .min(remaining_bytes / MIN_ARRAY_ELEM_BYTES)
+                    .min(PREALLOC_CAP);
+                let mut frames = Vec::with_capacity(cap);
                 for _ in 0..count {
-                    frames.push(try_parse(buf, pos, next_depth)?);
+                    frames.push(try_parse(buf, pos, next_depth, remaining_elements)?);
                 }
                 Ok(Frame::Array(frames))
             } else {
-                let mut pairs = Vec::with_capacity(count.min(PREALLOC_CAP));
+                let cap = count
+                    .min(remaining_bytes / MIN_MAP_ENTRY_BYTES)
+                    .min(PREALLOC_CAP);
+                let mut pairs = Vec::with_capacity(cap);
                 for _ in 0..count {
-                    let key = try_parse(buf, pos, next_depth)?;
-                    let val = try_parse(buf, pos, next_depth)?;
+                    let key = try_parse(buf, pos, next_depth, remaining_elements)?;
+                    let val = try_parse(buf, pos, next_depth, remaining_elements)?;
                     pairs.push((key, val));
                 }
                 Ok(Frame::Map(pairs))
             }
         }
         b'_' => {
-            let line = read_line(buf, pos)?;
+            let line = read_line(buf, pos, MAX_LENGTH_LINE)?;
             if !line.is_empty() {
                 return Err(ProtocolError::InvalidCommandFrame("invalid null frame".into()).into());
             }
@@ -436,10 +496,21 @@ fn find_crlf_in(buf: &[u8]) -> Option<usize> {
 
 /// Returns the slice of bytes up to (but not including) the next `\r\n`,
 /// and advances `pos` past the `\r\n`.
+///
+/// Rejects lines whose content exceeds `max_len` bytes before `\r\n`, even
+/// when the terminator has not arrived yet, preventing unbounded scanning on
+/// malformed input.
 #[inline]
-fn read_line<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], ParseError> {
+fn read_line<'a>(buf: &'a [u8], pos: &mut usize, max_len: usize) -> Result<&'a [u8], ParseError> {
     let rest = buf.get(*pos..).ok_or(ParseError::Incomplete)?;
-    let cr = find_crlf_in(rest).ok_or(ParseError::Incomplete)?;
+    let limit = max_len.saturating_add(2);
+    let window = &rest[..rest.len().min(limit)];
+    let Some(cr) = find_crlf_in(window) else {
+        if rest.len() >= limit {
+            return Err(ProtocolError::InvalidCommandFrame("protocol line too long".into()).into());
+        }
+        return Err(ParseError::Incomplete);
+    };
     *pos += cr + 2;
     Ok(&rest[..cr])
 }
@@ -447,7 +518,7 @@ fn read_line<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], ParseError>
 /// Reads a line and parses it as an i64.
 #[inline]
 fn read_integer_line(buf: &[u8], pos: &mut usize) -> Result<i64, ParseError> {
-    let line = read_line(buf, pos)?;
+    let line = read_line(buf, pos, MAX_LENGTH_LINE)?;
     parse_i64_bytes(line).ok_or_else(|| ProtocolError::InvalidInteger.into())
 }
 
@@ -819,5 +890,134 @@ mod tests {
     fn endless_blank_lines_are_refused() {
         assert_eq!(parse_request(b"\r\n\r\n").unwrap(), None);
         assert!(parse_request(&b"\n".repeat(MAX_INLINE_LEN + 2)).is_err());
+    }
+
+    #[test]
+    fn large_request_every_prefix_is_incomplete() {
+        let mut input = b"*12\r\n$4\r\nMGET\r\n".to_vec();
+        for i in 0..11 {
+            let key = format!("k{i}");
+            input.extend_from_slice(format!("${}\r\n{key}\r\n", key.len()).as_bytes());
+        }
+        for cut in 1..input.len() {
+            assert_eq!(parse_request(&input[..cut]).unwrap(), None, "cut at {cut}");
+        }
+        let (frame, consumed) = parse_request(&input).unwrap().unwrap();
+        assert_eq!(consumed, input.len());
+        let Frame::Array(items) = frame else {
+            panic!("expected array");
+        };
+        assert_eq!(items.len(), 12);
+    }
+
+    #[test]
+    fn large_incomplete_request_rejects_undersized_buffer_without_allocating() {
+        // Declares 1M elements but only provides one element — O(1) None return.
+        assert_eq!(parse_request(b"*1048576\r\n$3\r\nGET\r\n").unwrap(), None);
+
+        // Large payload in element 0 makes buffer > 10*6 bytes, yet elements 1..10 are missing.
+        let mut partial = b"*10\r\n$100\r\n".to_vec();
+        partial.extend_from_slice(&[b'x'; 100]);
+        partial.extend_from_slice(b"\r\n$1\r\na\r\n");
+        assert_eq!(parse_request(&partial).unwrap(), None);
+
+        // Large array with enough bytes (>= 10*6) and malformed element errors cleanly.
+        let mut malformed = b"*10\r\n:5\r\n".to_vec();
+        malformed.extend_from_slice(&b"$0\r\n\r\n".repeat(10));
+        assert!(matches!(
+            parse_request(&malformed),
+            Err(ProtocolError::InvalidPrefix(b':'))
+        ));
+    }
+
+    #[test]
+    fn parse_frame_enforces_cumulative_element_budget() {
+        // Two sibling arrays inside an outer array: each is below MAX_ARRAY_ELEMENTS,
+        // but together they exceed the shared budget (2 + 600_000 + 500_000 > 1_048_576).
+        let mut buf = Vec::with_capacity(16 + 600_000 * 3 + 16);
+        buf.extend_from_slice(b"*2\r\n*600000\r\n");
+        for _ in 0..600_000 {
+            buf.extend_from_slice(b"_\r\n");
+        }
+        buf.extend_from_slice(b"*500000\r\n");
+
+        let err = parse_frame(&buf).unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::TooManyElements(n) if n > MAX_ARRAY_ELEMENTS),
+            "expected TooManyElements, got {err:?}"
+        );
+
+        // A single map of 524_289 pairs requires 1_048_578 child frames > MAX_ARRAY_ELEMENTS.
+        let err = parse_frame(b"%524289\r\n").unwrap_err();
+        assert!(
+            matches!(err, ProtocolError::TooManyElements(n) if n > MAX_ARRAY_ELEMENTS),
+            "expected TooManyElements for oversized map, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_frame_nested_incomplete_maps_stay_bounded() {
+        // 64 levels of `%1024\r\n` = 448 bytes: must return Incomplete (None) cleanly.
+        let input = b"%1024\r\n".repeat(MAX_NESTING_DEPTH);
+        assert_eq!(parse_frame(&input).unwrap(), None);
+
+        // 65 levels still hits the nesting depth limit.
+        let too_deep = b"%1024\r\n".repeat(MAX_NESTING_DEPTH + 1);
+        assert!(matches!(
+            parse_frame(&too_deep),
+            Err(ProtocolError::NestingTooDeep(64))
+        ));
+    }
+
+    #[test]
+    fn parse_frame_caps_simple_error_null_and_integer_line_lengths() {
+        // Exact MAX_SIMPLE_LINE simple string is accepted.
+        let mut exact = vec![b'+'];
+        exact.extend_from_slice(&[b'a'; MAX_SIMPLE_LINE]);
+        exact.extend_from_slice(b"\r\n");
+        let (frame, consumed) = parse_frame(&exact).unwrap().unwrap();
+        assert_eq!(consumed, exact.len());
+        assert_eq!(frame, Frame::Simple("a".repeat(MAX_SIMPLE_LINE)));
+
+        // Exact MAX_SIMPLE_LINE with trailing \r (missing \n) is incomplete, not an error.
+        assert_eq!(parse_frame(&exact[..exact.len() - 1]).unwrap(), None);
+
+        // MAX_SIMPLE_LINE + 1 simple string is rejected.
+        let mut over = vec![b'+'];
+        over.extend_from_slice(&[b'a'; MAX_SIMPLE_LINE + 1]);
+        over.extend_from_slice(b"\r\n");
+        assert!(matches!(
+            parse_frame(&over),
+            Err(ProtocolError::InvalidCommandFrame(_))
+        ));
+
+        // Unterminated simple / error lines exceeding MAX_SIMPLE_LINE are rejected early.
+        let mut unterminated_simple = vec![b'+'];
+        unterminated_simple.extend_from_slice(&[b'a'; MAX_SIMPLE_LINE + 2]);
+        assert!(matches!(
+            parse_frame(&unterminated_simple),
+            Err(ProtocolError::InvalidCommandFrame(_))
+        ));
+
+        let mut unterminated_err = vec![b'-'];
+        unterminated_err.extend_from_slice(&[b'e'; MAX_SIMPLE_LINE + 2]);
+        assert!(matches!(
+            parse_frame(&unterminated_err),
+            Err(ProtocolError::InvalidCommandFrame(_))
+        ));
+
+        // Unterminated integer / bulk / array / null lines exceeding MAX_LENGTH_LINE are rejected early.
+        for prefix in *b":$*%_" {
+            let mut long_line = vec![prefix];
+            long_line.extend_from_slice(&[b'1'; MAX_LENGTH_LINE + 2]);
+            assert!(
+                matches!(
+                    parse_frame(&long_line),
+                    Err(ProtocolError::InvalidCommandFrame(_))
+                ),
+                "expected error for prefix {:?}",
+                prefix as char
+            );
+        }
     }
 }

@@ -107,10 +107,10 @@ fn recover_shard_impl(
     let mut result = RecoveryResult::default();
 
     let snap_path = snapshot::snapshot_path(data_dir, shard_id);
-    let mut snapshot_crc = None;
+    let mut snapshot_id = None;
     match std::fs::metadata(&snap_path) {
         Ok(_) => {
-            let (entries, crc) = load_snapshot(&snap_path, shard_id, key).map_err(|source| {
+            let (entries, id) = load_snapshot(&snap_path, shard_id, key).map_err(|source| {
                 RecoveryError::Snapshot {
                     path: snap_path.clone(),
                     source,
@@ -120,7 +120,7 @@ fn recover_shard_impl(
                 target.restore(key, value, ttl);
             }
             result.loaded_snapshot = true;
-            snapshot_crc = Some(crc);
+            snapshot_id = Some(id);
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -131,18 +131,36 @@ fn recover_shard_impl(
         }
     }
 
-    // An empty AOF is one whose header never reached disk, as a power loss
-    // right after creating it leaves; the writer starts it over. Real I/O
-    // errors (e.g. permission denied) must fail recovery rather than look empty.
+    // An empty or zero-filled initial header AOF is one whose header never
+    // reached disk, as a power loss right after creating it leaves; the writer
+    // starts it over. Real I/O errors (e.g. permission denied) must fail
+    // recovery rather than look empty.
     let aof_path = aof::aof_path(data_dir, shard_id);
     let aof_error = |source| RecoveryError::Aof {
         path: aof_path.clone(),
         source,
     };
+    let max_init_header_len = if key.is_some() {
+        crate::frame::MAX_AOF_HEADER_LEN as u64
+    } else {
+        crate::frame::HEADER_LEN as u64
+    };
     match std::fs::metadata(&aof_path) {
         Ok(m) if m.len() == 0 => {
             result.unanchored_aof = true;
             return Ok(result);
+        }
+        Ok(m) if m.len() <= max_init_header_len => {
+            let bytes = std::fs::read(&aof_path).map_err(|e| aof_error(FormatError::Io(e)))?;
+            if bytes.iter().all(|&b| b == 0) {
+                warn!(
+                    shard_id,
+                    len = bytes.len(),
+                    "aof contains only zeroed initial header bytes; treating as empty"
+                );
+                result.unanchored_aof = true;
+                return Ok(result);
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             result.unanchored_aof = true;
@@ -151,7 +169,7 @@ fn recover_shard_impl(
         Err(e) => return Err(aof_error(FormatError::Io(e))),
         Ok(_) => {}
     }
-    let scan = scan_aof(&aof_path, snapshot_crc, key).map_err(aof_error)?;
+    let scan = scan_aof(&aof_path, shard_id, snapshot_id, key).map_err(aof_error)?;
     if scan.stale {
         warn!(
             shard_id,
@@ -160,7 +178,7 @@ fn recover_shard_impl(
         result.stale_aof = true;
     }
     result.unanchored_aof = !scan.anchored;
-    let count = replay_aof(&aof_path, scan.start, key, target).map_err(aof_error)?;
+    let count = replay_aof(&aof_path, shard_id, scan.start, key, target).map_err(aof_error)?;
     result.replayed_aof = count > 0;
     Ok(result)
 }
@@ -169,13 +187,13 @@ fn recover_shard_impl(
 type LoadedEntry = (String, SnapValue, Option<Duration>);
 
 /// Loads the live entries from a snapshot file, leaving out keys whose TTL
-/// ran out since it was written. Also returns the snapshot's footer CRC,
+/// ran out since it was written. Also returns the snapshot's 64-bit ID,
 /// which the AOF's checkpoint record refers to.
 fn load_snapshot(
     path: &Path,
     expected_shard_id: u16,
     key: Option<&Key>,
-) -> Result<(Vec<LoadedEntry>, u32), FormatError> {
+) -> Result<(Vec<LoadedEntry>, u64), FormatError> {
     let mut reader = SnapshotReader::open_with(path, key)?;
 
     if reader.shard_id != expected_shard_id {
@@ -197,8 +215,8 @@ fn load_snapshot(
         entries.push((entry.key, entry.value, ttl));
     }
 
-    let crc = reader.verify_footer()?;
-    Ok((entries, crc))
+    let id = reader.verify_footer()?;
+    Ok((entries, id))
 }
 
 /// Where replay of an AOF starts, as found by [`scan_aof`].
@@ -215,16 +233,17 @@ struct AofScan {
 /// finds where replay starts, and cuts off a partial record at the end.
 fn scan_aof(
     path: &Path,
-    snapshot_crc: Option<u32>,
+    shard_id: u16,
+    snapshot_id: Option<u64>,
     key: Option<&Key>,
 ) -> Result<AofScan, FormatError> {
-    let mut reader = AofReader::open_with(path, key)?;
+    let mut reader = AofReader::open_with(path, key, Some(shard_id))?;
     let (mut index, mut start, mut stale, mut anchored) = (0, 0, false, false);
     while let Some(record) = reader.read_record()? {
-        if let AofRecord::Checkpoint { snapshot_crc: crc } = record {
+        if let AofRecord::Checkpoint { snapshot_id: id } = record {
             anchored |= index == 0;
-            match snapshot_crc {
-                Some(loaded) if loaded == crc => {
+            match snapshot_id {
+                Some(loaded) if loaded == id => {
                     start = index + 1;
                     stale = false;
                 }
@@ -249,11 +268,12 @@ fn scan_aof(
 /// Returns how many it applied.
 fn replay_aof(
     path: &Path,
+    shard_id: u16,
     start: usize,
     key: Option<&Key>,
     target: &mut impl Recover,
 ) -> Result<usize, FormatError> {
-    let mut reader = AofReader::open_with(path, key)?;
+    let mut reader = AofReader::open_with(path, key, Some(shard_id))?;
     let mut count = 0;
     let mut index = 0;
     while let Some(record) = reader.read_record()? {
@@ -374,8 +394,8 @@ mod tests {
     }
 
     /// Writes a snapshot of shard 0 holding `keys`, each with the unix ms
-    /// time it expires at (0 for never), and returns its CRC.
-    fn write_snapshot(dir: &Path, keys: &[(&str, u64)]) -> u32 {
+    /// time it expires at (0 for never), and returns its random 64-bit ID.
+    fn write_snapshot(dir: &Path, keys: &[(&str, u64)]) -> u64 {
         let mut writer = SnapshotWriter::create(snapshot::snapshot_path(dir, 0), 0).unwrap();
         for &(key, expires_at_ms) in keys {
             writer
@@ -393,8 +413,8 @@ mod tests {
         AofRecord::Del { key: key.into() }
     }
 
-    fn checkpoint(snapshot_crc: u32) -> AofRecord {
-        AofRecord::Checkpoint { snapshot_crc }
+    fn checkpoint(snapshot_id: u64) -> AofRecord {
+        AofRecord::Checkpoint { snapshot_id }
     }
 
     #[test]
@@ -613,18 +633,163 @@ mod tests {
     #[test]
     fn schemas_are_replayed_from_a_stale_aof() {
         let dir = temp_dir();
-        let crc = write_snapshot(dir.path(), &[]);
+        let id = write_snapshot(dir.path(), &[]);
         let register = AofRecord::ProtoRegister {
             name: "s".into(),
             descriptor: Bytes::from("d"),
         };
         write_aof(
             dir.path(),
-            &[checkpoint(crc ^ 1), register.clone(), del("a")],
+            &[checkpoint(id ^ 1), register.clone(), del("a")],
         );
 
         let (target, result) = recover(dir.path());
         assert!(result.stale_aof);
         assert_eq!(target.applied, [register]);
+    }
+
+    #[test]
+    fn crash_between_empty_snapshot_and_aof_truncate_does_not_resurrect_keys() {
+        // Two empty snapshots must get distinct random non-zero IDs so a
+        // crash after FLUSHALL + empty BGSAVE (before AOF truncate) marks the
+        // old AOF stale instead of replaying its writes over the empty snapshot.
+        let dir = temp_dir();
+        let first_empty_id = write_snapshot(dir.path(), &[]);
+        write_aof(
+            dir.path(),
+            &[
+                checkpoint(first_empty_id),
+                AofRecord::Set {
+                    key: "ghost".into(),
+                    value: Bytes::from("resurrected"),
+                    expire_ms: -1,
+                },
+                AofRecord::FlushAll,
+            ],
+        );
+        // Save a new empty snapshot and simulate crashing before AOF truncate.
+        let second_empty_id = write_snapshot(dir.path(), &[]);
+        assert_ne!(first_empty_id, 0);
+        assert_ne!(second_empty_id, 0);
+        assert_ne!(first_empty_id, second_empty_id);
+
+        let (target, result) = recover(dir.path());
+        assert!(result.loaded_snapshot);
+        assert!(result.stale_aof);
+        assert!(target.restored.is_empty());
+        assert!(target.applied.is_empty());
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn copied_shard_bound_encrypted_aof_is_refused_on_another_shard() {
+        use crate::encryption::EncryptionKey;
+
+        let dir = temp_dir();
+        let key = EncryptionKey::from_bytes([0x5A; 32]);
+        let shard0_path = aof::aof_path(dir.path(), 0);
+        {
+            let mut writer =
+                AofWriter::open_encrypted_for_shard(&shard0_path, key.clone(), 0).unwrap();
+            writer.write_record(&del("secret")).unwrap();
+            writer.sync().unwrap();
+        }
+
+        // Copying shard-0.aof verbatim to shard-1.aof must be rejected immediately.
+        let shard1_path = aof::aof_path(dir.path(), 1);
+        std::fs::copy(&shard0_path, &shard1_path).unwrap();
+        let mut target = Recorded::default();
+        let err = recover_shard_encrypted(dir.path(), 1, &key, &mut target).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RecoveryError::Aof {
+                    source: FormatError::InvalidData(_),
+                    ..
+                }
+            ),
+            "expected InvalidData on cross-shard copy, got {err:?}"
+        );
+        assert!(target.applied.is_empty());
+
+        // Even tampering the header's shard_id from 0 to 1 must fail AEAD decryption.
+        let mut tampered = std::fs::read(&shard1_path).unwrap();
+        tampered[6..8].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(&shard1_path, &tampered).unwrap();
+        let err = recover_shard_encrypted(dir.path(), 1, &key, &mut target).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RecoveryError::Aof {
+                    source: FormatError::DecryptionFailed,
+                    ..
+                }
+            ),
+            "expected DecryptionFailed on tampered shard_id, got {err:?}"
+        );
+        assert!(target.applied.is_empty());
+
+        // Recovering shard 0 with its own file succeeds.
+        let result = recover_shard_encrypted(dir.path(), 0, &key, &mut target).unwrap();
+        assert!(result.replayed_aof);
+        assert_eq!(target.applied, [del("secret")]);
+    }
+
+    #[test]
+    fn zeroed_initial_aof_header_recovers_as_empty_but_large_zero_file_fails() {
+        let dir = temp_dir();
+        let path = aof::aof_path(dir.path(), 0);
+
+        // <= HEADER_LEN zero bytes looks like an uninitialized header after crash.
+        std::fs::write(&path, [0u8; 6]).unwrap();
+        let (target, result) = recover(dir.path());
+        assert!(target.applied.is_empty());
+        assert!(result.unanchored_aof);
+
+        // Larger all-zero file must still fail recovery instead of wiping data.
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let mut target = Recorded::default();
+        let err = recover_shard(dir.path(), 0, &mut target).unwrap_err();
+        assert!(matches!(err, RecoveryError::Aof { .. }), "{err}");
+
+        #[cfg(feature = "encryption")]
+        {
+            use crate::encryption::EncryptionKey;
+            let key = EncryptionKey::from_bytes([0x33; 32]);
+            // <= SHARD_BOUND_ENCRYPTED_HEADER_LEN (24B) zero bytes recovers as empty.
+            std::fs::write(&path, [0u8; 24]).unwrap();
+            let mut target = Recorded::default();
+            let res = recover_shard_encrypted(dir.path(), 0, &key, &mut target).unwrap();
+            assert!(res.unanchored_aof);
+            assert!(target.applied.is_empty());
+
+            // > 24B zero bytes fails encrypted recovery.
+            std::fs::write(&path, [0u8; 64]).unwrap();
+            let err = recover_shard_encrypted(dir.path(), 0, &key, &mut target).unwrap_err();
+            assert!(matches!(err, RecoveryError::Aof { .. }), "{err}");
+        }
+    }
+
+    #[test]
+    fn block_straddling_zeroed_tail_in_aof_recovers_and_truncates() {
+        let dir = temp_dir();
+        let large = AofRecord::Set {
+            key: "big".into(),
+            value: Bytes::from(vec![b'z'; 5000]),
+            expire_ms: -1,
+        };
+        let ends = write_aof(dir.path(), &[del("a"), large]);
+        let path = aof::aof_path(dir.path(), 0);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Zero out the tail starting 4096 bytes into the second record + extra zero block.
+        let zero_from = ends[0] as usize + 4096;
+        bytes[zero_from..].fill(0);
+        bytes.extend_from_slice(&[0u8; 512]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert_eq!(recover(dir.path()).0.applied, [del("a")]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), ends[0]);
+        write_aof(dir.path(), &[del("b")]);
+        assert_eq!(recover(dir.path()).0.applied, [del("a"), del("b")]);
     }
 }

@@ -144,7 +144,11 @@ const TAG_BITOP: u8 = 34;
 const TAG_FLUSH_ALL: u8 = 36;
 const TAG_RESTORE: u8 = 37;
 const TAG_SET_EXPIRE_AT: u8 = 38;
-const TAG_CHECKPOINT: u8 = 39;
+#[cfg(test)]
+pub(super) const TAG_CHECKPOINT_LEGACY: u8 = 39;
+#[cfg(not(test))]
+const TAG_CHECKPOINT_LEGACY: u8 = 39;
+const TAG_CHECKPOINT: u8 = 40;
 
 // vector
 #[cfg(feature = "vector")]
@@ -273,9 +277,9 @@ pub enum AofRecord {
     /// FLUSHDB or FLUSHALL. Removes every key in the shard.
     FlushAll,
     /// The first record after a snapshot truncates the AOF. Names that
-    /// snapshot by its footer CRC, so recovery can tell whether this AOF
-    /// continues the snapshot on disk or came before it.
-    Checkpoint { snapshot_crc: u32 },
+    /// snapshot by its random 64-bit ID, so recovery can tell whether this
+    /// AOF continues the snapshot on disk or came before it.
+    Checkpoint { snapshot_id: u64 },
     /// RESTORE key ttl payload. `data` is the value in the snapshot value
     /// encoding, as carried by the RESTORE request. `ttl_ms` is 0 for no
     /// expiry.
@@ -493,9 +497,9 @@ impl AofRecord {
 
             AofRecord::FlushAll => format::write_u8(buf, TAG_FLUSH_ALL)?,
 
-            AofRecord::Checkpoint { snapshot_crc } => {
+            AofRecord::Checkpoint { snapshot_id } => {
                 format::write_u8(buf, TAG_CHECKPOINT)?;
-                format::write_u32(buf, *snapshot_crc)?;
+                format::write_u64(buf, *snapshot_id)?;
             }
 
             AofRecord::Restore { key, ttl_ms, data } => {
@@ -677,10 +681,10 @@ impl AofRecord {
                 let mut members = Vec::with_capacity(format::capped_capacity(count));
                 for _ in 0..count {
                     let score = format::read_f64(cursor)?;
-                    if !score.is_finite() {
-                        return Err(FormatError::InvalidData(format!(
-                            "ZADD score {score} is not finite in AOF record"
-                        )));
+                    if score.is_nan() {
+                        return Err(FormatError::InvalidData(
+                            "ZADD score is NaN in AOF record".into(),
+                        ));
                     }
                     let member = format::read_string(cursor, "member")?;
                     members.push((score, member));
@@ -767,8 +771,11 @@ impl AofRecord {
                 })
             }
             TAG_FLUSH_ALL => Ok(AofRecord::FlushAll),
+            TAG_CHECKPOINT_LEGACY => Ok(AofRecord::Checkpoint {
+                snapshot_id: u64::from(format::read_u32(cursor)?),
+            }),
             TAG_CHECKPOINT => Ok(AofRecord::Checkpoint {
-                snapshot_crc: format::read_u32(cursor)?,
+                snapshot_id: format::read_u64(cursor)?,
             }),
             TAG_RESTORE => {
                 let key = format::read_string(cursor, "key")?;
@@ -803,6 +810,11 @@ impl AofRecord {
                 let key = format::read_string(cursor, "key")?;
                 let element = format::read_string(cursor, "element")?;
                 let dim = format::read_u32(cursor)?;
+                if dim == 0 {
+                    return Err(FormatError::InvalidData(
+                        "vector dimension must be non-zero".into(),
+                    ));
+                }
                 if dim > format::MAX_PERSISTED_VECTOR_DIMS {
                     return Err(FormatError::InvalidData(format!(
                         "vector dimension {dim} exceeds max {}",
