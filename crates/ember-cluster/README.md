@@ -4,13 +4,13 @@ distributed coordination for [ember](https://github.com/kacy/ember). provides cl
 
 ## features
 
-- **slot management** — 16384 hash slots with CRC16 hashing (Redis Cluster compatible)
-- **topology tracking** — node identity, roles (primary/replica), health status
-- **SWIM gossip** — failure detection with configurable probe intervals and suspicion timeouts
-- **config epochs** — slot claims spread over gossip, and the higher epoch wins a conflict
-- **live migration** — slot resharding without downtime, MOVED/ASK redirects
-- **authentication** — HMAC-SHA256 signing and constant-time verification for cluster transport messages
-- **automatic failover** — replica election state machine; a replica needs votes from a majority of all primaries, the failed one included, then claims the slots at a new epoch
+- slot management: 16,384 hash slots with CRC16 hashing (Redis Cluster compatible)
+- topology tracking: node identity, roles (primary/replica), health status
+- SWIM gossip: failure detection with configurable probe intervals and suspicion timeouts
+- config epochs: slot claims spread over gossip, with higher epochs resolving conflicts
+- live migration: slot resharding without downtime via `MOVED` and `ASK` redirects
+- authentication: HMAC-SHA256 signing and constant-time verification for cluster transport messages
+- automatic failover: replica election state machine requiring votes from a majority of all primaries (including the failed primary), ranked by replication offset
 
 ## modules
 
@@ -66,15 +66,16 @@ the following CLUSTER commands are supported at the protocol layer:
 
 ## design notes
 
-- **epoch-based configuration** — slot ownership follows the Redis Cluster model, and each node saves its view to `nodes.conf` to recover it on restart
-- **fully integrated** — cluster mode is wired into ember-server with gossip, slot routing, MOVED/ASK redirects, live migration, replication, and automatic failover
+- epoch-based configuration follows the Redis Cluster model, and each node persists its view to `nodes.conf` for restart recovery
+- cluster mode is wired directly into `ember-server` with gossip, slot routing, `MOVED`/`ASK` redirects, live migration, replication, and automatic failover
 
 ## related crates
 
 | crate | what it does |
 |-------|-------------|
-| [ember-core](../ember-core) | storage engine, keyspace, sharding |
+| [emberkv-core](../ember-core) | storage engine, keyspace, sharding |
 | [ember-protocol](../ember-protocol) | RESP3 parsing and command dispatch |
 | [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
 | [ember-server](../ember-server) | TCP server and connection handling |
-| [ember-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |
+| [ember-client](../ember-client) | async Rust RESP3 client library |
+| [emberkv-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |

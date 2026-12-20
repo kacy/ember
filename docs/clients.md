@@ -1,22 +1,126 @@
 # client integration guide
 
-for most applications, using ember from a client looks exactly like using redis: point your client at ember's host and port, then keep the rest of your code the same.
+ember supports two client paths:
 
-ember listens on `6379` by default, speaks the redis wire protocol, and works with normal redis clients. if a client prefers RESP3, that's fine. if it stays on RESP2, that's usually fine too.
-
----
+1. **any standard Redis client (RESP3/RESP2)** on port `6379` by default, with no code changes required.
+2. **official ember clients**: typed gRPC SDKs for Go, Python, and TypeScript (port `6380` by default when `ember-server` is compiled with `--features grpc`), plus an async Rust RESP3 client (`ember-client`).
 
 ## quick rules
 
-- use your existing redis client first before looking for an ember-specific one
-- reuse connections or a shared client object instead of reconnecting per request
-- if you enable `--requirepass`, set the password in the client config and let the library handle `AUTH`
-- if you enable TLS, connect to the TLS port, not the plain TCP port
-- in cluster mode, use a client that understands `MOVED` and `ASK` redirects
+- reuse a shared client or connection pool rather than connecting per request
+- when `--requirepass` or `--aclfile` is enabled, configure credentials on the client so it authenticates automatically
+- connect TLS clients to `--tls-port` (for RESP) or `--grpc-port` (for gRPC, which switches to TLS automatically when `--tls-port` is configured)
+- in cluster mode, use a cluster-aware Redis client that handles `MOVED` and `ASK` redirects
 
-## node.js
+## official ember clients
 
-### ioredis
+### rust (`ember-client`, RESP3)
+
+`ember-client` is an async RESP3 Rust client with pipelining, pub/sub, TLS, and optional `vector` commands. see [crates/ember-client/README.md](../crates/ember-client/README.md) for the full API.
+
+```toml
+[dependencies]
+ember-client = "0.4.10"
+tokio = { version = "1", features = ["full"] }
+```
+
+```rust
+use ember_client::Client;
+
+#[tokio::main]
+async fn main() -> Result<(), ember_client::ClientError> {
+    let mut client = Client::connect("127.0.0.1", 6379).await?;
+    client.set("hello", "world").await?;
+    if let Some(val) = client.get("hello").await? {
+        println!("{}", String::from_utf8_lossy(&val));
+    }
+    Ok(())
+}
+```
+
+### go (`ember-go`, gRPC)
+
+see [clients/ember-go/README.md](../clients/ember-go/README.md). requires `ember-server` built with `--features grpc` (listens on port `6380` by default).
+
+```bash
+go get github.com/kacy/ember-go
+```
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	ember "github.com/kacy/ember-go"
+)
+
+func main() {
+	client, err := ember.Dial("localhost:6380")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	ctx := context.Background()
+	if err := client.Set(ctx, "hello", []byte("world")); err != nil {
+		log.Fatal(err)
+	}
+	val, err := client.Get(ctx, "hello")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(string(val))
+}
+```
+
+for authentication and TLS, pass `ember.WithPassword("secret")`, `ember.WithUsername("alice")`, and `ember.WithTLS(&tls.Config{})`.
+
+### python (`ember-py`, gRPC)
+
+see [clients/ember-py/README.md](../clients/ember-py/README.md).
+
+```bash
+pip install ember-py
+```
+
+```python
+from ember import EmberClient
+
+with EmberClient("localhost:6380") as client:
+    client.set("hello", b"world")
+    print(client.get("hello"))  # b"world"
+```
+
+pass `password="secret"`, `username="alice"`, and `tls=True` (or `root_certificates=...`) for authenticated or TLS-enabled servers.
+
+### typescript / node.js (`emberdb`, gRPC)
+
+see [clients/ember-ts/README.md](../clients/ember-ts/README.md). the npm package is published as `emberdb`.
+
+```bash
+npm install emberdb
+```
+
+```ts
+import { EmberClient } from 'emberdb';
+
+const client = new EmberClient('localhost:6380');
+await client.set('hello', 'world');
+const val = await client.get('hello');
+console.log(val?.toString()); // "world"
+client.close();
+```
+
+pass `{ password: 'secret', username: 'alice', tls: true }` (or `rootCerts` with a PEM `Buffer`) for auth and TLS.
+
+## redis clients (RESP3 / RESP2)
+
+any standard Redis library works against ember's RESP port (`6379`).
+
+### node.js (`ioredis` and `node-redis`)
 
 ```javascript
 import Redis from 'ioredis';
@@ -29,10 +133,6 @@ const client = new Redis({
 await client.set('hello', 'world');
 console.log(await client.get('hello')); // "world"
 ```
-
-`ioredis` is a good default if you want solid cluster support and familiar redis semantics.
-
-### node-redis
 
 ```javascript
 import { createClient } from 'redis';
@@ -49,17 +149,12 @@ await client.set('hello', 'world');
 console.log(await client.get('hello')); // "world"
 ```
 
-`node-redis` works well for straightforward app integration. if you already use it with redis, ember usually does not need any special handling.
-
-## python
-
-### redis-py
+### python (`redis-py`)
 
 ```python
 import redis
 
 r = redis.Redis(host="127.0.0.1", port=6379, decode_responses=True)
-
 r.set("hello", "world")
 print(r.get("hello"))  # "world"
 ```
@@ -75,11 +170,7 @@ async def main():
     print(await r.get("hello"))
 ```
 
-if you already use `redis-py`, start with the same settings you use for redis. only add ember-specific changes when you actually need them.
-
-## go
-
-### go-redis
+### go (`go-redis`)
 
 ```go
 package main
@@ -93,7 +184,6 @@ import (
 
 func main() {
 	ctx := context.Background()
-
 	rdb := redis.NewClient(&redis.Options{
 		Addr: "127.0.0.1:6379",
 	})
@@ -101,47 +191,28 @@ func main() {
 	if err := rdb.Set(ctx, "hello", "world", 0).Err(); err != nil {
 		panic(err)
 	}
-
 	val, err := rdb.Get(ctx, "hello").Result()
 	if err != nil {
 		panic(err)
 	}
-
 	fmt.Println(val) // world
 }
 ```
 
-for services, keep one shared `*redis.Client` per process unless you have a reason to do something more complex.
-
-## ruby
-
-### redis-rb
+### ruby (`redis-rb`)
 
 ```ruby
 require "redis"
 
 redis = Redis.new(host: "127.0.0.1", port: 6379)
-
 redis.set("hello", "world")
 puts redis.get("hello") # "world"
 ```
 
-## java
-
-### jedis
+### java (`jedis`)
 
 ```java
 import redis.clients.jedis.Jedis;
-
-try (Jedis jedis = new Jedis("127.0.0.1", 6379)) {
-    jedis.set("hello", "world");
-    System.out.println(jedis.get("hello"));
-}
-```
-
-with pooling:
-
-```java
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
 
@@ -153,9 +224,7 @@ try (Jedis jedis = pool.getResource()) {
 }
 ```
 
-## c#
-
-### StackExchange.Redis
+### c# (`StackExchange.Redis`)
 
 ```csharp
 using StackExchange.Redis;
@@ -167,20 +236,20 @@ await db.StringSetAsync("hello", "world");
 Console.WriteLine(await db.StringGetAsync("hello")); // world
 ```
 
-one `ConnectionMultiplexer` per application is the normal pattern here. do not create one per request.
+keep one shared `ConnectionMultiplexer` per application rather than creating one per request.
 
 ## tls
 
-ember serves TLS on a separate port that you choose with `--tls-port`.
-
-example server:
+ember serves RESP over TLS on `--tls-port`. choose a port that does not collide with the default gRPC port (`6380` in `grpc` builds), such as `6381` (or disable gRPC with `--no-grpc`):
 
 ```bash
 ember-server \
-  --tls-port 6380 \
+  --tls-port 6381 \
   --tls-cert-file server.crt \
   --tls-key-file server.key
 ```
+
+when `--tls-port` is set, the gRPC listener on port `6380` automatically serves TLS using the same certificate, key, and CA settings.
 
 ### ioredis over tls
 
@@ -190,7 +259,7 @@ import { readFileSync } from 'fs';
 
 const client = new Redis({
   host: '127.0.0.1',
-  port: 6380,
+  port: 6381,
   tls: {
     ca: readFileSync('ca.crt'),
     rejectUnauthorized: true,
@@ -205,20 +274,18 @@ import redis
 
 r = redis.Redis(
     host="127.0.0.1",
-    port=6380,
+    port=6381,
     ssl=True,
     ssl_ca_certs="ca.crt",
     decode_responses=True,
 )
 ```
 
-for mTLS, start ember with `--tls-ca-cert-file` and `--tls-auth-clients yes`, then pass the client certificate and key in your library's TLS settings.
+for mTLS, start ember with `--tls-ca-cert-file ca.crt` (`--tls-auth-clients` defaults to `auto`, which enables client certificate verification whenever a CA file is set), then configure the client certificate and key in your client library.
 
 ## authentication
 
-if you start the server with `--requirepass`, set the password in the client config and let the library send `AUTH` for you.
-
-examples:
+when `--requirepass` is set, configure the password in your client so it sends `AUTH` on connect:
 
 ```javascript
 // ioredis
@@ -251,34 +318,28 @@ rdb := redis.NewClient(&redis.Options{
 })
 ```
 
-if you are using ACL users instead of a single password, use the client library's username + password fields.
+when using ACL users loaded via `--aclfile` or created with `ACL SETUSER`, pass both `username` and `password` in your client config.
 
 ## cluster mode
 
-in cluster mode, the important requirement is not "an ember client." it is "a redis client that understands cluster redirects."
-
-good rule of thumb:
-
-- if the client already works with redis cluster, it is the right place to start
-- if the client does not follow `MOVED` and `ASK`, it will be painful in cluster mode
-
-`ember-cli` and `redis-cli --cluster` are both useful for local testing and operational work.
+in cluster mode, use a Redis client that supports cluster slot routing and follows `MOVED` and `ASK` redirects automatically (`ioredis` Cluster, `go-redis` ClusterClient, `redis-py` RedisCluster, etc.).
 
 ## redis-cli and ember-cli
 
-plain `redis-cli` works against ember:
+standard `redis-cli` works directly against ember:
 
 ```bash
 redis-cli -h 127.0.0.1 -p 6379
 redis-cli -h 127.0.0.1 -p 6379 -a secret
-redis-cli -h 127.0.0.1 -p 6380 --tls --cacert ca.crt
+redis-cli -h 127.0.0.1 -p 6381 --tls --cacert ca.crt
 ```
 
-`ember-cli` is the nicer option when you want autocomplete, inline help, and cluster-aware subcommands:
+`ember-cli` adds tab completion, syntax highlighting, inline help, cluster subcommands, and a built-in benchmark tool:
 
 ```bash
 ember-cli
 ember-cli -a secret
+ember-cli -p 6381 --tls --tls-ca-cert ca.crt PING
 ember-cli cluster info
 ember-cli cluster nodes
 ```
@@ -287,9 +348,9 @@ ember-cli cluster nodes
 
 if a client connects but commands fail, check these first:
 
-1. wrong port: plain TCP and TLS use different ports
-2. auth mismatch: `NOAUTH` usually means the password was not configured in the client
-3. cluster-unaware client: look for `MOVED` errors
-4. certificate trust issues: common when testing TLS with self-signed certs
+1. wrong port: plaintext RESP (`6379`), gRPC (`6380`), and TLS RESP (`--tls-port`, e.g. `6381`) use separate ports
+2. auth mismatch: `NOAUTH` means the server requires `AUTH` and the client did not send credentials
+3. cluster-unaware client: `MOVED` replies mean the client needs cluster mode enabled
+4. certificate trust issues: common when testing TLS with self-signed certificates
 
-if you need more detail, see [troubleshooting](troubleshooting.md) and [migration from redis](migration-from-redis.md).
+see [troubleshooting.md](troubleshooting.md) and [migration-from-redis.md](migration-from-redis.md) for more detail.

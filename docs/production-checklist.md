@@ -1,122 +1,115 @@
 # production checklist
 
-a practical guide for running ember in production. this covers the areas that most commonly cause problems: OS configuration, memory, persistence, monitoring, security, and clustering.
-
----
+a practical guide for running ember in production. this covers OS configuration, memory sizing, persistence, monitoring, TLS, security, clustering, and backups.
 
 ## 1. os tuning
 
 before running ember under real load, a few kernel settings make a meaningful difference.
 
-**memory overcommit**
-
-```
-vm.overcommit_memory = 1
-```
-
-linux's default heuristic overcommit can cause fork-based operations (snapshots, AOF rewrite) to fail even when there is plenty of physical memory. setting `= 1` allows all allocations unconditionally, which is the right behavior for a cache server that manages its own memory budget.
-
-add to `/etc/sysctl.conf` and apply with `sysctl -p`.
-
 **connection queue depth**
 
-```
+```ini
 net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
 ```
 
-the kernel listen backlog caps how many connections can be queued before being accepted. the default (128 on many distros) is far too low for a busy cache. set this alongside `net.ipv4.tcp_max_syn_backlog = 65535`.
+the kernel listen backlog caps how many connections can wait to be accepted. the default (128 on many distros) is too low for a busy cache. add these to `/etc/sysctl.conf` and apply with `sysctl -p`.
 
 **file descriptor limit**
 
-ember opens one file descriptor per client connection plus several for AOF and snapshot files. the default per-process limit of 1024 is not enough.
+ember opens one file descriptor per client connection plus descriptors for per-shard AOF and snapshot files. the default per-process limit of 1024 is not enough.
 
 ```bash
 ulimit -n 65536
 ```
 
-for systemd-managed deployments, set `LimitNOFILE=65536` in the service unit. for container deployments, set `ulimits` in your container runtime config.
+for systemd deployments, set `LimitNOFILE=65536` in the service unit. for containers, configure `ulimits` in your container runtime.
 
 **transparent hugepages**
 
-the default build tells jemalloc not to use transparent huge pages, so ember's heap stays on normal pages even when THP is set to `always`. you only need to change the host setting for a build without jemalloc, which logs a warning at startup when THP is `always`. to turn THP off on the host:
+the default build tells jemalloc not to use transparent huge pages, so ember's heap stays on normal pages even when THP is set to `always`. you only need to change the host setting for a build without jemalloc, which logs a warning at startup when THP is `always`. to disable THP on the host:
 
 ```bash
 echo never > /sys/kernel/mm/transparent_hugepage/enabled
 echo never > /sys/kernel/mm/transparent_hugepage/defrag
 ```
 
-make it persistent via `/etc/rc.local` or a systemd `ExecStartPre` in your ember service unit.
+persist this through `/etc/rc.local` or a systemd `ExecStartPre` hook.
 
 **tcp keepalive**
 
 detect dead clients faster and reclaim their connections:
 
-```
+```ini
 net.ipv4.tcp_keepalive_time = 60
 net.ipv4.tcp_keepalive_intvl = 10
 net.ipv4.tcp_keepalive_probes = 6
 ```
 
-this will mark a connection dead after roughly 60 + (10 * 6) = 120 seconds of silence from a broken peer.
-
----
+this marks a connection dead after roughly 60 + (10 * 6) = 120 seconds of silence from a broken peer.
 
 ## 2. memory sizing
 
 **maxmemory guideline**
 
-set `maxmemory` to approximately 80% of available RAM. the remaining 20% is needed for:
+set `maxmemory` to roughly 80% of available RAM. the remaining 20% leaves room for:
 
-- the OS page cache (important for AOF and snapshot I/O)
-- the AOF rewrite buffer, which accumulates writes during a rewrite cycle
-- connection buffers and protocol parsing overhead
+- the OS page cache (used for AOF and snapshot I/O)
+- client connection buffers and protocol parsing overhead
+- per-replica replication queues (up to 256 MiB per replica in cluster mode)
 
-on a 32 GB host, a reasonable starting point is `maxmemory = 25gb`.
+on a 32 GB host, a reasonable starting point is:
+
+```toml
+maxmemory = "25gb"
+```
 
 **per-key overhead**
 
-each key consumes roughly 128 bytes of overhead above the value itself. this includes the key string, entry metadata (expiry, access time), hash table bookkeeping, and shard-level tracking.
+each key uses roughly 104 bytes of base entry overhead plus the key bytes, value payload, and hash table bookkeeping (in practice around 200 B/key for short keys and 64-byte string values).
 
 **capacity formula**
 
-```
+```text
 rough_keys = maxmemory / (128 + avg_value_size_in_bytes)
 ```
 
 for 64-byte average values on a 25 GB limit:
 
-```
+```text
 rough_keys = 26_843_545_600 / (128 + 64) = ~139 million keys
 ```
 
-treat this as an upper bound. real workloads with mixed value sizes will vary.
+treat this as an upper bound. real workloads with mixed key lengths and collection types will vary.
 
 **internal eviction threshold**
 
-ember begins eviction internally when usage reaches 90% of `maxmemory`. this gives the engine room to evict proactively rather than reacting right at the limit. you will see evictions in metrics before the hard limit is hit.
+ember enforces an effective limit at 90% of `maxmemory` (`max_memory_effective` in `INFO memory`) to absorb accounting variance and bursts. evictions or OOM rejections begin once tracked memory reaches that threshold.
 
 **eviction policy**
 
-two options cover most production cases:
+ember supports two `maxmemory-policy` settings:
 
-- `noeviction` — reject writes when the limit is reached. clients receive an error. use this when data loss is not acceptable and you would rather shed load than silently drop keys.
-- `allkeys-lru` — evict the least recently used keys across all keyspaces. use this for pure cache workloads where stale eviction is acceptable.
+- `noeviction` (default): reject writes with an OOM error once the limit is reached. use this when dropping keys silently is unacceptable.
+- `allkeys-lru`: evict approximate least-recently-used keys across the shard via random sampling. use this for cache workloads where evicting older entries is expected.
 
-set `maxmemory-policy` in your config file.
-
----
+```toml
+maxmemory-policy = "allkeys-lru"
+```
 
 ## 3. persistence
 
 **aof (append-only file)**
 
-AOF is recommended for production deployments that care about durability. enable it with:
+enable AOF when you want write durability across restarts:
 
 ```toml
+data-dir = "/var/lib/ember"
 appendonly = true
+appendfsync = "everysec"
 ```
 
-each write command is logged to the AOF before the response is sent. on restart, the AOF is replayed to reconstruct the dataset.
+ember writes one AOF file per shard (`shard-{id}.aof`). on restart, shards replay their AOF files in parallel, so recovery time scales with the largest shard rather than the whole dataset. keep `shards` constant across restarts.
 
 `appendfsync` controls when data is flushed to disk:
 
@@ -126,39 +119,39 @@ each write command is logged to the AOF before the response is sent. on restart,
 | `everysec` | fsync once per second | a machine crash or power loss can lose up to 1 second of writes |
 | `no` | let the OS decide when to fsync | a machine crash can lose more than a second of writes |
 
-under every policy, a write reaches the OS before its reply is sent, so a crash of the ember process alone loses no acknowledged write.
-
-`everysec` is the right default for most deployments.
+under every policy, writes reach the OS before their replies are sent, so a crash of the ember process alone loses no acknowledged write. `everysec` is the right default for most deployments.
 
 **snapshots**
 
-use `BGSAVE` to trigger a point-in-time snapshot of the full dataset. snapshots complement AOF: a recent snapshot plus the AOF tail gives fast recovery without replaying the entire log from the beginning.
+`BGSAVE` writes a point-in-time snapshot per shard (`shard-{id}.snap`) into `data-dir`. unlike Redis, ember does not `fork()`; each shard streams its keyspace to a temporary file, fsyncs it, and renames it into place, and `BGSAVE` awaits completion across all shards before returning.
+
+for periodic automatic snapshots, set `save-interval-secs` (or `--save-interval`):
+
+```toml
+save-interval-secs = 900
+```
+
+snapshots pair with AOF so restarts load the latest snapshot and replay only the AOF records written after it.
 
 **storage**
 
-put `data-dir` on an SSD. AOF writes are sequential and fast, but an HDD will become a bottleneck at high write rates. snapshot I/O is also I/O-intensive during the write phase.
+put `data-dir` on an SSD. AOF writes are sequential, but spinning disks become a bottleneck under heavy write load and during snapshots or AOF compaction.
 
 **aof compaction**
 
-over time the AOF grows as commands accumulate. run `BGREWRITEAOF` to compact it. ember rewrites the log to represent only the current state of each key, discarding redundant operations. schedule this during low-traffic periods.
-
-**parallel recovery**
-
-ember writes one AOF file per shard. on startup, shards replay their own AOF files in parallel, which means recovery time scales with the size of the largest shard rather than the total dataset size. keep shard counts consistent across restarts.
-
----
+over time the AOF grows as writes accumulate. run `BGREWRITEAOF` during low-traffic windows to write a fresh snapshot and truncate each shard's AOF back to a checkpoint for that snapshot. ensure the volume has enough free space for temporary snapshot files alongside existing data.
 
 ## 4. monitoring
 
-**prometheus metrics**
+**prometheus metrics and health check**
 
-ember exposes a prometheus-compatible `/metrics` endpoint. configure the port in your config:
+metrics are disabled by default (`metrics-port = 0`). set a port to expose `/metrics` (Prometheus text format) and `/health` (JSON, 200 when healthy and 503 when a cluster node's `cluster_state` is not `ok`):
 
 ```toml
 metrics-port = 9100
 ```
 
-example prometheus scrape config:
+example Prometheus scrape config:
 
 ```yaml
 scrape_configs:
@@ -167,71 +160,74 @@ scrape_configs:
       - targets: ['localhost:9100']
 ```
 
-**alerts to configure**
+**metrics to alert on**
 
-| metric | what it signals |
-|---|---|
-| `ember_used_memory_bytes` | approaching maxmemory limit |
-| `ember_total_commands_processed_total` | ops/sec baseline and anomaly detection |
-| `ember_connected_clients` | client connection exhaustion |
-| `ember_rejected_connections_total` | hitting the connection limit or eviction policy |
-| `ember_keyspace_hits_total` and `ember_keyspace_misses_total` | cache hit rate degradation |
+| metric | type | what it signals |
+|---|---|---|
+| `ember_memory_used_bytes` | gauge | tracked memory approaching `maxmemory` |
+| `ember_oom_rejections_total` | counter | writes rejected due to memory limit |
+| `ember_commands_total` | counter (`cmd`) | command rate baseline and anomalies |
+| `ember_commands_duration_seconds` | histogram (`cmd`) | per-command latency distribution (p50/p99) |
+| `ember_commands_errors_total` | counter (`cmd`) | elevated command error rate |
+| `ember_connections_active` | gauge | client connection saturation |
+| `ember_connections_rejected` | counter | connections refused at `maxclients` |
+| `ember_auth_failures_total` | counter (`reason`) | `wrongpass`, `noauth`, or `acl_deny` spikes |
+| `ember_keyspace_hits_total` / `ember_keyspace_misses_total` | counter | cache hit rate drops |
+| `ember_evicted_keys_total` | counter | sustained eviction pressure |
+| `ember_replication_max_lag_records` | gauge | replica falling behind its primary |
 
-a hit rate drop often signals a key expiry wave, a traffic shift, or a client-side bug before anything else does.
+a sudden hit rate drop often catches an expiry wave, traffic shift, or client key bug before latency alerts fire.
 
 **slowlog**
 
-use `SLOWLOG GET` to inspect commands that exceeded the slowlog threshold. this is the first place to look when latency spikes without an obvious cause. the threshold is configurable; `10000` microseconds (10ms) is a reasonable starting point.
+use `SLOWLOG GET` to inspect commands that exceeded `slowlog-log-slower-than` (default `10000` microseconds, or 10 ms).
 
 **INFO command**
 
-`INFO` returns a structured snapshot of server state. useful sections:
+`INFO` (with no arguments) returns all seven sections at once. pass a single section name to fetch just that section:
 
-- `INFO server` — version, uptime, config file path
-- `INFO clients` — connected clients, blocked clients
-- `INFO memory` — used memory, peak memory, allocator stats
-- `INFO stats` — ops/sec, rejected connections, evictions
-- `INFO keyspace` — key count and TTL stats per db
-- `INFO persistence` — AOF enabled, last save time, AOF rewrite status
+- `INFO server`: `ember_version`, `process_id`, `uptime_in_seconds`, `shard_count`, `tcp_port`, `hz`, `config_file`
+- `INFO clients`: `connected_clients`, `max_clients`
+- `INFO memory`: `used_memory`, `used_memory_human`, `used_memory_rss`, `used_memory_rss_human`, `max_memory`, `max_memory_human`, `max_memory_effective`, `max_memory_effective_human`
+- `INFO persistence`: `aof_enabled`, `aof_last_bgrewrite_status`, `rdb_last_save_time`
+- `INFO stats`: `total_connections_received`, `total_commands_processed`, `expired_keys`, `evicted_keys`, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
+- `INFO keyspace`: `db0:keys=...,expires=...,used_bytes=...`
+- `INFO replication`: `role`, `connected_replicas`, `sync_full` (on primaries) or `master_host`, `master_port`, `master_link_status` (on replicas)
 
-run `INFO all` to get everything at once.
-
----
+do not pass `INFO all`: ember matches exact section names and returns an empty string for unknown section names.
 
 ## 5. tls
 
-ember supports TLS for encrypting client connections. configure it in your config file:
+configure TLS on a dedicated port in `ember.toml`:
 
 ```toml
 tls-port = 6381
-tls-cert-file = /etc/ember/server.crt
-tls-key-file  = /etc/ember/server.key
+tls-cert-file = "/etc/ember/server.crt"
+tls-key-file = "/etc/ember/server.key"
 ```
 
-the plain RESP port and the TLS port operate independently. you can run both during a migration, then turn the plain port off with `port = 0` once clients use TLS. a server with `port = 0` needs `tls-port`, and cluster mode still needs the plain port. `--healthcheck` uses the plain port, so check a TLS-only server through the `/health` endpoint on the metrics port instead.
+the plain RESP port and the TLS port run independently. you can run both during a migration, then disable the plain port with `port = 0` once clients use TLS. `port = 0` requires `tls-port` and is only supported in standalone mode (cluster mode needs a plaintext port). `--healthcheck` connects to the plain port, so check a TLS-only server via `/health` on `metrics-port` instead.
 
-when TLS is configured, the gRPC port (6380 by default) uses the same certificate, key and client certificate settings, and no longer accepts plaintext. gRPC clients must connect with TLS and negotiate HTTP/2 (ALPN `h2`), which standard gRPC libraries do. the TLS port and the gRPC port must differ.
+when `tls-port` is configured, the gRPC port (`6380` by default in `grpc` builds) uses the same certificate, key, and client-verification settings and no longer accepts plaintext. `tls-port` and `grpc-port` must use different port numbers.
 
 **client certificate verification (mtls)**
 
-to require clients to present a certificate:
+to require client certificates:
 
 ```toml
-tls-ca-cert-file  = /etc/ember/ca.crt
-tls-auth-clients  = yes
+tls-ca-cert-file = "/etc/ember/ca.crt"
+tls-auth-clients = "yes"
 ```
 
-with `tls-auth-clients = yes`, connections without a valid client certificate are rejected at the TLS handshake before any commands are processed.
+`tls-auth-clients` defaults to `"auto"`, which already enables mTLS whenever `tls-ca-cert-file` is set (set `"no"` to opt out). connections without a valid client certificate are rejected during the TLS handshake before any commands run.
 
-rotate certificates before they expire. ember does not automatically reload certificates at runtime; a rolling restart is required after rotation.
-
----
+rotate certificates before they expire. ember loads certificates at startup and does not reload them live, so plan a rolling restart after rotation.
 
 ## 6. security
 
 **authentication**
 
-set a strong password with `requirepass`. all clients must issue `AUTH <password>` before any other commands are accepted.
+set a strong password with `requirepass` (or `--requirepass-file` / `EMBER_REQUIREPASS_FILE` to avoid exposing it in process arguments):
 
 ```toml
 requirepass = "a-long-random-string"
@@ -239,139 +235,119 @@ requirepass = "a-long-random-string"
 
 **acl**
 
-for multi-tenant or multi-team environments, use ACLs to restrict which commands, keys and pub/sub channels each user can access. as in Redis 7, a user created with ACL SETUSER can use no channels until given `&pattern` rules or `allchannels`, so the keyspace notification channels aren't open to every user who can subscribe. `ACL SETUSER`, `ACL LIST`, and `ACL WHOAMI` manage this at runtime. define users in the config file for persistence across restarts.
+for multi-tenant or multi-service setups, use ACLs to restrict each user's commands, key patterns, and pub/sub channel patterns. users created with `ACL SETUSER` live in memory only and are lost on restart. to persist users across restarts, store them in a separate ACL file (one `user <name> <rules...>` line per user, matching Redis syntax) and load it with `aclfile` (or `--aclfile`):
 
-the same users and permissions apply to gRPC. a gRPC client sends the password in the `authorization` metadata header and the user name in the `username` header. without a `username` header, the request logs in as `default`.
+```toml
+aclfile = "/etc/ember/users.acl"
+```
+
+as in Redis 7, a newly created user has no pub/sub channel access until granted `&pattern` rules or `allchannels`, which prevents arbitrary users from subscribing to keyspace notification channels.
+
+the same ACL users and rules apply to gRPC. gRPC clients send the password in the `authorization` metadata header and the username in the `username` header (defaulting to `default` when omitted).
 
 **protected mode**
 
-when the `default` user needs no password and ember is bound to a public interface, protected mode rejects external connections, including to the metrics port. this is a safety net, not a substitute for proper authentication. do not rely on it in production.
+when the `default` user has no password and ember is bound to a non-loopback address, protected mode (`protected-mode = "yes"` by default) rejects remote connections on RESP, gRPC, and metrics ports. treat this as a safety net rather than a substitute for authentication.
 
 **bind address**
 
-bind to the specific interface that clients use, not `0.0.0.0`:
+bind to the specific private interface clients use rather than `0.0.0.0`:
 
 ```toml
 bind = "10.0.1.42"
 ```
 
-if ember should accept connections only on localhost, bind to `127.0.0.1`. use a firewall (security group, iptables, etc.) as an additional layer.
+if clients only connect locally, keep `bind = "127.0.0.1"`. layer firewall rules or security groups on top.
 
 **cluster transport auth**
 
-in clustered deployments, gossip and replication traffic between nodes is authenticated with HMAC-SHA256. set the same key on every node:
+in cluster mode, gossip and replication handshakes are authenticated with HMAC-SHA256. set the same secret on every node (or pass `--cluster-auth-pass-file`):
 
 ```toml
 [cluster]
 auth-pass = "shared-cluster-secret"
 ```
 
-nodes that do not present the correct HMAC are rejected. a replication connection checks both ends: a replica without the key cannot pull data from its primary, and a replica takes no data from a primary without the key. only the replication handshake is authenticated, not each record after it, and the stream is not encrypted, so keep replication traffic on a trusted network. a cluster node bound to anything other than loopback refuses to start without this setting.
-
-each signed gossip message carries the time it was sent, and a node drops messages more than 30 seconds older or newer than its own clock, so a recorded message can't be replayed later. keep the nodes' clocks in sync, for example with NTP. a node that drops messages logs a warning naming the sender and the time difference.
+nodes bound to non-loopback addresses refuse to start in cluster mode without `auth-pass`. replication handshakes authenticate both sides, though the replication stream itself is not encrypted, so keep cluster traffic on a private network. signed gossip messages include a timestamp and nodes drop messages more than 30 seconds off their own clock, so keep clocks synchronized with NTP.
 
 **key and value size limits**
 
-ember enforces maximum sizes by default:
-
-- key length: 512 KB
-- value length: 512 MB
-
-these limits protect against accidentally storing oversized data that degrades memory efficiency. they are not configurable at runtime today.
-
----
+ember caps key length at `512kb` and value length at `512mb` by default (`max-key-len` and `max-value-len` in `ember.toml`). these settings are loaded at startup and are not mutable via `CONFIG SET`.
 
 ## 7. clustering
 
 **initial setup**
 
-on the first node, enable clustering and bootstrap a new cluster:
+start all nodes with clustering enabled and a `data-dir` for `nodes.conf`:
 
 ```toml
+data-dir = "/var/lib/ember"
+
 [cluster]
-enabled   = true
-bootstrap = true
+enabled = true
+auth-pass = "shared-cluster-secret"
 ```
 
-on subsequent nodes, set `enabled = true` without `bootstrap`. then use `CLUSTER MEET` from any existing node to introduce the new node:
+then join the nodes and divide all 16,384 slots with `ember-cli`:
 
+```bash
+ember-cli cluster create 10.0.1.11:6379 10.0.1.12:6379 10.0.1.13:6379
 ```
-CLUSTER MEET <ip> <port>
-```
 
-**hash slots**
-
-ember uses 16384 hash slots. every key maps to exactly one slot via CRC16, and every slot belongs to exactly one primary. slot assignments are visible via `CLUSTER SLOTS` and `CLUSTER INFO`.
+for a single-node test cluster, you can set `bootstrap = true` (or `--cluster-bootstrap`) so the first node immediately claims all 16,384 slots. if you later add nodes to a bootstrapped node with `CLUSTER MEET`, move slots to them with `ember-cli cluster rebalance` or `ember-cli cluster reshard` (do not run `CLUSTER ADDSLOTS` on slots the bootstrap node already owns).
 
 **production topology**
 
-for a fault-tolerant cluster:
+for fault tolerance:
 
-- minimum 3 primaries, each owning a portion of the 16384 slots
-- at least one replica per primary
-- primaries and replicas should be on separate physical hosts or availability zones
+- run at least 3 primaries splitting the 16,384 hash slots
+- attach at least 1 replica per primary
+- place primaries and their replicas on separate hosts or availability zones
 
-a 3-primary / 3-replica setup (6 nodes total) can survive the loss of any single node without data loss or service interruption.
+a 3-primary / 3-replica cluster (6 nodes) tolerates the loss of any single node without downtime.
 
 **failover**
 
-manual failover:
-
-```
-CLUSTER FAILOVER
-```
-
-run this on a replica to promote it to primary. the outgoing primary will demote itself cleanly if it is reachable.
-
-automatic failover triggers when a primary is unreachable. its replicas hold an epoch-based election, and the first to collect votes from a majority of all primaries, the failed one included, takes over. a primary votes for one replica per failed primary, so two replicas can't both take over. the cluster should recover within a few seconds of failure detection.
-
-automatic failover needs at least three primaries: with two, the one left can't form a majority of two on its own. a primary that can't reach a majority of the primaries stops taking writes, so the same rule keeps a cut-off primary from accepting writes the majority is about to replace.
+run `CLUSTER FAILOVER` on a replica to promote it manually. automatic failover triggers when a primary becomes unreachable: its replicas run an epoch-based election ranked by replication offset, and the winner needs votes from a majority of all primaries (including the failed one). automatic failover requires at least 3 primaries; a primary isolated in a minority partition stops accepting writes with `CLUSTERDOWN`.
 
 **resharding**
 
-use the CLI to move slots between nodes:
+use `ember-cli` to move slots between nodes live without downtime (put connection flags like `-a` before the `cluster` subcommand):
 
 ```bash
-ember-cli cluster reshard
-ember-cli cluster rebalance
+# move 1000 slots from one primary to another
+ember-cli -a <password> cluster reshard 10.0.1.11:6379 \
+  --slots 1000 --from <source-node-id> --to <target-node-id>
+
+# or rebalance slots evenly across all primaries
+ember-cli -a <password> cluster rebalance 10.0.1.11:6379
 ```
 
-resharding migrates keys live without downtime. clients receive `MOVED` or `ASK` redirects during migration and should follow them automatically. while a slot moves, the old owner serves the keys it still has and sends clients to the new owner for the rest, so keys written during the move land on the new owner. a command whose keys are split between the two gets `TRYAGAIN`. if the nodes have a password, `ember-cli cluster reshard -a <password>` passes it to `MIGRATE`.
-
----
+while a slot migrates, the source serves keys it still owns and returns `ASK` redirects for keys already moved or absent, while commands spanning both sides receive `TRYAGAIN`. once the move finishes, clients receive `MOVED` and update their slot map.
 
 ## 8. backup and restore
 
 **taking a backup**
 
-```
+```text
 BGSAVE
 ```
 
-this writes a snapshot of the current dataset to the `data-dir`. the snapshot is consistent as of the moment `BGSAVE` was issued. it runs in the background; use `LASTSAVE` to check when it completed.
-
-for AOF-enabled deployments, the snapshot plus the AOF written after the snapshot together represent the full durable state.
+this writes a consistent per-shard snapshot (`shard-{id}.snap`) to `data-dir` and updates `LASTSAVE` once every shard finishes. with AOF enabled, the snapshots plus the AOF files together hold the full durable state.
 
 **automated backups**
 
-schedule a cron job or external orchestration to:
+either enable `save-interval-secs` in `ember.toml` or schedule a cron job that:
 
-1. issue `BGSAVE` via the CLI or a client
-2. wait for the save to complete (`LASTSAVE` changes)
-3. copy the `data-dir` contents to remote storage (S3, GCS, etc.)
+1. runs `ember-cli BGSAVE` (or checks `LASTSAVE`)
+2. copies the contents of `data-dir` to remote storage (S3, GCS, etc.), copying `.snap` files before `.aof` files so the AOF tail is at least as recent as the snapshot
 
-for AOF-enabled deployments, also copy the current AOF file. make sure to copy both files in a consistent order (snapshot first, then AOF) so that the AOF tail is always at least as recent as the snapshot.
+if encryption at rest is enabled, back up your encryption key separately from the data directory.
 
 **restore**
 
-to restore from a backup:
+1. stop the running `ember-server` process
+2. copy the backed-up `.snap` and `.aof` files into `data-dir`
+3. start `ember-server` with the same `shards` count and `data-dir` (and the same `--encryption-key-file` if encrypted)
 
-1. stop the running ember instance (if any)
-2. copy the snapshot and AOF files into `data-dir`
-3. start ember pointing at that `data-dir`
-
-ember will automatically detect the snapshot and AOF on startup, load the snapshot first, then replay the AOF tail. no manual intervention is needed.
-
----
-
-*keep this checklist close when provisioning new instances. most production incidents trace back to one of these areas being missed during initial setup.*
+on startup, each shard loads its snapshot (dropping keys whose TTL expired while stopped) and replays any newer AOF records automatically.

@@ -1,107 +1,88 @@
 # contributing to ember
 
-thanks for your interest in contributing to ember. this document covers the
-development workflow and standards we follow.
+thanks for your interest in contributing to ember. this document covers the development workflow and standards used in this repository.
 
 ## getting started
 
 ```bash
-# clone the repo
 git clone https://github.com/kacy/ember
 cd ember
-
-# build and test
 make check
 ```
 
 ## development workflow
 
-1. **create a branch** from `main` for your work
-   - use descriptive names: `feat/add-pubsub`, `fix/memory-leak`, `docs/api-examples`
+1. create a branch from `main` with a descriptive name (for example `feat/add-pubsub`, `fix/memory-leak`, or `docs/api-examples`).
+2. make your changes following the code standards below.
+3. run the local checks before committing:
 
-2. **make changes** following the code standards below
-
-3. **run checks** before committing:
    ```bash
-   make check  # runs fmt, clippy, and tests
+   make check  # runs fmt-check, clippy, and tests with protobuf,grpc,vector,encryption
    ```
 
-   `make check` uses `--features protobuf,grpc`. CI additionally builds with
-   the `vector` feature enabled, so if you touch vector code (`V*` commands),
-   also run:
+4. if you modify the gRPC schema (`proto/ember/v1/ember.proto`), regenerate the client bindings and run the drift check so CI passes:
+
    ```bash
-   cargo clippy --workspace --features protobuf,grpc,vector -- -D warnings
+   make proto-go
+   make proto-py
+   make proto-ts
+   bash scripts/check-client-drift.sh
    ```
 
-4. **regenerate clients if you changed the proto.** The canonical gRPC schema
-   is `proto/ember/v1/ember.proto`. If you change it, regenerate all three
-   client stubs or the `client proto drift` CI job will fail your PR:
-   ```bash
-   make -C clients/ember-go proto-gen
-   make -C clients/ember-py proto-gen
-   make -C clients/ember-ts proto-gen
-   ```
-   (`scripts/check-client-drift.sh` verifies every rpc in the proto is present
-   in each client.)
-
-5. **commit** with clear messages:
-   - use lowercase, present tense: `add pubsub support`, `fix memory tracking bug`
-   - keep commits atomic and focused
-
-6. **open a pull request** against `main`
-   - include a summary of changes
-   - describe what was tested
-   - note any design considerations
+5. commit with concise, lowercase, present-tense messages (such as `add pubsub support` or `fix memory tracking bug`), keeping commits focused.
+6. open a pull request against `main` summarizing the change, what you tested, and any design tradeoffs.
 
 ## continuous integration
 
-Every PR runs the following jobs (see `.github/workflows/ci.yml`); they must
-pass before merge:
+every PR runs the jobs in `.github/workflows/ci.yml`:
 
-- **check** — `cargo fmt --check`, `clippy -D warnings`, and `cargo check`,
-  all with `--features protobuf,grpc,vector`
-- **test** — unit and integration tests on Ubuntu and macOS
-- **build** — release build + binary artifact
-- **msrv (1.93)** — builds against the pinned minimum supported Rust version
-- **go / python / ts client** — build and test each client library
-- **client proto drift** — asserts the clients are regenerated from the proto
-- **helm lint**, **docker build**, and a **security** advisory audit
+- `check`: `cargo fmt --check` and `cargo clippy --workspace --all-targets --features protobuf,grpc,vector,encryption -- -D warnings`
+- `test`: workspace unit and integration tests with `--features protobuf,grpc,vector,encryption` on Ubuntu and macOS
+- `build`: release build and binary artifact
+- `msrv (1.93)`: verifies compilation on the pinned minimum supported Rust version
+- `go / python / ts client`: builds and tests each gRPC client library
+- `client proto drift`: verifies generated stubs and bundled proto stay in sync with `proto/ember/v1/ember.proto`
+- `helm lint`, `docker build`, and a `security` advisory audit
 
-Run `make check` locally to cover the core Rust checks before pushing.
+run `make check` locally to cover the core Rust checks before pushing.
 
 ## code standards
 
 ### style
 
-- run `cargo fmt` before committing
-- run `cargo clippy` with warnings as errors
-- no `unwrap()` in library code — use proper error handling
-- no `unsafe` without a comment explaining why
+- run `cargo fmt --all` before committing
+- run `cargo clippy` with `-D warnings`
+- avoid `unwrap()` in library code; propagate or handle errors explicitly
+- document every `unsafe` block with a safety comment explaining why it is sound
 
 ### documentation
 
-- every public item needs a doc comment
-- include examples for complex apis
+- add doc comments to public items
+- include usage examples for non-obvious APIs
 - document panic conditions and performance characteristics
 
 ### testing
 
-- add tests for new functionality
-- focus on edge cases and error paths
-- run the full test suite before submitting
+- add tests for new behavior, focusing on edge cases and error paths
+- run the full test suite before opening a PR
 
 ## project structure
 
-```
+```text
 crates/
-├── ember-server/     # main server binary
-├── ember-core/       # sharded engine and data structures
-├── ember-protocol/   # resp3 parsing and commands
-├── ember-persistence/# aof and snapshots
-├── ember-cluster/    # distributed clustering (gossip, slots, failover)
-└── ember-cli/        # command-line client
+├── ember-server/      # main server binary
+├── ember-core/        # sharded engine and data structures
+├── ember-protocol/    # RESP3 parsing and commands
+├── ember-persistence/ # AOF and snapshots
+├── ember-cluster/     # distributed clustering (gossip, slots, failover)
+├── ember-client/      # async RESP3 Rust client library
+└── ember-cli/         # command-line client (REPL, cluster subcommands, benchmark)
+clients/
+├── ember-go/          # Go gRPC client
+├── ember-py/          # Python gRPC client
+└── ember-ts/          # TypeScript gRPC client (npm: emberdb)
 ```
 
-## questions?
+## questions
 
-open an issue or start a discussion — we're happy to help.
+open an issue or start a discussion on GitHub.

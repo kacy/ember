@@ -1,138 +1,122 @@
 # troubleshooting
 
-common problems and how to fix them.
-
----
+common problems and how to diagnose or fix them.
 
 ## connection issues
 
 **"DENIED: protected mode is enabled"**
 
-ember turns on protected mode when the `default` user needs no password and the server is bound to a non-loopback address such as `0.0.0.0`. it then accepts RESP, gRPC and metrics connections from loopback clients only, so a server without a password is not exposed on a public interface by accident.
+ember enables protected mode when the `default` user has no password and the server binds to a non-loopback address such as `0.0.0.0`. in that state, RESP, gRPC, and metrics listeners only accept loopback connections so an unauthenticated instance is not exposed on a public interface by accident.
 
-fix: either give the `default` user a password, with `requirepass <password>` in your config or a rule in the ACL file, or explicitly bind to the loopback interface with `bind 127.0.0.1`. in a container, where clients arrive through the container network, `protected-mode = "no"` (or `EMBER_PROTECTED_MODE=no`) turns the check off. the docker compose quickstart and the helm chart do this.
-
----
+fix: give the `default` user a password via `requirepass` (or in your `--aclfile`), or bind to `127.0.0.1`. on a private container network where clients connect over the container bridge, set `protected-mode = "no"` (or `EMBER_PROTECTED_MODE=no`). the docker compose quickstart and Helm chart set this by default.
 
 **connection refused**
 
-first, confirm the server is actually running and listening on the expected address and port:
+first, confirm the server is running and listening on the expected address and port (connection flags go before the command):
 
+```bash
+ember-cli --host 127.0.0.1 --port 6379 PING
 ```
-ember-cli ping --host 127.0.0.1 --port 6379
-```
 
-if it is running, check:
-- `bind` in your config — if set to `127.0.0.1`, connections from remote hosts will be refused
-- `port` in your config — default is 6379
-- `maxclients` — if the limit is reached, new connections are rejected; check `INFO clients` for `connected_clients` and `rejected_connections`
+if the process is running, check:
 
----
+- `bind`: if set to `127.0.0.1`, remote hosts cannot connect
+- `port`: defaults to `6379` (`port = 0` disables the plaintext listener)
+- `maxclients`: if reached, new connections are rejected; compare `connected_clients` against `max_clients` in `INFO clients` and check `ember_connections_rejected` on `/metrics`
 
 **TLS handshake failure**
 
-verify that the paths in your config are correct and the files are readable by the ember process:
+verify that the configured paths exist and are readable by the `ember-server` process:
 
-- `tls-cert-file` — server certificate (PEM)
-- `tls-key-file` — private key (PEM)
-- `tls-ca-cert-file` — required when mTLS is enabled; clients must present a cert signed by this CA
+- `tls-cert-file`: server certificate (PEM)
+- `tls-key-file`: private key (PEM)
+- `tls-ca-cert-file`: CA bundle for client verification (enables mTLS automatically when `tls-auth-clients = "auto"`)
 
-a mismatch between the server cert's common name / SAN and the hostname the client connects to will also cause failures. check with:
+a mismatch between the server certificate's CN/SAN and the hostname the client connects to also fails verification. test the handshake directly with:
 
-```
+```bash
 openssl s_client -connect host:port -CAfile ca.pem
 ```
 
----
+also make sure you are connecting to `tls-port` (for RESP over TLS) or `grpc-port` (for gRPC over TLS), not the plaintext RESP `port`.
 
 **"too many connections"**
 
-`INFO clients` shows current connection count. if you are hitting the `maxclients` limit:
+`INFO clients` reports `connected_clients` and `max_clients`. if you are hitting `maxclients` (default `10000`):
 
-- increase `maxclients` in your config (default is 10000)
-- audit your application for connection leaks — connections that are opened but never closed accumulate quickly under load
-- use a connection pool in your client library with a bounded size
-
----
+- increase `maxclients` in `ember.toml` or via `--maxclients`
+- check applications for connection leaks where clients open connections without closing or pooling them
+- use a bounded client-side connection pool and configure `idle-timeout-secs` so abandoned connections are closed
 
 ## memory issues
 
 **"ERR OOM command not allowed when used memory > 'maxmemory'"**
 
-ember is refusing writes because it has hit the configured memory ceiling.
+ember is rejecting writes because tracked memory reached the effective memory limit (90% of `maxmemory`).
 
 options:
-- increase `maxmemory` if the host has headroom
-- switch to an eviction policy that automatically frees space: `allkeys-lru` is a safe default for cache workloads, `volatile-lru` for workloads that mix cached and persistent data
 
-```
+- raise `maxmemory` if the host has headroom
+- switch `maxmemory-policy` to `allkeys-lru` so ember evicts least-recently-used keys automatically (ember supports `noeviction` and `allkeys-lru`)
+
+both settings can be changed live:
+
+```text
 CONFIG SET maxmemory 4gb
 CONFIG SET maxmemory-policy allkeys-lru
 ```
 
----
-
 **memory keeps growing**
 
-the most common cause is keys without a TTL in a cache workload — they accumulate indefinitely.
+the most common cause in cache workloads is keys written without a TTL.
 
-audit key patterns with SCAN (do not use KEYS in production — it blocks):
+audit key patterns with `SCAN` (avoid `KEYS` in production because it scans the full keyspace):
 
-```
+```text
 SCAN 0 MATCH * COUNT 100
 ```
 
-check TTL on a sample of keys:
+check TTLs on sample keys:
 
-```
+```text
 TTL some-key
 ```
 
-if large numbers of keys have TTL -1 (no expiry), update your application to set TTLs, or switch to an `allkeys-*` eviction policy so ember can reclaim them automatically.
+if many keys return `-1` (no expiry), set TTLs in your application or switch `maxmemory-policy` to `allkeys-lru` so ember can reclaim space.
 
----
+**high resident memory (RSS vs tracked memory)**
 
-**high memory fragmentation**
+compare `used_memory_rss` against `used_memory` in `INFO memory`. a large gap usually points to allocator fragmentation from workloads that allocate and delete values of varying sizes, or transparent huge pages on builds without jemalloc.
 
-fragmentation builds up over time, especially with workloads that frequently delete and reallocate keys of varying sizes. `INFO memory` reports `mem_fragmentation_ratio` — values above 1.5 are worth investigating.
-
-- a controlled restart compacts memory immediately
-- ember is built with jemalloc by default, which has better fragmentation behavior than the system allocator; if you are running a custom build, verify jemalloc is enabled
-
----
+- a rolling restart compacts heap memory immediately
+- default builds use jemalloc with THP disabled (`thp:never`); if you built without the `jemalloc` feature, check that host THP is set to `madvise` or `never`
 
 ## persistence issues
 
 **"ERR the aof can't be written"**
 
-a shard failed to write or fsync its AOF, usually because the data directory is out of space. it rejects writes until a retry succeeds, and it retries once a second. reads still work. immediate steps:
+a shard failed to write or fsync its AOF, usually because the disk holding `data-dir` is full. the shard rejects writes until a retry succeeds (it retries once per second); reads continue to work.
 
-1. free space on the current volume (clear logs, old snapshots, etc.)
+1. free disk space on the volume (logs, old backups, etc.)
 2. or move `data-dir` to a larger volume and restart
 
-if you are running AOF, the rewrite process creates a temporary file that can be as large as the current AOF — make sure the volume has at least 2x the current AOF size available.
-
----
+note that `BGREWRITEAOF` writes temporary snapshot files alongside existing data before replacing them, so leave sufficient disk headroom.
 
 **slow startup**
 
-startup time is proportional to the size of the data being replayed. a large AOF file can take a while to process.
+startup time scales with the size of the largest shard's snapshot and AOF tail.
 
-- run `BGREWRITEAOF` periodically to compact the AOF down to the minimal set of records needed to reconstruct the current state
-- if you have both a snapshot and an AOF, ember uses the snapshot as a base and only replays the AOF tail — keeping snapshots recent reduces replay time significantly
-
----
+- run `BGREWRITEAOF` periodically to compact long AOF histories
+- keep snapshots recent (via `BGSAVE` or `save-interval-secs`) so startup loads the snapshot and replays only the remaining AOF tail
 
 **server exits at startup with "failed to load snapshot" or "failed to read aof"**
 
-a shard couldn't read one of its files, so the server stopped without changing any of them. the log line names the file and the reason.
+a shard could not read one of its files, so the server exited without modifying anything on disk. the error message names the file and reason:
 
-- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `encryption-key-file` that wrote the files
-- `file is not encrypted but an encryption key was provided`: the files were written without encryption, and a server with a key reads only encrypted files. start without `encryption-key-file`, or move the files out of `data-dir`. to encrypt existing data, start an empty server with the key and `appendonly` on as a replica of the unencrypted one. it writes everything it receives in encrypted form
-- `unsupported format version`: another version of ember wrote the files in a layout this one doesn't read. start that version again, or move the files out of `data-dir` to start without them
-- `crc32 mismatch`, `frame length failed its check`, `invalid magic bytes` or `unknown record tag`: the file is damaged. restore it from a backup, or move it out of `data-dir` to start without it. moving it out loses the data it holds
-
----
+- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `encryption-key-file` that wrote those files
+- `file is not encrypted but an encryption key was provided`: the files on disk are plaintext, and a server configured with an encryption key refuses plaintext files. start without `encryption-key-file`, or move the files out of `data-dir`. to encrypt existing data, start an empty server with `--encryption-key-file` and `--appendonly` as a replica of the unencrypted instance so it writes all replicated data encrypted
+- `unsupported format version`: another version of ember wrote the files in an incompatible layout. start that version again, or move the files out of `data-dir` to start clean
+- `crc32 mismatch`, `frame length failed its check`, `invalid magic bytes`, or `unknown record tag`: the file is corrupted. restore from a backup, or remove the file to start without it (which loses that shard's data)
 
 **data loss after crash**
 
@@ -144,175 +128,147 @@ check your `appendfsync` setting:
 | `everysec` | fsync once per second | a machine crash can lose up to ~1 second |
 | `no` | OS decides when to fsync | a machine crash can lose more than a second |
 
-a crash of the ember process alone loses no acknowledged write under any policy: each write reaches the OS before its reply.
-
-if you need zero data loss guarantees, use `appendfsync always`. for most workloads, `everysec` is a reasonable tradeoff.
-
----
+a crash of the `ember-server` process alone loses no acknowledged write under any policy because each write reaches the OS before its reply is sent. use `appendfsync = "always"` if you cannot tolerate losing writes on a host crash or power loss.
 
 ## performance issues
 
-**high P99 latency**
+**high p99 latency**
 
-high tail latency usually points to a slow command blocking the event loop. check SLOWLOG:
+high tail latency usually points to an expensive O(N) command stalling a shard. check the slow log:
 
-```
+```text
 SLOWLOG GET 10
 ```
 
 common culprits:
-- `KEYS *` — scans the entire keyspace; replace with SCAN
-- `SMEMBERS` on large sets — returns all members in one shot; use `SSCAN` for large sets
-- `LRANGE` with a large range on a long list
-- `SORT` without a LIMIT on a large collection
 
-any O(N) command where N is large will spike latency for other clients sharing that connection or shard.
-
----
+- `KEYS *` scanning the entire keyspace (use `SCAN` instead)
+- `SMEMBERS` on large sets (use `SSCAN`)
+- `LRANGE` with wide bounds on long lists
+- `SORT` without `LIMIT` on large collections
 
 **throughput below expected**
 
-a few things to check:
+check these three factors first:
 
-- **pipeline depth** — single-command-per-roundtrip throughput is network-bound. use pipelining (`-P` flag in ember-cli benchmark, or batching in your client library) to get close to peak throughput
-- **number of shards** — shards default to the number of logical CPU cores. if you have explicitly set a lower value, throughput will be proportionally capped
-- **client concurrency** — a single non-pipelined client will not saturate the server; use multiple concurrent clients or connections
-
----
+- pipeline depth: sending one command per round trip is network-bound; enable pipelining in your client (`-P` in `ember-cli benchmark`)
+- shard count: defaults to logical CPU cores; setting `--shards` lower caps throughput proportionally
+- client concurrency: a single non-pipelined connection will not saturate a multi-shard server
 
 **CPU not fully utilized**
 
-ember uses a thread-per-shard model. if CPU usage is low:
+ember uses one worker thread per shard. if CPU usage stays low under load:
 
-- verify that `shards` in your config matches (or is close to) the number of CPU cores available
-- check that `SO_REUSEPORT` is enabled for the listener — this allows multiple acceptor threads to distribute incoming connections without a bottleneck at the accept syscall
-- look at `INFO stats` for `total_commands_processed` over time to confirm the server is actually receiving load
-
----
+- verify `shards` matches the cores allocated to the process (especially inside containers with CPU limits)
+- verify clients are actually generating concurrent or pipelined traffic by checking `total_commands_processed` in `INFO stats` or `rate(ember_commands_total[1m])` on `/metrics`
 
 ## cluster issues
 
 **MOVED errors in client**
 
-`MOVED` is ember's way of telling the client that a key lives on a different node. this is expected behavior in cluster mode — it is not an error in the server.
-
-the fix is on the client side: use a cluster-aware client that automatically follows `MOVED` redirects and maintains a slot map. most Redis-compatible clients have a cluster mode option.
-
----
+`MOVED` tells the client which node owns a key's hash slot. this is normal cluster routing, not a server bug. use a cluster-aware Redis client that caches the slot map and follows `MOVED` and `ASK` redirects automatically.
 
 **cluster formation fails**
 
-when bringing up a new cluster:
+when bringing up a cluster:
 
-- every node needs to be reachable on two ports: the data port (default 6379) and the gossip port (data port + 10000, so 16379 by default). check firewall rules for both
-- if `cluster-auth-pass` is set, it must be identical on every node — a mismatch will cause nodes to reject each other's gossip messages silently
-- use `CLUSTER INFO` on each node to see its view of the cluster state and `CLUSTER NODES` to see which peers it knows about
-
----
+- every node must be reachable on both its data port (default `6379`) and its gossip port (`port + cluster.port-offset`, `16379` by default)
+- if `cluster.auth-pass` is set (required off loopback), it must match on every node or gossip packets are dropped silently
+- keep system clocks within 30 seconds of each other via NTP (signed gossip messages older or newer than 30 seconds are dropped)
+- inspect `CLUSTER INFO` and `CLUSTER NODES` on each node to check its topology view
 
 **split-brain**
 
-if a network partition separates nodes, each side keeps its own view of the cluster. a replica is promoted only when a majority of all primaries, its failed primary included, vote for it, so the minority side cannot elect new primaries. a primary cut off on the minority side rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` once it has marked the other primaries as unreachable, and serves reads only. writes it accepted before then, during the failure detection timeout, can still be lost when the majority promotes one of its replicas.
+if a network partition separates nodes, a replica can only win promotion with votes from a majority of all primaries (including the failed primary), so a minority partition cannot elect a new primary. a primary isolated from a majority rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` and serves reads only. writes accepted before failure detection fired can still be lost when the majority promotes a replica.
 
 to recover:
+
 1. restore network connectivity between partitions
-2. check `CLUSTER NODES` on each node until every node shows the same owner for each slot
-3. `CLUSTER INFO` will show `cluster_state:ok` when every slot has a live owner
+2. check `CLUSTER NODES` on each node until every node agrees on slot owners
+3. confirm `CLUSTER INFO` reports `cluster_state:ok`
 
-if a primary is permanently lost and none of its replicas can win an election, its slots stay assigned to it until you move them by hand. on the node that should take over each slot, run `CLUSTER SETSLOT <slot> NODE <that node's id>`, which claims the slot at a new config epoch, then `CLUSTER FORGET <lost node id>` on every node. do this only when the lost node will not come back, since any writes it held are gone.
-
----
+if a primary is permanently lost and no replica can win an election, reassign its slots manually on the replacement node with `CLUSTER SETSLOT <slot> NODE <replacement-node-id>` (claiming them at a new config epoch), then run `CLUSTER FORGET <lost-node-id>` on every node. do this only when the lost node will not return.
 
 **slot migration stuck**
 
-a migration can stall if the destination node becomes unreachable mid-transfer.
+a migration can stall if the source or destination node becomes unreachable mid-transfer. inspect cluster state with `CLUSTER NODES` and `ember-cli cluster check <host:port>`.
 
-check the current state:
+to clear an importing or migrating state for a stuck slot, run on both the source and destination nodes:
 
-```
-CLUSTER INFO
-```
-
-look for `cluster_migrating_slots` or `cluster_importing_slots` with non-zero values. to reset a stuck migration:
-
-```
+```text
 CLUSTER SETSLOT <slot> STABLE
 ```
 
-run this on both the source and destination nodes. the slot will return to its original owner and you can retry the migration when the cluster is healthy.
-
----
+this returns the slot to stable ownership so you can retry resharding once both nodes are healthy.
 
 ## debugging tools
 
 **INFO**
 
-`INFO` returns a snapshot of server state. useful sections:
+run `INFO` with no arguments for all seven sections, or pass a single section name:
 
-- `INFO server` — version, uptime, config file path
-- `INFO memory` — used memory, fragmentation ratio, eviction stats
-- `INFO clients` — connected clients, blocked clients, rejected connections
-- `INFO stats` — ops/sec, hits vs misses, expired keys
-- `INFO keyspace` — key counts and TTL stats per database
-- `INFO persistence` — AOF and snapshot status
+- `INFO server`: version, PID, uptime, shard count, port, `hz`, config file path
+- `INFO clients`: `connected_clients`, `max_clients`
+- `INFO memory`: `used_memory`, `used_memory_rss`, `max_memory`, `max_memory_effective`
+- `INFO persistence`: `aof_enabled`, `aof_last_bgrewrite_status`, `rdb_last_save_time`
+- `INFO stats`: total connections/commands, expired/evicted keys, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
+- `INFO keyspace`: `db0` key count, expires, and `used_bytes`
+- `INFO replication`: role, connected replicas, `sync_full`, or primary link info
 
-```
+```text
+INFO
 INFO memory
-INFO all
 ```
-
----
 
 **SLOWLOG**
 
-records commands that exceeded the slowlog threshold (default 10ms):
+records commands slower than `slowlog-log-slower-than` (default 10 ms):
 
-```
-SLOWLOG GET 25        -- last 25 slow commands
-SLOWLOG LEN           -- total entries in log
-SLOWLOG RESET         -- clear the log
-CONFIG SET slowlog-log-slower-than 5000   -- threshold in microseconds
-```
+```text
+# last 25 slow commands
+SLOWLOG GET 25
 
----
+# total entries in the slow log
+SLOWLOG LEN
+
+# clear the slow log
+SLOWLOG RESET
+
+# change threshold to 5 ms (in microseconds)
+CONFIG SET slowlog-log-slower-than 5000
+```
 
 **MONITOR**
 
-streams every command processed by the server in real time. useful for debugging unexpected writes or identifying which client is sending a particular command:
+streams every command processed by the server in real time:
 
-```
+```text
 MONITOR
 ```
 
-use this sparingly — it adds overhead proportional to command throughput and will slow down a loaded server.
-
----
+use this sparingly in production because broadcasting every command adds overhead proportional to throughput.
 
 **CONFIG GET**
 
-inspect any runtime configuration value without restarting:
+inspect live configuration values without restarting:
 
-```
+```text
 CONFIG GET maxmemory
 CONFIG GET appendfsync
-CONFIG GET "*"          -- dump all settings
+CONFIG GET "*"
 ```
-
----
 
 **Prometheus metrics**
 
-if the metrics endpoint is enabled (default `/metrics` on port 9100), you get labeled histograms for command latency, counters for hits/misses, and gauges for memory and connection state. this is the best way to understand behavior over time rather than point-in-time snapshots.
-
----
+when enabled with `--metrics-port` / `metrics-port` (disabled by default; `0`), ember serves `/metrics` (per-command counters and latency histograms, memory and key gauges, connection and auth counters, replication lag) and `/health`.
 
 **CLUSTER INFO / CLUSTER NODES**
 
-for cluster deployments, these two commands are the first thing to check when something looks wrong:
+for cluster deployments, start here:
 
-```
-CLUSTER INFO       -- overall cluster health and slot coverage
-CLUSTER NODES      -- per-node state, role, and assigned slots
+```text
+CLUSTER INFO
+CLUSTER NODES
 ```
 
-a healthy cluster will show `cluster_state:ok` and `cluster_slots_assigned:16384`.
+a healthy cluster reports `cluster_state:ok` and `cluster_slots_assigned:16384`.

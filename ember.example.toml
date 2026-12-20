@@ -18,7 +18,7 @@
 # --- connections ---
 
 # maxclients = 10000              # max simultaneous client connections
-# idle-timeout-secs = 300         # close connections idle, or not reading replies, for N seconds (0 = never)
+# idle-timeout-secs = 300         # close idle connections after N seconds (0 disables idle timeout; write timeout still defaults to 300s)
 # max-pipeline-depth = 10000      # max pipelined commands per connection
 # max-auth-failures = 10          # disconnect after N failed AUTH attempts
 
@@ -49,6 +49,10 @@
 # tls-key-file = ""               # path to server private key (PEM)
 # tls-ca-cert-file = ""           # CA cert for client verification (PEM)
 # tls-auth-clients = "auto"       # require client certificates ("auto", "yes", or "no"; auto enables mTLS when CA cert is set)
+
+# --- protected mode ---
+
+# protected-mode = "yes"          # refuse remote clients when default user has no password on public binds ("yes" or "no")
 
 # --- notifications ---
 
