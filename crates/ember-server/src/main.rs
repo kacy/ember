@@ -15,16 +15,19 @@ mod acl;
 mod cluster;
 mod config;
 mod connection;
-mod connection_common;
 #[cfg(feature = "grpc")]
 mod grpc;
 mod keyspace_notifications;
 mod metrics;
+mod monitor;
+mod process_stats;
 mod pubsub;
 mod replication;
 mod server;
+mod session;
 mod slowlog;
 mod tls;
+mod validation;
 mod write_timeout;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -935,7 +938,7 @@ async fn main() {
     let acl = build_acl_state(&cfg);
     let protected_mode = parse_yes_no(&cfg.protected_mode, "protected-mode");
 
-    let result = server::run_threaded(server::ServerArgs {
+    let result = server::run(server::ServerArgs {
         addr,
         shard_count,
         config: engine_config,

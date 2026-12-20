@@ -88,9 +88,7 @@ pub(crate) fn verify_crc32_values(computed: u32, stored: u32) -> Result<(), Form
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // write helpers
-// ---------------------------------------------------------------------------
 
 /// Writes a `u8` to the writer.
 pub(crate) fn write_u8(w: &mut impl Write, val: u8) -> io::Result<()> {
@@ -147,9 +145,7 @@ pub(crate) fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
     w.write_all(data)
 }
 
-// ---------------------------------------------------------------------------
 // read helpers
-// ---------------------------------------------------------------------------
 
 /// Reads a `u8` from the reader.
 pub(crate) fn read_u8(r: &mut impl Read) -> Result<u8, FormatError> {
@@ -243,9 +239,7 @@ pub(crate) fn read_exact(r: &mut impl Read, buf: &mut [u8]) -> Result<(), Format
     })
 }
 
-// ---------------------------------------------------------------------------
 // bounds & validation helpers
-// ---------------------------------------------------------------------------
 
 /// Caps pre-allocation to avoid huge upfront reservations from corrupt count fields.
 pub(crate) fn capped_capacity(count: u32) -> usize {
@@ -348,9 +342,7 @@ pub(crate) fn read_finite_f32s(r: &mut impl Read, dim: u32) -> Result<Vec<f32>, 
     Ok(vector)
 }
 
-// ---------------------------------------------------------------------------
 // filesystem helpers
-// ---------------------------------------------------------------------------
 
 /// Opens `path` using `opts`, setting `0o600` permissions on Unix.
 pub(crate) fn open_private_file(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {

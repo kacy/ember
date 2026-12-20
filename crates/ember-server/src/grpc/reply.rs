@@ -192,9 +192,7 @@ pub(super) fn keyed(frame: Frame) -> Result<Option<(String, Frame)>, Status> {
     Ok(Some((string(key)?, elements)))
 }
 
-// ---------------------------------------------------------------------------
 // Common tonic Response wrappers
-// ---------------------------------------------------------------------------
 
 pub(super) fn int_response(frame: Frame) -> Result<Response<proto::IntResponse>, Status> {
     Ok(Response::new(proto::IntResponse { value: int(frame)? }))

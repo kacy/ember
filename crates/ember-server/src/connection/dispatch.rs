@@ -8,11 +8,11 @@ use ember_core::{Engine, ShardRequest, ShardResponse};
 use ember_protocol::{Command, Frame};
 
 use crate::cluster::SlotCheck;
-use crate::connection_common::{
-    frame_to_monitor_args, validate_command_sizes, MonitorEvent, Session,
-};
+use crate::monitor::{frame_to_monitor_args, MonitorEvent};
 use crate::server::ServerContext;
+use crate::session::Session;
 use crate::slowlog::SlowLog;
+use crate::validation::validate_command_sizes;
 
 use super::exec::ExecCtx;
 use super::route::Routing;

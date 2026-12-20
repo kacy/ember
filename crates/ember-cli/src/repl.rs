@@ -251,9 +251,7 @@ fn history_file() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".emberkv_history"))
 }
 
-// -----------------------------------------------------------------------
 // tokenizer
-// -----------------------------------------------------------------------
 
 /// Tokenizes a command string into individual arguments.
 ///
@@ -319,9 +317,7 @@ pub(crate) fn tokenize(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-// -----------------------------------------------------------------------
 // rustyline helper (completer, hinter, highlighter)
-// -----------------------------------------------------------------------
 
 struct EmberHelper {
     color: bool,

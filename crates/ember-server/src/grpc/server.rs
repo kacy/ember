@@ -9,7 +9,7 @@ use ember_protocol::Command;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status, Streaming};
 
-use crate::connection_common::Session;
+use crate::session::Session;
 
 use super::proto::ember_cache_server::EmberCache;
 use super::{proto, reply, session_of, EmberService};

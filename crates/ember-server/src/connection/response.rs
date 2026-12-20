@@ -4,13 +4,19 @@ use bytes::Bytes;
 use ember_core::{ShardResponse, TtlResult, Value};
 use ember_protocol::Frame;
 
-use crate::connection_common::clamp_ttl;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
 use crate::slowlog::SlowLog;
 
 use super::exec::{oom_error, scored_to_frame, wrongtype_error};
 use super::{PendingResponse, ResponseTag};
+
+/// Converts a remaining TTL to a reply integer. A TTL past `i64::MAX`
+/// becomes `i64::MAX` instead of wrapping to a negative value, which a
+/// client would read as "no expiry" or "missing key".
+fn clamp_ttl(ttl: u64) -> i64 {
+    i64::try_from(ttl).unwrap_or(i64::MAX)
+}
 
 /// Resolves a `PendingResponse` into a `Frame`, recording timing if
 /// applicable and publishing the command's keyspace event.

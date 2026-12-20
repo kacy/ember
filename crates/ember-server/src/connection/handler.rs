@@ -12,17 +12,37 @@ use ember_protocol::{parse_request, Command, Frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
 
-use crate::connection_common::{
-    format_monitor_event, validate_command_sizes, Session, TransactionState, MAX_CHANNEL_LEN,
-};
+use crate::monitor::format_monitor_event;
 use crate::pubsub::{PubMessage, PubSubManager, Subscriber};
 use crate::server::ServerContext;
+use crate::session::Session;
+use crate::validation::{validate_command_sizes, MAX_CHANNEL_LEN};
 
 use super::ConnDeps;
 
 /// Maximum duration a blocking pop (`BLPOP`/`BRPOP`) may wait, even when the
 /// client passes `0` or a very large finite timeout.
 const MAX_BLOCKING_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Per-connection transaction state for MULTI/EXEC/DISCARD.
+///
+/// When a client sends MULTI, subsequent commands are queued as raw frames
+/// rather than dispatched. EXEC replays them in order and collects results
+/// into a single Array response. DISCARD drops the queue.
+pub(super) enum TransactionState {
+    /// Normal mode — commands are dispatched immediately.
+    None,
+    /// Queuing mode — frames accumulate until EXEC or DISCARD.
+    Queuing {
+        queue: Vec<Frame>,
+        /// Bytes the queue and the watched keys hold, which may not pass
+        /// `max_command_memory`: a transaction counts as one command.
+        bytes: usize,
+        /// Set when a command in the queue had a parse error, or the queue
+        /// grew too large. EXEC returns EXECABORT instead of executing.
+        error: bool,
+    },
+}
 
 /// Outcome of [`handle_blocking_pop_cmd`].
 pub(super) enum BlockingPopExit {

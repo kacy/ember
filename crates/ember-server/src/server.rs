@@ -21,8 +21,8 @@ use crate::acl::SharedAclState;
 use crate::cluster::ClusterCoordinator;
 use crate::config::{ConfigRegistry, ConnectionLimits};
 use crate::connection;
-use crate::connection_common::MonitorEvent;
 use crate::metrics::MemoryUsedBytes;
+use crate::monitor::MonitorEvent;
 use crate::pubsub::PubSubManager;
 use crate::replication::ReplicaTracker;
 use crate::slowlog::{SlowLog, SlowLogConfig};
@@ -123,7 +123,7 @@ impl ServerContext {
     }
 }
 
-/// Arguments for [`run_threaded`].
+/// Arguments for [`run`].
 pub struct ServerArgs {
     pub addr: SocketAddr,
     pub shard_count: usize,
@@ -404,9 +404,7 @@ fn pin_to_core(worker_id: usize) {
 /// automatic snapshots) run on the caller's runtime and exit cleanly on
 /// shutdown. Worker threads are joined after shutdown is signaled or on
 /// startup failure.
-pub async fn run_threaded(
-    args: ServerArgs,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ServerArgs {
         addr,
         shard_count,
@@ -463,46 +461,23 @@ pub async fn run_threaded(
 
     let max_conn = max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS);
     let semaphore = Arc::new(Semaphore::new(max_conn));
-
-    // read the initial notify-keyspace-events flag from the registry
-    let initial_kn_flags = {
-        let pairs = config_registry.get_matching("notify-keyspace-events");
-        pairs
-            .first()
-            .map(|(_, v)| crate::keyspace_notifications::parse_keyspace_event_flags(v))
-            .unwrap_or(0)
-    };
-
-    let metrics_enabled = metrics.is_some();
     let stats_poll_interval = limits.stats_poll_interval;
-    let ctx = Arc::new(ServerContext {
-        start_time: Instant::now(),
-        version: env!("CARGO_PKG_VERSION"),
+
+    let ctx = build_server_context(ServerContextInit {
+        addr,
         shard_count,
         max_connections: max_conn,
         aof_enabled,
-        metrics_enabled,
-        connections_accepted: AtomicU64::new(0),
-        connections_active: AtomicU64::new(0),
-        commands_processed: AtomicU64::new(0),
-        bind_addr: addr,
+        metrics_enabled: metrics.is_some(),
         protected_mode,
-        config: config_registry,
+        config_registry,
         config_path,
         cluster,
         limits,
-        memory_used_bytes: MemoryUsedBytes::new(),
         acl,
-        monitor_tx: tokio::sync::broadcast::channel(256).0,
-        max_memory_limit: AtomicU64::new(max_memory.unwrap_or(0) as u64),
+        max_memory,
         replica_tracker,
-        last_save_timestamp: AtomicU64::new(0),
-        next_client_id: AtomicU64::new(1),
-        clients: Mutex::new(HashMap::new()),
-        keyspace_event_flags: AtomicU32::new(initial_kn_flags),
         shutdown: shutdown.clone(),
-        shard_exit: Arc::new(tokio::sync::Notify::new()),
-        reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
     });
 
     // management tasks run on the caller's runtime (not the hot path)
@@ -521,130 +496,39 @@ pub async fn run_threaded(
         );
     }
 
-    let slow_log = Arc::new(SlowLog::new(slowlog_config));
-    let pubsub = Arc::new(PubSubManager::new());
+    let handles = ConnectionHandles {
+        engine: engine.clone(),
+        ctx: Arc::clone(&ctx),
+        slow_log: Arc::new(SlowLog::new(slowlog_config)),
+        pubsub: Arc::new(PubSubManager::new()),
+    };
 
-    // spawn keyspace notification task for expired keys
-    {
-        let mut expired_rx = expired_kn_tx.subscribe();
-        let pubsub_kn = Arc::clone(&pubsub);
-        let ctx_kn = Arc::clone(&ctx);
-        let mut kn_shutdown = shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            let stop = wait_shutdown(&mut kn_shutdown);
-            tokio::pin!(stop);
-
-            loop {
-                let recv = tokio::select! {
-                    biased;
-                    _ = &mut stop => break,
-                    res = expired_rx.recv() => res,
-                };
-                match recv {
-                    Ok(key) => {
-                        let flags = ctx_kn.keyspace_event_flags.load(Ordering::Relaxed);
-                        if flags != 0 {
-                            crate::keyspace_notifications::notify_keyspace_event(
-                                flags,
-                                crate::keyspace_notifications::FLAG_X,
-                                "expired",
-                                &key,
-                                &pubsub_kn,
-                            );
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("keyspace notification subscriber lagged by {n} messages");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
+    spawn_expired_key_notifier(
+        expired_kn_tx.subscribe(),
+        Arc::clone(&handles.pubsub),
+        Arc::clone(&ctx),
+        shutdown_tx.subscribe(),
+    );
 
     if save_interval_secs > 0 {
-        let engine_snap = engine.clone();
-        let ctx_snap = Arc::clone(&ctx);
-        let mut snap_shutdown = shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            let interval = Duration::from_secs(save_interval_secs);
-            let stop = wait_shutdown(&mut snap_shutdown);
-            tokio::pin!(stop);
-
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stop => break,
-                    _ = tokio::time::sleep(interval) => {}
-                }
-                match engine_snap.broadcast_ok(|| ShardRequest::Snapshot).await {
-                    Ok(()) => {
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        ctx_snap.last_save_timestamp.store(ts, Ordering::Relaxed);
-                        info!(
-                            interval = save_interval_secs,
-                            "automatic snapshot completed"
-                        );
-                    }
-                    Err(e) => warn!("automatic snapshot failed: {e}"),
-                }
-            }
-        });
+        spawn_auto_snapshot_task(
+            save_interval_secs,
+            engine.clone(),
+            Arc::clone(&ctx),
+            shutdown_tx.subscribe(),
+        );
     }
 
     #[cfg(feature = "grpc")]
-    let _grpc_handle = if let Some(grpc_addr) = grpc_addr {
-        let svc = crate::grpc::EmberService::new(
-            engine.clone(),
-            Arc::clone(&ctx),
-            Arc::clone(&slow_log),
-            Arc::clone(&pubsub),
-        );
-        // gRPC takes the TLS settings of the RESP TLS port, so a server
-        // that encrypts RESP doesn't serve gRPC in plaintext
-        let tls = match tls.as_ref() {
-            Some((_, tls_config)) => Some(crate::tls::load_grpc_acceptor(tls_config)?),
-            None => None,
-        };
-        let router = tonic::transport::Server::builder()
-            .concurrency_limit_per_connection(256)
-            .http2_keepalive_interval(Some(Duration::from_secs(30)))
-            .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-            .add_service(svc.into_service());
-        let clients = Arc::clone(&semaphore);
-        let grpc_ctx = Arc::clone(&ctx);
-        let incoming_shutdown = shutdown_tx.subscribe();
-        let mut serve_shutdown = shutdown_tx.subscribe();
-        Some(tokio::spawn(async move {
-            let with_tls = if tls.is_some() { " with TLS" } else { "" };
-            let incoming = match crate::grpc::listener::incoming(
-                grpc_addr,
-                tls,
-                clients,
-                grpc_ctx,
-                incoming_shutdown,
-            )
-            .await
-            {
-                Ok(incoming) => incoming,
-                Err(e) => {
-                    error!("failed to bind gRPC on {grpc_addr}: {e}");
-                    return;
-                }
-            };
-            info!("gRPC listening on {grpc_addr}{with_tls}");
-            let signal = async move {
-                let _ = serve_shutdown.wait_for(|&s| s).await;
-            };
-            if let Err(e) = router.serve_with_incoming_shutdown(incoming, signal).await {
-                error!("gRPC server error: {e}");
-            }
-        }))
-    } else {
-        None
+    let _grpc_handle = match grpc_addr {
+        Some(grpc_addr) => Some(spawn_grpc_server(
+            grpc_addr,
+            &handles,
+            tls.as_ref(),
+            &semaphore,
+            &shutdown_tx,
+        )?),
+        None => None,
     };
 
     // build shared TLS acceptor (if configured) — each worker clones it
@@ -657,52 +541,290 @@ pub async fn run_threaded(
         None => None,
     };
 
+    let workers = start_workers(
+        prepared_shards,
+        plain_addr,
+        &handles,
+        &semaphore,
+        tls_acceptor,
+        &shutdown_tx,
+    )
+    .await?;
+
+    match plain_addr {
+        Some(addr) => info!(
+            "listening on {addr} with {shard_count} shards, thread-per-core (max {max_conn} connections)"
+        ),
+        None => info!(
+            "plaintext port disabled, serving TLS only with {shard_count} shards, thread-per-core (max {max_conn} connections)"
+        ),
+    }
+
+    // await shutdown signal on the management runtime
+    shutdown_signal().await;
+    info!("shutdown signal received, stopping workers...");
+    let _ = shutdown_tx.send(true);
+
+    join_workers(workers).await;
+
+    info!("all workers stopped");
+    Ok(())
+}
+
+/// Initialization parameters for [`build_server_context`].
+struct ServerContextInit {
+    addr: SocketAddr,
+    shard_count: usize,
+    max_connections: usize,
+    aof_enabled: bool,
+    metrics_enabled: bool,
+    protected_mode: bool,
+    config_registry: ConfigRegistry,
+    config_path: Option<PathBuf>,
+    cluster: Option<Arc<ClusterCoordinator>>,
+    limits: ConnectionLimits,
+    acl: SharedAclState,
+    max_memory: Option<usize>,
+    replica_tracker: Arc<ReplicaTracker>,
+    shutdown: watch::Receiver<bool>,
+}
+
+/// Constructs the shared [`ServerContext`] from startup configuration.
+fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
+    let initial_kn_flags = init
+        .config_registry
+        .get_matching("notify-keyspace-events")
+        .first()
+        .map(|(_, v)| crate::keyspace_notifications::parse_keyspace_event_flags(v))
+        .unwrap_or(0);
+
+    Arc::new(ServerContext {
+        start_time: Instant::now(),
+        version: env!("CARGO_PKG_VERSION"),
+        shard_count: init.shard_count,
+        max_connections: init.max_connections,
+        aof_enabled: init.aof_enabled,
+        metrics_enabled: init.metrics_enabled,
+        connections_accepted: AtomicU64::new(0),
+        connections_active: AtomicU64::new(0),
+        commands_processed: AtomicU64::new(0),
+        bind_addr: init.addr,
+        protected_mode: init.protected_mode,
+        config: init.config_registry,
+        config_path: init.config_path,
+        cluster: init.cluster,
+        limits: init.limits,
+        memory_used_bytes: MemoryUsedBytes::new(),
+        acl: init.acl,
+        monitor_tx: tokio::sync::broadcast::channel(256).0,
+        max_memory_limit: AtomicU64::new(init.max_memory.unwrap_or(0) as u64),
+        replica_tracker: init.replica_tracker,
+        last_save_timestamp: AtomicU64::new(0),
+        next_client_id: AtomicU64::new(1),
+        clients: Mutex::new(HashMap::new()),
+        keyspace_event_flags: AtomicU32::new(initial_kn_flags),
+        shutdown: init.shutdown,
+        shard_exit: Arc::new(tokio::sync::Notify::new()),
+        reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
+    })
+}
+
+/// Spawns the background task that forwards expired-key broadcasts to pub/sub
+/// keyspace notification subscribers.
+fn spawn_expired_key_notifier(
+    mut expired_rx: tokio::sync::broadcast::Receiver<String>,
+    pubsub: Arc<PubSubManager>,
+    ctx: Arc<ServerContext>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let stop = wait_shutdown(&mut shutdown);
+        tokio::pin!(stop);
+
+        loop {
+            let recv = tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                res = expired_rx.recv() => res,
+            };
+            match recv {
+                Ok(key) => {
+                    let flags = ctx.keyspace_event_flags.load(Ordering::Relaxed);
+                    if flags != 0 {
+                        crate::keyspace_notifications::notify_keyspace_event(
+                            flags,
+                            crate::keyspace_notifications::FLAG_X,
+                            "expired",
+                            &key,
+                            &pubsub,
+                        );
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("keyspace notification subscriber lagged by {n} messages");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Spawns the periodic automatic snapshot task.
+fn spawn_auto_snapshot_task(
+    save_interval_secs: u64,
+    engine: Engine,
+    ctx: Arc<ServerContext>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(save_interval_secs);
+        let stop = wait_shutdown(&mut shutdown);
+        tokio::pin!(stop);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                _ = tokio::time::sleep(interval) => {}
+            }
+            match engine.broadcast_ok(|| ShardRequest::Snapshot).await {
+                Ok(()) => {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    ctx.last_save_timestamp.store(ts, Ordering::Relaxed);
+                    info!(
+                        interval = save_interval_secs,
+                        "automatic snapshot completed"
+                    );
+                }
+                Err(e) => warn!("automatic snapshot failed: {e}"),
+            }
+        }
+    });
+}
+
+/// Builds and spawns the gRPC server task on the management runtime.
+#[cfg(feature = "grpc")]
+fn spawn_grpc_server(
+    grpc_addr: SocketAddr,
+    handles: &ConnectionHandles,
+    tls: Option<&(SocketAddr, TlsConfig)>,
+    semaphore: &Arc<Semaphore>,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Result<tokio::task::JoinHandle<()>, Box<dyn std::error::Error + Send + Sync>> {
+    let svc = crate::grpc::EmberService::new(
+        handles.engine.clone(),
+        Arc::clone(&handles.ctx),
+        Arc::clone(&handles.slow_log),
+        Arc::clone(&handles.pubsub),
+    );
+    // gRPC takes the TLS settings of the RESP TLS port, so a server
+    // that encrypts RESP doesn't serve gRPC in plaintext
+    let tls = match tls {
+        Some((_, tls_config)) => Some(crate::tls::load_grpc_acceptor(tls_config)?),
+        None => None,
+    };
+    let router = tonic::transport::Server::builder()
+        .concurrency_limit_per_connection(256)
+        .http2_keepalive_interval(Some(Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .add_service(svc.into_service());
+    let clients = Arc::clone(semaphore);
+    let grpc_ctx = Arc::clone(&handles.ctx);
+    let incoming_shutdown = shutdown_tx.subscribe();
+    let mut serve_shutdown = shutdown_tx.subscribe();
+
+    Ok(tokio::spawn(async move {
+        let with_tls = if tls.is_some() { " with TLS" } else { "" };
+        let incoming = match crate::grpc::listener::incoming(
+            grpc_addr,
+            tls,
+            clients,
+            grpc_ctx,
+            incoming_shutdown,
+        )
+        .await
+        {
+            Ok(incoming) => incoming,
+            Err(e) => {
+                error!("failed to bind gRPC on {grpc_addr}: {e}");
+                return;
+            }
+        };
+        info!("gRPC listening on {grpc_addr}{with_tls}");
+        let signal = async move {
+            let _ = serve_shutdown.wait_for(|&s| s).await;
+        };
+        if let Err(e) = router.serve_with_incoming_shutdown(incoming, signal).await {
+            error!("gRPC server error: {e}");
+        }
+    }))
+}
+
+/// Spawns a single pinned worker OS thread running a single-threaded tokio
+/// runtime for one shard and its `SO_REUSEPORT` listener.
+fn spawn_worker_thread(worker_args: WorkerArgs) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let id = worker_args.id;
+    std::thread::Builder::new()
+        .name(format!("ember-worker-{id}"))
+        .spawn(move || {
+            pin_to_core(worker_args.id);
+
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = worker_args.bound.send(Err(format!(
+                        "worker {}: failed to build tokio runtime: {e}",
+                        worker_args.id
+                    )));
+                    return;
+                }
+            };
+
+            rt.block_on(worker_main(worker_args));
+
+            // give in-flight connection handlers time to finish
+            rt.shutdown_timeout(Duration::from_secs(30));
+        })
+}
+
+/// Spawns all worker threads, waits for every listener to bind, and waits for
+/// every shard to finish persistence recovery. Stops and joins already-spawned
+/// workers on any startup failure.
+async fn start_workers(
+    prepared_shards: Vec<PreparedShard>,
+    plain_addr: Option<SocketAddr>,
+    handles: &ConnectionHandles,
+    semaphore: &Arc<Semaphore>,
+    tls_acceptor: Option<(SocketAddr, TlsAcceptor)>,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Result<Vec<std::thread::JoinHandle<()>>, Box<dyn std::error::Error + Send + Sync>> {
+    let shard_count = prepared_shards.len();
     // each worker reports whether its listeners bound
     let (bound_tx, bound_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-
-    // spawn one OS thread per shard, each with its own single-threaded runtime
     let mut workers = Vec::with_capacity(shard_count);
+
     for (id, prepared) in prepared_shards.into_iter().enumerate() {
         let worker_args = WorkerArgs {
             id,
             prepared,
             addr: plain_addr,
-            engine: engine.clone(),
-            ctx: Arc::clone(&ctx),
-            slow_log: Arc::clone(&slow_log),
-            pubsub: Arc::clone(&pubsub),
-            semaphore: Arc::clone(&semaphore),
+            engine: handles.engine.clone(),
+            ctx: Arc::clone(&handles.ctx),
+            slow_log: Arc::clone(&handles.slow_log),
+            pubsub: Arc::clone(&handles.pubsub),
+            semaphore: Arc::clone(semaphore),
             tls: tls_acceptor.as_ref().map(|(a, b)| (*a, b.clone())),
-            shutdown: shutdown.clone(),
+            shutdown: shutdown_tx.subscribe(),
             bound: bound_tx.clone(),
         };
 
-        let spawn_res = std::thread::Builder::new()
-            .name(format!("ember-worker-{id}"))
-            .spawn(move || {
-                pin_to_core(worker_args.id);
-
-                let rt = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = worker_args.bound.send(Err(format!(
-                            "worker {}: failed to build tokio runtime: {e}",
-                            worker_args.id
-                        )));
-                        return;
-                    }
-                };
-
-                rt.block_on(worker_main(worker_args));
-
-                // give in-flight connection handlers time to finish
-                rt.shutdown_timeout(Duration::from_secs(30));
-            });
-
-        match spawn_res {
+        match spawn_worker_thread(worker_args) {
             Ok(handle) => workers.push(handle),
             Err(e) => {
                 drop(bound_tx);
@@ -733,30 +855,13 @@ pub async fn run_threaded(
     }
 
     // the shards recover on the worker threads started above
-    if let Err(e) = wait_for_shards(&engine).await {
+    if let Err(e) = wait_for_shards(&handles.engine).await {
         let _ = shutdown_tx.send(true);
         join_workers(workers).await;
         return Err(e.into());
     }
 
-    match plain_addr {
-        Some(addr) => info!(
-            "listening on {addr} with {shard_count} shards, thread-per-core (max {max_conn} connections)"
-        ),
-        None => info!(
-            "plaintext port disabled, serving TLS only with {shard_count} shards, thread-per-core (max {max_conn} connections)"
-        ),
-    }
-
-    // await shutdown signal on the management runtime
-    shutdown_signal().await;
-    info!("shutdown signal received, stopping workers...");
-    let _ = shutdown_tx.send(true);
-
-    join_workers(workers).await;
-
-    info!("all workers stopped");
-    Ok(())
+    Ok(workers)
 }
 
 /// Per-worker accept loop: runs one shard and accepts connections on a
@@ -909,35 +1014,23 @@ fn dispatch_accepted(
             client_id,
             _permit: permit,
         };
+        let conn_args = connection::ConnectionArgs {
+            peer_addr: peer,
+            engine: &h.engine,
+            ctx: &h.ctx,
+            slow_log: &h.slow_log,
+            pubsub: &h.pubsub,
+            client_id,
+        };
         match tls_acceptor {
             None => {
-                if let Err(e) = connection::handle(
-                    stream,
-                    peer,
-                    h.engine,
-                    &h.ctx,
-                    &h.slow_log,
-                    &h.pubsub,
-                    client_id,
-                )
-                .await
-                {
+                if let Err(e) = connection::handle(stream, conn_args).await {
                     error!("connection error from {peer}: {e}");
                 }
             }
             Some(acceptor) => {
                 if let Some(tls_stream) = tls_handshake(acceptor, stream, peer).await {
-                    if let Err(e) = connection::handle(
-                        tls_stream,
-                        peer,
-                        h.engine,
-                        &h.ctx,
-                        &h.slow_log,
-                        &h.pubsub,
-                        client_id,
-                    )
-                    .await
-                    {
+                    if let Err(e) = connection::handle(tls_stream, conn_args).await {
                         error!("TLS connection error from {peer}: {e}");
                     }
                 }

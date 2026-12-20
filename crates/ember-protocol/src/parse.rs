@@ -354,9 +354,7 @@ fn inline_error(msg: &str) -> ProtocolError {
     ProtocolError::InvalidCommandFrame(msg.into())
 }
 
-// ---------------------------------------------------------------------------
 // single-pass parser: validates and builds Frame values in one traversal
-// ---------------------------------------------------------------------------
 
 /// Parses a complete RESP3 frame starting at `buf[*pos]`, returning
 /// [`ParseError::Incomplete`] if more data is needed.
@@ -467,9 +465,7 @@ fn try_parse(
     }
 }
 
-// ---------------------------------------------------------------------------
 // low-level slice cursor helpers
-// ---------------------------------------------------------------------------
 
 #[inline]
 fn read_byte(buf: &[u8], pos: &mut usize) -> Result<u8, ParseError> {

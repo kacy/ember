@@ -65,7 +65,7 @@ pub(super) async fn subscribe(
         .ctx
         .limits
         .max_key_len
-        .min(crate::connection_common::MAX_CHANNEL_LEN);
+        .min(crate::validation::MAX_CHANNEL_LEN);
     for ch in &req.channels {
         if ch.len() > max_channel_len {
             return Err(Status::invalid_argument(format!(

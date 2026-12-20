@@ -205,9 +205,7 @@ fn names(resp: ZRangeResponse) -> Vec<String> {
     resp.members.into_iter().map(|m| m.member).collect()
 }
 
-// ---------------------------------------------------------------------------
 // strings
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn grpc_set_get_del() {
@@ -595,9 +593,7 @@ async fn grpc_bitop() {
     assert_eq!(code(c.bitop(op("NAND")).await), Code::InvalidArgument);
 }
 
-// ---------------------------------------------------------------------------
 // keyspace
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn grpc_exists_touch_unlink() {
@@ -878,9 +874,7 @@ async fn grpc_randomkey() {
     assert_eq!(k.into_inner().value, Some(b("only")));
 }
 
-// ---------------------------------------------------------------------------
 // lists
-// ---------------------------------------------------------------------------
 
 async fn lrange(c: &mut Client, key: &str) -> Vec<Vec<u8>> {
     c.l_range(LRangeRequest {
@@ -1163,9 +1157,7 @@ async fn grpc_lmpop() {
     assert_eq!(code(result), Code::InvalidArgument);
 }
 
-// ---------------------------------------------------------------------------
 // hashes
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn grpc_hash_basics() {
@@ -1338,9 +1330,7 @@ async fn grpc_hscan_hrandfield() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // sets
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn grpc_set_basics() {
@@ -1530,9 +1520,7 @@ async fn grpc_sscan_smove() {
     assert_eq!(smembers(&mut c, "dst").await, strs(&["a"]));
 }
 
-// ---------------------------------------------------------------------------
 // sorted sets
-// ---------------------------------------------------------------------------
 
 async fn zrange(c: &mut Client, key: &str) -> Vec<(String, f64)> {
     let resp = c
@@ -1957,9 +1945,7 @@ async fn grpc_zscan_zmpop_zrandmember() {
     assert!(resp.members.is_empty());
 }
 
-// ---------------------------------------------------------------------------
 // wrong type errors
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn grpc_wrongtype_is_failed_precondition() {
@@ -2012,9 +1998,7 @@ async fn grpc_wrongtype_is_failed_precondition() {
     assert_eq!(code(result), Code::FailedPrecondition);
 }
 
-// ---------------------------------------------------------------------------
 // vectors
-// ---------------------------------------------------------------------------
 
 /// Returns true when the server binary has the vector feature. Without it,
 /// every vector RPC answers Unimplemented.
@@ -2141,9 +2125,7 @@ async fn grpc_vectors() {
     assert!(!info.exists);
 }
 
-// ---------------------------------------------------------------------------
 // server
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn grpc_ping_echo() {
@@ -2277,9 +2259,7 @@ async fn grpc_slowlog() {
     assert!(entries[0].id > entries[1].id);
 }
 
-// ---------------------------------------------------------------------------
 // auth
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn grpc_requirepass() {
@@ -2443,9 +2423,7 @@ async fn grpc_applies_cluster_slot_checks() {
     assert!(status.message().starts_with("CLUSTERDOWN"), "{status:?}");
 }
 
-// ---------------------------------------------------------------------------
 // pub/sub
-// ---------------------------------------------------------------------------
 
 async fn next_event(stream: &mut tonic::Streaming<SubscribeEvent>) -> SubscribeEvent {
     tokio::time::timeout(Duration::from_secs(5), stream.message())
@@ -2562,9 +2540,7 @@ async fn grpc_pubsub_introspection() {
     assert_eq!(n.into_inner().value, 1);
 }
 
-// ---------------------------------------------------------------------------
 // pipeline
-// ---------------------------------------------------------------------------
 
 async fn pipeline(c: &mut Client, cmds: Vec<PipeCmd>) -> Vec<PipelineResponse> {
     let reqs: Vec<PipelineRequest> = cmds

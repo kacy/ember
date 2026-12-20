@@ -299,9 +299,7 @@ fn wrong_arity(cmd: &'static str) -> ProtocolError {
     ProtocolError::WrongArity(cmd.into())
 }
 
-// ---------------------------------------------------------------------------
 // shared parser combinators
-// ---------------------------------------------------------------------------
 
 /// Parses a zero-argument command (`CMD`).
 fn parse_no_args(
