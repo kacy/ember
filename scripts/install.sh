@@ -195,7 +195,7 @@ main() {
     fi
 
     echo ""
-    echo "to get started: https://github.com/${REPO}#getting-started"
+    echo "to get started: https://github.com/${REPO}#quickest-start"
 }
 
 main

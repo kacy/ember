@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-user profile service backed by ember.
+user profile service backed by ember over gRPC.
 
-demonstrates field-level access without round-tripping the full blob:
-  - profile:{id}     — full serialized UserProfile (protobuf)
-  - profile:{id}:idx — hash of frequently-accessed fields
+demonstrates client-side protobuf serialization stored via standard gRPC
+SET and HSET commands (not server-side PROTO.* commands, which are RESP3-only):
+  - profile:{id}     — full client-serialized UserProfile protobuf blob (SET)
+  - profile:{id}:idx — hash of frequently-accessed fields (HSET)
 
 reading subscription_tier for an auth check costs a single HGET on the
 index, no deserialization. updating a field patches the index immediately,

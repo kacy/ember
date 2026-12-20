@@ -1,13 +1,15 @@
 # protobuf profiles
 
-a user profile service that stores structured data as protobuf messages and exposes field-level reads and updates without deserializing the full blob on every access.
+a user profile service that demonstrates client-side protobuf serialization stored in ember via standard gRPC **SET** and **HSET** commands, exposing field-level reads and updates without deserializing the full blob on every access.
+
+> note: this example serializes and deserializes `UserProfile` messages on the client over gRPC (`SET`/`GET`/`HSET`/`HGET`). it does not use ember's server-side `PROTO.*` commands (`PROTO.SET`, `PROTO.GETFIELD`, etc.), which are available over RESP3 when `ember-server` is built with `--features protobuf` and started with `--protobuf`.
 
 ## the pattern
 
 two keys per user:
 
-- **`profile:{id}`** — the full serialized `UserProfile` protobuf blob, with a TTL
-- **`profile:{id}:idx`** — a hash of the frequently-accessed fields (name, email, subscription_tier, last_seen)
+- **`profile:{id}`** — the full client-serialized `UserProfile` protobuf blob stored with `SET` and a TTL
+- **`profile:{id}:idx`** — a hash (`HSET`) of the frequently-accessed fields (name, email, subscription_tier, last_seen)
 
 reading `subscription_tier` for an authorization check costs a single **HGET** on the index — no deserialization, no schema coupling between the reading service and the writing service. updating a field patches the index immediately, then re-serializes the full blob once.
 

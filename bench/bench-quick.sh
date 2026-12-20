@@ -2,7 +2,7 @@
 #
 # quick benchmark for sanity checks (ember only)
 #
-# usage: ./scripts/bench-quick.sh
+# usage: ./bench/bench-quick.sh
 
 set -e
 

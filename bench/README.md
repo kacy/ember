@@ -56,16 +56,12 @@ ember beats both Redis 7.4.12 and Dragonfly 2.2.1 (`io_uring`) across all 8 work
 | `ember-cli benchmark` (50c, 32 shards) | **2.13x** | **2.05x** | **1.11x** | **1.02x** |
 | `ember-cli benchmark` (50c, 8 shards) | **3.14x** | **2.77x** | **1.63x** | **1.38x** |
 
-**important caveat**: take these comparisons with a grain of salt. ember is a small indie project built for learning and experimentation. Redis and Dragonfly are production-grade systems developed by large teams over many years, battle-tested at massive scale.
-
-dragonfly in particular offers features ember doesn't have:
+**caveat**: ember is a smaller, narrower project than Redis and Dragonfly, which have years of operational history and much broader feature sets. Dragonfly in particular offers capabilities ember does not:
 
 - full Redis API compatibility (200+ commands vs ember's ~190)
-- sophisticated memory management (dashtable for lower memory usage)
+- dashtable memory management for lower memory usage
 - Lua scripting, fork-free snapshotting, streams, and modules
-- very high throughput at extreme pipeline depths (P≥64 with `io_uring`, see pipeline table below)
-
-for production workloads, Redis and Dragonfly remain the battle-tested defaults.
+- higher throughput at deep pipelines (P≥64 with `io_uring`, see pipeline table below)
 
 ---
 
@@ -316,8 +312,8 @@ cargo bench -p ember-protocol # RESP3 parse/serialize
 | `bench.sh` | full benchmark: ember vs redis |
 | `bench-quick.sh` | quick sanity check (~10 seconds) |
 | `bench-memory.sh` | memory usage across data types (string, hash, zset, vector) |
-| `compare-redis.sh` | comprehensive comparison using redis-benchmark |
-| `bench-memtier.sh` | comprehensive comparison using memtier_benchmark |
+| `compare-redis.sh` | multi-workload comparison using redis-benchmark |
+| `bench-memtier.sh` | throughput and latency comparison using memtier_benchmark |
 | `bench-encryption.sh` | encryption at rest overhead (plaintext vs AES-256-GCM) |
 | `bench-vector.sh` | vector similarity: ember vs chromadb vs pgvector vs qdrant |
 | `bench-grpc.sh` | gRPC vs RESP3 standard operations |

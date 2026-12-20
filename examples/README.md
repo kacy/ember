@@ -11,17 +11,20 @@ four self-contained demos showing how to use ember in real applications. each ta
 
 ## prerequisites
 
-all examples expect a running ember server. build and start one:
+all examples expect a running ember server.
+
+the gRPC examples (`live-leaderboard`, `protobuf-profiles`) connect to port `6380` and require the `grpc` feature:
 
 ```sh
-cargo build --release
+cargo build --release --features grpc
 ./target/release/ember-server
 ```
 
-the gRPC examples (semantic-search, live-leaderboard, protobuf-profiles) connect to port `6380`. the event-router example connects to the RESP3 port `6379`.
-
-for vector support, build with the vector feature:
+for `semantic-search`, also enable the `vector` feature:
 
 ```sh
 cargo build --release --features grpc,vector
+./target/release/ember-server
 ```
+
+the `event-router` example uses RESP3 on port `6379` and works with a default build (`cargo build --release`).

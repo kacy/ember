@@ -1,8 +1,15 @@
 .git
 target/
+crates/*/target/
 bench/
+bench/__pycache__/
+.bench-venv/
 docs/
 clients/
+examples/
+helm/
+personal/
+.claude/
 *.md
 !LICENSE*
 .DS_Store
