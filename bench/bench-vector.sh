@@ -162,8 +162,9 @@ wait_for_chroma() {
 
 wait_for_pgvector() {
     local container=$1
+    local port=${2:-5432}
     local retries=60
-    while ! docker exec "$container" pg_isready -U postgres > /dev/null 2>&1; do
+    while ! docker exec "$container" pg_isready -U postgres -p "$port" > /dev/null 2>&1; do
         retries=$((retries - 1))
         if [[ $retries -le 0 ]]; then
             echo "error: pgvector did not start" >&2
@@ -396,9 +397,11 @@ if [[ "$EMBER_ONLY" == "false" ]]; then
     if [[ "$(uname)" == "Linux" ]]; then
         PGVECTOR_NET_ARGS=(--network=host)
         PGVECTOR_PG_PORT_ARGS=(-p "$PGVECTOR_PORT")
+        PGVECTOR_READY_PORT="$PGVECTOR_PORT"
     else
         PGVECTOR_NET_ARGS=(-p "$PGVECTOR_PORT:5432")
         PGVECTOR_PG_PORT_ARGS=()
+        PGVECTOR_READY_PORT=5432
     fi
     PGVECTOR_CONTAINER=$(docker run -d --rm \
         --shm-size=512m \
@@ -409,7 +412,7 @@ if [[ "$EMBER_ONLY" == "false" ]]; then
         pgvector/pgvector:pg18 \
         postgres ${PGVECTOR_PG_PORT_ARGS[@]+"${PGVECTOR_PG_PORT_ARGS[@]}"} -c shared_buffers=256MB -c maintenance_work_mem=256MB \
         2>/dev/null)
-    wait_for_pgvector "$PGVECTOR_CONTAINER"
+    wait_for_pgvector "$PGVECTOR_CONTAINER" "$PGVECTOR_READY_PORT"
 
     python3 "$BENCH_SCRIPT" --system pgvector "${BENCH_ARGS[@]}" --keep-data --output "$PGVECTOR_JSON"
 
