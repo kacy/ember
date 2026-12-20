@@ -1,19 +1,17 @@
-# ember-ts
+# emberdb
 
-TypeScript client for [ember](https://github.com/kacy/ember) — a high-performance, Redis-compatible cache built in Rust.
-
-Communicates over gRPC (default port `6380`). Full IDE autocomplete, Buffer-based API, and async iterables for pub/sub.
+TypeScript gRPC client for [ember](https://github.com/kacy/ember). Connects on port `6380` by default, returns binary values as `Buffer`, and exposes pub/sub streams as `AsyncIterable`.
 
 ## install
 
 ```bash
-npm install ember-ts
+npm install emberdb
 ```
 
 ## quickstart
 
 ```ts
-import { EmberClient } from 'ember-ts';
+import { EmberClient } from 'emberdb';
 
 const client = new EmberClient('localhost:6380');
 
@@ -34,11 +32,11 @@ client.close();
 const client = new EmberClient('localhost:6380', { password: 'secret' });
 ```
 
-The password is sent as the `authorization` gRPC metadata header on every call. To log in as an ACL user, add `username`.
+The password is sent as the `authorization` gRPC metadata header on every call. To authenticate as an ACL user, pass `username` as well.
 
 ## tls
 
-A server with `tls-port` set serves gRPC over TLS only. Set `tls: true` to trust the system's certificate authorities, or pass `rootCerts` with a PEM buffer to trust your own CA:
+A server with `tls-port` set serves gRPC over TLS only. Set `tls: true` to trust the system CAs, or pass `rootCerts` with a PEM buffer to trust a custom CA:
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -48,17 +46,19 @@ const client = new EmberClient('localhost:6380', { rootCerts: readFileSync('ca.c
 
 ## api
 
-All methods return `Promise<T>` and throw on error.
+All unary methods return `Promise<T>` and reject on gRPC errors. Option and result types are exported from `emberdb` (see [src/types.ts](src/types.ts) for full definitions).
 
 ### strings
 
 | method | args | returns |
 |--------|------|---------|
 | `get(key)` | `key: string` | `Buffer \| null` |
-| `set(key, value, opts?)` | `key`, `value: Buffer \| string`, [`SetOptions`](#setoptions) | `boolean` |
+| `set(key, value, opts?)` | `key`, `value: Buffer \| string`, `SetOptions` | `boolean` |
 | `del(...keys)` | `...string` | `number` |
 | `mGet(keys)` | `string[]` | `(Buffer \| null)[]` |
 | `mSet(entries)` | `Record<string, Buffer \| string>` | `void` |
+| `getset(key, value)` | `key`, `value: Buffer \| string` | `Buffer \| null` |
+| `msetnx(pairs)` | `Array<{ key: string; value: Buffer \| string }>` | `boolean` |
 | `incr(key)` | `key: string` | `number` |
 | `incrBy(key, delta)` | `key`, `delta: number` | `number` |
 | `decrBy(key, delta)` | `key`, `delta: number` | `number` |
@@ -67,7 +67,7 @@ All methods return `Promise<T>` and throw on error.
 | `append(key, value)` | `key`, `value: Buffer \| string` | `number` |
 | `strlen(key)` | `key: string` | `number` |
 | `getDel(key)` | `key: string` | `Buffer \| null` |
-| `getEx(key, opts?)` | `key`, [`GetExOptions`](#getexoptions) | `Buffer \| null` |
+| `getEx(key, opts?)` | `key`, `GetExOptions` | `Buffer \| null` |
 | `getRange(key, start, end)` | `key`, `start`, `end: number` | `Buffer` |
 | `setRange(key, offset, value)` | `key`, `offset: number`, `value: Buffer \| string` | `number` |
 
@@ -78,17 +78,31 @@ All methods return `Promise<T>` and throw on error.
 | `exists(...keys)` | `...string` | `number` |
 | `expire(key, seconds)` | `key`, `seconds: number` | `boolean` |
 | `pExpire(key, ms)` | `key`, `ms: number` | `boolean` |
+| `expireat(key, timestamp)` | `key`, `timestamp: number` (unix seconds) | `boolean` |
+| `pexpireat(key, timestampMs)` | `key`, `timestampMs: number` (unix ms) | `boolean` |
 | `persist(key)` | `key: string` | `boolean` |
 | `ttl(key)` | `key: string` | `number` |
 | `pTtl(key)` | `key: string` | `number` |
+| `expiretime(key)` | `key: string` | `number` |
+| `pexpiretime(key)` | `key: string` | `number` |
 | `type(key)` | `key: string` | `string` |
 | `keys(pattern)` | `pattern: string` | `string[]` |
 | `rename(key, newKey)` | `key`, `newKey: string` | `void` |
-| `scan(cursor, opts?)` | `cursor: number`, [`ScanOptions`](#scanoptions) | [`ScanPage`](#scanpage) |
+| `scan(cursor, opts?)` | `cursor: number`, `ScanOptions` | `ScanPage` |
 | `copy(src, dst, replace?)` | `src`, `dst: string`, `replace?: boolean` | `boolean` |
 | `randomKey()` | — | `string \| null` |
 | `touch(...keys)` | `...string` | `number` |
 | `unlink(...keys)` | `...string` | `number` |
+
+### bitmaps
+
+| method | args | returns |
+|--------|------|---------|
+| `getbit(key, offset)` | `key: string`, `offset: number` | `number` |
+| `setbit(key, offset, value)` | `key: string`, `offset: number`, `value: 0 \| 1` | `number` |
+| `bitcount(key, range?)` | `key: string`, `BitRange` (`{ start, end, unit? }`) | `number` |
+| `bitpos(key, bit, range?)` | `key: string`, `bit: 0 \| 1`, `BitRange` | `number` |
+| `bitop(op, dest, keys)` | `op: 'AND' \| 'OR' \| 'XOR' \| 'NOT'`, `dest: string`, `keys: string[]` | `number` |
 
 ### lists
 
@@ -107,6 +121,7 @@ All methods return `Promise<T>` and throw on error.
 | `lRem(key, count, value)` | `key`, `count: number`, `value: Buffer \| string` | `number` |
 | `lPos(key, value, count?)` | `key`, `value: Buffer \| string`, `count?: number` | `number \| null` |
 | `lMove(src, dst, srcLeft, dstLeft)` | `src`, `dst: string`, `srcLeft`, `dstLeft: boolean` | `Buffer \| null` |
+| `lmpop(keys, left, count?)` | `keys: string[]`, `left: boolean`, `count?: number` | `{ key: string; elements: Buffer[] } \| null` |
 
 ### hashes
 
@@ -122,7 +137,8 @@ All methods return `Promise<T>` and throw on error.
 | `hVals(key)` | `key: string` | `Buffer[]` |
 | `hmGet(key, fields)` | `key`, `string[]` | `(Buffer \| null)[]` |
 | `hIncrBy(key, field, delta)` | `key`, `field: string`, `delta: number` | `number` |
-| `hScan(key, cursor, opts?)` | `key`, `cursor: number`, [`ScanOptions`](#scanoptions) | [`HScanPage`](#hscanpage) |
+| `hScan(key, cursor, opts?)` | `key`, `cursor: number`, `ScanOptions` | `HScanPage` |
+| `hrandfield(key, count?, withValues?)` | `key`, `count?: number`, `withValues?: boolean` | `Buffer[]` |
 
 ### sets
 
@@ -142,59 +158,60 @@ All methods return `Promise<T>` and throw on error.
 | `sRandMember(key, count)` | `key`, `count: number` | `string[]` |
 | `sPop(key, count)` | `key`, `count: number` | `string[]` |
 | `sMisMember(key, ...members)` | `key`, `...string` | `boolean[]` |
-| `sScan(key, cursor, opts?)` | `key`, `cursor: number`, [`ScanOptions`](#scanoptions) | [`SScanPage`](#sscanpage) |
+| `sScan(key, cursor, opts?)` | `key`, `cursor: number`, `ScanOptions` | `SScanPage` |
+| `smove(source, destination, member)` | `source`, `destination`, `member: string` | `boolean` |
+| `sintercard(keys, limit?)` | `keys: string[]`, `limit?: number` | `number` |
 
 ### sorted sets
 
 | method | args | returns |
 |--------|------|---------|
-| `zAdd(key, members, opts?)` | `key`, [`ScoreMember[]`](#scoremember), [`ZAddOptions`](#zaddoptions) | `number` |
+| `zAdd(key, members, opts?)` | `key`, `ScoreMember[]`, `ZAddOptions` | `number` |
 | `zRem(key, ...members)` | `key`, `...string` | `number` |
 | `zScore(key, member)` | `key`, `member: string` | `number \| null` |
 | `zRank(key, member)` | `key`, `member: string` | `number \| null` |
 | `zRevRank(key, member)` | `key`, `member: string` | `number \| null` |
 | `zCard(key)` | `key: string` | `number` |
-| `zRange(key, start, stop, withScores?)` | `key`, `start`, `stop: number`, `withScores?: boolean` | [`ScoreMember[]`](#scoremember) |
-| `zRevRange(key, start, stop, withScores?)` | `key`, `start`, `stop: number`, `withScores?: boolean` | [`ScoreMember[]`](#scoremember) |
+| `zRange(key, start, stop, withScores?)` | `key`, `start`, `stop: number`, `withScores?: boolean` | `ScoreMember[]` |
+| `zRevRange(key, start, stop, withScores?)` | `key`, `start`, `stop: number`, `withScores?: boolean` | `ScoreMember[]` |
 | `zCount(key, min, max)` | `key`, `min`, `max: string` | `number` |
 | `zIncrBy(key, delta, member)` | `key`, `delta: number`, `member: string` | `number` |
-| `zRangeByScore(key, min, max, opts?)` | `key`, `min`, `max: string`, [`ZRangeByScoreOptions`](#zrangebyscoreoptions) | [`ScoreMember[]`](#scoremember) |
-| `zRevRangeByScore(key, max, min, opts?)` | `key`, `max`, `min: string`, [`ZRangeByScoreOptions`](#zrangebyscoreoptions) | [`ScoreMember[]`](#scoremember) |
-| `zPopMin(key, count?)` | `key`, `count?: number` | [`ScoreMember[]`](#scoremember) |
-| `zPopMax(key, count?)` | `key`, `count?: number` | [`ScoreMember[]`](#scoremember) |
-| `zDiff(keys, withScores?)` | `string[]`, `withScores?: boolean` | [`ScoreMember[]`](#scoremember) |
-| `zInter(keys, withScores?)` | `string[]`, `withScores?: boolean` | [`ScoreMember[]`](#scoremember) |
-| `zUnion(keys, withScores?)` | `string[]`, `withScores?: boolean` | [`ScoreMember[]`](#scoremember) |
-| `zScan(key, cursor, opts?)` | `key`, `cursor: number`, [`ScanOptions`](#scanoptions) | [`ZScanPage`](#zscanpage) |
+| `zRangeByScore(key, min, max, opts?)` | `key`, `min`, `max: string`, `ZRangeByScoreOptions` | `ScoreMember[]` |
+| `zRevRangeByScore(key, max, min, opts?)` | `key`, `max`, `min: string`, `ZRangeByScoreOptions` | `ScoreMember[]` |
+| `zPopMin(key, count?)` | `key`, `count?: number` | `ScoreMember[]` |
+| `zPopMax(key, count?)` | `key`, `count?: number` | `ScoreMember[]` |
+| `zDiff(keys, withScores?)` | `string[]`, `withScores?: boolean` | `ScoreMember[]` |
+| `zInter(keys, withScores?)` | `string[]`, `withScores?: boolean` | `ScoreMember[]` |
+| `zUnion(keys, withScores?)` | `string[]`, `withScores?: boolean` | `ScoreMember[]` |
+| `zScan(key, cursor, opts?)` | `key`, `cursor: number`, `ScanOptions` | `ZScanPage` |
+| `zmpop(keys, min, count?)` | `keys: string[]`, `min: boolean`, `count?: number` | `{ key: string; members: ScoreMember[] } \| null` |
+| `zrandmember(key, count?, withScores?)` | `key`, `count?: number`, `withScores?: boolean` | `Buffer[]` |
 
 ### vectors
 
-Requires the server to be built with the `vector` feature.
+Requires the server to be built with the `vector` feature. `VAddBatchOptions` is an alias for `VAddOptions`.
 
 | method | args | returns |
 |--------|------|---------|
-| `vAdd(key, element, vector, opts?)` | `key`, `element: string`, `number[]`, [`VAddOptions`](#vaddoptions) | `boolean` |
-| `vAddBatch(key, entries, opts?)` | `key`, [`VAddBatchEntry[]`](#vaddbatchentry), [`VAddBatchOptions`](#vaddbatchoptions) | `number` |
-| `vSim(key, query, count, opts?)` | `key`, `number[]`, `count: number`, [`VSimOptions`](#vsimoptions) | [`VSimResult[]`](#vsimresult) |
+| `vAdd(key, element, vector, opts?)` | `key`, `element: string`, `number[]`, `VAddOptions` | `boolean` |
+| `vAddBatch(key, entries, opts?)` | `key`, `VAddBatchEntry[]`, `VAddOptions` | `number` |
+| `vSim(key, query, count, opts?)` | `key`, `number[]`, `count: number`, `VSimOptions` | `VSimResult[]` |
 | `vRem(key, element)` | `key`, `element: string` | `boolean` |
-| `vGet(key, element)` | `key`, `element: string` | [`VGetResult`](#vgetresult) |
+| `vGet(key, element)` | `key`, `element: string` | `VGetResult` |
 | `vCard(key)` | `key: string` | `number` |
 | `vDim(key)` | `key: string` | `number` |
-| `vInfo(key)` | `key: string` | [`VInfoResult`](#vinforesult) |
+| `vInfo(key)` | `key: string` | `VInfoResult` |
 
 ### pub/sub
 
 ```ts
-// publish
 await client.publish('news', 'breaking story');
 
-// subscribe (async iterable)
 for await (const evt of client.subscribe(['news', 'alerts'])) {
   console.log(evt.kind, evt.channel, evt.data?.toString());
-  if (shouldStop) break; // cancels the stream cleanly
+  if (shouldStop) break; // cancels the underlying stream
 }
 
-// pattern subscriptions work the same way
 for await (const evt of client.subscribe([], ['user:*'])) {
   console.log(`pattern match: ${evt.pattern}, channel: ${evt.channel}`);
 }
@@ -219,203 +236,20 @@ for await (const evt of client.subscribe([], ['user:*'])) {
 | `info(section?)` | `section?: string` | `string` |
 | `bgSave()` | — | `string` |
 | `bgRewriteAof()` | — | `string` |
-| `time()` | — | [`TimeResult`](#timeresult) |
+| `time()` | — | `TimeResult` |
 | `lastSave()` | — | `number` |
 
 ### slowlog
 
 | method | args | returns |
 |--------|------|---------|
-| `slowLogGet(count?)` | `count?: number` | [`SlowLogEntry[]`](#slowlogentry) |
+| `slowLogGet(count?)` | `count?: number` | `SlowLogEntry[]` |
 | `slowLogLen()` | — | `number` |
 | `slowLogReset()` | — | `void` |
 
-## types
+## examples
 
-### SetOptions
-
-```ts
-interface SetOptions {
-  ex?: number;   // TTL in seconds
-  px?: number;   // TTL in milliseconds
-  nx?: boolean;  // only set if the key does not exist
-  xx?: boolean;  // only set if the key already exists
-}
-```
-
-### GetExOptions
-
-```ts
-interface GetExOptions {
-  ex?: number;      // set expiry in seconds
-  px?: number;      // set expiry in milliseconds
-  persist?: boolean; // remove expiry, making the key permanent
-}
-```
-
-### ScanOptions
-
-```ts
-interface ScanOptions {
-  pattern?: string; // glob pattern to filter results
-  count?: number;   // hint for page size (server may return more or fewer)
-}
-```
-
-### ZAddOptions
-
-```ts
-interface ZAddOptions {
-  nx?: boolean; // only add new members
-  xx?: boolean; // only update existing members
-  gt?: boolean; // only update if new score > current score
-  lt?: boolean; // only update if new score < current score
-  ch?: boolean; // count changed elements, not just added ones
-}
-```
-
-### ZRangeByScoreOptions
-
-```ts
-interface ZRangeByScoreOptions {
-  offset?: number;      // pagination offset
-  count?: number;       // max results
-  withScores?: boolean; // include scores in response
-}
-```
-
-### VAddOptions
-
-```ts
-interface VAddOptions {
-  metric?: VectorMetric;           // distance metric (default: cosine)
-  quantization?: VectorQuantization; // storage quantization
-  connectivity?: number;           // HNSW M parameter
-  efConstruction?: number;         // HNSW ef_construction parameter
-}
-```
-
-### VAddBatchEntry
-
-```ts
-interface VAddBatchEntry {
-  element: string;
-  vector: number[];
-}
-```
-
-### VSimOptions
-
-```ts
-interface VSimOptions {
-  efSearch?: number; // recall vs. latency trade-off
-}
-```
-
-### ScoreMember
-
-```ts
-interface ScoreMember {
-  member: string;
-  score: number;
-}
-```
-
-### VSimResult
-
-```ts
-interface VSimResult {
-  element: string;
-  distance: number;
-}
-```
-
-### SlowLogEntry
-
-```ts
-interface SlowLogEntry {
-  id: number;
-  timestamp: number;       // unix timestamp
-  durationMicros: number;  // execution time in microseconds
-  command: string;
-}
-```
-
-### SubscribeEvent
-
-```ts
-interface SubscribeEvent {
-  kind: string;          // "message" or "pmessage"
-  channel: string;
-  data: Buffer | null;
-  pattern?: string;      // set for pmessage events
-}
-```
-
-### ScanPage
-
-```ts
-interface ScanPage {
-  cursor: number; // 0 = scan complete
-  keys: string[];
-}
-```
-
-### HScanPage
-
-```ts
-interface HScanPage {
-  cursor: number;
-  fields: Record<string, Buffer>;
-}
-```
-
-### ZScanPage
-
-```ts
-interface ZScanPage {
-  cursor: number;
-  members: ScoreMember[];
-}
-```
-
-### SScanPage
-
-```ts
-interface SScanPage {
-  cursor: number;
-  members: string[];
-}
-```
-
-### TimeResult
-
-```ts
-interface TimeResult {
-  seconds: number;      // unix timestamp (whole seconds)
-  microseconds: number; // offset within the current second
-}
-```
-
-### VGetResult
-
-```ts
-interface VGetResult {
-  exists: boolean;
-  vector: number[];
-}
-```
-
-### VInfoResult
-
-```ts
-interface VInfoResult {
-  exists: boolean;
-  info: Record<string, string>; // metric, dimensions, capacity, etc.
-}
-```
-
-## scan example
+### scan
 
 ```ts
 let cursor = 0;
@@ -428,26 +262,23 @@ do {
 } while (cursor !== 0);
 ```
 
-## leaderboard example
+### leaderboard
 
 ```ts
-// add scores
 await client.zAdd('scores', [
   { member: 'alice', score: 9500 },
   { member: 'bob',   score: 8200 },
   { member: 'carol', score: 9800 },
 ]);
 
-// top 3
 const top = await client.zRange('scores', 0, 2, true);
 top.forEach(({ member, score }) => console.log(member, score));
 
-// carol's rank (0-indexed from highest)
 const rank = await client.zRevRank('scores', 'carol'); // 0
 ```
 
 ## connection details
 
 - default address: `localhost:6380`
-- transport: gRPC over plaintext (TLS support coming)
-- the proto file is bundled in `proto/ember/v1/ember.proto`
+- transport: gRPC over plaintext by default, or TLS via `tls: true` / `rootCerts`
+- the proto file is bundled in `proto/ember/v1/ember.proto` and loaded dynamically via `@grpc/proto-loader`
