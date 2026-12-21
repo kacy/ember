@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::dropper::DropHandle;
 use crate::error::{BroadcastError, ShardError};
@@ -237,6 +237,114 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Starts a non-blocking point-in-time background snapshot on every shard.
+    ///
+    /// Returns a completion receiver for each shard once all shards have
+    /// captured their point-in-time key set and spawned their background writer
+    /// tasks. If any shard rejects the request (for example because persistence
+    /// is not configured or a background save is already active), returns the
+    /// first error alongside completion receivers for any shards that already
+    /// started so the caller can wait for them before starting another save.
+    pub async fn start_background_snapshot(
+        &self,
+    ) -> Result<
+        Vec<oneshot::Receiver<Result<(), String>>>,
+        (BroadcastError, Vec<oneshot::Receiver<Result<(), String>>>),
+    > {
+        let shard_count = self.shards.len();
+        let mut reply_rxs = Vec::with_capacity(shard_count);
+        let mut done_rxs = Vec::with_capacity(shard_count);
+
+        for shard in self.shards.iter() {
+            let (done_tx, done_rx) = oneshot::channel();
+            match shard
+                .dispatch(ShardRequest::StartBackgroundSnapshot {
+                    done: Some(done_tx),
+                })
+                .await
+            {
+                Ok(reply_rx) => {
+                    reply_rxs.push(reply_rx);
+                    done_rxs.push(done_rx);
+                }
+                Err(e) => {
+                    let mut started = Vec::new();
+                    for (rx, done_rx) in reply_rxs.into_iter().zip(done_rxs) {
+                        if matches!(rx.await, Ok(ShardResponse::Ok)) {
+                            started.push(done_rx);
+                        }
+                    }
+                    return Err((BroadcastError::Shard(e), started));
+                }
+            }
+        }
+
+        let mut started = Vec::with_capacity(shard_count);
+        let mut first_err = None;
+        for (rx, done_rx) in reply_rxs.into_iter().zip(done_rxs) {
+            match rx.await {
+                Ok(ShardResponse::Ok) => started.push(done_rx),
+                Ok(ShardResponse::Err(msg)) => {
+                    if first_err.is_none() {
+                        first_err = Some(BroadcastError::Command(msg));
+                    }
+                }
+                Ok(ShardResponse::OutOfMemory) => {
+                    if first_err.is_none() {
+                        first_err = Some(BroadcastError::OutOfMemory);
+                    }
+                }
+                Ok(ShardResponse::WrongType) => {
+                    if first_err.is_none() {
+                        first_err = Some(BroadcastError::WrongType);
+                    }
+                }
+                Ok(_) => started.push(done_rx),
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(BroadcastError::Shard(ShardError::Unavailable));
+                    }
+                }
+            }
+        }
+
+        match first_err {
+            None => Ok(started),
+            Some(err) => Err((err, started)),
+        }
+    }
+
+    /// Awaits all per-shard completion receivers returned by
+    /// [`start_background_snapshot`](Self::start_background_snapshot).
+    ///
+    /// Always waits for every shard to finish (never short-circuiting on the
+    /// first error) so callers can safely clear in-progress state once this
+    /// future resolves.
+    pub async fn wait_background_snapshots(
+        receivers: Vec<oneshot::Receiver<Result<(), String>>>,
+    ) -> Result<(), String> {
+        let mut first_err = None;
+        for rx in receivers {
+            match rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    if first_err.is_none() {
+                        first_err = Some(msg);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("ERR shard unavailable during background snapshot".into());
+                    }
+                }
+            }
+        }
+        match first_err {
+            None => Ok(()),
+            Some(err) => Err(err),
+        }
     }
 
     /// Sends a request to every shard in parallel and collects all responses.
@@ -516,6 +624,110 @@ mod tests {
             err,
             BroadcastError::Shard(ShardError::Unavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn start_background_snapshot_across_shards_and_without_persistence() {
+        // Without persistence, returns BroadcastError::Command and no started shards.
+        let mem_engine = Engine::new(2);
+        let (err, started) = mem_engine.start_background_snapshot().await.unwrap_err();
+        assert!(matches!(err, BroadcastError::Command(ref m) if m.contains("persistence")));
+        assert!(started.is_empty());
+
+        // With persistence across 4 shards, concurrent writes during background
+        // snapshots survive a full restart without losing any write.
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: ember_persistence::aof::FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let make_cfg = || EngineConfig {
+            persistence: Some(pcfg.clone()),
+            ..EngineConfig::default()
+        };
+
+        {
+            let engine = Engine::with_config(4, make_cfg());
+            engine.wait_ready().await.unwrap();
+
+            for i in 0..200 {
+                let key = format!("k:{i}");
+                engine
+                    .route(
+                        &key,
+                        ShardRequest::Set {
+                            key: key.clone(),
+                            value: Bytes::from(format!("before:{i}")),
+                            expire: None,
+                            condition: SetCondition::Always,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let done_rxs = engine.start_background_snapshot().await.unwrap();
+            assert_eq!(done_rxs.len(), 4);
+
+            // Mutate concurrently across all shards while background snapshots run.
+            for i in 0..100 {
+                let key = format!("k:{i}");
+                engine
+                    .route(
+                        &key,
+                        ShardRequest::Set {
+                            key: key.clone(),
+                            value: Bytes::from(format!("after:{i}")),
+                            expire: None,
+                            condition: SetCondition::Always,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            for i in 200..300 {
+                let key = format!("k:{i}");
+                engine
+                    .route(
+                        &key,
+                        ShardRequest::Set {
+                            key: key.clone(),
+                            value: Bytes::from(format!("new:{i}")),
+                            expire: None,
+                            condition: SetCondition::Always,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            Engine::wait_background_snapshots(done_rxs).await.unwrap();
+        }
+
+        // Recover into a fresh engine and verify every single key.
+        let engine = Engine::with_config(4, make_cfg());
+        engine.wait_ready().await.unwrap();
+        for i in 0..300 {
+            let key = format!("k:{i}");
+            let expected = if i < 100 {
+                format!("after:{i}")
+            } else if i < 200 {
+                format!("before:{i}")
+            } else {
+                format!("new:{i}")
+            };
+            let resp = engine
+                .route(&key, ShardRequest::Get { key: key.clone() })
+                .await
+                .unwrap();
+            assert!(
+                matches!(resp, ShardResponse::Value(Some(Value::String(ref v))) if v == expected.as_bytes()),
+                "mismatch for {key}: expected {expected}, got {resp:?}"
+            );
+        }
     }
 
     #[test]

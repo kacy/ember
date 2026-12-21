@@ -2,14 +2,16 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ember_core::{Engine, ShardRequest, ShardResponse};
 use ember_protocol::Frame;
+use tracing::warn;
 
 use crate::process_stats::{get_rss_bytes, human_bytes};
-use crate::server::ServerContext;
+use crate::server::{BgOpGuard, BgOpKind, ServerContext};
 
 use super::{broadcast_error, ExecCtx};
 
@@ -119,23 +121,121 @@ pub(in crate::connection) async fn config_rewrite(cx: &ExecCtx<'_>) -> Frame {
 }
 
 pub(in crate::connection) async fn bgsave(cx: &ExecCtx<'_>) -> Frame {
-    match cx.engine.broadcast_ok(|| ShardRequest::Snapshot).await {
-        Ok(()) => {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            cx.ctx.last_save_timestamp.store(ts, Ordering::Relaxed);
-            Frame::Simple("Background saving started".into())
-        }
-        Err(e) => broadcast_error(e),
-    }
+    start_bg_persistence_op(cx, BgOpKind::BgSave).await
 }
 
 pub(in crate::connection) async fn bgrewriteaof(cx: &ExecCtx<'_>) -> Frame {
-    match cx.engine.broadcast_ok(|| ShardRequest::RewriteAof).await {
-        Ok(()) => Frame::Simple("Background append only file rewriting started".into()),
-        Err(e) => broadcast_error(e),
+    start_bg_persistence_op(cx, BgOpKind::BgRewriteAof).await
+}
+
+/// Non-blocking coordinator for `BGSAVE` and `BGREWRITEAOF`.
+///
+/// Atomically claims the operation's in-progress flag (rejecting duplicate
+/// invocations immediately), starts point-in-time background snapshots on all
+/// shards without blocking on disk or encryption I/O, spawns a lightweight
+/// completion task to record the outcome and release the flag, and returns the
+/// Redis-compatible status reply immediately.
+async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
+    if !cx.ctx.persistence_enabled {
+        return Frame::Error("ERR persistence not configured".into());
+    }
+
+    let bg = &cx.ctx.bg_persistence;
+    if !bg.try_claim(kind) {
+        let msg = match kind {
+            BgOpKind::BgSave => "ERR Background save already in progress",
+            BgOpKind::BgRewriteAof => {
+                "ERR Background append only file rewriting already in progress"
+            }
+        };
+        return Frame::Error(msg.into());
+    }
+
+    let guard = BgOpGuard::new(Arc::clone(bg), kind);
+    let ok_reply = match kind {
+        BgOpKind::BgSave => Frame::Simple("Background saving started".into()),
+        BgOpKind::BgRewriteAof => {
+            Frame::Simple("Background append only file rewriting started".into())
+        }
+    };
+
+    match Arc::clone(&bg.op_lock).try_lock_owned() {
+        Ok(permit) => match cx.engine.start_background_snapshot().await {
+            Ok(done_rxs) => {
+                tokio::spawn(async move {
+                    let res = Engine::wait_background_snapshots(done_rxs).await;
+                    let ok = match &res {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!(?kind, "background persistence failed: {e}");
+                            false
+                        }
+                    };
+                    guard.bg.record_completion(kind, ok);
+                    drop(permit);
+                    guard.finish();
+                });
+                ok_reply
+            }
+            Err((err, started_rxs)) => {
+                if started_rxs.is_empty() {
+                    drop(permit);
+                    guard.finish();
+                } else {
+                    tokio::spawn(async move {
+                        let _ = Engine::wait_background_snapshots(started_rxs).await;
+                        guard.bg.record_completion(kind, false);
+                        drop(permit);
+                        guard.finish();
+                    });
+                }
+                broadcast_error(err)
+            }
+        },
+        Err(_) => {
+            // The complementary background operation (e.g. BGSAVE while BGREWRITEAOF
+            // was requested) currently holds `op_lock`. Serialize cleanly behind it
+            // so shards never collide on temp files, while returning immediately.
+            // If server shutdown begins before `op_lock` is acquired, exit cleanly
+            // without launching a brand-new save on shutting-down shards.
+            let engine = cx.engine.clone();
+            let mut shutdown = cx.ctx.shutdown.clone();
+            tokio::spawn(async move {
+                let permit = tokio::select! {
+                    biased;
+                    _ = crate::server::wait_shutdown(&mut shutdown) => {
+                        guard.finish();
+                        return;
+                    }
+                    permit = Arc::clone(&guard.bg.op_lock).lock_owned() => permit,
+                };
+                if *shutdown.borrow() {
+                    drop(permit);
+                    guard.finish();
+                    return;
+                }
+                let res = match engine.start_background_snapshot().await {
+                    Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
+                    Err((err, started_rxs)) => {
+                        if !started_rxs.is_empty() {
+                            let _ = Engine::wait_background_snapshots(started_rxs).await;
+                        }
+                        Err(err.to_string())
+                    }
+                };
+                let ok = match &res {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(?kind, "queued background persistence failed: {e}");
+                        false
+                    }
+                };
+                guard.bg.record_completion(kind, ok);
+                drop(permit);
+                guard.finish();
+            });
+            ok_reply
+        }
     }
 }
 
@@ -150,7 +250,7 @@ pub(in crate::connection) fn time() -> Frame {
 }
 
 pub(in crate::connection) fn lastsave(cx: &ExecCtx<'_>) -> Frame {
-    Frame::Integer(cx.ctx.last_save_timestamp.load(Ordering::Relaxed) as i64)
+    Frame::Integer(cx.ctx.bg_persistence.last_save_timestamp() as i64)
 }
 
 pub(in crate::connection) fn role(cx: &ExecCtx<'_>) -> Frame {
@@ -311,8 +411,8 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
     let want_all = section_upper.is_none();
     let want = |name: &str| want_all || section_upper.as_deref() == Some(name);
 
-    // only broadcast to shards if we need keyspace/memory/persistence sections
-    let stats = if want("KEYSPACE") || want("MEMORY") || want("PERSISTENCE") || want("STATS") {
+    // only broadcast to shards if we need keyspace/memory/stats sections
+    let stats = if want("KEYSPACE") || want("MEMORY") || want("STATS") {
         match engine.broadcast(|| ShardRequest::Stats).await {
             Ok(responses) => Some(crate::metrics::aggregate_keyspace_stats(&responses)),
             Err(e) => return Frame::Error(format!("ERR {e}")),
@@ -397,14 +497,34 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
     }
 
     if want("PERSISTENCE") {
-        let last_save = ctx.last_save_timestamp.load(Ordering::Relaxed);
+        let bg = &ctx.bg_persistence;
+        let rdb_in_progress = bg.in_progress(BgOpKind::BgSave);
+        let aof_in_progress = bg.in_progress(BgOpKind::BgRewriteAof);
+        let last_save = bg.last_save_timestamp();
+        let rdb_status = if bg.last_ok(BgOpKind::BgSave) {
+            "ok"
+        } else {
+            "err"
+        };
+        let aof_status = if bg.last_ok(BgOpKind::BgRewriteAof) {
+            "ok"
+        } else {
+            "err"
+        };
         let _ = write!(
             out,
             "# Persistence\r\n\
+             persistence_enabled:{}\r\n\
              aof_enabled:{}\r\n\
-             aof_last_bgrewrite_status:ok\r\n\
-             rdb_last_save_time:{last_save}\r\n\r\n",
+             aof_rewrite_in_progress:{}\r\n\
+             aof_last_bgrewrite_status:{aof_status}\r\n\
+             rdb_bgsave_in_progress:{}\r\n\
+             rdb_last_save_time:{last_save}\r\n\
+             rdb_last_bgsave_status:{rdb_status}\r\n\r\n",
+            u8::from(ctx.persistence_enabled),
             u8::from(ctx.aof_enabled),
+            u8::from(aof_in_progress),
+            u8::from(rdb_in_progress),
         );
     }
 

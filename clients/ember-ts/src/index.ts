@@ -1,4 +1,5 @@
 export { EmberClient } from './client';
+export { Pipeline, PipelineError } from './pipeline';
 export type {
   ClientOptions,
   SetOptions,
@@ -24,4 +25,5 @@ export type {
   TimeResult,
   VGetResult,
   VInfoResult,
+  PipelineExecOptions,
 } from './types';

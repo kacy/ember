@@ -1106,25 +1106,41 @@ mod tests {
 
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            // Drain the full SET request (header + payload + CRLF).
+            // Drain the complete SET RESP frame before replying so trailing
+            // bytes of request 1 cannot trigger reply 2 early on smaller TCP
+            // loopback windows (macOS).
             let mut received = Vec::new();
             let mut chunk = vec![0u8; 64 * 1024];
-            while received.len() < server_reply_len {
-                let n = sock.read(&mut chunk).await.unwrap();
-                if n == 0 {
+            loop {
+                if let Ok(Some((_, consumed))) = ember_protocol::parse_frame(&received) {
+                    received.drain(..consumed);
                     break;
                 }
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF while reading SET request");
                 received.extend_from_slice(&chunk[..n]);
             }
-            // Reply with a 1.25 MiB bulk string followed immediately by a pipelined +PONG.
+            // Reply with a 1.25 MiB bulk string.
             let mut resp = format!("${server_reply_len}\r\n").into_bytes();
             resp.resize(resp.len() + server_reply_len, b'r');
             resp.extend_from_slice(b"\r\n");
             sock.write_all(&resp).await.unwrap();
 
-            // Second pipelined test: large reply + trailing small reply in one burst.
-            let mut small = [0u8; 128];
-            let _ = sock.read(&mut small).await.unwrap();
+            // Second pipelined test: wait for both PINGs before replying with a
+            // large reply + trailing small reply in one burst.
+            let mut pings_seen = 0;
+            while pings_seen < 2 {
+                while let Ok(Some((_, consumed))) = ember_protocol::parse_frame(&received) {
+                    received.drain(..consumed);
+                    pings_seen += 1;
+                }
+                if pings_seen >= 2 {
+                    break;
+                }
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF while reading pipelined PINGs");
+                received.extend_from_slice(&chunk[..n]);
+            }
             resp.extend_from_slice(b"+PONG\r\n");
             sock.write_all(&resp).await.unwrap();
         });

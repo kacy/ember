@@ -429,3 +429,86 @@ func TestSubscriptionPropagatesStreamErrorAndIgnoresCancel(t *testing.T) {
 		t.Fatalf("expected nil error on cancelled context, got %v", err)
 	}
 }
+
+type parityMockRPC struct {
+	pb.EmberCacheClient
+}
+
+func (m *parityMockRPC) MGet(_ context.Context, _ *pb.MGetRequest, _ ...grpc.CallOption) (*pb.MGetResponse, error) {
+	return &pb.MGetResponse{
+		Values: []*pb.OptionalValue{{Value: []byte("a")}, {}},
+	}, nil
+}
+
+func (m *parityMockRPC) IncrByFloat(_ context.Context, _ *pb.IncrByFloatRequest, _ ...grpc.CallOption) (*pb.FloatResponse, error) {
+	return &pb.FloatResponse{Value: "3.25"}, nil
+}
+
+func (m *parityMockRPC) Scan(_ context.Context, req *pb.ScanRequest, _ ...grpc.CallOption) (*pb.ScanResponse, error) {
+	if req.Pattern == nil || *req.Pattern != "u:*" || req.Count != 10 {
+		return nil, errors.New("bad scan request")
+	}
+	return &pb.ScanResponse{Cursor: 4, Keys: []string{"u:1"}}, nil
+}
+
+func (m *parityMockRPC) ZScore(_ context.Context, req *pb.ZScoreRequest, _ ...grpc.CallOption) (*pb.OptionalFloatResponse, error) {
+	if req.Member == "missing" {
+		return &pb.OptionalFloatResponse{}, nil
+	}
+	v := 9.5
+	return &pb.OptionalFloatResponse{Value: &v}, nil
+}
+
+func (m *parityMockRPC) VGet(_ context.Context, _ *pb.VGetRequest, _ ...grpc.CallOption) (*pb.VGetResponse, error) {
+	ok := true
+	return &pb.VGetResponse{Exists: &ok, Vector: []float32{1, 2}}, nil
+}
+
+func (m *parityMockRPC) VInfo(_ context.Context, _ *pb.VInfoRequest, _ ...grpc.CallOption) (*pb.VInfoResponse, error) {
+	return &pb.VInfoResponse{
+		Exists: true,
+		Info:   []*pb.FieldValue{{Field: "dim", Value: []byte("2")}},
+	}, nil
+}
+
+func (m *parityMockRPC) Time(_ context.Context, _ *pb.TimeRequest, _ ...grpc.CallOption) (*pb.TimeResponse, error) {
+	return &pb.TimeResponse{Seconds: 1700, Microseconds: 42}, nil
+}
+
+func TestExtendedParityRPCs(t *testing.T) {
+	c := &Client{rpc: &parityMockRPC{}}
+	ctx := context.Background()
+
+	vals, err := c.MGet(ctx, "k1", "k2")
+	if err != nil || len(vals) != 2 || string(vals[0]) != "a" || vals[1] != nil {
+		t.Fatalf("MGet: %v err=%v", vals, err)
+	}
+	f, err := c.IncrByFloat(ctx, "f", 0.25)
+	if err != nil || f != 3.25 {
+		t.Fatalf("IncrByFloat: %v err=%v", f, err)
+	}
+	page, err := c.Scan(ctx, 0, WithScanPattern("u:*"), WithScanCount(10))
+	if err != nil || page.Cursor != 4 || len(page.Keys) != 1 {
+		t.Fatalf("Scan: %+v err=%v", page, err)
+	}
+	sc, err := c.ZScore(ctx, "z", "a")
+	if err != nil || sc == nil || *sc != 9.5 {
+		t.Fatalf("ZScore: %v err=%v", sc, err)
+	}
+	missing, err := c.ZScore(ctx, "z", "missing")
+	if err != nil || missing != nil {
+		t.Fatalf("ZScore missing: %v err=%v", missing, err)
+	}
+	vg, err := c.VGet(ctx, "v", "a")
+	if err != nil || !vg.Exists || len(vg.Vector) != 2 {
+		t.Fatalf("VGet: %+v err=%v", vg, err)
+	}
+	vi, err := c.VInfo(ctx, "v")
+	if err != nil || !vi.Exists || vi.Info["dim"] != "2" {
+		t.Fatalf("VInfo: %+v err=%v", vi, err)
+	}
+	tm, err := c.Time(ctx)
+	if err != nil || tm.Seconds != 1700 || tm.Microseconds != 42 {
+		t.Fatalf("Time: %+v err=%v", tm, err)
+	}
+}

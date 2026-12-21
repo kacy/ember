@@ -545,6 +545,13 @@ pub struct Keyspace {
     evicted_total: u64,
     /// Keys evicted since the shard last called [`Keyspace::take_evicted`].
     evicted: Vec<String>,
+    /// When `true` (an async background snapshot is active), [`try_evict`](Self::try_evict)
+    /// retains evicted `(key, Entry)` pairs in `evicted_entries` instead of
+    /// dropping them immediately, so the shard can CoW-capture any unemitted
+    /// point-in-time entry before releasing it.
+    capture_evicted: bool,
+    /// Evicted entries retained while `capture_evicted` is `true`.
+    evicted_entries: Vec<(CompactString, Entry)>,
     /// Keys removed because they expired, whether found on access or by the
     /// background sweep, since the last [`take_expired`](Self::take_expired).
     /// The shard sends them to keyspace notifications.
@@ -587,6 +594,8 @@ impl Keyspace {
             expired_total: 0,
             evicted_total: 0,
             evicted: Vec::new(),
+            capture_evicted: false,
+            evicted_entries: Vec::new(),
             expired: Vec::new(),
             oom_rejections: 0,
             keyspace_hits: 0,
@@ -894,9 +903,38 @@ impl Keyspace {
         self.untrack_expiry(&key, &entry);
         self.evicted_total += 1;
         self.remove_version(&key);
-        self.defer_drop(entry.value);
-        self.evicted.push(key.into());
+        self.evicted.push(key.as_str().to_owned());
+        if self.capture_evicted {
+            self.evicted_entries.push((key, entry));
+        } else {
+            self.defer_drop(entry.value);
+        }
         true
+    }
+
+    /// Enables or disables retaining evicted entries for background snapshot CoW capture.
+    ///
+    /// Disabling immediately releases any retained entries via the drop handle.
+    pub(crate) fn set_capture_evicted(&mut self, capture: bool) {
+        self.capture_evicted = capture;
+        if !capture && !self.evicted_entries.is_empty() {
+            for (_, entry) in std::mem::take(&mut self.evicted_entries) {
+                self.defer_drop(entry.value);
+            }
+        }
+    }
+
+    /// Takes evicted entries captured since the last call while `capture_evicted`
+    /// was enabled. Callers should drop each entry's value through
+    /// [`defer_drop_value`](Self::defer_drop_value) after inspecting it.
+    pub(crate) fn take_evicted_entries(&mut self) -> Vec<(CompactString, Entry)> {
+        std::mem::take(&mut self.evicted_entries)
+    }
+
+    /// Defers dropping a detached value onto the background drop thread when configured.
+    #[inline]
+    pub(crate) fn defer_drop_value(&self, value: Value) {
+        self.defer_drop(value);
     }
 
     /// Returns the keys that expired since the last call, found on access
@@ -1104,6 +1142,32 @@ impl Keyspace {
             }
             Some((&**key, &entry.value, entry.expires_at_ms))
         })
+    }
+
+    /// Iterates over the keys of all currently live (non-expired) entries
+    /// without touching LRU access metadata or stats.
+    pub(crate) fn iter_live_keys(&self) -> impl Iterator<Item = &CompactString> {
+        self.entries.iter().filter_map(
+            |(key, entry)| {
+                if entry.is_expired() {
+                    None
+                } else {
+                    Some(key)
+                }
+            },
+        )
+    }
+
+    /// Returns a read-only reference to a live (non-expired) entry's value and
+    /// raw monotonic expiry deadline without modifying LRU timestamps, hit/miss
+    /// counters, or lazily expiring the key.
+    #[inline]
+    pub(crate) fn get_live_entry_ref(&self, key: &str) -> Option<(&Value, u64)> {
+        let entry = self.entries.get(key)?;
+        if entry.is_expired() {
+            return None;
+        }
+        Some((&entry.value, entry.expires_at_ms))
     }
 
     /// Samples up to `count` random keys that have a TTL and removes any

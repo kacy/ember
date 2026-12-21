@@ -1,0 +1,49 @@
+[package]
+name = "ember-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+tempfile = "3"
+ember-protocol = { path = "../crates/ember-protocol" }
+ember-persistence = { path = "../crates/ember-persistence", features = ["encryption", "protobuf", "vector"] }
+ember-cluster = { path = "../crates/ember-cluster" }
+
+# Standalone workspace so `cargo test --workspace` at the repository root
+# remains unaffected on stable Rust (libfuzzer-sys requires nightly).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "resp_parse"
+path = "fuzz_targets/resp_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aof_decode"
+path = "fuzz_targets/aof_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_decode"
+path = "fuzz_targets/snapshot_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gossip_codec"
+path = "fuzz_targets/gossip_codec.rs"
+test = false
+doc = false
+bench = false

@@ -456,11 +456,13 @@ impl<W: AofBackend> AofLog<W> {
             .truncate_with_records(snapshot_id, post_truncate)
         {
             let checkpoint = AofRecord::Checkpoint { snapshot_id };
-            if let Err(cp_err) = self
-                .writer
-                .write_record(&checkpoint)
-                .and_then(|()| self.writer.sync())
-            {
+            let fallback = self.writer.write_record(&checkpoint).and_then(|()| {
+                for record in post_truncate {
+                    self.writer.write_record(record)?;
+                }
+                self.writer.sync()
+            });
+            if let Err(cp_err) = fallback {
                 warn!(
                     shard_id = self.shard_id,
                     "aof checkpoint after snapshot failed: {cp_err}"
@@ -888,7 +890,7 @@ mod tests {
         assert_eq!(log.writer.last_snapshot_id, Some(123));
         assert_eq!(log.writer.records.len(), 1);
 
-        // Truncate failure writes fallback checkpoint and marks log failing.
+        // Truncate failure writes fallback checkpoint + post-truncate records and marks log failing.
         log.writer.fail_truncate = true;
         let err = log.reset_after_snapshot(456, &[]).unwrap_err();
         assert!(matches!(err, SnapshotAofError::Truncate(_)));
@@ -897,6 +899,17 @@ mod tests {
             log.writer.records.last(),
             Some(AofRecord::Checkpoint { snapshot_id: 456 })
         ));
+
+        // Non-empty post-truncate delta records are preserved after the fallback checkpoint.
+        let delta = [sample_del()];
+        let err = log.reset_after_snapshot(789, &delta).unwrap_err();
+        assert!(matches!(err, SnapshotAofError::Truncate(_)));
+        let tail = &log.writer.records[log.writer.records.len() - 2..];
+        assert!(matches!(
+            tail[0],
+            AofRecord::Checkpoint { snapshot_id: 789 }
+        ));
+        assert!(matches!(tail[1], AofRecord::Del { ref key } if key == "k"));
     }
 
     #[test]

@@ -158,6 +158,18 @@ struct Args {
     #[arg(long, env = "EMBER_ENCRYPTION_KEY_FILE")]
     encryption_key_file: Option<PathBuf>,
 
+    /// rotate at-rest encryption keys for an offline data directory and exit.
+    /// requires --data-dir, --encryption-key-file (current key), and
+    /// --new-encryption-key-file (new key). stop ember-server first.
+    #[cfg(feature = "encryption")]
+    #[arg(long)]
+    rotate_key: bool,
+
+    /// path to the new 32-byte key file used with --rotate-key
+    #[cfg(feature = "encryption")]
+    #[arg(long, env = "EMBER_NEW_ENCRYPTION_KEY_FILE")]
+    new_encryption_key_file: Option<PathBuf>,
+
     // -- protobuf support --
     /// enable protobuf value storage. when set, PROTO.* commands become
     /// available for schema-validated structured data.
@@ -689,6 +701,75 @@ fn healthcheck(addr: SocketAddr) -> i32 {
     }
 }
 
+/// Rotates at-rest encryption keys for an offline data directory and exits.
+#[cfg(feature = "encryption")]
+fn run_rotate_key(args: &Args) -> ! {
+    let mut cfg = match &args.config {
+        Some(path) => EmberConfig::from_file(path).unwrap_or_else(|e| exit_err(e)),
+        None => EmberConfig::default(),
+    };
+    apply_args(&mut cfg, args);
+
+    let data_dir = cfg
+        .data_dir_path()
+        .unwrap_or_else(|| exit_err("error: --rotate-key requires --data-dir"));
+
+    if cfg.encryption_key_file.is_empty() {
+        exit_err("error: --rotate-key requires --encryption-key-file");
+    }
+
+    let new_key_path = args
+        .new_encryption_key_file
+        .as_deref()
+        .unwrap_or_else(|| exit_err("error: --rotate-key requires --new-encryption-key-file"));
+
+    // Verify the data directory already exists before acquiring the lock so a
+    // typoed path does not create an empty directory and report 0 files rotated.
+    match std::fs::metadata(&data_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => exit_err(format!(
+            "error: data directory '{}' is not a directory",
+            data_dir.display()
+        )),
+        Err(e) => exit_err(format!(
+            "error: data directory '{}' is not accessible: {e}",
+            data_dir.display()
+        )),
+    }
+
+    let old_key = ember_persistence::encryption::EncryptionKey::from_file(std::path::Path::new(
+        &cfg.encryption_key_file,
+    ))
+    .unwrap_or_else(|e| exit_err(format!("error: failed to load current encryption key: {e}")));
+
+    let new_key = ember_persistence::encryption::EncryptionKey::from_file(new_key_path)
+        .unwrap_or_else(|e| exit_err(format!("error: failed to load new encryption key: {e}")));
+
+    let _lock = acquire_data_dir_lock(&data_dir).unwrap_or_else(|e| exit_err(e));
+
+    let report = ember_persistence::rotate::rotate_data_dir(&data_dir, &old_key, &new_key)
+        .unwrap_or_else(|e| exit_err(format!("error: key rotation failed: {e}")));
+
+    info!(
+        data_dir = %data_dir.display(),
+        snapshots = report.snapshots_rotated,
+        entries = report.entries_rotated,
+        aofs = report.aofs_rotated,
+        records = report.records_rotated,
+        "encryption key rotation completed"
+    );
+    println!(
+        "rotated {} snapshot(s) ({} entries) and {} aof(s) ({} records) in {}",
+        report.snapshots_rotated,
+        report.entries_rotated,
+        report.aofs_rotated,
+        report.records_rotated,
+        data_dir.display()
+    );
+    drop(_lock);
+    std::process::exit(0);
+}
+
 /// Acquires an exclusive non-blocking lock on `data_dir/.lock` so two
 /// `ember-server` processes cannot corrupt the same data directory.
 /// The returned `File` must stay open for the lifetime of the server.
@@ -747,6 +828,16 @@ async fn main() {
                 std::process::exit(0);
             }
             Err(e) => exit_err(format!("failed to generate config template: {e}")),
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    {
+        if args.new_encryption_key_file.is_some() && !args.rotate_key {
+            exit_err("error: --new-encryption-key-file requires --rotate-key");
+        }
+        if args.rotate_key {
+            run_rotate_key(&args);
         }
     }
 

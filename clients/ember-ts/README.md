@@ -1,6 +1,6 @@
 # emberdb
 
-TypeScript gRPC client for [ember](https://github.com/kacy/ember). Connects on port `6380` by default, returns binary values as `Buffer`, and exposes pub/sub streams as `AsyncIterable`.
+TypeScript gRPC client for [ember](https://github.com/kacy/ember). Implements all 130 RPCs in `proto/ember/v1/ember.proto`, connects on port `6380` by default, returns binary values as `Buffer`, exposes pub/sub streams as `AsyncIterable`, and supports bidirectional streaming `Pipeline`.
 
 ## install
 
@@ -246,6 +246,35 @@ for await (const evt of client.subscribe([], ['user:*'])) {
 | `slowLogGet(count?)` | `count?: number` | `SlowLogEntry[]` |
 | `slowLogLen()` | — | `number` |
 | `slowLogReset()` | — | `void` |
+
+### pipeline
+
+Batch commands over a single bidirectional gRPC `Pipeline` stream:
+
+```ts
+const [setOk, val, count] = await client
+  .pipeline()
+  .set('greeting', 'hello')
+  .get('greeting')
+  .incr('visits')
+  .exec();
+```
+
+Use `.raw({ copy: { source: 'a', destination: 'b', replace: true } })` to queue any raw `PipelineRequest` command. Pass `exec({ throwOnError: false })` to return `PipelineError` instances inline instead of rejecting on the first command error.
+
+## testing
+
+Run unit tests:
+
+```bash
+npm test
+```
+
+Run live-server integration tests against a running `ember-server --grpc-port 6380`:
+
+```bash
+EMBER_TEST_ADDR=127.0.0.1:6380 npm test
+```
 
 ## examples
 

@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ember.client import EmberClient
+from ember import EmberClient, PipelineError
 from ember.proto.ember.v1 import ember_pb2
 
 
@@ -134,6 +134,32 @@ class TestVectorCommands(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.vadd_batch("vecs", [("a", [1.0])], metric="unknown")
 
+    def test_vget_vinfo_vrem_vcard_vdim(self):
+        client, stub = _make_client()
+        stub.VGet.side_effect = [
+            ember_pb2.VGetResponse(exists=True, vector=[1.0, 2.0]),
+            ember_pb2.VGetResponse(exists=False),
+        ]
+        self.assertEqual(client.vget("v", "a"), [1.0, 2.0])
+        self.assertIsNone(client.vget("v", "missing"))
+
+        stub.VInfo.side_effect = [
+            ember_pb2.VInfoResponse(
+                exists=True,
+                info=[ember_pb2.FieldValue(field="dim", value=b"2")],
+            ),
+            ember_pb2.VInfoResponse(exists=False),
+        ]
+        self.assertEqual(client.vinfo("v"), {"dim": "2"})
+        self.assertIsNone(client.vinfo("missing"))
+
+        stub.VRem.return_value = ember_pb2.BoolResponse(value=True)
+        stub.VCard.return_value = ember_pb2.IntResponse(value=5)
+        stub.VDim.return_value = ember_pb2.IntResponse(value=128)
+        self.assertTrue(client.vrem("v", "a"))
+        self.assertEqual(client.vcard("v"), 5)
+        self.assertEqual(client.vdim("v"), 128)
+
 
 class TestClientMethods(unittest.TestCase):
     def test_get_and_set(self):
@@ -237,6 +263,122 @@ class TestClientMethods(unittest.TestCase):
         ]
         self.assertIsNone(client.zmpop("z"))
         self.assertEqual(client.zmpop("z", min=False, count=1), ("z", [("m1", 2.5)]))
+
+    def test_extended_parity_rpcs(self):
+        client, stub = _make_client()
+
+        stub.MGet.return_value = ember_pb2.MGetResponse(
+            values=[ember_pb2.OptionalValue(value=b"a"), ember_pb2.OptionalValue()]
+        )
+        self.assertEqual(client.mget("k1", "k2"), [b"a", None])
+
+        stub.IncrByFloat.return_value = ember_pb2.FloatResponse(value="3.25")
+        self.assertAlmostEqual(client.incr_by_float("f", 0.25), 3.25)
+
+        stub.Scan.return_value = ember_pb2.ScanResponse(cursor=7, keys=["a", "b"])
+        self.assertEqual(client.scan(0, pattern="a*", count=10), (7, ["a", "b"]))
+
+        stub.HScan.return_value = ember_pb2.HScanResponse(
+            cursor=0, fields=[ember_pb2.FieldValue(field="k", value=b"v")]
+        )
+        self.assertEqual(client.hscan("h", 0), (0, {"k": b"v"}))
+
+        stub.ZScore.side_effect = [
+            ember_pb2.OptionalFloatResponse(value=9.5),
+            ember_pb2.OptionalFloatResponse(),
+        ]
+        self.assertEqual(client.zscore("z", "a"), 9.5)
+        self.assertIsNone(client.zscore("z", "missing"))
+
+        stub.Time.return_value = ember_pb2.TimeResponse(seconds=1700, microseconds=55)
+        self.assertEqual(client.time(), (1700, 55))
+
+        stub.Info.return_value = ember_pb2.InfoResponse(info="# Server\n")
+        self.assertEqual(client.info("server"), "# Server\n")
+
+
+class TestPipeline(unittest.TestCase):
+    def test_empty_pipeline_noop(self):
+        client, stub = _make_client()
+        self.assertEqual(client.pipeline().execute(), [])
+        stub.Pipeline.assert_not_called()
+
+    def test_pipeline_batch_chaining_and_context_manager(self):
+        client, stub = _make_client(password="pw")
+        captured_reqs = []
+
+        def fake_pipeline(req_iter, metadata=None):
+            captured_reqs.extend(list(req_iter))
+            self.assertEqual(metadata, [("authorization", "pw")])
+            return iter(
+                [
+                    ember_pb2.PipelineResponse(
+                        id=1, set=ember_pb2.SetResponse(ok=True)
+                    ),
+                    ember_pb2.PipelineResponse(
+                        id=2, get=ember_pb2.GetResponse(value=b"v1")
+                    ),
+                    ember_pb2.PipelineResponse(
+                        id=3, int_val=ember_pb2.IntResponse(value=2)
+                    ),
+                    ember_pb2.PipelineResponse(
+                        id=4, **{"del": ember_pb2.DelResponse(deleted=1)}
+                    ),
+                    ember_pb2.PipelineResponse(
+                        id=5, bool_val=ember_pb2.BoolResponse(value=True)
+                    ),
+                ]
+            )
+
+        stub.Pipeline.side_effect = fake_pipeline
+
+        with client.pipeline() as pipe:
+            pipe.set("k", b"v1", ex=30).get("k").incr("c").delete("k").add(
+                ember_pb2.PipelineRequest(
+                    copy=ember_pb2.CopyRequest(source="a", destination="b", replace=True)
+                )
+            )
+            self.assertEqual(len(pipe), 5)
+            results = pipe.execute()
+            self.assertEqual(len(pipe), 0)
+
+        self.assertEqual([r.id for r in captured_reqs], [1, 2, 3, 4, 5])
+        self.assertEqual(results[:4], [True, b"v1", 2, 1])
+        self.assertTrue(results[4].bool_val.value)
+
+    def test_pipeline_error_raise_and_inline_modes(self):
+        client, stub = _make_client()
+
+        def make_responses(_req_iter, metadata=None):
+            list(_req_iter)
+            # Out-of-order response ids to verify id matching.
+            return iter(
+                [
+                    ember_pb2.PipelineResponse(
+                        id=2,
+                        error=ember_pb2.ErrorResponse(
+                            kind=ember_pb2.ERROR_KIND_WRONG_TYPE,
+                            message="WRONGTYPE",
+                        ),
+                    ),
+                    ember_pb2.PipelineResponse(
+                        id=1, get=ember_pb2.GetResponse(value=b"ok")
+                    ),
+                ]
+            )
+
+        stub.Pipeline.side_effect = make_responses
+        with self.assertRaises(PipelineError) as ctx:
+            client.pipeline().get("k").lpush("k", b"x").execute()
+        self.assertEqual(ctx.exception.kind, ember_pb2.ERROR_KIND_WRONG_TYPE)
+
+        stub.Pipeline.side_effect = make_responses
+        results = client.pipeline().get("k").lpush("k", b"x").execute(
+            raise_on_error=False
+        )
+        self.assertEqual(results[0], b"ok")
+        self.assertIsInstance(results[1], PipelineError)
+        self.assertEqual(results[1].kind, ember_pb2.ERROR_KIND_WRONG_TYPE)
 
 
 if __name__ == "__main__":

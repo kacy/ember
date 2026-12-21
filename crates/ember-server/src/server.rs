@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ember_core::{Engine, EngineConfig, PreparedShard, ShardRequest};
+use ember_core::{Engine, EngineConfig, PreparedShard};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -39,6 +39,120 @@ const PROTECTED_MODE_REJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// without spawning a task.
 const MAX_PROTECTED_MODE_REJECTS: usize = 64;
 
+/// Kind of server-level background persistence operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BgOpKind {
+    BgSave,
+    BgRewriteAof,
+}
+
+/// Shared state tracking background snapshot (`BGSAVE`) and AOF rewrite
+/// (`BGREWRITEAOF`) progress and outcomes across the server.
+#[derive(Debug)]
+pub(crate) struct BgPersistenceState {
+    pub(crate) bgsave_in_progress: AtomicBool,
+    pub(crate) aof_rewrite_in_progress: AtomicBool,
+    pub(crate) last_bgsave_ok: AtomicBool,
+    pub(crate) last_bgrewriteaof_ok: AtomicBool,
+    /// Unix timestamp (seconds) of the last successful background save or rewrite.
+    pub(crate) last_save_timestamp: AtomicU64,
+    /// Serializes shard-level background snapshot runs so `BGSAVE`,
+    /// `BGREWRITEAOF`, and periodic snapshots never collide on `.snap.tmp`.
+    pub(crate) op_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl BgPersistenceState {
+    pub(crate) fn new() -> Self {
+        Self {
+            bgsave_in_progress: AtomicBool::new(false),
+            aof_rewrite_in_progress: AtomicBool::new(false),
+            last_bgsave_ok: AtomicBool::new(true),
+            last_bgrewriteaof_ok: AtomicBool::new(true),
+            last_save_timestamp: AtomicU64::new(0),
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn try_claim(&self, kind: BgOpKind) -> bool {
+        let flag = match kind {
+            BgOpKind::BgSave => &self.bgsave_in_progress,
+            BgOpKind::BgRewriteAof => &self.aof_rewrite_in_progress,
+        };
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn in_progress(&self, kind: BgOpKind) -> bool {
+        match kind {
+            BgOpKind::BgSave => self.bgsave_in_progress.load(Ordering::Acquire),
+            BgOpKind::BgRewriteAof => self.aof_rewrite_in_progress.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn last_ok(&self, kind: BgOpKind) -> bool {
+        match kind {
+            BgOpKind::BgSave => self.last_bgsave_ok.load(Ordering::Acquire),
+            BgOpKind::BgRewriteAof => self.last_bgrewriteaof_ok.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn last_save_timestamp(&self) -> u64 {
+        self.last_save_timestamp.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_completion(&self, kind: BgOpKind, ok: bool) {
+        if ok {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.last_save_timestamp.store(ts, Ordering::Relaxed);
+        }
+        match kind {
+            BgOpKind::BgSave => self.last_bgsave_ok.store(ok, Ordering::Release),
+            BgOpKind::BgRewriteAof => self.last_bgrewriteaof_ok.store(ok, Ordering::Release),
+        }
+    }
+
+    pub(crate) fn clear_in_progress(&self, kind: BgOpKind) {
+        match kind {
+            BgOpKind::BgSave => self.bgsave_in_progress.store(false, Ordering::Release),
+            BgOpKind::BgRewriteAof => self.aof_rewrite_in_progress.store(false, Ordering::Release),
+        }
+    }
+}
+
+/// RAII guard ensuring an operation's `in_progress` flag is cleared even if its
+/// task exits early or is cancelled on shutdown.
+pub(crate) struct BgOpGuard {
+    pub(crate) bg: Arc<BgPersistenceState>,
+    kind: BgOpKind,
+    disarmed: bool,
+}
+
+impl BgOpGuard {
+    pub(crate) fn new(bg: Arc<BgPersistenceState>, kind: BgOpKind) -> Self {
+        Self {
+            bg,
+            kind,
+            disarmed: false,
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.bg.clear_in_progress(self.kind);
+        self.disarmed = true;
+    }
+}
+
+impl Drop for BgOpGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.bg.clear_in_progress(self.kind);
+        }
+    }
+}
+
 /// Metadata for a connected client. Stored in the client registry.
 #[derive(Debug)]
 pub(crate) struct ClientInfo {
@@ -57,6 +171,7 @@ pub(crate) struct ServerContext {
     pub(crate) version: &'static str,
     pub(crate) shard_count: usize,
     pub(crate) max_connections: usize,
+    pub(crate) persistence_enabled: bool,
     pub(crate) aof_enabled: bool,
     pub(crate) metrics_enabled: bool,
     pub(crate) connections_accepted: AtomicU64,
@@ -96,8 +211,8 @@ pub(crate) struct ServerContext {
     /// there are active replica connections. The write_offset advances inside
     /// the replication background task — zero overhead on the GET/SET path.
     pub(crate) replica_tracker: Arc<ReplicaTracker>,
-    /// Unix timestamp of the last successful save (BGSAVE/snapshot).
-    pub(crate) last_save_timestamp: AtomicU64,
+    /// Shared background snapshot / AOF rewrite status, timestamps, and serialization lock.
+    pub(crate) bg_persistence: Arc<BgPersistenceState>,
     /// Monotonically increasing client ID generator.
     pub(crate) next_client_id: AtomicU64,
     /// Connected client metadata. Only locked on accept, disconnect, and
@@ -108,6 +223,9 @@ pub(crate) struct ServerContext {
     pub(crate) keyspace_event_flags: AtomicU32,
     /// Level-triggered shutdown signal shared across connections and blocking commands.
     pub(crate) shutdown: watch::Receiver<bool>,
+    /// Notified whenever `connections_active` drops to 0 so graceful shutdown
+    /// can drain connections promptly before stopping shard tasks.
+    pub(crate) connections_drained: Arc<tokio::sync::Notify>,
     /// Notified whenever a shard task exits (cleanly or via panic) so connections
     /// waiting on reusable shard channels wake immediately instead of deadlocking.
     pub(crate) shard_exit: Arc<tokio::sync::Notify>,
@@ -143,6 +261,38 @@ pub struct ServerArgs {
     pub grpc_addr: Option<SocketAddr>,
 }
 
+/// Tracks how many worker accept loops have stopped during shutdown.
+struct AcceptorShutdownTracker {
+    stopped: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl AcceptorShutdownTracker {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn mark_stopped(&self) {
+        self.stopped.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_all(&self, expected: usize) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.stopped.load(Ordering::Acquire) >= expected {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Arguments passed to each worker thread's [`worker_main`].
 struct WorkerArgs {
     id: usize,
@@ -155,6 +305,8 @@ struct WorkerArgs {
     semaphore: Arc<Semaphore>,
     tls: Option<(SocketAddr, TlsAcceptor)>,
     shutdown: watch::Receiver<bool>,
+    shard_shutdown: watch::Receiver<bool>,
+    acceptors_stopped: Arc<AcceptorShutdownTracker>,
     bound: std::sync::mpsc::Sender<Result<(), String>>,
 }
 
@@ -261,7 +413,9 @@ fn on_connection_done(ctx: &ServerContext, client_id: u64) {
     if let Ok(mut clients) = ctx.clients.lock() {
         clients.remove(&client_id);
     }
-    ctx.connections_active.fetch_sub(1, Ordering::Relaxed);
+    if ctx.connections_active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        ctx.connections_drained.notify_waiters();
+    }
     if ctx.metrics_enabled {
         crate::metrics::on_connection_closed();
     }
@@ -432,6 +586,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
     // address for protected mode
     let plain_addr = (addr.port() != 0).then_some(addr);
 
+    let persistence_enabled = config.persistence.is_some();
     let aof_enabled = config.persistence.as_ref().is_some_and(|p| p.append_only);
     let max_memory = config
         .shard
@@ -444,8 +599,13 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
 
     let (engine, prepared_shards) = Engine::prepare(shard_count, config);
 
-    // level-triggered shutdown channel shared by workers and management tasks
+    // level-triggered shutdown channel shared by workers, connections, and management tasks
     let (shutdown_tx, shutdown) = watch::channel(false);
+    // second-phase shutdown signal sent to shard tasks only after listeners and
+    // in-flight connections have drained, allowing shards to finish in-flight
+    // background snapshots cleanly before exiting
+    let (shard_shutdown_tx, _shard_shutdown_rx) = watch::channel(false);
+    let acceptors_stopped = Arc::new(AcceptorShutdownTracker::new());
 
     let replica_tracker = Arc::new(ReplicaTracker::new());
 
@@ -467,6 +627,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         addr,
         shard_count,
         max_connections: max_conn,
+        persistence_enabled,
         aof_enabled,
         metrics_enabled: metrics.is_some(),
         protected_mode,
@@ -520,7 +681,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
     }
 
     #[cfg(feature = "grpc")]
-    let _grpc_handle = match grpc_addr {
+    let grpc_handle = match grpc_addr {
         Some(grpc_addr) => Some(spawn_grpc_server(
             grpc_addr,
             &handles,
@@ -548,6 +709,8 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         &semaphore,
         tls_acceptor,
         &shutdown_tx,
+        &shard_shutdown_tx,
+        &acceptors_stopped,
     )
     .await?;
 
@@ -565,10 +728,41 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
     info!("shutdown signal received, stopping workers...");
     let _ = shutdown_tx.send(true);
 
+    // Wait for listeners and active client connections to drain before stopping
+    // shard tasks so in-flight requests and background snapshots finish cleanly.
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+    #[cfg(feature = "grpc")]
+    if let Some(grpc_handle) = grpc_handle {
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, grpc_handle).await;
+    }
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, acceptors_stopped.wait_all(shard_count)).await;
+    wait_connections_drained(&ctx, DRAIN_TIMEOUT).await;
+
+    // Now signal every shard task to drain queued requests, complete any
+    // in-flight background snapshot (client BGSAVE/BGREWRITEAOF or auto-rekey),
+    // and flush/fsync its AOF before worker runtimes exit.
+    let _ = shard_shutdown_tx.send(true);
+
     join_workers(workers).await;
 
     info!("all workers stopped");
     Ok(())
+}
+
+/// Waits until all active client connections have exited or `timeout` elapses.
+async fn wait_connections_drained(ctx: &ServerContext, timeout: Duration) {
+    let drain = async {
+        loop {
+            let notified = ctx.connections_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ctx.connections_active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    };
+    let _ = tokio::time::timeout(timeout, drain).await;
 }
 
 /// Initialization parameters for [`build_server_context`].
@@ -576,6 +770,7 @@ struct ServerContextInit {
     addr: SocketAddr,
     shard_count: usize,
     max_connections: usize,
+    persistence_enabled: bool,
     aof_enabled: bool,
     metrics_enabled: bool,
     protected_mode: bool,
@@ -603,6 +798,7 @@ fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
         version: env!("CARGO_PKG_VERSION"),
         shard_count: init.shard_count,
         max_connections: init.max_connections,
+        persistence_enabled: init.persistence_enabled,
         aof_enabled: init.aof_enabled,
         metrics_enabled: init.metrics_enabled,
         connections_accepted: AtomicU64::new(0),
@@ -619,11 +815,12 @@ fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
         monitor_tx: tokio::sync::broadcast::channel(256).0,
         max_memory_limit: AtomicU64::new(init.max_memory.unwrap_or(0) as u64),
         replica_tracker: init.replica_tracker,
-        last_save_timestamp: AtomicU64::new(0),
+        bg_persistence: Arc::new(BgPersistenceState::new()),
         next_client_id: AtomicU64::new(1),
         clients: Mutex::new(HashMap::new()),
         keyspace_event_flags: AtomicU32::new(initial_kn_flags),
         shutdown: init.shutdown,
+        connections_drained: Arc::new(tokio::sync::Notify::new()),
         shard_exit: Arc::new(tokio::sync::Notify::new()),
         reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
     })
@@ -669,7 +866,9 @@ fn spawn_expired_key_notifier(
     });
 }
 
-/// Spawns the periodic automatic snapshot task.
+/// Spawns the periodic automatic snapshot task using the non-blocking
+/// background snapshot path, skipping cleanly whenever a save or AOF rewrite is
+/// already in progress.
 fn spawn_auto_snapshot_task(
     save_interval_secs: u64,
     engine: Engine,
@@ -687,20 +886,49 @@ fn spawn_auto_snapshot_task(
                 _ = &mut stop => break,
                 _ = tokio::time::sleep(interval) => {}
             }
-            match engine.broadcast_ok(|| ShardRequest::Snapshot).await {
+            if !ctx.persistence_enabled {
+                continue;
+            }
+            let bg = &ctx.bg_persistence;
+            if bg.in_progress(BgOpKind::BgSave) || bg.in_progress(BgOpKind::BgRewriteAof) {
+                continue;
+            }
+            let Ok(permit) = Arc::clone(&bg.op_lock).try_lock_owned() else {
+                continue;
+            };
+            if !bg.try_claim(BgOpKind::BgSave) {
+                drop(permit);
+                continue;
+            }
+            let guard = BgOpGuard::new(Arc::clone(bg), BgOpKind::BgSave);
+
+            let result = match engine.start_background_snapshot().await {
+                Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
+                Err((err, started_rxs)) => {
+                    if !started_rxs.is_empty() {
+                        let _ = Engine::wait_background_snapshots(started_rxs).await;
+                    }
+                    Err(err.to_string())
+                }
+            };
+
+            let ok = match &result {
                 Ok(()) => {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    ctx.last_save_timestamp.store(ts, Ordering::Relaxed);
                     info!(
                         interval = save_interval_secs,
-                        "automatic snapshot completed"
+                        "automatic background snapshot completed"
                     );
+                    true
                 }
-                Err(e) => warn!("automatic snapshot failed: {e}"),
-            }
+                Err(e) => {
+                    warn!("automatic background snapshot failed: {e}");
+                    false
+                }
+            };
+
+            guard.bg.record_completion(BgOpKind::BgSave, ok);
+            drop(permit);
+            guard.finish();
         }
     });
 }
@@ -796,6 +1024,7 @@ fn spawn_worker_thread(worker_args: WorkerArgs) -> std::io::Result<std::thread::
 /// Spawns all worker threads, waits for every listener to bind, and waits for
 /// every shard to finish persistence recovery. Stops and joins already-spawned
 /// workers on any startup failure.
+#[allow(clippy::too_many_arguments)]
 async fn start_workers(
     prepared_shards: Vec<PreparedShard>,
     plain_addr: Option<SocketAddr>,
@@ -803,6 +1032,8 @@ async fn start_workers(
     semaphore: &Arc<Semaphore>,
     tls_acceptor: Option<(SocketAddr, TlsAcceptor)>,
     shutdown_tx: &watch::Sender<bool>,
+    shard_shutdown_tx: &watch::Sender<bool>,
+    acceptors_stopped: &Arc<AcceptorShutdownTracker>,
 ) -> Result<Vec<std::thread::JoinHandle<()>>, Box<dyn std::error::Error + Send + Sync>> {
     let shard_count = prepared_shards.len();
     // each worker reports whether its listeners bound
@@ -821,6 +1052,8 @@ async fn start_workers(
             semaphore: Arc::clone(semaphore),
             tls: tls_acceptor.as_ref().map(|(a, b)| (*a, b.clone())),
             shutdown: shutdown_tx.subscribe(),
+            shard_shutdown: shard_shutdown_tx.subscribe(),
+            acceptors_stopped: Arc::clone(acceptors_stopped),
             bound: bound_tx.clone(),
         };
 
@@ -829,6 +1062,7 @@ async fn start_workers(
             Err(e) => {
                 drop(bound_tx);
                 let _ = shutdown_tx.send(true);
+                let _ = shard_shutdown_tx.send(true);
                 join_workers(workers).await;
                 return Err(std::io::Error::other(format!(
                     "failed to spawn worker thread {id}: {e}"
@@ -850,6 +1084,7 @@ async fn start_workers(
         .or_else(|| (reported != shard_count).then(|| "a worker stopped before binding".into()));
     if let Some(e) = bind_error {
         let _ = shutdown_tx.send(true);
+        let _ = shard_shutdown_tx.send(true);
         join_workers(workers).await;
         return Err(e.into());
     }
@@ -857,6 +1092,7 @@ async fn start_workers(
     // the shards recover on the worker threads started above
     if let Err(e) = wait_for_shards(&handles.engine).await {
         let _ = shutdown_tx.send(true);
+        let _ = shard_shutdown_tx.send(true);
         join_workers(workers).await;
         return Err(e.into());
     }
@@ -878,6 +1114,8 @@ async fn worker_main(args: WorkerArgs) {
         semaphore,
         tls,
         mut shutdown,
+        shard_shutdown,
+        acceptors_stopped,
         bound,
     } = args;
 
@@ -888,6 +1126,7 @@ async fn worker_main(args: WorkerArgs) {
         None => None,
         Some((_, Ok(l))) => Some(l),
         Some((addr, Err(e))) => {
+            acceptors_stopped.mark_stopped();
             let _ = bound.send(Err(format!("worker {id}: failed to bind {addr}: {e}")));
             return;
         }
@@ -897,6 +1136,7 @@ async fn worker_main(args: WorkerArgs) {
         Some((tls_addr, acceptor)) => match bind_reuse_port(tls_addr) {
             Ok(l) => Some((l, acceptor)),
             Err(e) => {
+                acceptors_stopped.mark_stopped();
                 let _ = bound.send(Err(format!(
                     "worker {id}: failed to bind TLS {tls_addr}: {e}"
                 )));
@@ -911,9 +1151,9 @@ async fn worker_main(args: WorkerArgs) {
     // run the shard task on this worker's runtime, now that its
     // connections have somewhere to arrive
     let shard_exit = Arc::clone(&ctx.shard_exit);
-    tokio::spawn(async move {
+    let shard_handle = tokio::spawn(async move {
         let _exit_guard = ShardExitGuard { notify: shard_exit };
-        ember_core::run_prepared(prepared).await;
+        ember_core::shard::run_prepared_until(prepared, shard_shutdown).await;
     });
 
     let shutdown_fut = wait_shutdown(&mut shutdown);
@@ -961,6 +1201,17 @@ async fn worker_main(args: WorkerArgs) {
         };
 
         dispatch_accepted(accepted, &engine, &ctx, &slow_log, &pubsub, &semaphore);
+    }
+
+    // Stop accepting immediately and notify the coordinator before awaiting
+    // the shard task's graceful shutdown (which finishes any in-flight
+    // background snapshot and performs a final AOF flush/fsync).
+    drop(listener);
+    drop(tls_listener);
+    acceptors_stopped.mark_stopped();
+
+    if let Err(e) = shard_handle.await {
+        error!("worker {id}: shard task panicked during shutdown: {e}");
     }
 }
 
@@ -1022,19 +1273,31 @@ fn dispatch_accepted(
             pubsub: &h.pubsub,
             client_id,
         };
-        match tls_acceptor {
-            None => {
-                if let Err(e) = connection::handle(stream, conn_args).await {
-                    error!("connection error from {peer}: {e}");
+        let mut conn_shutdown = h.ctx.shutdown.clone();
+        let serve = async {
+            match tls_acceptor {
+                None => {
+                    if let Err(e) = connection::handle(stream, conn_args).await {
+                        error!("connection error from {peer}: {e}");
+                    }
                 }
-            }
-            Some(acceptor) => {
-                if let Some(tls_stream) = tls_handshake(acceptor, stream, peer).await {
-                    if let Err(e) = connection::handle(tls_stream, conn_args).await {
-                        error!("TLS connection error from {peer}: {e}");
+                Some(acceptor) => {
+                    if let Some(tls_stream) = tls_handshake(acceptor, stream, peer).await {
+                        if let Err(e) = connection::handle(tls_stream, conn_args).await {
+                            error!("TLS connection error from {peer}: {e}");
+                        }
                     }
                 }
             }
+        };
+        tokio::select! {
+            _ = serve => {}
+            _ = async {
+                wait_shutdown(&mut conn_shutdown).await;
+                // Give active requests a brief window to finish writing replies
+                // before dropping idle sockets during graceful shutdown.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            } => {}
         }
     });
 }
