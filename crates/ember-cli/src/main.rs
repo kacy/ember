@@ -22,7 +22,6 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use ember_client::TlsClientConfig;
 
 /// Interactive CLI client for ember.
 #[derive(Parser)]
@@ -135,39 +134,11 @@ fn main() -> ExitCode {
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
-            run_oneshot(host, port, password, tls_ref, &tokens)
+            connect::run_with_runtime(connect::exec_oneshot(
+                host, port, password, tls_ref, &tokens,
+            ))
         }
     }
-}
-
-/// Sends a single command and prints the response.
-fn run_oneshot(
-    host: &str,
-    port: u16,
-    password: Option<&str>,
-    tls: Option<&TlsClientConfig>,
-    command: &[String],
-) -> ExitCode {
-    connect::run_with_runtime(async {
-        let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
-            Ok(c) => c,
-            Err(code) => return code,
-        };
-
-        let exit_code = match conn.send(command).await {
-            Ok(frame) => {
-                println!("{}", format::format_response(&frame));
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{}", format!("error: {e}").red());
-                ExitCode::FAILURE
-            }
-        };
-
-        conn.disconnect().await;
-        exit_code
-    })
 }
 
 /// Resolves the AUTH password from `--password` / `EMBER_PASSWORD` or

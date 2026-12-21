@@ -27,7 +27,7 @@
 
 use ember_protocol::types::Frame;
 
-use crate::frame_builder::{self, Cmd};
+use crate::frame_builder;
 
 /// A batch of commands to be sent in a single network round-trip.
 ///
@@ -95,35 +95,21 @@ impl Pipeline {
 
     /// Queues a `SETEX key seconds value` command.
     pub fn set_ex(self, key: &str, value: impl AsRef<[u8]>, seconds: u64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"SETEX", 3)
-                .arg(key)
-                .display_arg(seconds)
-                .arg(value)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display_arg(
+            b"SETEX", key, seconds, value,
+        ))
     }
 
     /// Queues a `PSETEX key millis value` command.
     pub fn set_px(self, key: &str, value: impl AsRef<[u8]>, millis: u64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"PSETEX", 3)
-                .arg(key)
-                .display_arg(millis)
-                .arg(value)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display_arg(
+            b"PSETEX", key, millis, value,
+        ))
     }
 
     /// Queues a `SET key value NX` command.
     pub fn set_nx(self, key: &str, value: impl AsRef<[u8]>) -> Self {
-        self.push(
-            Cmd::with_capacity(b"SET", 3)
-                .arg(key)
-                .arg(value)
-                .static_arg(b"NX")
-                .build(),
-        )
+        self.push(frame_builder::cmd_set_cond(key, value, b"NX"))
     }
 
     /// Queues a `GETDEL key` command.
@@ -158,32 +144,17 @@ impl Pipeline {
 
     /// Queues an `INCRBY key delta` command.
     pub fn incrby(self, key: &str, delta: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"INCRBY", 2)
-                .arg(key)
-                .display_arg(delta)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display(b"INCRBY", key, delta))
     }
 
     /// Queues a `DECRBY key delta` command.
     pub fn decrby(self, key: &str, delta: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"DECRBY", 2)
-                .arg(key)
-                .display_arg(delta)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display(b"DECRBY", key, delta))
     }
 
     /// Queues an `INCRBYFLOAT key delta` command.
     pub fn incr_by_float(self, key: &str, delta: f64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"INCRBYFLOAT", 2)
-                .arg(key)
-                .display_arg(delta)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display(b"INCRBYFLOAT", key, delta))
     }
 
     /// Queues an `MGET key [key ...]` command.
@@ -193,11 +164,7 @@ impl Pipeline {
 
     /// Queues an `MSET key value [key value ...]` command.
     pub fn mset<V: AsRef<[u8]>>(self, pairs: &[(&str, V)]) -> Self {
-        self.push(
-            Cmd::with_capacity(b"MSET", pairs.len().saturating_mul(2))
-                .kv_args(pairs)
-                .build(),
-        )
+        self.push(frame_builder::cmd_pairs(b"MSET", pairs))
     }
 
     // --- keys ---
@@ -219,22 +186,12 @@ impl Pipeline {
 
     /// Queues an `EXPIRE key seconds` command.
     pub fn expire(self, key: &str, seconds: u64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"EXPIRE", 2)
-                .arg(key)
-                .display_arg(seconds)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display(b"EXPIRE", key, seconds))
     }
 
     /// Queues a `PEXPIRE key millis` command.
     pub fn pexpire(self, key: &str, millis: u64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"PEXPIRE", 2)
-                .arg(key)
-                .display_arg(millis)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display(b"PEXPIRE", key, millis))
     }
 
     /// Queues a `TTL key` command.
@@ -269,13 +226,7 @@ impl Pipeline {
 
     /// Queues a `COPY source destination [REPLACE]` command.
     pub fn copy(self, source: &str, destination: &str, replace: bool) -> Self {
-        let mut cmd = Cmd::with_capacity(b"COPY", 2 + usize::from(replace))
-            .arg(source)
-            .arg(destination);
-        if replace {
-            cmd = cmd.static_arg(b"REPLACE");
-        }
-        self.push(cmd.build())
+        self.push(frame_builder::cmd_copy(source, destination, replace))
     }
 
     /// Queues a `TOUCH key [key ...]` command.
@@ -312,34 +263,17 @@ impl Pipeline {
 
     /// Queues an `LRANGE key start stop` command.
     pub fn lrange(self, key: &str, start: i64, stop: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"LRANGE", 3)
-                .arg(key)
-                .display_arg(start)
-                .display_arg(stop)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_range(b"LRANGE", key, start, stop))
     }
 
     /// Queues an `LINDEX key index` command.
     pub fn lindex(self, key: &str, index: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"LINDEX", 2)
-                .arg(key)
-                .display_arg(index)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display(b"LINDEX", key, index))
     }
 
     /// Queues an `LTRIM key start stop` command.
     pub fn ltrim(self, key: &str, start: i64, stop: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"LTRIM", 3)
-                .arg(key)
-                .display_arg(start)
-                .display_arg(stop)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_range(b"LTRIM", key, start, stop))
     }
 
     // --- hashes ---
@@ -356,12 +290,7 @@ impl Pipeline {
 
     /// Queues an `HSET key field value [field value ...]` command.
     pub fn hset<V: AsRef<[u8]>>(self, key: &str, pairs: &[(&str, V)]) -> Self {
-        self.push(
-            Cmd::with_capacity(b"HSET", 1 + pairs.len().saturating_mul(2))
-                .arg(key)
-                .kv_args(pairs)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_pairs(b"HSET", key, pairs))
     }
 
     /// Queues an `HDEL key field [field ...]` command.
@@ -391,24 +320,19 @@ impl Pipeline {
 
     /// Queues an `HINCRBY key field delta` command.
     pub fn hincrby(self, key: &str, field: &str, delta: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"HINCRBY", 3)
-                .arg(key)
-                .arg(field)
-                .display_arg(delta)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_arg_display(
+            b"HINCRBY", key, field, delta,
+        ))
     }
 
     /// Queues an `HINCRBYFLOAT key field delta` command.
     pub fn hincrbyfloat(self, key: &str, field: &str, delta: f64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"HINCRBYFLOAT", 3)
-                .arg(key)
-                .arg(field)
-                .display_arg(delta)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_arg_display(
+            b"HINCRBYFLOAT",
+            key,
+            field,
+            delta,
+        ))
     }
 
     /// Queues an `HMGET key field [field ...]` command.
@@ -452,12 +376,7 @@ impl Pipeline {
 
     /// Queues a `ZADD key score member [score member ...]` command.
     pub fn zadd(self, key: &str, members: &[(f64, &str)]) -> Self {
-        self.push(
-            Cmd::with_capacity(b"ZADD", 1 + members.len().saturating_mul(2))
-                .arg(key)
-                .scored_members(members)
-                .build(),
-        )
+        self.push(frame_builder::cmd_zadd(key, members))
     }
 
     /// Queues a `ZREM key member [member ...]` command.
@@ -487,24 +406,12 @@ impl Pipeline {
 
     /// Queues a `ZRANGE key start stop` command.
     pub fn zrange(self, key: &str, start: i64, stop: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"ZRANGE", 3)
-                .arg(key)
-                .display_arg(start)
-                .display_arg(stop)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_range(b"ZRANGE", key, start, stop))
     }
 
     /// Queues a `ZREVRANGE key start stop` command.
     pub fn zrevrange(self, key: &str, start: i64, stop: i64) -> Self {
-        self.push(
-            Cmd::with_capacity(b"ZREVRANGE", 3)
-                .arg(key)
-                .display_arg(start)
-                .display_arg(stop)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_range(b"ZREVRANGE", key, start, stop))
     }
 
     /// Queues a `ZCOUNT key min max` command.
@@ -514,13 +421,9 @@ impl Pipeline {
 
     /// Queues a `ZINCRBY key increment member` command.
     pub fn zincrby(self, key: &str, increment: f64, member: &str) -> Self {
-        self.push(
-            Cmd::with_capacity(b"ZINCRBY", 3)
-                .arg(key)
-                .display_arg(increment)
-                .arg(member)
-                .build(),
-        )
+        self.push(frame_builder::cmd_key_display_arg(
+            b"ZINCRBY", key, increment, member,
+        ))
     }
 
     // --- server & pub/sub ---
@@ -542,11 +445,7 @@ impl Pipeline {
 
     /// Queues an `INFO [section]` command.
     pub fn info(self, section: Option<&str>) -> Self {
-        let frame = match section {
-            Some(s) => frame_builder::cmd2(b"INFO", s),
-            None => frame_builder::cmd1(b"INFO"),
-        };
-        self.push(frame)
+        self.push(frame_builder::cmd_info(section))
     }
 
     /// Queues a `LASTSAVE` command.

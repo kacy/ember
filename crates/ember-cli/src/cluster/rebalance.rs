@@ -5,15 +5,10 @@ use std::process::ExitCode;
 
 use colored::Colorize;
 use ember_client::TlsClientConfig;
-use ember_protocol::Frame;
 
-use crate::connect;
-
-use super::parse::{
-    find_node, frame_to_string, parse_host_port, parse_nodes_output, truncate_id, NodeInfo,
-};
+use super::parse::{find_node, truncate_id, NodeInfo};
 use super::reshard::migrate_slots;
-use super::SLOT_COUNT;
+use super::{fetch_cluster_nodes, SLOT_COUNT};
 
 /// Rebalances hash slots evenly across all primary nodes.
 ///
@@ -25,35 +20,10 @@ pub(super) async fn run_cluster_rebalance(
     password: Option<&str>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let (host, port) = match parse_host_port(addr) {
-        Ok(hp) => hp,
-        Err(e) => {
-            eprintln!("{}", format!("invalid address '{addr}': {e}").red());
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
-        Ok(c) => c,
+    let all_nodes = match fetch_cluster_nodes(addr, password, tls).await {
+        Ok(nodes) => nodes,
         Err(code) => return code,
     };
-
-    let nodes_output = match conn.send(&["CLUSTER", "NODES"]).await {
-        Ok(Frame::Error(e)) => {
-            eprintln!("{}", format!("CLUSTER NODES failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-        Ok(frame) => frame_to_string(&frame),
-        Err(e) => {
-            eprintln!("{}", format!("CLUSTER NODES failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-    };
-    conn.disconnect().await;
-
-    let all_nodes = parse_nodes_output(&nodes_output);
     let primaries = healthy_primaries(&all_nodes);
 
     if primaries.is_empty() {

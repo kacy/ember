@@ -34,11 +34,8 @@ impl Client {
     /// Returns server information. Pass `Some("keyspace")` for a specific
     /// section, or `None` for all sections.
     pub async fn info(&mut self, section: Option<&str>) -> Result<String, ClientError> {
-        let cmd = match section {
-            Some(s) => frame_builder::cmd2(b"INFO", s),
-            None => frame_builder::cmd1(b"INFO"),
-        };
-        decode::string_value(self.send_frame(cmd).await?)
+        let frame = self.send_frame(frame_builder::cmd_info(section)).await?;
+        decode::string_value(frame)
     }
 
     /// Triggers a background snapshot (`BGSAVE`). Returns the server status
@@ -72,15 +69,13 @@ impl Client {
 
     /// Returns the number of entries currently in the slow log.
     pub async fn slowlog_len(&mut self) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"SLOWLOG", 1).static_arg(b"LEN").build();
+        let cmd = frame_builder::cmd_sub(b"SLOWLOG", b"LEN");
         decode::integer(self.send_frame(cmd).await?)
     }
 
     /// Clears all entries from the slow log.
     pub async fn slowlog_reset(&mut self) -> Result<(), ClientError> {
-        let cmd = Cmd::with_capacity(b"SLOWLOG", 1)
-            .static_arg(b"RESET")
-            .build();
+        let cmd = frame_builder::cmd_sub(b"SLOWLOG", b"RESET");
         decode::ok(self.send_frame(cmd).await?)
     }
 
@@ -101,43 +96,38 @@ impl Client {
 
     /// Returns the authenticated username for the current connection (`ACL WHOAMI`).
     pub async fn acl_whoami(&mut self) -> Result<String, ClientError> {
-        let cmd = Cmd::with_capacity(b"ACL", 1).static_arg(b"WHOAMI").build();
+        let cmd = frame_builder::cmd_sub(b"ACL", b"WHOAMI");
         decode::string_value(self.send_frame(cmd).await?)
     }
 
     /// Returns all ACL user definitions formatted as rule strings (`ACL LIST`).
     pub async fn acl_list(&mut self) -> Result<Vec<String>, ClientError> {
-        let cmd = Cmd::with_capacity(b"ACL", 1).static_arg(b"LIST").build();
+        let cmd = frame_builder::cmd_sub(b"ACL", b"LIST");
         decode::string_vec(self.send_frame(cmd).await?)
     }
 
     /// Returns the list of all configured ACL usernames (`ACL USERS`).
     pub async fn acl_users(&mut self) -> Result<Vec<String>, ClientError> {
-        let cmd = Cmd::with_capacity(b"ACL", 1).static_arg(b"USERS").build();
+        let cmd = frame_builder::cmd_sub(b"ACL", b"USERS");
         decode::string_vec(self.send_frame(cmd).await?)
     }
 
     /// Returns the unique server-assigned ID of the current connection (`CLIENT ID`).
     pub async fn client_id(&mut self) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"CLIENT", 1).static_arg(b"ID").build();
+        let cmd = frame_builder::cmd_sub(b"CLIENT", b"ID");
         decode::integer(self.send_frame(cmd).await?)
     }
 
     /// Returns the name assigned to the current connection via
     /// [`client_setname`](Self::client_setname), or `None` if unset (`CLIENT GETNAME`).
     pub async fn client_getname(&mut self) -> Result<Option<String>, ClientError> {
-        let cmd = Cmd::with_capacity(b"CLIENT", 1)
-            .static_arg(b"GETNAME")
-            .build();
+        let cmd = frame_builder::cmd_sub(b"CLIENT", b"GETNAME");
         decode::optional_string(self.send_frame(cmd).await?)
     }
 
     /// Assigns a human-readable `name` to the current connection (`CLIENT SETNAME`).
     pub async fn client_setname(&mut self, name: &str) -> Result<(), ClientError> {
-        let cmd = Cmd::with_capacity(b"CLIENT", 2)
-            .static_arg(b"SETNAME")
-            .arg(name)
-            .build();
+        let cmd = frame_builder::cmd_sub_arg(b"CLIENT", b"SETNAME", name);
         decode::ok(self.send_frame(cmd).await?)
     }
 
@@ -146,10 +136,7 @@ impl Client {
         &mut self,
         pattern: &str,
     ) -> Result<Vec<(String, String)>, ClientError> {
-        let cmd = Cmd::with_capacity(b"CONFIG", 2)
-            .static_arg(b"GET")
-            .arg(pattern)
-            .build();
+        let cmd = frame_builder::cmd_sub_arg(b"CONFIG", b"GET", pattern);
         decode::string_pairs(self.send_frame(cmd).await?)
     }
 

@@ -24,15 +24,15 @@ use crate::pipeline::Pipeline;
 /// Expiration update option for [`Client::getex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GetExOption {
-    /// `EX seconds` — set TTL in seconds.
+    /// `EX seconds`: set TTL in seconds.
     Ex(u64),
-    /// `PX millis` — set TTL in milliseconds.
+    /// `PX millis`: set TTL in milliseconds.
     Px(u64),
-    /// `EXAT timestamp` — expire at an absolute Unix timestamp in seconds.
+    /// `EXAT timestamp`: expire at an absolute Unix timestamp in seconds.
     ExAt(u64),
-    /// `PXAT timestamp_ms` — expire at an absolute Unix timestamp in milliseconds.
+    /// `PXAT timestamp_ms`: expire at an absolute Unix timestamp in milliseconds.
     PxAt(u64),
-    /// `PERSIST` — remove any existing expiration.
+    /// `PERSIST`: remove any existing expiration.
     Persist,
 }
 
@@ -102,21 +102,46 @@ pub struct ZScanPage {
     pub members: Vec<(Bytes, f64)>,
 }
 
-/// Builds a key-scoped scan frame (`HSCAN` / `SSCAN` / `ZSCAN`).
-pub(crate) fn key_scan_frame(
+/// Builds a scan frame (`SCAN`, `HSCAN`, `SSCAN`, or `ZSCAN`).
+pub(crate) fn scan_frame(
     name: &'static [u8],
-    key: &str,
+    key: Option<&str>,
     cursor: u64,
     count: Option<u32>,
     pattern: Option<&str>,
 ) -> Frame {
-    let extra = 2 + if pattern.is_some() { 2 } else { 0 } + if count.is_some() { 2 } else { 0 };
-    let mut cmd = Cmd::with_capacity(name, extra).arg(key).display_arg(cursor);
+    let extra = 1
+        + usize::from(key.is_some())
+        + if pattern.is_some() { 2 } else { 0 }
+        + if count.is_some() { 2 } else { 0 };
+    let mut cmd = Cmd::with_capacity(name, extra);
+    if let Some(k) = key {
+        cmd = cmd.arg(k);
+    }
+    cmd = cmd.display_arg(cursor);
     if let Some(pat) = pattern {
         cmd = cmd.static_arg(b"MATCH").arg(pat);
     }
     if let Some(n) = count {
         cmd = cmd.static_arg(b"COUNT").display_arg(n);
+    }
+    cmd.build()
+}
+
+/// Builds a multi-key pop frame (`LMPOP` or `ZMPOP`).
+pub(crate) fn mpop_frame(
+    name: &'static [u8],
+    keys: &[&str],
+    tag: &'static [u8],
+    count: Option<usize>,
+) -> Frame {
+    let extra = 2 + keys.len() + if count.is_some() { 2 } else { 0 };
+    let mut cmd = Cmd::with_capacity(name, extra)
+        .display_arg(keys.len())
+        .args(keys)
+        .static_arg(tag);
+    if let Some(cnt) = count {
+        cmd = cmd.static_arg(b"COUNT").display_arg(cnt);
     }
     cmd.build()
 }

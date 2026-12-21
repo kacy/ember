@@ -50,7 +50,7 @@ pub struct TlsClientConfig {
     /// Logs a warning via `tracing::warn!` when built. Private so mutations
     /// must go through [`with_insecure`](Self::with_insecure), which
     /// invalidates any cached `rustls::ClientConfig`. Only use in development
-    /// with self-signed certificates — never in production.
+    /// with self-signed certificates; never in production.
     insecure: bool,
 
     /// Pre-built rustls configuration cached by [`prepare`](Self::prepare) or
@@ -185,7 +185,7 @@ fn build_client_config(config: &TlsClientConfig) -> io::Result<rustls::ClientCon
         tracing::warn!("TLS certificate verification is disabled");
         return Ok(builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier::new(provider)))
+            .with_custom_certificate_verifier(Arc::new(NoVerifier { provider }))
             .with_no_client_auth());
     }
 
@@ -253,12 +253,6 @@ fn load_root_certs(ca_cert_path: Option<&Path>) -> io::Result<rustls::RootCertSt
 #[derive(Debug)]
 struct NoVerifier {
     provider: Arc<CryptoProvider>,
-}
-
-impl NoVerifier {
-    fn new(provider: Arc<CryptoProvider>) -> Self {
-        Self { provider }
-    }
 }
 
 impl rustls::client::danger::ServerCertVerifier for NoVerifier {

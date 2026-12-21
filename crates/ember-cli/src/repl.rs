@@ -1,7 +1,7 @@
 //! Interactive REPL for ember.
 //!
 //! Uses rustyline for readline editing, history, and tab-completion.
-//! Commands are tokenized and sent as raw RESP3 arrays — no client-side
+//! Commands are tokenized and sent as raw RESP3 arrays with no client-side
 //! validation. The server handles everything.
 
 use std::borrow::Cow;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use colored::Colorize;
-use ember_client::{ClientError, TlsClientConfig};
+use ember_client::{Client, ClientConfig, ClientError, TlsClientConfig};
 use ember_protocol::Frame;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
@@ -20,17 +20,11 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
-use crate::commands::{
-    command_names, commands_by_group, find_command, has_subcommands, subcommands,
-};
+use crate::commands::{command_names, commands_by_group, find_command, subcommands};
 use crate::connect::{self, AuthCredentials};
-use crate::format::format_response;
+use crate::format::{format_response, DIM, GREEN, RED, RESET};
 
-const RESET: &str = "\x1b[0m";
-const GREEN: &str = "\x1b[32m";
-const RED: &str = "\x1b[31m";
 const BOLD_CYAN: &str = "\x1b[1;36m";
-const DIM: &str = "\x1b[2m";
 
 /// Local-only commands that the REPL handles without sending to the server.
 const LOCAL_COMMANDS: &[&str] = &["HELP", "QUIT", "EXIT", "CLEAR"];
@@ -75,87 +69,56 @@ pub(crate) fn run_repl(
     }
 
     let prompt = format!("{host}:{port}> ");
-    let reconnect_cfg = connect::client_config(tls);
-    let mut reconnect_auth = password.map(AuthCredentials::password_only);
+    let mut session = ReplSession {
+        host,
+        port,
+        conn,
+        reconnect_auth: password.map(AuthCredentials::password_only),
+        reconnect_cfg: connect::client_config(tls),
+    };
 
     loop {
-        match rl.readline(&prompt) {
-            Ok(line) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-
-                if !has_secret(trimmed) {
-                    let _ = rl.add_history_entry(trimmed);
-                }
-
-                let first_word = trimmed.split_whitespace().next().unwrap_or("");
-                if first_word.eq_ignore_ascii_case("quit")
-                    || first_word.eq_ignore_ascii_case("exit")
-                {
-                    break;
-                }
-                if first_word.eq_ignore_ascii_case("clear") {
-                    print!("\x1B[2J\x1B[1;1H");
-                    let _ = std::io::stdout().flush();
-                    continue;
-                }
-                if first_word.eq_ignore_ascii_case("help") {
-                    handle_help(trimmed);
-                    continue;
-                }
-
-                let tokens = match tokenize(trimmed) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        eprintln!("{}", format!("parse error: {e}").red());
-                        continue;
-                    }
-                };
-                if tokens.is_empty() {
-                    continue;
-                }
-
-                match rt.block_on(conn.send(&tokens)) {
-                    Ok(frame) => {
-                        update_reconnect_auth(&mut reconnect_auth, &tokens, &frame);
-                        println!("{}", format_response(&frame));
-                    }
-                    // A failure partway through a reply leaves the connection
-                    // unusable, so establish a fresh one.
-                    Err(e) if conn.is_broken() => {
-                        if !matches!(e, ClientError::Disconnected) {
-                            eprintln!("{}", format!("error: {e}").red());
-                        }
-                        eprintln!("{}", "connection lost, reconnecting...".yellow());
-                        match rt.block_on(connect::connect_raw_with_auth(
-                            host,
-                            port,
-                            reconnect_auth.as_ref(),
-                            &reconnect_cfg,
-                        )) {
-                            Ok(new_conn) => {
-                                conn = new_conn;
-                                eprintln!("{}", "reconnected".green());
-                            }
-                            Err(e) => {
-                                eprintln!("{}", format!("reconnection failed: {e}").red());
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("{}", format!("error: {e}").red());
-                    }
-                }
-            }
+        let line = match rl.readline(&prompt) {
+            Ok(line) => line,
             Err(ReadlineError::Interrupted) => continue,
             Err(ReadlineError::Eof) => break,
             Err(e) => {
                 eprintln!("{}", format!("readline error: {e}").red());
                 break;
             }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let tokenized = tokenize(trimmed);
+        let secret = match &tokenized {
+            Ok(tokens) => tokens_have_secret(tokens),
+            Err(_) => raw_line_has_secret(trimmed),
+        };
+        if !secret {
+            let _ = rl.add_history_entry(trimmed);
+        }
+
+        match handle_local_command(trimmed) {
+            LocalAction::Continue => continue,
+            LocalAction::Exit => break,
+            LocalAction::NotLocal => {}
+        }
+
+        let tokens = match tokenized {
+            Ok(t) if !t.is_empty() => t,
+            Ok(_) => continue,
+            Err(e) => {
+                eprintln!("{}", format!("parse error: {e}").red());
+                continue;
+            }
+        };
+
+        if !session.send_or_reconnect(&rt, &tokens) {
+            break;
         }
     }
 
@@ -163,8 +126,81 @@ pub(crate) fn run_repl(
         save_history_private(&mut rl, path);
     }
 
-    rt.block_on(conn.disconnect());
+    rt.block_on(session.conn.disconnect());
     ExitCode::SUCCESS
+}
+
+enum LocalAction {
+    Continue,
+    Exit,
+    NotLocal,
+}
+
+fn handle_local_command(trimmed: &str) -> LocalAction {
+    let first_word = trimmed.split_whitespace().next().unwrap_or("");
+    if first_word.eq_ignore_ascii_case("quit") || first_word.eq_ignore_ascii_case("exit") {
+        return LocalAction::Exit;
+    }
+    if first_word.eq_ignore_ascii_case("clear") {
+        print!("\x1B[2J\x1B[1;1H");
+        let _ = std::io::stdout().flush();
+        return LocalAction::Continue;
+    }
+    if first_word.eq_ignore_ascii_case("help") {
+        handle_help(trimmed);
+        return LocalAction::Continue;
+    }
+    LocalAction::NotLocal
+}
+
+struct ReplSession<'a> {
+    host: &'a str,
+    port: u16,
+    conn: Client,
+    reconnect_auth: Option<AuthCredentials>,
+    reconnect_cfg: ClientConfig,
+}
+
+impl ReplSession<'_> {
+    /// Sends `tokens` over the active connection, reconnecting if the socket broke.
+    /// Returns `false` if reconnection failed and the REPL should exit.
+    fn send_or_reconnect(&mut self, rt: &tokio::runtime::Runtime, tokens: &[String]) -> bool {
+        match rt.block_on(self.conn.send(tokens)) {
+            Ok(frame) => {
+                update_reconnect_auth(&mut self.reconnect_auth, tokens, &frame);
+                println!("{}", format_response(&frame));
+                true
+            }
+            // A failure partway through a reply leaves the connection unusable,
+            // so establish a fresh one.
+            Err(e) if self.conn.is_broken() => {
+                if !matches!(e, ClientError::Disconnected) {
+                    eprintln!("{}", format!("error: {e}").red());
+                }
+                eprintln!("{}", "connection lost, reconnecting...".yellow());
+                match rt.block_on(connect::connect_raw_with_auth(
+                    self.host,
+                    self.port,
+                    self.reconnect_auth.as_ref(),
+                    &self.reconnect_cfg,
+                )) {
+                    Ok(new_conn) => {
+                        self.conn = new_conn;
+                        eprintln!("{}", "reconnected".green());
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("{}", format!("reconnection failed: {e}").red());
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{}", format!("error: {e}").red());
+                true
+            }
+        }
+    }
 }
 
 /// Saves REPL history after ensuring the file exists with `0o600` permissions
@@ -190,60 +226,58 @@ fn handle_help(input: &str) {
     let mut parts = input.split_whitespace();
     let _ = parts.next(); // skip "help"
 
-    if let Some(name) = parts.next() {
-        let sub = parts.next();
-        match find_command(name) {
-            Some(cmd) => {
-                let subs = subcommands(cmd.name);
-                if let Some(sub) = sub {
-                    if let Some(&matched) = subs.iter().find(|s| s.eq_ignore_ascii_case(sub)) {
-                        println!("  {} {}", cmd.name.bold(), matched.bold());
-                        println!("  {} {}", cmd.name.dimmed(), cmd.args.dimmed());
-                        println!("  {}", cmd.summary);
-                        println!("  group: {}", cmd.group);
-                        return;
-                    } else if !subs.is_empty() {
-                        println!(
-                            "unknown subcommand '{} {}'. available: {}",
-                            cmd.name,
-                            sub,
-                            subs.join(", ")
-                        );
-                        return;
-                    }
-                }
-
-                println!(
-                    "  {} {}\n  {}\n  group: {}",
-                    cmd.name.bold(),
-                    cmd.args.dimmed(),
-                    cmd.summary,
-                    cmd.group,
-                );
-                if !subs.is_empty() {
-                    println!("  subcommands: {}", subs.join(", ").dimmed());
-                }
-            }
-            None => {
-                println!("unknown command '{name}'. try just 'help' for a list.");
-            }
-        }
-        return;
-    }
-
-    println!("{}", "ember commands:".bold());
-    println!();
-    for (group, cmds) in commands_by_group() {
-        println!("  {}:", group.bold());
-        for cmd in cmds {
-            println!("    {:<20} {}", cmd.name, cmd.summary.dimmed());
-        }
+    let Some(name) = parts.next() else {
+        println!("{}", "ember commands:".bold());
         println!();
+        for (group, cmds) in commands_by_group() {
+            println!("  {}:", group.bold());
+            for cmd in cmds {
+                println!("    {:<20} {}", cmd.name, cmd.summary.dimmed());
+            }
+            println!();
+        }
+        println!(
+            "type {} for details on a specific command.",
+            "help <command>".bold()
+        );
+        return;
+    };
+
+    let Some(cmd) = find_command(name) else {
+        println!("unknown command '{name}'. try just 'help' for a list.");
+        return;
+    };
+
+    let subs = subcommands(cmd.name);
+    if let Some(sub) = parts.next() {
+        if let Some(&matched) = subs.iter().find(|s| s.eq_ignore_ascii_case(sub)) {
+            println!("  {} {}", cmd.name.bold(), matched.bold());
+            println!("  {} {}", cmd.name.dimmed(), cmd.args.dimmed());
+            println!("  {}", cmd.summary);
+            println!("  group: {}", cmd.group);
+            return;
+        }
+        if !subs.is_empty() {
+            println!(
+                "unknown subcommand '{} {}'. available: {}",
+                cmd.name,
+                sub,
+                subs.join(", ")
+            );
+            return;
+        }
     }
+
     println!(
-        "type {} for details on a specific command.",
-        "help <command>".bold()
+        "  {} {}\n  {}\n  group: {}",
+        cmd.name.bold(),
+        cmd.args.dimmed(),
+        cmd.summary,
+        cmd.group,
     );
+    if !subs.is_empty() {
+        println!("  subcommands: {}", subs.join(", ").dimmed());
+    }
 }
 
 /// Returns the path to the history file.
@@ -358,11 +392,11 @@ impl Completer for EmberHelper {
 
         // Second token: complete subcommands for multi-word commands.
         if let Some((first, rest)) = prefix.split_once(' ') {
-            let first = first.trim();
-            if has_subcommands(first) && !rest.contains(' ') {
+            let subs = subcommands(first.trim());
+            if !subs.is_empty() && !rest.contains(' ') {
                 let trimmed = rest.trim_start();
                 let start = prefix.len() - trimmed.len();
-                let matches = subcommands(first)
+                let matches = subs
                     .iter()
                     .filter(|s| starts_with_ignore_ascii_case(s, trimmed))
                     .map(|s| Pair {
@@ -409,12 +443,12 @@ impl Hinter for EmberHelper {
         let (first, after_space) = trimmed.split_once(' ')?;
 
         // For multi-word commands, hint available subcommands or complete the partial token.
-        if has_subcommands(first) {
+        let subs = subcommands(first);
+        if !subs.is_empty() {
             if after_space.trim().is_empty() || !after_space.contains(' ') {
-                let subs = subcommands(first);
                 let partial = after_space.trim();
                 if partial.is_empty() {
-                    return Some(format!(" {}", subs.join("|")));
+                    return Some(subs.join("|"));
                 }
                 for &sub in subs {
                     if starts_with_ignore_ascii_case(sub, partial)
@@ -498,44 +532,23 @@ fn push_highlighted_quotes(out: &mut String, s: &str) {
     let mut chars = s.chars();
 
     while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                out.push_str(GREEN);
-                out.push('"');
-                loop {
-                    match chars.next() {
-                        None => break,
-                        Some('"') => {
-                            out.push('"');
-                            break;
-                        }
-                        Some('\\') => {
-                            out.push('\\');
-                            if let Some(esc) = chars.next() {
-                                out.push(esc);
-                            }
-                        }
-                        Some(c) => out.push(c),
+        if ch == '"' || ch == '\'' {
+            out.push_str(GREEN);
+            out.push(ch);
+            while let Some(c) = chars.next() {
+                out.push(c);
+                if c == ch {
+                    break;
+                }
+                if ch == '"' && c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
                     }
                 }
-                out.push_str(RESET);
             }
-            '\'' => {
-                out.push_str(GREEN);
-                out.push('\'');
-                loop {
-                    match chars.next() {
-                        None => break,
-                        Some('\'') => {
-                            out.push('\'');
-                            break;
-                        }
-                        Some(c) => out.push(c),
-                    }
-                }
-                out.push_str(RESET);
-            }
-            _ => out.push(ch),
+            out.push_str(RESET);
+        } else {
+            out.push(ch);
         }
     }
 }
@@ -565,30 +578,20 @@ fn update_reconnect_auth(
     }
 }
 
-/// Whether a command line may hold a password: `AUTH`, `HELLO` or `MIGRATE`
-/// with `AUTH`/`AUTH2`, `ACL SETUSER`, or `CONFIG SET` of a password/auth
-/// setting (`requirepass`, `masterauth`, etc.).
-///
-/// Uses [`tokenize`] so adjacent-quoted tokens (e.g. `"au"th secret`,
-/// `CONFIG SET "req"uirepass pw`, `MIGRATE h p k 0 5000 "AU"TH pw`) are
-/// resolved identically to what gets sent over the wire. If tokenization
-/// fails (e.g. unclosed quotes), fails closed when the quote-stripped text
-/// mentions any auth/password keyword.
-fn has_secret(line: &str) -> bool {
-    let tokens = match tokenize(line.trim()) {
-        Ok(tokens) => tokens,
-        Err(_) => {
-            let normalized: String = line
-                .chars()
-                .filter(|&c| c != '"' && c != '\'' && c != '\\')
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            return normalized.contains("auth")
-                || normalized.contains("pass")
-                || normalized.contains("setuser");
-        }
-    };
+/// Fail-closed secret check used when tokenization fails (e.g. unclosed quotes).
+fn raw_line_has_secret(line: &str) -> bool {
+    let normalized: String = line
+        .chars()
+        .filter(|&c| c != '"' && c != '\'' && c != '\\')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    normalized.contains("auth") || normalized.contains("pass") || normalized.contains("setuser")
+}
 
+/// Checks already-tokenized command arguments for password/auth commands:
+/// `AUTH`, `HELLO` or `MIGRATE` with `AUTH`/`AUTH2`, `ACL SETUSER`, or
+/// `CONFIG SET` of a password/auth setting (`requirepass`, `masterauth`, etc.).
+fn tokens_have_secret(tokens: &[String]) -> bool {
     let tok = |i: usize| tokens.get(i).map(String::as_str).unwrap_or("");
     let t0 = tok(0);
     if t0.eq_ignore_ascii_case("auth") {
@@ -615,6 +618,14 @@ fn has_secret(line: &str) -> bool {
             });
     }
     false
+}
+
+#[cfg(test)]
+fn has_secret(line: &str) -> bool {
+    match tokenize(line.trim()) {
+        Ok(tokens) => tokens_have_secret(&tokens),
+        Err(_) => raw_line_has_secret(line),
+    }
 }
 
 #[cfg(test)]
@@ -873,9 +884,17 @@ mod tests {
         let history = DefaultHistory::new();
 
         let cluster_hint = h.hint("CLUSTER ", 8, &Context::new(&history)).unwrap();
+        assert!(
+            !cluster_hint.starts_with(' '),
+            "hint must not prepend extra space: {cluster_hint:?}"
+        );
         assert!(cluster_hint.contains("INFO"));
 
         let memory_hint = h.hint("MEMORY ", 7, &Context::new(&history)).unwrap();
+        assert!(
+            !memory_hint.starts_with(' '),
+            "hint must not prepend extra space: {memory_hint:?}"
+        );
         assert!(memory_hint.contains("USAGE"));
     }
 

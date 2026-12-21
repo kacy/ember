@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::commands::{key_scan_frame, PopOrder, ZScanPage};
+use crate::commands::{mpop_frame, scan_frame, PopOrder, ZScanPage};
 use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
@@ -11,10 +11,7 @@ impl Client {
     /// Adds `members` to the sorted set at `key`. Each entry is a
     /// `(score, name)` pair. Returns the number of new members added.
     pub async fn zadd(&mut self, key: &str, members: &[(f64, &str)]) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"ZADD", 1 + members.len().saturating_mul(2))
-            .arg(key)
-            .scored_members(members)
-            .build();
+        let cmd = frame_builder::cmd_zadd(key, members);
         decode::integer(self.send_frame(cmd).await?)
     }
 
@@ -26,11 +23,7 @@ impl Client {
         start: i64,
         stop: i64,
     ) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = Cmd::with_capacity(b"ZRANGE", 3)
-            .arg(key)
-            .display_arg(start)
-            .display_arg(stop)
-            .build();
+        let cmd = frame_builder::cmd_key_range(b"ZRANGE", key, start, stop);
         decode::bytes_vec(self.send_frame(cmd).await?)
     }
 
@@ -94,15 +87,9 @@ impl Client {
         order: PopOrder,
         count: Option<usize>,
     ) -> Result<Option<(String, Vec<(Bytes, f64)>)>, ClientError> {
-        let extra = 2 + keys.len() + if count.is_some() { 2 } else { 0 };
-        let mut cmd = Cmd::with_capacity(b"ZMPOP", extra)
-            .display_arg(keys.len())
-            .args(keys)
-            .static_arg(order.as_bytes());
-        if let Some(cnt) = count {
-            cmd = cmd.static_arg(b"COUNT").display_arg(cnt);
-        }
-        let frame = self.send_frame(cmd.build()).await?;
+        let frame = self
+            .send_frame(mpop_frame(b"ZMPOP", keys, order.as_bytes(), count))
+            .await?;
         decode::mpop(frame, "ZMPOP", decode::scored_members)
     }
 
@@ -116,13 +103,7 @@ impl Client {
         key: &str,
         count: Option<i64>,
     ) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = match count {
-            Some(n) => Cmd::with_capacity(b"ZRANDMEMBER", 2)
-                .arg(key)
-                .display_arg(n)
-                .build(),
-            None => frame_builder::cmd2(b"ZRANDMEMBER", key),
-        };
+        let cmd = frame_builder::cmd_key_opt_display(b"ZRANDMEMBER", key, count);
         decode::bytes_one_or_many(self.send_frame(cmd).await?, "ZRANDMEMBER")
     }
 
@@ -159,11 +140,7 @@ impl Client {
         start: i64,
         stop: i64,
     ) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = Cmd::with_capacity(b"ZREVRANGE", 3)
-            .arg(key)
-            .display_arg(start)
-            .display_arg(stop)
-            .build();
+        let cmd = frame_builder::cmd_key_range(b"ZREVRANGE", key, start, stop);
         decode::bytes_vec(self.send_frame(cmd).await?)
     }
 
@@ -202,11 +179,7 @@ impl Client {
         increment: f64,
         member: &str,
     ) -> Result<f64, ClientError> {
-        let cmd = Cmd::with_capacity(b"ZINCRBY", 3)
-            .arg(key)
-            .display_arg(increment)
-            .arg(member)
-            .build();
+        let cmd = frame_builder::cmd_key_display_arg(b"ZINCRBY", key, increment, member);
         decode::float_f64(self.send_frame(cmd).await?)
     }
 
@@ -279,13 +252,7 @@ impl Client {
         key: &str,
         count: Option<usize>,
     ) -> Result<Vec<(Bytes, f64)>, ClientError> {
-        let cmd = match count {
-            Some(n) => Cmd::with_capacity(b"ZPOPMIN", 2)
-                .arg(key)
-                .display_arg(n)
-                .build(),
-            None => frame_builder::cmd2(b"ZPOPMIN", key),
-        };
+        let cmd = frame_builder::cmd_key_opt_display(b"ZPOPMIN", key, count);
         decode::scored_members(self.send_frame(cmd).await?)
     }
 
@@ -296,13 +263,7 @@ impl Client {
         key: &str,
         count: Option<usize>,
     ) -> Result<Vec<(Bytes, f64)>, ClientError> {
-        let cmd = match count {
-            Some(n) => Cmd::with_capacity(b"ZPOPMAX", 2)
-                .arg(key)
-                .display_arg(n)
-                .build(),
-            None => frame_builder::cmd2(b"ZPOPMAX", key),
-        };
+        let cmd = frame_builder::cmd_key_opt_display(b"ZPOPMAX", key, count);
         decode::scored_members(self.send_frame(cmd).await?)
     }
 
@@ -319,7 +280,7 @@ impl Client {
         pattern: Option<&str>,
     ) -> Result<ZScanPage, ClientError> {
         let frame = self
-            .send_frame(key_scan_frame(b"ZSCAN", key, cursor, count, pattern))
+            .send_frame(scan_frame(b"ZSCAN", Some(key), cursor, count, pattern))
             .await?;
         decode::zscan_page(frame)
     }

@@ -2,10 +2,10 @@
 
 use bytes::Bytes;
 
-use crate::commands::ScanPage;
+use crate::commands::{scan_frame, ScanPage};
 use crate::connection::{Client, ClientError};
 use crate::decode;
-use crate::frame_builder::{self, Cmd};
+use crate::frame_builder;
 
 impl Client {
     /// Deletes one or more keys. Returns the number of keys that were removed.
@@ -36,40 +36,28 @@ impl Client {
     /// Sets a timeout of `seconds` on `key`. Returns `true` if the timeout
     /// was set, `false` if the key does not exist.
     pub async fn expire(&mut self, key: &str, seconds: u64) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"EXPIRE", 2)
-            .arg(key)
-            .display_arg(seconds)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"EXPIRE", key, seconds);
         decode::bool_flag(self.send_frame(cmd).await?)
     }
 
     /// Sets a timeout of `millis` milliseconds on `key`. Returns `true` if
     /// the timeout was set, `false` if the key does not exist.
     pub async fn pexpire(&mut self, key: &str, millis: u64) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"PEXPIRE", 2)
-            .arg(key)
-            .display_arg(millis)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"PEXPIRE", key, millis);
         decode::bool_flag(self.send_frame(cmd).await?)
     }
 
     /// Sets expiry at an absolute unix timestamp (seconds). Returns `true` if
     /// the timeout was set.
     pub async fn expireat(&mut self, key: &str, timestamp: u64) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"EXPIREAT", 2)
-            .arg(key)
-            .display_arg(timestamp)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"EXPIREAT", key, timestamp);
         decode::bool_flag(self.send_frame(cmd).await?)
     }
 
     /// Sets expiry at an absolute unix timestamp (milliseconds). Returns `true`
     /// if the timeout was set.
     pub async fn pexpireat(&mut self, key: &str, timestamp_ms: u64) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"PEXPIREAT", 2)
-            .arg(key)
-            .display_arg(timestamp_ms)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"PEXPIREAT", key, timestamp_ms);
         decode::bool_flag(self.send_frame(cmd).await?)
     }
 
@@ -121,7 +109,7 @@ impl Client {
 
     /// Returns all keys matching `pattern`.
     ///
-    /// Use `"*"` to return every key. This is a blocking O(N) scan — prefer
+    /// Use `"*"` to return every key. This is a blocking O(N) scan; prefer
     /// [`Client::scan`] in production.
     pub async fn keys(&mut self, pattern: &str) -> Result<Vec<Bytes>, ClientError> {
         let frame = self
@@ -146,13 +134,8 @@ impl Client {
         destination: &str,
         replace: bool,
     ) -> Result<bool, ClientError> {
-        let mut cmd = Cmd::with_capacity(b"COPY", 2 + usize::from(replace))
-            .arg(source)
-            .arg(destination);
-        if replace {
-            cmd = cmd.static_arg(b"REPLACE");
-        }
-        decode::bool_flag(self.send_frame(cmd.build()).await?)
+        let cmd = frame_builder::cmd_copy(source, destination, replace);
+        decode::bool_flag(self.send_frame(cmd).await?)
     }
 
     /// Alters the last-access timestamp of `keys`. Returns the number of
@@ -173,20 +156,14 @@ impl Client {
     /// Returns the estimated memory usage in bytes for `key`, or `None` if
     /// the key does not exist (`MEMORY USAGE`).
     pub async fn memory_usage(&mut self, key: &str) -> Result<Option<i64>, ClientError> {
-        let cmd = Cmd::with_capacity(b"MEMORY", 2)
-            .static_arg(b"USAGE")
-            .arg(key)
-            .build();
+        let cmd = frame_builder::cmd_sub_arg(b"MEMORY", b"USAGE", key);
         decode::optional_integer(self.send_frame(cmd).await?)
     }
 
     /// Returns the internal encoding name for `key`, or `None` if the key does
     /// not exist (`OBJECT ENCODING`).
     pub async fn object_encoding(&mut self, key: &str) -> Result<Option<String>, ClientError> {
-        let cmd = Cmd::with_capacity(b"OBJECT", 2)
-            .static_arg(b"ENCODING")
-            .arg(key)
-            .build();
+        let cmd = frame_builder::cmd_sub_arg(b"OBJECT", b"ENCODING", key);
         decode::optional_string(self.send_frame(cmd).await?)
     }
 
@@ -201,14 +178,9 @@ impl Client {
         count: Option<u32>,
         pattern: Option<&str>,
     ) -> Result<ScanPage, ClientError> {
-        let extra = 1 + if pattern.is_some() { 2 } else { 0 } + if count.is_some() { 2 } else { 0 };
-        let mut cmd = Cmd::with_capacity(b"SCAN", extra).display_arg(cursor);
-        if let Some(pat) = pattern {
-            cmd = cmd.static_arg(b"MATCH").arg(pat);
-        }
-        if let Some(n) = count {
-            cmd = cmd.static_arg(b"COUNT").display_arg(n);
-        }
-        decode::scan_page(self.send_frame(cmd.build()).await?)
+        let frame = self
+            .send_frame(scan_frame(b"SCAN", None, cursor, count, pattern))
+            .await?;
+        decode::scan_page(frame)
     }
 }

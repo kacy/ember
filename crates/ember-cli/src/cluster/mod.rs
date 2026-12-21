@@ -15,12 +15,12 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use colored::Colorize;
-use ember_client::TlsClientConfig;
+use ember_client::{Client, TlsClientConfig};
+use ember_protocol::Frame;
 
 use crate::connect;
-use crate::format::format_response;
 
-use self::parse::parse_host_port;
+use self::parse::{frame_to_string, is_ok, parse_host_port, parse_nodes_output, NodeInfo};
 
 /// Total number of hash slots in a Redis/Ember cluster.
 const SLOT_COUNT: u16 = 16384;
@@ -208,12 +208,28 @@ pub(crate) enum SetslotAction {
 }
 
 fn validate_slot(slot: u16) -> Result<(), String> {
+    validate_slot_labeled(None, slot)
+}
+
+fn validate_slot_labeled(label: Option<&str>, slot: u16) -> Result<(), String> {
     if slot > MAX_SLOT {
-        return Err(format!(
-            "invalid slot {slot}: hash slots must be in the range 0-{MAX_SLOT}"
-        ));
+        return match label {
+            Some(name) => Err(format!(
+                "invalid {name} slot {slot}: hash slots must be in the range 0-{MAX_SLOT}"
+            )),
+            None => Err(format!(
+                "invalid slot {slot}: hash slots must be in the range 0-{MAX_SLOT}"
+            )),
+        };
     }
     Ok(())
+}
+
+fn slot_list_tokens(sub: &str, slots: &[u16]) -> Vec<String> {
+    let mut tokens = Vec::with_capacity(slots.len() + 2);
+    tokens.extend(["CLUSTER".into(), sub.into()]);
+    tokens.extend(slots.iter().map(u16::to_string));
+    tokens
 }
 
 impl ClusterCommand {
@@ -229,13 +245,8 @@ impl ClusterCommand {
                 }
             }
             Self::Addslotsrange { start, end } => {
-                for (label, &slot) in [("start", start), ("end", end)] {
-                    if slot > MAX_SLOT {
-                        return Err(format!(
-                            "invalid {label} slot {slot}: hash slots must be in the range 0-{MAX_SLOT}"
-                        ));
-                    }
-                }
+                validate_slot_labeled(Some("start"), *start)?;
+                validate_slot_labeled(Some("end"), *end)?;
                 if start > end {
                     return Err(format!("start slot {start} must not exceed end slot {end}"));
                 }
@@ -315,24 +326,14 @@ impl ClusterCommand {
             Self::Forget { node_id } => {
                 vec!["CLUSTER".into(), "FORGET".into(), node_id.clone()]
             }
-            Self::Addslots { slots } => {
-                let mut tokens = Vec::with_capacity(slots.len() + 2);
-                tokens.extend(["CLUSTER".into(), "ADDSLOTS".into()]);
-                tokens.extend(slots.iter().map(u16::to_string));
-                tokens
-            }
+            Self::Addslots { slots } => slot_list_tokens("ADDSLOTS", slots),
             Self::Addslotsrange { start, end } => vec![
                 "CLUSTER".into(),
                 "ADDSLOTSRANGE".into(),
                 start.to_string(),
                 end.to_string(),
             ],
-            Self::Delslots { slots } => {
-                let mut tokens = Vec::with_capacity(slots.len() + 2);
-                tokens.extend(["CLUSTER".into(), "DELSLOTS".into()]);
-                tokens.extend(slots.iter().map(u16::to_string));
-                tokens
-            }
+            Self::Delslots { slots } => slot_list_tokens("DELSLOTS", slots),
             Self::Setslot { slot, action } => {
                 let mut tokens = vec!["CLUSTER".into(), "SETSLOT".into(), slot.to_string()];
                 match action {
@@ -412,25 +413,51 @@ pub(crate) fn run_cluster(
                 let Some(tokens) = cmd.to_tokens() else {
                     return ExitCode::FAILURE;
                 };
-                let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
-                    Ok(c) => c,
-                    Err(code) => return code,
-                };
-                let exit_code = match conn.send(&tokens).await {
-                    Ok(frame) => {
-                        println!("{}", format_response(&frame));
-                        ExitCode::SUCCESS
-                    }
-                    Err(e) => {
-                        eprintln!("{}", format!("error: {e}").red());
-                        ExitCode::FAILURE
-                    }
-                };
-                conn.disconnect().await;
-                exit_code
+                connect::exec_oneshot(host, port, password, tls, &tokens).await
             }
         }
     })
+}
+
+/// Sends a command and verifies the reply is `Simple("OK")`.
+async fn send_ok<S: AsRef<[u8]>>(conn: &mut Client, args: &[S]) -> Result<(), String> {
+    match conn.send(args).await {
+        Ok(frame) if is_ok(&frame) => Ok(()),
+        Ok(frame) => Err(frame_to_string(&frame)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Sends a command expecting a bulk or simple string response.
+async fn send_string<S: AsRef<[u8]>>(conn: &mut Client, args: &[S]) -> Result<String, String> {
+    match conn.send(args).await {
+        Ok(Frame::Bulk(b)) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Ok(Frame::Simple(s)) => Ok(s),
+        Ok(frame) => Err(frame_to_string(&frame)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Connects to `addr`, fetches `CLUSTER NODES`, disconnects, and parses the topology.
+async fn fetch_cluster_nodes(
+    addr: &str,
+    password: Option<&str>,
+    tls: Option<&TlsClientConfig>,
+) -> Result<Vec<NodeInfo>, ExitCode> {
+    let (host, port) = parse_host_port(addr).map_err(|e| {
+        eprintln!("{}", format!("invalid address '{addr}': {e}").red());
+        ExitCode::FAILURE
+    })?;
+    let mut conn = connect::connect_and_auth(host, port, password, tls).await?;
+    let res = send_string(&mut conn, &["CLUSTER", "NODES"]).await;
+    conn.disconnect().await;
+    match res {
+        Ok(output) => Ok(parse_nodes_output(&output)),
+        Err(e) => {
+            eprintln!("{}", format!("CLUSTER NODES failed: {e}").red());
+            Err(ExitCode::FAILURE)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -168,9 +168,9 @@ impl ClientConfig {
     }
 }
 
-/// Underlying transport — plain TCP or (optionally) TLS.
+/// Underlying transport: plain TCP or (optionally) TLS.
 ///
-/// Centralising the dispatch here keeps the `Client` logic clean regardless
+/// Centralizing the dispatch here keeps the `Client` logic clean regardless
 /// of which features are compiled in.
 pub(crate) enum Transport {
     Tcp(TcpStream),
@@ -224,13 +224,16 @@ impl AsyncWrite for Transport {
 
 /// An async client connected to a single ember server.
 ///
-/// Buffers reads and writes internally. Not thread-safe — use one `Client`
+/// Buffers reads and writes internally. Not thread-safe: use one `Client`
 /// per task, or wrap in an `Arc<Mutex<_>>` if sharing is needed.
 pub struct Client {
     transport: Transport,
     read_buf: BytesMut,
     write_buf: BytesMut,
     read_buf_capacity: usize,
+    /// Set once `read_buf` grows past the retention limit. `BytesMut::split_to`
+    /// reduces `.capacity()` on the remaining slice while pinning the oversized
+    /// backing allocation until `read_buf` is replaced with a fresh buffer.
     read_buf_oversized: bool,
     max_read_buf: usize,
     read_timeout: Option<Duration>,
@@ -324,11 +327,10 @@ impl<'a> ExchangeGuard<'a> {
             self.client.transport.flush().await
         };
         let result = match self.client.write_timeout {
-            Some(limit) => match tokio::time::timeout(limit, write_op).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => Err(ClientError::Io(e)),
-                Err(_) => Err(ClientError::Timeout),
-            },
+            Some(limit) => tokio::time::timeout(limit, write_op)
+                .await
+                .map_err(|_| ClientError::Timeout)
+                .and_then(|r| r.map_err(ClientError::Io)),
             None => write_op.await.map_err(ClientError::Io),
         };
         self.client.write_buf.clear();
@@ -341,6 +343,15 @@ impl<'a> ExchangeGuard<'a> {
         self.read_frame(self.client.read_timeout).await
     }
 
+    /// Reads `count` sequential RESP3 response frames using the configured read timeout.
+    async fn read_responses(&mut self, count: usize) -> Result<Vec<Frame>, ClientError> {
+        let mut results = Vec::with_capacity(count);
+        for _ in 0..count {
+            results.push(self.read_response().await?);
+        }
+        Ok(results)
+    }
+
     /// Reads the next frame with no time limit, for a subscriber waiting for
     /// messages on a quiet channel.
     pub(crate) async fn read_message(&mut self) -> Result<Frame, ClientError> {
@@ -349,7 +360,6 @@ impl<'a> ExchangeGuard<'a> {
 
     async fn read_frame(&mut self, timeout: Option<Duration>) -> Result<Frame, ClientError> {
         let mut deadline = None;
-        let retained_limit = self.client.retained_read_limit();
         loop {
             if !self.client.read_buf.is_empty() {
                 match parse_frame(&self.client.read_buf) {
@@ -357,15 +367,13 @@ impl<'a> ExchangeGuard<'a> {
                         if consumed > self.client.max_read_buf {
                             return Err(ClientError::ResponseTooLarge);
                         }
-                        if self.client.read_buf.capacity() > retained_limit {
-                            self.client.read_buf_oversized = true;
-                        }
+                        self.client.note_read_buf_capacity();
                         let _ = self.client.read_buf.split_to(consumed);
                         self.client.shrink_read_buf();
                         return Ok(frame);
                     }
                     Ok(None) => {
-                        // incomplete frame — need more data
+                        // Incomplete frame; need more data.
                     }
                     Err(e) => {
                         return Err(ClientError::Protocol(e.to_string()));
@@ -392,11 +400,7 @@ impl<'a> ExchangeGuard<'a> {
 
             match read_result {
                 Ok(0) => return Err(ClientError::Disconnected),
-                Ok(_) => {
-                    if self.client.read_buf.capacity() > retained_limit {
-                        self.client.read_buf_oversized = true;
-                    }
-                }
+                Ok(_) => {}
                 Err(e) => return Err(ClientError::Io(e)),
             }
         }
@@ -507,11 +511,7 @@ impl Client {
         }
         let mut tx = self.begin_exchange()?;
         tx.write_raw_batch(commands).await?;
-
-        let mut results = Vec::with_capacity(commands.len());
-        for _ in 0..commands.len() {
-            results.push(tx.read_response().await?);
-        }
+        let results = tx.read_responses(commands.len()).await?;
         tx.commit();
         Ok(results)
     }
@@ -556,11 +556,7 @@ impl Client {
         }
         let mut tx = self.begin_exchange()?;
         tx.write_frames(frames).await?;
-
-        let mut results = Vec::with_capacity(frames.len());
-        for _ in 0..frames.len() {
-            results.push(tx.read_response().await?);
-        }
+        let results = tx.read_responses(frames.len()).await?;
         tx.commit();
         Ok(results)
     }
@@ -587,7 +583,7 @@ impl Client {
     ///
     /// Sends `QUIT` so the server can clean up, then shuts down the transport.
     /// Bounded by `write_timeout` so a blackholed server cannot hang cleanup.
-    /// Errors are ignored — this is best-effort cleanup. Subsequent commands
+    /// Errors are ignored because this is best-effort cleanup. Subsequent commands
     /// on this client fail with [`ClientError::Disconnected`].
     pub async fn disconnect(&mut self) {
         let was_broken = self.broken;
@@ -622,14 +618,13 @@ impl Client {
         self.broken
     }
 
-    fn retained_read_limit(&self) -> usize {
-        RETAINED_BUF_MAX.max(self.read_buf_capacity)
+    fn note_read_buf_capacity(&mut self) {
+        if self.read_buf.capacity() > RETAINED_BUF_MAX.max(self.read_buf_capacity) {
+            self.read_buf_oversized = true;
+        }
     }
 
     fn shrink_read_buf(&mut self) {
-        if self.read_buf.capacity() > self.retained_read_limit() {
-            self.read_buf_oversized = true;
-        }
         if self.read_buf_oversized && self.read_buf.len() <= self.read_buf_capacity {
             let mut fresh = BytesMut::with_capacity(self.read_buf_capacity);
             fresh.extend_from_slice(&self.read_buf);

@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::commands::{ListDirection, ListInsertPosition};
+use crate::commands::{mpop_frame, ListDirection, ListInsertPosition};
 use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
@@ -51,11 +51,7 @@ impl Client {
         start: i64,
         stop: i64,
     ) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = Cmd::with_capacity(b"LRANGE", 3)
-            .arg(key)
-            .display_arg(start)
-            .display_arg(stop)
-            .build();
+        let cmd = frame_builder::cmd_key_range(b"LRANGE", key, start, stop);
         decode::bytes_vec(self.send_frame(cmd).await?)
     }
 
@@ -76,45 +72,30 @@ impl Client {
         direction: ListDirection,
         count: Option<usize>,
     ) -> Result<Option<(String, Vec<Bytes>)>, ClientError> {
-        let extra = 2 + keys.len() + if count.is_some() { 2 } else { 0 };
-        let mut cmd = Cmd::with_capacity(b"LMPOP", extra)
-            .display_arg(keys.len())
-            .args(keys)
-            .static_arg(direction.as_bytes());
-        if let Some(cnt) = count {
-            cmd = cmd.static_arg(b"COUNT").display_arg(cnt);
-        }
-        let frame = self.send_frame(cmd.build()).await?;
+        let frame = self
+            .send_frame(mpop_frame(b"LMPOP", keys, direction.as_bytes(), count))
+            .await?;
         decode::mpop(frame, "LMPOP", decode::bytes_vec)
     }
 
     /// Removes and returns up to `count` elements from the head of the list at
     /// `key` (`LPOP key count`). Returns an empty `Vec` if the key does not exist.
     pub async fn lpop_count(&mut self, key: &str, count: usize) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = Cmd::with_capacity(b"LPOP", 2)
-            .arg(key)
-            .display_arg(count)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"LPOP", key, count);
         decode::bytes_vec(self.send_frame(cmd).await?)
     }
 
     /// Removes and returns up to `count` elements from the tail of the list at
     /// `key` (`RPOP key count`). Returns an empty `Vec` if the key does not exist.
     pub async fn rpop_count(&mut self, key: &str, count: usize) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = Cmd::with_capacity(b"RPOP", 2)
-            .arg(key)
-            .display_arg(count)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"RPOP", key, count);
         decode::bytes_vec(self.send_frame(cmd).await?)
     }
 
     /// Returns the element at `index` in the list at `key` (negative indices
     /// count from the tail), or `None` if out of range or missing.
     pub async fn lindex(&mut self, key: &str, index: i64) -> Result<Option<Bytes>, ClientError> {
-        let cmd = Cmd::with_capacity(b"LINDEX", 2)
-            .arg(key)
-            .display_arg(index)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"LINDEX", key, index);
         decode::optional_bytes(self.send_frame(cmd).await?)
     }
 
@@ -125,22 +106,14 @@ impl Client {
         index: i64,
         value: impl AsRef<[u8]>,
     ) -> Result<(), ClientError> {
-        let cmd = Cmd::with_capacity(b"LSET", 3)
-            .arg(key)
-            .display_arg(index)
-            .arg(value)
-            .build();
+        let cmd = frame_builder::cmd_key_display_arg(b"LSET", key, index, value);
         decode::ok(self.send_frame(cmd).await?)
     }
 
     /// Trims the list at `key` so that it contains only elements between
     /// `start` and `stop` (inclusive).
     pub async fn ltrim(&mut self, key: &str, start: i64, stop: i64) -> Result<(), ClientError> {
-        let cmd = Cmd::with_capacity(b"LTRIM", 3)
-            .arg(key)
-            .display_arg(start)
-            .display_arg(stop)
-            .build();
+        let cmd = frame_builder::cmd_key_range(b"LTRIM", key, start, stop);
         decode::ok(self.send_frame(cmd).await?)
     }
 
@@ -154,11 +127,7 @@ impl Client {
         count: i64,
         value: impl AsRef<[u8]>,
     ) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"LREM", 3)
-            .arg(key)
-            .display_arg(count)
-            .arg(value)
-            .build();
+        let cmd = frame_builder::cmd_key_display_arg(b"LREM", key, count, value);
         decode::integer(self.send_frame(cmd).await?)
     }
 

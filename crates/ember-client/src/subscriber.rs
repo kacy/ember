@@ -38,7 +38,7 @@ pub struct Message {
 /// A connection locked into pub/sub mode.
 ///
 /// Obtained by calling [`Client::subscribe`] or [`Client::psubscribe`].
-/// The underlying transport is consumed — create a separate [`Client`]
+/// The underlying transport is consumed; create a separate [`Client`]
 /// for regular commands while this subscriber is active, or call
 /// [`into_client`](Self::into_client) to leave subscriber mode cleanly.
 ///
@@ -70,12 +70,7 @@ pub struct Subscriber {
     /// Messages that arrived while waiting for a confirmation, returned by
     /// [`recv`](Self::recv) before reading further from the socket.
     pending: VecDeque<Message>,
-    /// Active exact channel subscriptions.
-    channels: HashSet<Bytes>,
-    /// Active glob pattern subscriptions.
-    patterns: HashSet<Bytes>,
-    /// Server-reported total active subscription count (channels + patterns).
-    remaining: usize,
+    subs: SubscriptionState,
 }
 
 impl Subscriber {
@@ -83,16 +78,14 @@ impl Subscriber {
         Self {
             inner,
             pending: VecDeque::new(),
-            channels: HashSet::new(),
-            patterns: HashSet::new(),
-            remaining: 0,
+            subs: SubscriptionState::default(),
         }
     }
 
     /// Returns the total number of active channel and pattern subscriptions
     /// last reported by the server.
     pub fn subscription_count(&self) -> usize {
-        self.remaining
+        self.subs.remaining
     }
 
     /// Whether an earlier failure or cancelled operation left the underlying
@@ -104,7 +97,7 @@ impl Subscriber {
     /// Blocks until the next message arrives on any subscribed channel or
     /// pattern.
     ///
-    /// Subscription confirmation frames are processed silently — only actual
+    /// Subscription confirmation frames are processed silently; only actual
     /// message frames are returned.
     pub async fn recv(&mut self) -> Result<Message, ClientError> {
         if self.inner.is_broken() {
@@ -121,14 +114,7 @@ impl Subscriber {
                     return Ok(msg);
                 }
                 Push::Confirmation { kind, name, count } => {
-                    apply_confirmation(
-                        &mut self.channels,
-                        &mut self.patterns,
-                        &mut self.remaining,
-                        kind.as_ref(),
-                        name,
-                        count,
-                    );
+                    self.subs.apply(kind, name, count);
                 }
             }
         }
@@ -161,7 +147,7 @@ impl Subscriber {
         // Without names the server confirms each subscribed channel, or sends
         // one confirmation with an empty name when none are subscribed.
         let expected = if channels.is_empty() {
-            self.channels.len().max(1)
+            self.subs.channels.len().max(1)
         } else {
             channels.len()
         };
@@ -175,7 +161,7 @@ impl Subscriber {
     /// Does not touch exact channel subscriptions.
     pub async fn punsubscribe(&mut self, patterns: &[&str]) -> Result<(), ClientError> {
         let expected = if patterns.is_empty() {
-            self.patterns.len().max(1)
+            self.subs.patterns.len().max(1)
         } else {
             patterns.len()
         };
@@ -189,10 +175,10 @@ impl Subscriber {
         if self.inner.is_broken() {
             return Err(ClientError::Disconnected);
         }
-        if !self.channels.is_empty() {
+        if !self.subs.channels.is_empty() {
             self.unsubscribe(&[]).await?;
         }
-        if !self.patterns.is_empty() {
+        if !self.subs.patterns.is_empty() {
             self.punsubscribe(&[]).await?;
         }
         Ok(self.inner)
@@ -228,14 +214,7 @@ impl Subscriber {
                     self.pending.push_back(msg);
                 }
                 Push::Confirmation { kind, name, count } => {
-                    apply_confirmation(
-                        &mut self.channels,
-                        &mut self.patterns,
-                        &mut self.remaining,
-                        kind.as_ref(),
-                        name,
-                        count,
-                    );
+                    self.subs.apply(kind, name, count);
                     confirmed += 1;
                 }
             }
@@ -245,30 +224,56 @@ impl Subscriber {
     }
 }
 
-fn apply_confirmation(
-    channels: &mut HashSet<Bytes>,
-    patterns: &mut HashSet<Bytes>,
-    remaining: &mut usize,
-    kind: &[u8],
-    name: Option<Bytes>,
-    count: usize,
-) {
-    match (kind, name) {
-        (b"subscribe", Some(name)) => {
-            channels.insert(name);
+#[derive(Debug, Default)]
+struct SubscriptionState {
+    /// Active exact channel subscriptions.
+    channels: HashSet<Bytes>,
+    /// Active glob pattern subscriptions.
+    patterns: HashSet<Bytes>,
+    /// Server-reported total active subscription count (channels + patterns).
+    remaining: usize,
+}
+
+impl SubscriptionState {
+    fn apply(&mut self, kind: ConfirmationKind, name: Option<Bytes>, count: usize) {
+        if let Some(name) = name {
+            match kind {
+                ConfirmationKind::Subscribe => {
+                    self.channels.insert(name);
+                }
+                ConfirmationKind::Unsubscribe => {
+                    self.channels.remove(&name);
+                }
+                ConfirmationKind::PSubscribe => {
+                    self.patterns.insert(name);
+                }
+                ConfirmationKind::PUnsubscribe => {
+                    self.patterns.remove(&name);
+                }
+            }
         }
-        (b"unsubscribe", Some(name)) => {
-            channels.remove(&name);
-        }
-        (b"psubscribe", Some(name)) => {
-            patterns.insert(name);
-        }
-        (b"punsubscribe", Some(name)) => {
-            patterns.remove(&name);
-        }
-        _ => {}
+        self.remaining = count;
     }
-    *remaining = count;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmationKind {
+    Subscribe,
+    Unsubscribe,
+    PSubscribe,
+    PUnsubscribe,
+}
+
+impl ConfirmationKind {
+    fn from_bytes(tag: &[u8]) -> Option<Self> {
+        match tag {
+            b"subscribe" => Some(Self::Subscribe),
+            b"unsubscribe" => Some(Self::Unsubscribe),
+            b"psubscribe" => Some(Self::PSubscribe),
+            b"punsubscribe" => Some(Self::PUnsubscribe),
+            _ => None,
+        }
+    }
 }
 
 /// A frame pushed to a subscribed connection.
@@ -278,7 +283,7 @@ enum Push {
     /// its kind, the channel or pattern it refers to (if any), and the
     /// remaining subscription count reported by the server.
     Confirmation {
-        kind: Bytes,
+        kind: ConfirmationKind,
         name: Option<Bytes>,
         count: usize,
     },
@@ -341,7 +346,13 @@ fn parse_push(frame: Frame) -> Result<Push, ClientError> {
                 pattern: Some(pattern),
             }))
         }
-        b"subscribe" | b"unsubscribe" | b"psubscribe" | b"punsubscribe" => {
+        other => {
+            let Some(kind) = ConfirmationKind::from_bytes(other) else {
+                return Err(ClientError::Protocol(format!(
+                    "unexpected push frame kind: {:?}",
+                    String::from_utf8_lossy(other)
+                )));
+            };
             let name = match second {
                 Frame::Bulk(b) => Some(b),
                 Frame::Null => None,
@@ -361,10 +372,6 @@ fn parse_push(frame: Frame) -> Result<Push, ClientError> {
             };
             Ok(Push::Confirmation { kind, name, count })
         }
-        other => Err(ClientError::Protocol(format!(
-            "unexpected push frame kind: {:?}",
-            String::from_utf8_lossy(other)
-        ))),
     }
 }
 
@@ -377,7 +384,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{parse_push, Message, Push, MAX_PENDING_MESSAGES};
+    use super::{parse_push, ConfirmationKind, Message, Push, MAX_PENDING_MESSAGES};
     use crate::connection::{Client, ClientConfig, ClientError};
 
     fn bulk(b: &[u8]) -> Frame {
@@ -437,7 +444,7 @@ mod tests {
         .unwrap();
         match conf {
             Push::Confirmation { kind, name, count } => {
-                assert_eq!(kind, Bytes::from_static(b"punsubscribe"));
+                assert_eq!(kind, ConfirmationKind::PUnsubscribe);
                 assert_eq!(name, Some(Bytes::from_static(b"news:*")));
                 assert_eq!(count, 1);
             }

@@ -7,11 +7,11 @@ use std::fmt::Write as _;
 
 use ember_protocol::Frame;
 
-const RESET: &str = "\x1b[0m";
-const RED: &str = "\x1b[31m";
-const GREEN: &str = "\x1b[32m";
+pub(crate) const RESET: &str = "\x1b[0m";
+pub(crate) const RED: &str = "\x1b[31m";
+pub(crate) const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
-const DIM: &str = "\x1b[2m";
+pub(crate) const DIM: &str = "\x1b[2m";
 
 /// Formats a RESP3 frame for terminal display.
 ///
@@ -50,14 +50,14 @@ fn sanitize(s: &str) -> String {
         if ch == '\x1b' {
             if let Some(next) = chars.next() {
                 if next == '[' {
-                    // CSI sequence — consume until a letter terminates it.
+                    // CSI sequence: consume until an ECMA-48 final byte (0x40..=0x7e).
                     for c in chars.by_ref() {
-                        if c.is_ascii_alphabetic() {
+                        if matches!(c, '\x40'..='\x7e') {
                             break;
                         }
                     }
                 } else if next == ']' {
-                    // OSC sequence (e.g. title changes) — consume until ST
+                    // OSC sequence (e.g. title changes): consume until ST
                     // (BEL \x07 or ESC \).
                     for c in chars.by_ref() {
                         if c == '\x07' {
@@ -92,12 +92,12 @@ fn format_frame(frame: &Frame, indent: usize, color: bool) -> String {
 
         Frame::Bulk(data) => match std::str::from_utf8(data) {
             Ok(s) if s.contains('\n') => {
-                // Multiline output (like INFO) — print unquoted.
+                // Multiline output (like INFO) prints unquoted.
                 paint(&sanitize(s), GREEN, color)
             }
             Ok(s) => paint(&format!("\"{}\"", sanitize(s)), GREEN, color),
             Err(_) => {
-                // Binary data — show as lowercase hex.
+                // Binary data renders as lowercase hex.
                 let mut hex = String::with_capacity(data.len() * 2);
                 for b in data {
                     let _ = write!(hex, "{b:02x}");
@@ -110,35 +110,35 @@ fn format_frame(frame: &Frame, indent: usize, color: bool) -> String {
 
         Frame::Array(items) if items.is_empty() => paint("(empty array)", DIM, color),
 
-        Frame::Array(items) => {
-            let cont_prefix = " ".repeat(indent);
-            let mut lines = Vec::with_capacity(items.len());
-            for (i, item) in items.iter().enumerate() {
-                let num = format!("{})", i + 1);
-                let line_prefix = if i == 0 { "" } else { &cont_prefix };
-                let child_indent = indent + num.len() + 1;
-                let formatted = format_frame(item, child_indent, color);
-                lines.push(format!("{line_prefix}{num} {formatted}"));
-            }
-            lines.join("\n")
-        }
+        Frame::Array(items) => format_numbered(items, indent, |item, child_indent| {
+            format_frame(item, child_indent, color)
+        }),
 
         Frame::Map(pairs) if pairs.is_empty() => paint("(empty map)", DIM, color),
 
-        Frame::Map(pairs) => {
-            let cont_prefix = " ".repeat(indent);
-            let mut lines = Vec::with_capacity(pairs.len());
-            for (i, (key, val)) in pairs.iter().enumerate() {
-                let num = format!("{})", i + 1);
-                let line_prefix = if i == 0 { "" } else { &cont_prefix };
-                let child_indent = indent + num.len() + 1;
-                let key_str = format_frame(key, child_indent, color);
-                let val_str = format_frame(val, child_indent, color);
-                lines.push(format!("{line_prefix}{num} {key_str} => {val_str}"));
-            }
-            lines.join("\n")
-        }
+        Frame::Map(pairs) => format_numbered(pairs, indent, |(key, val), child_indent| {
+            let key_str = format_frame(key, child_indent, color);
+            let val_str = format_frame(val, child_indent, color);
+            format!("{key_str} => {val_str}")
+        }),
     }
+}
+
+fn format_numbered<T>(
+    items: &[T],
+    indent: usize,
+    mut format_item: impl FnMut(&T, usize) -> String,
+) -> String {
+    let cont_prefix = " ".repeat(indent);
+    let mut lines = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let num = format!("{})", i + 1);
+        let line_prefix = if i == 0 { "" } else { &cont_prefix };
+        let child_indent = indent + num.len() + 1;
+        let formatted = format_item(item, child_indent);
+        lines.push(format!("{line_prefix}{num} {formatted}"));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -270,6 +270,7 @@ mod tests {
     #[test]
     fn sanitize_strips_ansi_escapes() {
         assert_eq!(sanitize("hello\x1b[31mworld\x1b[0m"), "helloworld");
+        assert_eq!(sanitize("hello\x1b[2~world"), "helloworld");
     }
 
     #[test]
