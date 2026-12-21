@@ -624,7 +624,11 @@ impl GossipEngine {
                 .map(|m| MemberInfo {
                     id: m.id,
                     addr: m.addr,
-                    incarnation: m.incarnation,
+                    // Advertise the last authoritative role incarnation rather
+                    // than liveness `m.incarnation`, so a peer that saw only a
+                    // newer `Alive` refutation cannot certify a stale `Primary`
+                    // role at that higher incarnation and lock out anti-entropy.
+                    incarnation: self.role_incarnations.get(&m.id).copied().unwrap_or(0),
                     role: m.role,
                     config_epoch: m.config_epoch,
                     slots: m.slots.clone(),
@@ -1036,6 +1040,18 @@ impl GossipEngine {
                     return;
                 }
 
+                let role_inc = self.role_incarnations.entry(node).or_insert(0);
+                // Only a non-empty slot claim at a strictly newer role
+                // incarnation or config epoch may promote a known replica back
+                // to Primary; an empty or equal-incarnation SlotsChanged must
+                // never flip a replica or lock out its RoleChanged anti-entropy.
+                if !member.role.is_primary()
+                    && (slots.is_empty()
+                        || (incarnation <= *role_inc && config_epoch <= member.config_epoch))
+                {
+                    return;
+                }
+
                 let strictly_newer = config_epoch > member.config_epoch
                     || incarnation > member.incarnation
                     || member.role != PeerRole::Primary
@@ -1045,8 +1061,9 @@ impl GossipEngine {
                     || member.slots != slots;
 
                 member.incarnation = member.incarnation.max(incarnation);
-                let role_inc = self.role_incarnations.entry(node).or_insert(0);
-                *role_inc = (*role_inc).max(incarnation);
+                if !slots.is_empty() {
+                    *role_inc = (*role_inc).max(incarnation);
+                }
 
                 if !content_changed {
                     return;
@@ -1162,12 +1179,17 @@ fn update_known_member(
             slots: info.slots.clone(),
             config_epoch,
         });
-        relay_slots = Some(NodeUpdate::SlotsChanged {
-            node: info.id,
-            incarnation: member.incarnation,
-            config_epoch,
-            slots: info.slots,
-        });
+        // Never relay SlotsChanged for a replica (e.g. a former primary after
+        // DELSLOTS + CLUSTER REPLICATE), since peers treat SlotsChanged as a
+        // Primary claim.
+        if info.role.is_primary() && member.role.is_primary() {
+            relay_slots = Some(NodeUpdate::SlotsChanged {
+                node: info.id,
+                incarnation: member.incarnation,
+                config_epoch,
+                slots: info.slots,
+            });
+        }
     }
 
     (relay_role, relay_slots)
