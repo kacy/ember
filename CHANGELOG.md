@@ -1,195 +1,197 @@
-# changelog
+# Changelog
 
-## unreleased
+## Unreleased
 
-### added
-- offline at-rest encryption key rotation (`ember-server --rotate-key --data-dir ... --encryption-key-file ... --new-encryption-key-file ...`) using a two-phase stage, read-back verify, and atomic swap protocol with data directory locking (#493)
-- standalone `cargo-fuzz` suite (`fuzz/`) covering RESP parsing, AOF decoding, snapshot decoding, and gossip/cluster codecs, plus deterministic stable-Rust regression suites (`fuzz_regression.rs`) and multi-node cluster chaos integration tests (#493)
-- 130/130 gRPC RPC parity and bidirectional streaming `Pipeline` across `ember-go`, `ember-py`, and `ember-ts` (`emberdb`), backed by live-server E2E CI suites (#493)
-- production ops commands: `ACL SAVE`, `ACL LOAD`, `ACL LOG [count | RESET]`, `CLIENT KILL` (legacy `ip:port` and `ID`/`ADDR`/`TYPE`/`SKIPME` filters), and `CLUSTER REPLICAS`
-- Redis parity commands: `HMSET`, `RENAMENX`, `LPUSHX`, `RPUSHX`, `ZMSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `BZPOPMIN`, and `BZPOPMAX`
-- expanded `INFO` observability fields: `instantaneous_ops_per_sec` and `rejected_connections` in `INFO stats`; `used_memory_peak`, `used_memory_peak_human`, and `mem_fragmentation_ratio` in `INFO memory`; `persistence_enabled`, `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, and `aof_rewrite_in_progress` in `INFO persistence`
-- async connection pooling (`Pool`, `PoolConfig`, `PooledClient`, `PoolStatus`) and expanded typed command and `Pipeline` coverage in `ember-client`
-- `ember-cli doctor` health diagnostic command and dynamic `COMMAND_TABLE`-driven REPL completions and help catalog
-- expanded Criterion micro-benchmarks and automated benchmark regression CI (`bench/check-regression.py`, `.github/workflows/bench.yml`)
-- ACL pub/sub channel rules matching Redis 7 (`&pattern`, `allchannels`/`&*`, `resetchannels`), shown in `ACL LIST` and `ACL GETUSER`. new users start with no channel access (default user keeps all channels), `PSUBSCRIBE` requires an exact pattern rule match, and active subscribers disconnect if their channel permission is revoked (#483)
-- `protected-mode` config (`--protected-mode`, `EMBER_PROTECTED_MODE`, default `yes`); docker compose and Helm chart (`ember.protectedMode`) default to `no` for private container networks (#479)
-- TLS and ACL username support in `ember-go` (`WithTLS`, `WithUsername`), `ember-py` (`tls`, `root_certificates`, `username`), and `ember-ts` (`tls`, `rootCerts`, `username`) (#478)
+### Added
+- First-class HyperLogLog data type (`PFADD`, `PFCOUNT`, `PFMERGE`) with 14-bit precision (16,384 registers, ~0.81% standard error), automatic sparse-to-dense promotion (12 KiB packed dense registers), cached cardinality counts, single-shard and cross-shard multi-key `PFCOUNT` and `PFMERGE`, AOF (`PfAdd`, `PfSetRegisters`) and snapshot persistence, and replication support (`TYPE` returns `hyperloglog`, `OBJECT ENCODING` returns `sparse` or `dense`).
+- Typed error classification and round-robin gRPC channel pooling across all three gRPC SDKs: `ember-go` (`*ember.Error`, sentinel errors, `DialPool`), `ember-py` (`EmberError` subclasses, `EmberPool`), and `ember-ts` (`EmberError` subclasses, `EmberPool`).
+- Offline at-rest encryption key rotation (`ember-server --rotate-key --data-dir ... --encryption-key-file ... --new-encryption-key-file ...`) using a two-phase stage, read-back verify, and atomic swap protocol with data directory locking (#493).
+- Standalone `cargo-fuzz` suite (`fuzz/`) covering RESP parsing, AOF decoding, snapshot decoding, and gossip/cluster codecs, plus deterministic stable-Rust regression suites (`fuzz_regression.rs`) and multi-node cluster chaos integration tests (#493).
+- 130/130 gRPC RPC parity and bidirectional streaming `Pipeline` across `ember-go`, `ember-py`, and `ember-ts` (`emberdb`), backed by live-server E2E CI suites (#493).
+- Production operational commands: `ACL SAVE`, `ACL LOAD`, `ACL LOG [count | RESET]`, `CLIENT KILL` (legacy `ip:port` and `ID`/`ADDR`/`TYPE`/`SKIPME` filters), and `CLUSTER REPLICAS`.
+- Redis parity commands: `HMSET`, `RENAMENX`, `LPUSHX`, `RPUSHX`, `ZMSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `BZPOPMIN`, and `BZPOPMAX`.
+- Expanded `INFO` observability fields: `instantaneous_ops_per_sec` and `rejected_connections` in `INFO stats`; `used_memory_peak`, `used_memory_peak_human`, and `mem_fragmentation_ratio` in `INFO memory`; `persistence_enabled`, `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, and `aof_rewrite_in_progress` in `INFO persistence`.
+- Async connection pooling (`Pool`, `PoolConfig`, `PooledClient`, `PoolStatus`) and expanded typed command and `Pipeline` coverage in `ember-client`.
+- `ember-cli doctor` health diagnostic command and dynamic `COMMAND_TABLE`-driven REPL completions and help catalog.
+- Expanded Criterion micro-benchmarks and automated benchmark regression CI (`bench/check-regression.py`, `.github/workflows/bench.yml`).
+- ACL pub/sub channel rules matching Redis 7 (`&pattern`, `allchannels`/`&*`, `resetchannels`), shown in `ACL LIST` and `ACL GETUSER`. New users start with no channel access (the `default` user keeps all channels), `PSUBSCRIBE` requires an exact pattern rule match, and active subscribers disconnect if their channel permission is revoked (#483).
+- `protected-mode` config (`--protected-mode`, `EMBER_PROTECTED_MODE`, default `yes`); Docker Compose and the Helm chart (`ember.protectedMode`) default to `no` for private container networks (#479).
+- TLS and ACL username support in `ember-go` (`WithTLS`, `WithUsername`), `ember-py` (`tls`, `root_certificates`, `username`), and `ember-ts` (`tls`, `rootCerts`, `username`) (#478).
 
-### changed
-- `BGSAVE`, `BGREWRITEAOF`, `--save-interval`, and encrypted AOF auto-rekey now run non-blocking forkless point-in-time background snapshots with pre-mutation CoW capture, 256-key cooperative draining, `spawn_blocking` I/O and encryption with an explicit `SnapshotMsg::Finish` sentinel, `post_snapshot_aof` delta replay, and two-phase `SIGTERM` shutdown draining (#493)
-- pub/sub now uses one bounded inbox per subscriber (1,024 messages) instead of polling per-channel receivers, preventing missed messages when subscribed to many channels; `UNSUBSCRIBE` stops delivery immediately and `PUBLISH` counts only delivered subscribers (#487)
-- failover elections now rank replicas by replication offset carried in gossip pings/acks (500 ms base delay + 1 s per further-ahead replica + up to 500 ms jitter). gossip wire format changed and is incompatible with older nodes (#486)
-- local shard routing now hashes cluster `{tag}` hash tags (`extract_hash_tag`) so tagged keys land on the same shard for `RENAME`, `COPY`, and single-shard transactions; existing persisted data using tagged keys may map to different shards (#482)
-- AOF and snapshot file format v6 (breaking vs v5) and shard-bound encrypted AOF v7: per-file HKDF keys bind the file header (magic, version, flags, shard ID), and snapshot trailers (`entry_count`, CRC, `shard_id`, random 64-bit `snapshot_id`) are stored in a sealed frame (#469)
-- framed AOF and snapshot format v5 (breaking vs earlier versions): doubled length header (`len` and `!len`) + per-frame CRC32 to distinguish torn crash tails from mid-file corruption, header encryption flag, and absolute unix-ms expiry timestamps in snapshots (#450)
+### Changed
+- `BGSAVE`, `BGREWRITEAOF`, `--save-interval`, and encrypted AOF auto-rekey now run non-blocking forkless point-in-time background snapshots with pre-mutation CoW capture, 256-key cooperative draining, `spawn_blocking` I/O and encryption with an explicit `SnapshotMsg::Finish` sentinel, `post_snapshot_aof` delta replay, and two-phase `SIGTERM` shutdown draining (#493).
+- Pub/sub now uses one bounded inbox per subscriber (1,024 messages) instead of polling per-channel receivers, preventing missed messages when subscribed to many channels; `UNSUBSCRIBE` stops delivery immediately and `PUBLISH` counts only delivered subscribers (#487).
+- Failover elections now rank replicas by replication offset carried in gossip pings/acks (500 ms base delay + 1 s per further-ahead replica + up to 500 ms jitter). The gossip wire format changed and is incompatible with older nodes (#486).
+- Local shard routing now hashes cluster `{tag}` hash tags (`extract_hash_tag`) so tagged keys land on the same shard for `RENAME`, `COPY`, and single-shard transactions; existing persisted data using tagged keys may map to different shards (#482).
+- AOF and snapshot file format v6 (breaking vs v5) and shard-bound encrypted AOF v7: per-file HKDF keys bind the file header (magic, version, flags, shard ID), and snapshot trailers (`entry_count`, CRC, `shard_id`, random 64-bit `snapshot_id`) are stored in a sealed frame (#469).
+- Framed AOF and snapshot format v5 (breaking vs earlier versions): doubled length header (`len` and `!len`) plus per-frame CRC32 to distinguish torn crash tails from mid-file corruption, header encryption flag, and absolute Unix-ms expiry timestamps in snapshots (#450).
 
-### removed
-- concurrent mode (`--concurrent`, `EMBER_CONCURRENT`, config `concurrent`, Helm `ember.concurrent`); the sharded engine is faster and supports full persistence, replication, and all data types (#446)
-- Raft and `openraft`; gossip + config epochs now solely manage slot ownership and failover (`raft-port-offset` / `--cluster-raft-port-offset` remain accepted as no-ops for config compatibility) (#443)
+### Removed
+- Concurrent mode (`--concurrent`, `EMBER_CONCURRENT`, config `concurrent`, Helm `ember.concurrent`); the sharded engine is faster and supports full persistence, replication, and all data types (#446).
+- Raft and `openraft`; gossip and config epochs now manage slot ownership and failover directly (`raft-port-offset` and `--cluster-raft-port-offset` remain accepted as no-ops for config compatibility) (#443).
 
-### performance
-- replication overhaul: per-replica primary send queues (up to 256 MiB), per-burst shard event batching, and batched replica application cut a 1.26M-key full sync from 13.5 s to ~1 s and keep replicas caught up at 1.1M writes/sec (#455)
-- cluster mode command hot path now reads cluster and migration state once under a shared lock instead of taking a global async mutex per command, lifting throughput from 320k to ~860k ops/s (P=1) and ~2.3M ops/s (P=16) on 32 cores (#453)
+### Performance
+- Replication overhaul: per-replica primary send queues (up to 256 MiB), per-burst shard event batching, and batched replica application cut a 1.26M-key full sync from 13.5 s to ~1 s and keep replicas caught up at 1.1M writes/sec (#455).
+- Cluster mode command hot path now reads cluster and migration state once under a shared lock instead of taking a global async mutex per command, lifting throughput from 320k to ~860k ops/s (P=1) and ~2.3M ops/s (P=16) on 32 cores (#453).
 
-### fixes
-- cluster gossip now relays `RoleChanged` and `SlotsChanged` updates epidemically, piggybacks `local_role` anti-entropy on `Ping`/`Ack`, tracks `role_incarnations` separately from liveness incarnations, and avoids certifying stale `Welcome` roles or empty `SlotsChanged` role flips
-- `CLUSTER REPLICATE` now wakes and clears blocked `BLPOP`/`BRPOP` clients so streamed primary pushes cannot diverge replica list state (#485)
-- expiry and `MIGRATE` fixes: lazy expiration emits `expired` keyspace events, `EXPIREAT`/`EXPIRETIME` follow wall-clock steps (NTP/VM resume), and `MIGRATE` retries if the source key changes before deletion (#484)
-- config and command edge cases: reject zero `stats-poll-interval-secs` / `replication-broadcast-capacity`; support IPv6 `--host` (`::`, `::1`); reject `CONFIG SET maxmemory` below 1 byte/shard; serialize `CONFIG REWRITE`; fix `slowlog-max-len 0`; keep 300 s write timeout active when `idle-timeout-secs = 0`; `BITOP` over empty keys deletes destination; fix `PEXPIRETIME` overflow past `i64::MAX`, exact `2^63` float formatting, and trailing `VADD_BATCH` options (#481)
-- gossip now updates a promoted replica's role to primary when its higher-epoch slot claim arrives (#480)
-- CLI, `ember-client`, and SDK fixes: `cluster reshard` halts on `GETKEYSINSLOT`/`SETSLOT NODE` errors, rolls back failed `MIGRATING` slots, requires unambiguous node ID prefixes, and handles bracketed IPv6; `benchmark` handles failed connects/auth and rejects `--clients 0`/`--keyspace 0`; `--tls-ca-cert` and `--tls-insecure` enable TLS automatically; REPL omits auth/password commands from history; `ember-client` preserves pub/sub messages arriving during subscribe handshake and skips unparseable OS certs (#478)
-- pub/sub fixes: lagged subscribers keep receiving on affected channels; duplicate `PSUBSCRIBE` is a no-op; gRPC `Subscribe` blocks instead of 1 ms polling and cleans up on disconnect (#477)
-- startup and shutdown: exit on worker bind failure and ensure late-starting workers observe shutdown signals (#476)
-- replication fixes: drop non-acking replicas; resync on replica apply error instead of acking; `WAIT` waits for full-sync completion across all shards; sync protobuf schemas to replicas; release full-sync buffers; scope `ASKING` strictly to the next command; reject `EXEC` during failover pause; report `MIGRATE` source delete failures and clamp near-zero TTLs (#475)
-- cluster commands: replicas return `MOVED` for slots owned by other primaries; `CLUSTER FORGET` clears slots and gossip probes; `CLUSTER MEET` drops temporary handshake IDs; `CLUSTER REPLICATE` rejects nodes owning slots; `CLUSTER SETSLOT NODE` rejects unknown nodes and replicas (#474)
-- elections and gossip: promoted replicas adopt their winning epoch; `CLUSTER FAILOVER` returns errors on failure; deduplicate overlapping elections; serialize `ADDSLOTS`/`DELSLOTS` with epoch checks; ignore gossip `Alive` address overrides; bound `PingReq` relays (1,024), `Join` welcomes (16/s), and piggyback size (<40 KiB) (#473)
-- cluster role and quorum: treat newly seen nodes as primaries until informed otherwise; seed saved peer roles/slots on restart; count only slot-owning primaries toward write quorum and elections; restrict votes to known replicas of failed primaries; demote displaced primaries on higher-epoch slot takeover (#472)
-- `MIGRATE`, RESP parsing, and `CLIENT SETNAME`: restrict `MIGRATE` to cluster mode and known cluster nodes (`@admin`, 64 KiB reply cap); require flat bulk-string RESP request arrays with streaming length checks and 64 KiB blank-line limit; restrict `CLIENT SETNAME` to printable ASCII <= 1,024 bytes (#471)
-- TLS, protected mode, and metrics: `port = 0` disables plaintext listener for TLS-only standalone servers; protected mode inspects the `default` ACL user; metrics HTTP server enforces protected mode, 64 max connections, 5 s header timeout, and 30 s connection timeout; add 50 ms accept-error backoff; `/health` reports live `maxmemory` (#470)
-- ACL fixes: evaluate rules in order (last match wins); accept `#<sha256>`/`!<sha256>` rules in `ACL SETUSER` and `--aclfile`; make `ACL DELUSER` atomic when `default` is listed; restrict unauthenticated sessions to `AUTH`/`PING`/`ECHO`/`QUIT`; enforce live revocations on `MONITOR`, pub/sub, and gRPC streams; place `PROTO.REGISTER` in `@admin` and `@dangerous` (#468)
-- `VADD_BATCH` fixes: enforce vector dimension match, take last vector for duplicate elements, clean up failed index inserts, and return errors while persisting only applied/removed entries (#467)
-- memory and eviction: reject writes larger than shard limit before evicting; enforce `maxmemory` on `GETSET`, `MSETNX`, `PROTO.*`, `*STORE`, `LMOVE`, `SMOVE`, `COPY`, `LSET`, `SETRANGE`, and `SETBIT`; protect source keys from self-eviction; preserve TTL on self-`LMOVE` (#466)
-- `BLPOP`/`BRPOP`: deliver at most one element across shards, return `WRONGTYPE` immediately on non-list keys, persist popped element to AOF before replying, and wake waiters on `RENAME` (#465)
-- AOF durability: fail replies when burst AOF write fails; propagate shard errors from `BGSAVE`, `BGREWRITEAOF`, `FLUSHDB`, `FLUSHALL`, and auto-save; support recovering frames >512 MiB; fsync new AOF headers and shard manifest; allow `BGREWRITEAOF` on full disk; fail startup if AOF cannot open; reject `tls-port == port` (#464)
-- ordering and replay: preserve pipeline order for multi-key/server commands; fix `WATCH` on delete+recreate, `FLUSHDB`, and newly created keys; defer expiry cleanup until AOF replay finishes (#463)
-- memory and overflow bounds: stream length-prefixed AOF/snapshot/`RESTORE` fields; enforce `maxmemory` and score/HNSW bounds on `RESTORE`; size scan buffers by collection length; count `UNWATCH` in `MULTI` limits and abort `EXEC` on queued ACL/arity errors; bound `ADDSLOTSRANGE` and slot arguments; cap gossip config epochs at `u64::MAX / 2` (#462)
-- crash fixes: total-order float sorting in `SORT`/`ZINTER`/`ZUNION`; reject NaN/Inf scores in `ZINCRBY` and gRPC; fix `WAIT n 0` blocking and timeout overflow; reject repeated/map paths in `PROTO.SETFIELD`/`DELFIELD` (#461)
-- gossip hardening: timestamp signed gossip messages with 30 s replay window; split large `Welcome` replies across UDP datagrams; remove unused `Left` update (#460)
-- security fixes: sanitize CR/LF in simple string and error replies; enforce ACLs on `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`; reject non-ASCII encryption key files; refuse plaintext persistence files when encryption is enabled; authenticate encrypted frames with file position AAD (#459)
-- connections and auth: fix `MULTI`/`EXEC`/`WATCH` in batches with `AUTH`; make `ACL SETUSER` atomic on invalid rules; cap queued transaction memory at 128 MiB; preserve config file permissions during `CONFIG REWRITE`; count gRPC connections toward `maxclients` (#458)
-- gRPC listener now inherits TLS/mTLS config when `tls-port` is set and rejects `tls-port == grpc-port` (#457)
-- replication hardening (protocol v3): mutual cluster-secret challenge-response handshake, 10 s handshake timeout (16 concurrent max), 60 s idle timeout with 10 s heartbeats, streaming replica buffers, and flushed shard-mismatch errors (#456)
-- `WAIT` waits for replica full-sync completion; `INFO replication` reports live streaming `connected_replicas` and `sync_full` (#455)
-- failover safety: require majority of all primaries (including failed primary), limit one vote per primary per failed primary for 2x node timeout, return `CLUSTERDOWN` on isolated primaries, preserve replica roles in `Welcome`, and keep incarnation monotonic on `Dead` refutation (#452)
-- slot migration: `MIGRATE` sends `ASKING` before `RESTORE`, supports `AUTH`/`AUTH2`/`COPY`/`NOKEY`, sends `ASK` for absent keys during migration (`TRYAGAIN` on split multi-key commands), and `cluster reshard` forwards auth and stops on errors (#451)
-- AOF durability: flush burst writes to the OS before replying under all fsync policies, truncate partial failed writes, reject writes on any AOF write/fsync error until retry succeeds, fsync directory on rewrite, and fsync on shutdown (#449)
-- `GETEX` with a past deadline deletes the key instead of logging `PERSIST` (#448)
-- disable transparent huge pages in jemalloc (`thp:never`) and warn at startup when THP is `always` on non-jemalloc builds (#447)
-- gossip partition recovery: resend updates, keep probing dead nodes for refutation, and include slot claims in acks (#444)
+### Fixes
+- Cluster gossip now relays `RoleChanged` and `SlotsChanged` updates epidemically, piggybacks `local_role` anti-entropy on `Ping`/`Ack`, tracks `role_incarnations` separately from liveness incarnations, and avoids certifying stale `Welcome` roles or empty `SlotsChanged` role flips.
+- `CLUSTER REPLICATE` now wakes and clears blocked `BLPOP`/`BRPOP` clients so streamed primary pushes cannot diverge replica list state (#485).
+- Expiry and `MIGRATE` fixes: lazy expiration emits `expired` keyspace events, `EXPIREAT`/`EXPIRETIME` follow wall-clock steps (NTP/VM resume), and `MIGRATE` retries if the source key changes before deletion (#484).
+- Config and command edge cases: reject zero `stats-poll-interval-secs` / `replication-broadcast-capacity`; support IPv6 `--host` (`::`, `::1`); reject `CONFIG SET maxmemory` below 1 byte/shard; serialize `CONFIG REWRITE`; fix `slowlog-max-len 0`; keep 300 s write timeout active when `idle-timeout-secs = 0`; `BITOP` over empty keys deletes destination; fix `PEXPIRETIME` overflow past `i64::MAX`, exact `2^63` float formatting, and trailing `VADD_BATCH` options (#481).
+- Gossip now updates a promoted replica's role to primary when its higher-epoch slot claim arrives (#480).
+- CLI, `ember-client`, and SDK fixes: `cluster reshard` halts on `GETKEYSINSLOT`/`SETSLOT NODE` errors, rolls back failed `MIGRATING` slots, requires unambiguous node ID prefixes, and handles bracketed IPv6; `benchmark` handles failed connects/auth and rejects `--clients 0`/`--keyspace 0`; `--tls-ca-cert` and `--tls-insecure` enable TLS automatically; REPL omits auth/password commands from history; `ember-client` preserves pub/sub messages arriving during subscribe handshake and skips unparseable OS certs (#478).
+- Pub/sub fixes: lagged subscribers keep receiving on affected channels; duplicate `PSUBSCRIBE` is a no-op; gRPC `Subscribe` blocks instead of polling every 1 ms and cleans up on disconnect (#477).
+- Startup and shutdown: exit on worker bind failure and make late-starting workers observe shutdown signals (#476).
+- Replication fixes: drop non-acking replicas; resync on replica apply error instead of acking; `WAIT` waits for full-sync completion across all shards; sync protobuf schemas to replicas; release full-sync buffers; scope `ASKING` strictly to the next command; reject `EXEC` during failover pause; report `MIGRATE` source delete failures and clamp near-zero TTLs (#475).
+- Cluster commands: replicas return `MOVED` for slots owned by other primaries; `CLUSTER FORGET` clears slots and gossip probes; `CLUSTER MEET` drops temporary handshake IDs; `CLUSTER REPLICATE` rejects nodes owning slots; `CLUSTER SETSLOT NODE` rejects unknown nodes and replicas (#474).
+- Elections and gossip: promoted replicas adopt their winning epoch; `CLUSTER FAILOVER` returns errors on failure; deduplicate overlapping elections; serialize `ADDSLOTS`/`DELSLOTS` with epoch checks; ignore gossip `Alive` address overrides; bound `PingReq` relays (1,024), `Join` welcomes (16/s), and piggyback size (<40 KiB) (#473).
+- Cluster role and quorum: treat newly seen nodes as primaries until informed otherwise; seed saved peer roles/slots on restart; count only slot-owning primaries toward write quorum and elections; restrict votes to known replicas of failed primaries; demote displaced primaries on higher-epoch slot takeover (#472).
+- `MIGRATE`, RESP parsing, and `CLIENT SETNAME`: restrict `MIGRATE` to cluster mode and known cluster nodes (`@admin`, 64 KiB reply cap); require flat bulk-string RESP request arrays with streaming length checks and 64 KiB blank-line limit; restrict `CLIENT SETNAME` to printable ASCII <= 1,024 bytes (#471).
+- TLS, protected mode, and metrics: `port = 0` disables plaintext listener for TLS-only standalone servers; protected mode inspects the `default` ACL user; metrics HTTP server enforces protected mode, 64 max connections, 5 s header timeout, and 30 s connection timeout; add 50 ms accept-error backoff; `/health` reports live `maxmemory` (#470).
+- ACL fixes: evaluate rules in order (last match wins); accept `#<sha256>`/`!<sha256>` rules in `ACL SETUSER` and `--aclfile`; make `ACL DELUSER` atomic when `default` is listed; restrict unauthenticated sessions to `AUTH`/`PING`/`ECHO`/`QUIT`; enforce live revocations on `MONITOR`, pub/sub, and gRPC streams; place `PROTO.REGISTER` in `@admin` and `@dangerous` (#468).
+- `VADD_BATCH` fixes: enforce vector dimension match, take last vector for duplicate elements, clean up failed index inserts, and return errors while persisting only applied/removed entries (#467).
+- Memory and eviction: reject writes larger than shard limit before evicting; enforce `maxmemory` on `GETSET`, `MSETNX`, `PROTO.*`, `*STORE`, `LMOVE`, `SMOVE`, `COPY`, `LSET`, `SETRANGE`, and `SETBIT`; protect source keys from self-eviction; preserve TTL on self-`LMOVE` (#466).
+- `BLPOP`/`BRPOP`: deliver at most one element across shards, return `WRONGTYPE` immediately on non-list keys, persist popped element to AOF before replying, and wake waiters on `RENAME` (#465).
+- AOF durability: fail replies when burst AOF write fails; propagate shard errors from `BGSAVE`, `BGREWRITEAOF`, `FLUSHDB`, `FLUSHALL`, and auto-save; support recovering frames >512 MiB; fsync new AOF headers and shard manifest; allow `BGREWRITEAOF` on full disk; fail startup if AOF cannot open; reject `tls-port == port` (#464).
+- Ordering and replay: preserve pipeline order for multi-key/server commands; fix `WATCH` on delete+recreate, `FLUSHDB`, and newly created keys; defer expiry cleanup until AOF replay finishes (#463).
+- Memory and overflow bounds: stream length-prefixed AOF/snapshot/`RESTORE` fields; enforce `maxmemory` and score/HNSW bounds on `RESTORE`; size scan buffers by collection length; count `UNWATCH` in `MULTI` limits and abort `EXEC` on queued ACL/arity errors; bound `ADDSLOTSRANGE` and slot arguments; cap gossip config epochs at `u64::MAX / 2` (#462).
+- Crash fixes: total-order float sorting in `SORT`/`ZINTER`/`ZUNION`; reject NaN/Inf scores in `ZINCRBY` and gRPC; fix `WAIT n 0` blocking and timeout overflow; reject repeated/map paths in `PROTO.SETFIELD`/`DELFIELD` (#461).
+- Gossip hardening: timestamp signed gossip messages with 30 s replay window; split large `Welcome` replies across UDP datagrams; remove unused `Left` update (#460).
+- Security fixes: sanitize CR/LF in simple string and error replies; enforce ACLs on `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`; reject non-ASCII encryption key files; refuse plaintext persistence files when encryption is enabled; authenticate encrypted frames with file position AAD (#459).
+- Connections and auth: fix `MULTI`/`EXEC`/`WATCH` in batches with `AUTH`; make `ACL SETUSER` atomic on invalid rules; cap queued transaction memory at 128 MiB; preserve config file permissions during `CONFIG REWRITE`; count gRPC connections toward `maxclients` (#458).
+- gRPC listener now inherits TLS/mTLS config when `tls-port` is set and rejects `tls-port == grpc-port` (#457).
+- Replication hardening (protocol v3): mutual cluster-secret challenge-response handshake, 10 s handshake timeout (16 concurrent max), 60 s idle timeout with 10 s heartbeats, streaming replica buffers, and flushed shard-mismatch errors (#456).
+- `WAIT` waits for replica full-sync completion; `INFO replication` reports live streaming `connected_replicas` and `sync_full` (#455).
+- Failover safety: require majority of all primaries (including failed primary), limit one vote per primary per failed primary for 2x node timeout, return `CLUSTERDOWN` on isolated primaries, preserve replica roles in `Welcome`, and keep incarnation monotonic on `Dead` refutation (#452).
+- Slot migration: `MIGRATE` sends `ASKING` before `RESTORE`, supports `AUTH`/`AUTH2`/`COPY`/`NOKEY`, sends `ASK` for absent keys during migration (`TRYAGAIN` on split multi-key commands), and `cluster reshard` forwards auth and stops on errors (#451).
+- AOF durability: flush burst writes to the OS before replying under all fsync policies, truncate partial failed writes, reject writes on any AOF write/fsync error until retry succeeds, fsync directory on rewrite, and fsync on shutdown (#449).
+- `GETEX` with a past deadline deletes the key instead of logging `PERSIST` (#448).
+- Disable transparent huge pages in jemalloc (`thp:never`) and warn at startup when THP is `always` on non-jemalloc builds (#447).
+- Gossip partition recovery: resend updates, keep probing dead nodes for refutation, and include slot claims in acks (#444).
 
 ## 0.4.10 (2026-07-04)
 
-### features
-- `PROTO.SCAN` and `PROTO.FIND` commands for the protobuf schema registry (#341)
+### Features
+- `PROTO.SCAN` and `PROTO.FIND` commands for the protobuf schema registry (#341).
 
-### fixes
-- AOF recovery: roll back to snapshot state on mid-file corruption instead of applying a partial AOF prefix (#355)
-- fixed `vector` feature compilation and added it to CI (#360)
-- Dockerfile `HEALTHCHECK` now uses `ember-server --healthcheck` (#355)
-- Helm chart mounts `requirepass` from a Kubernetes Secret via `EMBER_REQUIREPASS_FILE` and adds `ember.existingSecret` (#355)
-- log final AOF sync error on clean shutdown (#355)
-- fixed cluster test flakiness and missing `ember-cli` binary in test builds (#343)
-- bumped `aws-lc-sys` to 0.42.0, clearing RUSTSEC-2026-0045/0047/0048 (#363)
+### Fixes
+- AOF recovery: roll back to snapshot state on mid-file corruption instead of applying a partial AOF prefix (#355).
+- Fixed `vector` feature compilation and added it to CI (#360).
+- Dockerfile `HEALTHCHECK` now uses `ember-server --healthcheck` (#355).
+- Helm chart mounts `requirepass` from a Kubernetes Secret via `EMBER_REQUIREPASS_FILE` and adds `ember.existingSecret` (#355).
+- Log final AOF sync error on clean shutdown (#355).
+- Fixed cluster test flakiness and missing `ember-cli` binary in test builds (#343).
+- Bumped `aws-lc-sys` to 0.42.0, clearing RUSTSEC-2026-0045/0047/0048 (#363).
 
-### deprecations
-- deprecated concurrent mode (`--concurrent` / `EMBER_CONCURRENT`) with a startup warning (#358)
+### Deprecations
+- Deprecated concurrent mode (`--concurrent` / `EMBER_CONCURRENT`) with a startup warning (#358).
 
-### internal
-- regenerated Python and TypeScript client stubs and added CI gates for MSRV (1.93), client builds, proto drift, and `vector` (#356, #360)
-- moved `key_slot` and `SLOT_COUNT` to `ember-protocol`, removing `ember-core`'s dependency on `ember-cluster` (#358)
-- split `execute.rs` into `exec/` modules and moved `COMMAND_TABLE` to `ember-protocol` (#340, #344)
-- split `grpc.rs` into per-command-family modules and added an end-to-end cluster failover test (#359, #361)
-- refreshed architecture, Helm, compatibility, and contributing docs (#362)
+### Internal
+- Regenerated Python and TypeScript client stubs and added CI gates for MSRV (1.93), client builds, proto drift, and `vector` (#356, #360).
+- Moved `key_slot` and `SLOT_COUNT` to `ember-protocol`, removing `ember-core`'s dependency on `ember-cluster` (#358).
+- Split `execute.rs` into `exec/` modules and moved `COMMAND_TABLE` to `ember-protocol` (#340, #344).
+- Split `grpc.rs` into per-command-family modules and added an end-to-end cluster failover test (#359, #361).
+- Refreshed architecture, Helm, compatibility, and contributing docs (#362).
 
 ## 0.4.9 (2026-02-27)
 
-### features
-- bitmap commands: `GETBIT`, `SETBIT`, `BITCOUNT`, `BITPOS`, `BITOP` (#316, #330)
-- `LMPOP` and `ZMPOP` multi-key pops (#317)
-- `EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`, `GETSET`, `MSETNX`, `SMOVE`, `SINTERCARD`, and count args for `LPOP`/`RPOP` (#315, #318)
-- `HRANDFIELD` and `ZRANDMEMBER` (#319)
-- Redis 6.2+ commands: `LMOVE`, `GETDEL`, `GETEX`, `ZDIFF`, `ZINTER`, `ZUNION` (#299)
-- `COMMAND`, `HINCRBYFLOAT`, `ZDIFFSTORE`/`ZINTERSTORE`/`ZUNIONSTORE`, `FLUSHALL`, `MEMORY USAGE`, `WAIT` (#312, #324, #331)
-- keyspace notifications (`__keyevent@0__:expired` and write events) (#313)
-- automatic snapshot scheduling (`--save-interval` / `save-interval-secs`) (#300)
-- live `CONFIG SET` support for `maxmemory` and `maxmemory-policy` (#312)
-- `ember-client` async RESP3 Rust library with pipelining, reused by `ember-cli` (#297, #302, #303)
-- `ember-ts` TypeScript client published as `emberdb` on npm (#308, #309, #332)
-- 39 new gRPC RPCs across server, CLI, and client SDKs (#306, #320)
-- `ember-cli` watch mode and batch mode (#298)
+### Features
+- Bitmap commands: `GETBIT`, `SETBIT`, `BITCOUNT`, `BITPOS`, `BITOP` (#316, #330).
+- `LMPOP` and `ZMPOP` multi-key pops (#317).
+- `EXPIREAT`, `PEXPIREAT`, `EXPIRETIME`, `PEXPIRETIME`, `GETSET`, `MSETNX`, `SMOVE`, `SINTERCARD`, and count args for `LPOP`/`RPOP` (#315, #318).
+- `HRANDFIELD` and `ZRANDMEMBER` (#319).
+- Redis 6.2+ commands: `LMOVE`, `GETDEL`, `GETEX`, `ZDIFF`, `ZINTER`, `ZUNION` (#299).
+- `COMMAND`, `HINCRBYFLOAT`, `ZDIFFSTORE`/`ZINTERSTORE`/`ZUNIONSTORE`, `FLUSHALL`, `MEMORY USAGE`, `WAIT` (#312, #324, #331).
+- Keyspace notifications (`__keyevent@0__:expired` and write events) (#313).
+- Automatic snapshot scheduling (`--save-interval` / `save-interval-secs`) (#300).
+- Live `CONFIG SET` support for `maxmemory` and `maxmemory-policy` (#312).
+- `ember-client` async RESP3 Rust library with pipelining, reused by `ember-cli` (#297, #302, #303).
+- `ember-ts` TypeScript client published as `emberdb` on npm (#308, #309, #332).
+- 39 new gRPC RPCs across server, CLI, and client SDKs (#306, #320).
+- `ember-cli` watch mode and batch mode (#298).
 
-### fixes
-- `BITOP` cross-shard correctness (#330)
-- cluster reports `cluster_state:ok` on bootstrap (#339)
-- eliminated production panics in client decoder and server startup (#322)
-- auth failure metrics, command memory budget, migration progress reporting (#323)
-- replication send-failure counter and Go client subscribe error propagation (#325)
-- switched Raft log persistence from `bincode` to `postcard`; dropped `atomic-polyfill` (#296, #329)
-- Prometheus counters, crash recovery hardening, TLS tests (#314)
-- regenerated Go client protobuf stubs (#337)
+### Fixes
+- `BITOP` cross-shard correctness (#330).
+- Cluster reports `cluster_state:ok` on bootstrap (#339).
+- Eliminated production panics in client decoder and server startup (#322).
+- Auth failure metrics, command memory budget, migration progress reporting (#323).
+- Replication send-failure counter and Go client subscribe error propagation (#325).
+- Switched Raft log persistence from `bincode` to `postcard`; dropped `atomic-polyfill` (#296, #329).
+- Prometheus counters, crash recovery hardening, TLS tests (#314).
+- Regenerated Go client protobuf stubs (#337).
 
-### docs
-- refreshed compatibility guide (#335)
+### Docs
+- Refreshed compatibility guide (#335).
 
 ## 0.4.8 (2026-02-25)
 
-### performance
-- moved `WATCH` version tracking to a lazy side table, compacted entry metadata, and reduced `ENTRY_OVERHEAD` from 128 to 104 (#284-287)
-- skipped `touch()` timestamp updates when eviction is disabled (#287)
-- packed hash encoding for small hashes, cutting hash memory from ~451 to ~240 B/key (#276)
-- binary-encoded `VADD_BATCH` for faster vector inserts (#271-272)
+### Performance
+- Moved `WATCH` version tracking to a lazy side table, compacted entry metadata, and reduced `ENTRY_OVERHEAD` from 128 to 104 (#284-287).
+- Skipped `touch()` timestamp updates when eviction is disabled (#287).
+- Packed hash encoding for small hashes, cutting hash memory from ~451 to ~240 B/key (#276).
+- Binary-encoded `VADD_BATCH` for faster vector inserts (#271-272).
 
-### fixes
-- adjusted `ENTRY_OVERHEAD` to 104 for cross-platform CI compatibility (#292-294)
-- rate-limited `ENOSPC` handling for AOF writes (#249)
+### Fixes
+- Adjusted `ENTRY_OVERHEAD` to 104 for cross-platform CI compatibility (#292-294).
+- Rate-limited `ENOSPC` handling for AOF writes (#249).
 
-### docs
-- updated benchmark results and added code of conduct, performance tuning guide, and production checklist (#270, #281-282, #288-290)
+### Docs
+- Updated benchmark results and added code of conduct, performance tuning guide, and production checklist (#270, #281-282, #288-290).
 
-## 0.4.7 (february 2026)
+## 0.4.7 (February 2026)
 
-### features
-- ACL system with per-user command and key permissions
-- `WATCH` / `MULTI` / `EXEC` / `DISCARD` transactions with optimistic locking
-- `BLPOP` / `BRPOP` blocking list operations with per-shard waiter registries
-- `MONITOR` command and `/health` HTTP endpoint
-- `SSCAN`, `HSCAN`, `ZSCAN` cursor-based collection scans
-- `CLIENT ID`/`SETNAME`/`GETNAME`/`LIST`, `COPY`, `OBJECT`, `TIME`, `LASTSAVE`, `ROLE`, `RANDOMKEY`, `TOUCH`, `SORT`
-- expanded sorted set, set, list, and string command coverage (`ZREVRANK`, `ZREVRANGE`, `ZCOUNT`, `ZINCRBY`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZPOPMIN`, `ZPOPMAX`, `SUNION`/`SINTER`/`SDIFF` + `*STORE`, `SPOP`, `SRANDMEMBER`, `SMISMEMBER`, `LINDEX`, `LSET`, `LTRIM`, `LINSERT`, `LREM`, `LPOS`, `SETNX`, `SETEX`, `PSETEX`, `GETRANGE`, `SETRANGE`, `SUBSTR`)
-- TOML config file support with `CONFIG GET`/`SET`/`REWRITE`, `ember.example.toml`, docker-compose quickstart, and Apache 2.0 license
+### Features
+- ACL system with per-user command and key permissions.
+- `WATCH` / `MULTI` / `EXEC` / `DISCARD` transactions with optimistic locking.
+- `BLPOP` / `BRPOP` blocking list operations with per-shard waiter registries.
+- `MONITOR` command and `/health` HTTP endpoint.
+- `SSCAN`, `HSCAN`, `ZSCAN` cursor-based collection scans.
+- `CLIENT ID`/`SETNAME`/`GETNAME`/`LIST`, `COPY`, `OBJECT`, `TIME`, `LASTSAVE`, `ROLE`, `RANDOMKEY`, `TOUCH`, `SORT`.
+- Expanded sorted set, set, list, and string command coverage (`ZREVRANK`, `ZREVRANGE`, `ZCOUNT`, `ZINCRBY`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZPOPMIN`, `ZPOPMAX`, `SUNION`/`SINTER`/`SDIFF` + `*STORE`, `SPOP`, `SRANDMEMBER`, `SMISMEMBER`, `LINDEX`, `LSET`, `LTRIM`, `LINSERT`, `LREM`, `LPOS`, `SETNX`, `SETEX`, `PSETEX`, `GETRANGE`, `SETRANGE`, `SUBSTR`).
+- TOML config file support with `CONFIG GET`/`SET`/`REWRITE`, `ember.example.toml`, Docker Compose quickstart, and Apache 2.0 license.
 
-### performance
-- thread-per-core workers with `SO_REUSEPORT`, `split_to` zero-copy read loop, `CompactString` inline keys (<=24 bytes), batch pipeline dispatch, compact hash encoding, and Linux CPU pinning
-- keyspace and shard extracted from the server monolith; data type micro-benchmarks added to CI
+### Performance
+- Thread-per-core workers with `SO_REUSEPORT`, `split_to` zero-copy read loop, `CompactString` inline keys (<=24 bytes), batch pipeline dispatch, compact hash encoding, and Linux CPU pinning.
+- Keyspace and shard extracted from the server monolith; data type micro-benchmarks added to CI.
 
-### fixes
-- `ENOSPC` and OOM error handling without panicking, startup config validation, graceful shutdown draining, hot-path clone audit, expiry deduplication, and modularized command dispatch
+### Fixes
+- `ENOSPC` and OOM error handling without panicking, startup config validation, graceful shutdown draining, hot-path clone audit, expiry deduplication, and modularized command dispatch.
 
-## 0.3.x (february 2026)
+## 0.3.x (February 2026)
 
-### features
-- cluster replication (`CLUSTER REPLICATE`, primary-to-replica sync stream, `CLUSTER FAILOVER`) and automatic epoch-based failover
-- cluster integration in `ember-server`: `MIGRATE`/`RESTORE`, `MOVED`/`ASK` redirects, `nodes.conf` persistence, gossip slot propagation, and `PingReq` relays
-- RESP key/value size limits (512 KB key, 512 MB value), HMAC-SHA256 cluster transport auth (`--cluster-auth-pass`), and `AUTH`
-- `MONITOR`, `SLOWLOG`, `INFO`, `CONFIG GET`/`SET`, `ember-cli cluster` subcommands (`create`, `check`, `reshard`, `rebalance`), install script, `ARCHITECTURE.md`, and Redis compatibility docs
+### Features
+- Cluster replication (`CLUSTER REPLICATE`, primary-to-replica sync stream, `CLUSTER FAILOVER`) and automatic epoch-based failover.
+- Cluster integration in `ember-server`: `MIGRATE`/`RESTORE`, `MOVED`/`ASK` redirects, `nodes.conf` persistence, gossip slot propagation, and `PingReq` relays.
+- RESP key/value size limits (512 KB key, 512 MB value), HMAC-SHA256 cluster transport auth (`--cluster-auth-pass`), and `AUTH`.
+- `MONITOR`, `SLOWLOG`, `INFO`, `CONFIG GET`/`SET`, `ember-cli cluster` subcommands (`create`, `check`, `reshard`, `rebalance`), install script, `ARCHITECTURE.md`, and Redis compatibility docs.
 
-### performance
-- zero-alloc RESP parsing, `AHashMap` keyspace, single-lookup `SET NX/XX`, `BufWriter` replication stream, incremental memory tracking, parallel pipeline dispatch, and cached `now_ms()` timestamps
+### Performance
+- Zero-alloc RESP parsing, `AHashMap` keyspace, single-lookup `SET NX/XX`, `BufWriter` replication stream, incremental memory tracking, parallel pipeline dispatch, and cached `now_ms()` timestamps.
 
-### fixes
-- reduced cluster transport frame limit from 64 MB to 10 MB, capped gossip incarnation jumps, removed CLI panics, sanitized OSC escapes in CLI output, used `saturating_add` on auth counters, and enabled `overflow-checks = true` in release profile
+### Fixes
+- Reduced cluster transport frame limit from 64 MB to 10 MB, capped gossip incarnation jumps, removed CLI panics, sanitized OSC escapes in CLI output, used `saturating_add` on auth counters, and enabled `overflow-checks = true` in release profile.
 
-## 0.2.x (february 2026)
+## 0.2.x (February 2026)
 
-### features
-- HNSW vector similarity search (`VADD`, `VSIM`, `VREM`, `VCARD`, `VINFO`, `VADD_BATCH`) and protobuf schema registry (`PROTO.*`)
-- gRPC server with Go and Python clients
-- pub/sub (`SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH`, `PSUBSCRIBE`), TLS for server and CLI, AES-256-GCM encryption at rest, and `AUTH`
-- interactive `ember-cli` (syntax highlighting, autocomplete, inline help, cluster subcommands, built-in benchmark)
-- Prometheus `/metrics`, `SLOWLOG`, Dockerfile, Helm chart, CI workflows, and security policy
-- expanded string, hash, set, and sorted set command coverage (`MGET`/`MSET`/`FLUSHDB`/`SCAN`, `INCR`/`DECR`, `SET NX/XX`, `PERSIST`/`PTTL`/`PEXPIRE`, hash/set/zset commands)
+### Features
+- HNSW vector similarity search (`VADD`, `VSIM`, `VREM`, `VCARD`, `VINFO`, `VADD_BATCH`) and protobuf schema registry (`PROTO.*`).
+- gRPC server with Go and Python clients.
+- Pub/sub (`SUBSCRIBE`, `UNSUBSCRIBE`, `PUBLISH`, `PSUBSCRIBE`), TLS for server and CLI, AES-256-GCM encryption at rest, and `AUTH`.
+- Interactive `ember-cli` (syntax highlighting, autocomplete, inline help, cluster subcommands, built-in benchmark).
+- Prometheus `/metrics`, `SLOWLOG`, Dockerfile, Helm chart, CI workflows, and security policy.
+- Expanded string, hash, set, and sorted set command coverage (`MGET`/`MSET`/`FLUSHDB`/`SCAN`, `INCR`/`DECR`, `SET NX/XX`, `PERSIST`/`PTTL`/`PEXPIRE`, hash/set/zset commands).
 
-### performance
-- Criterion micro-benchmarks, `--shards` flag, jemalloc global allocator, batched pipeline dispatch, memory overhead reductions, and `memtier_benchmark` / gRPC comparison suites
+### Performance
+- Criterion micro-benchmarks, `--shards` flag, jemalloc global allocator, batched pipeline dispatch, memory overhead reductions, and `memtier_benchmark` / gRPC comparison suites.
 
-### fixes
-- enforced memory limits on list and sorted set growth; resolved internal security audit findings
+### Fixes
+- Enforced memory limits on list and sorted set growth; resolved internal security audit findings.
 
-## 0.1.0 (february 3-4, 2026)
+## 0.1.0 (February 3-4, 2026)
 
-### features
-- hand-rolled RESP3 parser and serializer, Tokio TCP server, and shared-nothing sharded engine with 64-bit FNV-1a routing
-- core commands (`GET`, `SET`, `DEL`, `EXISTS`, `EXPIRE`, `TTL`) and five data types (string, list, set, hash, sorted set)
-- binary AOF with CRC32 checksums and configurable fsync, point-in-time snapshots, hybrid crash recovery, `BGSAVE`, and `BGREWRITEAOF`
-- lazy and active expiration, approximate LRU eviction, per-shard memory tracking, and graceful `SIGINT`/`SIGTERM` shutdown
+### Features
+- Hand-rolled RESP3 parser and serializer, Tokio TCP server, and shared-nothing sharded engine with 64-bit FNV-1a routing.
+- Core commands (`GET`, `SET`, `DEL`, `EXISTS`, `EXPIRE`, `TTL`) and five data types (string, list, set, hash, sorted set).
+- Binary AOF with CRC32 checksums and configurable fsync, point-in-time snapshots, hybrid crash recovery, `BGSAVE`, and `BGREWRITEAOF`.
+- Lazy and active expiration, approximate LRU eviction, per-shard memory tracking, and graceful `SIGINT`/`SIGTERM` shutdown.
