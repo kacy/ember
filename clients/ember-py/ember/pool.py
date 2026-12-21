@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import threading
+from typing import Any
 
 from ember.client import EmberClient
 
@@ -23,6 +25,7 @@ class EmberPool:
         username: str | None = None,
         tls: bool = False,
         root_certificates: bytes | None = None,
+        channel_options: Sequence[tuple[str, Any]] | None = None,
     ) -> None:
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
             raise ValueError(f"pool size must be a positive integer, got {size!r}")
@@ -32,7 +35,16 @@ class EmberPool:
         self._closed = False
         self._clients: list[EmberClient] = []
 
-        channel_options = [("grpc.use_local_subchannel_pool", 1)]
+        user_opts = list(channel_options) if channel_options is not None else []
+        has_subchannel_opt = any(
+            k == "grpc.use_local_subchannel_pool" for k, _ in user_opts
+        )
+        effective_options = (
+            user_opts
+            if has_subchannel_opt
+            else [("grpc.use_local_subchannel_pool", 1), *user_opts]
+        )
+
         try:
             for _ in range(size):
                 self._clients.append(
@@ -42,7 +54,7 @@ class EmberPool:
                         username=username,
                         tls=tls,
                         root_certificates=root_certificates,
-                        channel_options=channel_options,
+                        channel_options=effective_options,
                     )
                 )
         except Exception:
@@ -57,7 +69,7 @@ class EmberPool:
     def __enter__(self) -> EmberPool:
         return self
 
-    def __exit__(self, *_) -> None:
+    def __exit__(self, *_: Any) -> None:
         self.close()
 
     def __len__(self) -> int:

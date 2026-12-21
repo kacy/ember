@@ -468,3 +468,65 @@ test('pipeline handles per-command errors in throw and inline modes and out-of-o
   assert.ok(inline[1] instanceof PipelineError);
   assert.equal(inline[1].kind, 'ERROR_KIND_WRONG_TYPE');
 });
+
+test('pipeline rejects cleanly and cancels stream when stream.write throws synchronously or after drain', async () => {
+  const { EventEmitter } = require('node:events');
+
+  // Synchronous throw on first write.
+  let syncCancelled = false;
+  const syncBoom = Object.assign(new Error('write boom'), { code: 14 });
+  const syncClient = createMockedClient(
+    {},
+    {
+      pipeline: () => {
+        const fake = new EventEmitter();
+        fake.write = () => {
+          throw syncBoom;
+        };
+        fake.end = () => {};
+        fake.cancel = () => {
+          syncCancelled = true;
+        };
+        return fake;
+      },
+    },
+  ).client;
+
+  await assert.rejects(
+    () => syncClient.pipeline().ping().exec(),
+    err => err instanceof UnavailableError && err.cause === syncBoom,
+  );
+  assert.equal(syncCancelled, true);
+
+  // Throw inside async 'drain' resumption after backpressure.
+  let drainCancelled = false;
+  const drainBoom = new Error('write failed after drain');
+  const drainClient = createMockedClient(
+    {},
+    {
+      pipeline: () => {
+        const fake = new EventEmitter();
+        let calls = 0;
+        fake.write = () => {
+          calls++;
+          if (calls === 1) {
+            setImmediate(() => fake.emit('drain'));
+            return false;
+          }
+          throw drainBoom;
+        };
+        fake.end = () => {};
+        fake.cancel = () => {
+          drainCancelled = true;
+        };
+        return fake;
+      },
+    },
+  ).client;
+
+  await assert.rejects(
+    () => drainClient.pipeline().ping().ping().exec(),
+    err => err === drainBoom,
+  );
+  assert.equal(drainCancelled, true);
+});

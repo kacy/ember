@@ -115,6 +115,38 @@ class TestEmberPool(unittest.TestCase):
                 for cnt in counts.values():
                     self.assertEqual(cnt, expected)
 
+    def test_channel_options_forwarded_and_overridable(self) -> None:
+        channels = [MagicMock() for _ in range(2)]
+        with patch("grpc.insecure_channel", side_effect=channels) as mock_ch:
+            with EmberPool(
+                "localhost:6380",
+                size=2,
+                channel_options=[("grpc.max_receive_message_length", 1024)],
+            ):
+                pass
+            for call in mock_ch.call_args_list:
+                self.assertEqual(
+                    call.kwargs["options"],
+                    [
+                        ("grpc.use_local_subchannel_pool", 1),
+                        ("grpc.max_receive_message_length", 1024),
+                    ],
+                )
+
+        channels2 = [MagicMock() for _ in range(2)]
+        with patch("grpc.insecure_channel", side_effect=channels2) as mock_ch:
+            with EmberPool(
+                "localhost:6380",
+                size=2,
+                channel_options=[("grpc.use_local_subchannel_pool", 0)],
+            ):
+                pass
+            for call in mock_ch.call_args_list:
+                self.assertEqual(
+                    call.kwargs["options"],
+                    [("grpc.use_local_subchannel_pool", 0)],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

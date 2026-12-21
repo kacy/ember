@@ -451,6 +451,62 @@ class TestCliAndMarkdown(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("error:", err_buf.getvalue())
 
+    def test_cli_rejects_nan_inf_and_invalid_numeric_args(self) -> None:
+        invalid_invocations = [
+            ["--compare", "a.json", "b.json", "--max-regression-pct", "nan"],
+            ["--compare", "a.json", "b.json", "--max-regression-pct", "inf"],
+            ["--compare", "a.json", "b.json", "--max-regression-pct", "-1"],
+            ["--compare", "a.json", "b.json", "--p99-max-regression-pct", "nan"],
+            ["--compare", "a.json", "b.json", "--p99-max-regression-pct", "-5"],
+            ["--compare", "a.json", "b.json", "--min-criterion-delta-ns", "nan"],
+            ["--compare", "a.json", "b.json", "--min-criterion-delta-ns", "-0.1"],
+            ["--compare", "a.json", "b.json", "--min-latency-delta-us", "inf"],
+            ["--compare", "a.json", "b.json", "--min-latency-delta-us", "-1"],
+            ["--compare", "a.json", "b.json", "--rounds", "0"],
+            ["--compare", "a.json", "b.json", "--clients", "0"],
+            ["--compare", "a.json", "b.json", "--requests-p1", "0"],
+            ["--compare", "a.json", "b.json", "--requests-p16", "-10"],
+            ["--compare", "a.json", "b.json", "--criterion-sample-size", "0"],
+            ["--compare", "a.json", "b.json", "--criterion-warm-up-secs", "nan"],
+            ["--compare", "a.json", "b.json", "--criterion-warm-up-secs", "0"],
+            ["--compare", "a.json", "b.json", "--criterion-measurement-secs", "-1"],
+            ["--compare", "a.json", "b.json", "--shards", "0"],
+            ["--compare", "a.json", "b.json", "--port", "-1"],
+            ["--compare", "a.json", "b.json", "--data-size", "-1"],
+        ]
+        for argv in invalid_invocations:
+            with self.subTest(argv=argv):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = cr.main(argv)
+                self.assertEqual(rc, 2)
+                self.assertIn("error:", err_buf.getvalue())
+
+    def test_format_value_handles_negative_values(self) -> None:
+        self.assertEqual(cr.format_value(-1_500.0, "ns"), "-1.50 us")
+        self.assertEqual(cr.format_value(-2_500_000.0, "ns"), "-2.50 ms")
+        self.assertEqual(cr.format_value(-1_500.0, "us"), "-1.50 ms")
+
+    def test_managed_server_preserves_startup_exception_and_cause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_server = Path(tmp) / "fake-server"
+            fake_server.write_text("#!/bin/sh\necho 'bind failed' >&2\nexit 42\n", encoding="utf-8")
+            fake_server.chmod(0o755)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                with self.assertRaises(RuntimeError) as ctx:
+                    with cr._managed_server(
+                        fake_server,
+                        listen_port=19999,
+                        shards=None,
+                        repo_root=Path(tmp),
+                        env={"PATH": "/usr/bin:/bin"},
+                    ):
+                        pass
+            self.assertIn("exited prematurely with code 42", str(ctx.exception))
+            self.assertIn("bind failed", str(ctx.exception))
+            self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+
 
 if __name__ == "__main__":
     unittest.main()

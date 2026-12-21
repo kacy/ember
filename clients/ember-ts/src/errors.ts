@@ -86,42 +86,8 @@ function hasWordPrefix(msg: string, prefix: string): boolean {
 }
 
 function grpcCodeToKind(code: number): string {
-  switch (code) {
-    case grpc.status.CANCELLED:
-      return 'cancelled';
-    case grpc.status.UNKNOWN:
-      return 'unknown';
-    case grpc.status.INVALID_ARGUMENT:
-      return 'invalid_argument';
-    case grpc.status.DEADLINE_EXCEEDED:
-      return 'timeout';
-    case grpc.status.NOT_FOUND:
-      return 'not_found';
-    case grpc.status.ALREADY_EXISTS:
-      return 'already_exists';
-    case grpc.status.PERMISSION_DENIED:
-      return 'permission_denied';
-    case grpc.status.RESOURCE_EXHAUSTED:
-      return 'resource_exhausted';
-    case grpc.status.FAILED_PRECONDITION:
-      return 'failed_precondition';
-    case grpc.status.ABORTED:
-      return 'aborted';
-    case grpc.status.OUT_OF_RANGE:
-      return 'out_of_range';
-    case grpc.status.UNIMPLEMENTED:
-      return 'unimplemented';
-    case grpc.status.INTERNAL:
-      return 'internal';
-    case grpc.status.UNAVAILABLE:
-      return 'unavailable';
-    case grpc.status.DATA_LOSS:
-      return 'data_loss';
-    case grpc.status.UNAUTHENTICATED:
-      return 'auth';
-    default:
-      return 'unknown';
-  }
+  const name = code !== grpc.status.OK ? grpc.status[code] : undefined;
+  return typeof name === 'string' ? name.toLowerCase() : 'unknown';
 }
 
 /**

@@ -17,7 +17,7 @@ type Pool struct {
 	clients []*Client
 	next    atomic.Uint64
 	closed  atomic.Bool
-	closeFn func(*Client) error
+	closeFn func(*Client) error // test seam overriding (*Client).Close
 }
 
 // DialPool opens size independent gRPC client connections to addr with the
@@ -47,7 +47,9 @@ func DialPool(addr string, size int, opts ...Option) (*Pool, error) {
 }
 
 // Client returns the next *Client in round-robin order.
-// Returns nil if the pool is nil or empty.
+// Returns nil if the pool is nil or empty. After Close, Client continues
+// returning the closed *Client instances so callers do not need nil checks;
+// RPCs invoked on them fail with a gRPC connection-closed error.
 func (p *Pool) Client() *Client {
 	if p == nil || len(p.clients) == 0 {
 		return nil

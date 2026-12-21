@@ -1,6 +1,17 @@
 import * as grpc from '@grpc/grpc-js';
 
 import { EmberError, wrapGrpcError } from './errors';
+import {
+  buildHSetReq,
+  buildMSetReq,
+  buildPingReq,
+  buildSetReq,
+  buildVAddReq,
+  buildVSimReq,
+  buildZAddReq,
+  fieldValuesToRecord,
+  toBuffer,
+} from './proto';
 import type {
   PipelineExecOptions,
   ScoreMember,
@@ -10,18 +21,6 @@ import type {
   VSimResult,
   ZAddOptions,
 } from './types';
-
-function toBuffer(value: Buffer | string): Buffer {
-  return Buffer.isBuffer(value) ? value : Buffer.from(value);
-}
-
-function fieldValuesToRecord(fields: Array<{ field: string; value: Buffer }>): Record<string, Buffer> {
-  const result: Record<string, Buffer> = {};
-  for (const fv of fields) {
-    result[fv.field] = fv.value;
-  }
-  return result;
-}
 
 function pipelineKindToGrpcCode(kind: string): number | undefined {
   switch (kind) {
@@ -49,7 +48,6 @@ export class PipelineError extends EmberError {
       grpcCode: pipelineKindToGrpcCode(kind),
       details: message,
     });
-    this.name = 'PipelineError';
   }
 }
 
@@ -57,7 +55,7 @@ interface RawPipelineResponse {
   id: number;
   result?: string;
   error?: { message: string; kind: string };
-  [key: string]: any;
+  [key: string]: unknown;
 }
 
 interface PipelineEntry {
@@ -78,6 +76,21 @@ function expectField<T>(resp: RawPipelineResponse, field: string): T {
   }
   return value as T;
 }
+
+const decodeInt = (resp: RawPipelineResponse): number =>
+  expectField<{ value: number }>(resp, 'intVal').value;
+
+const decodeBool = (resp: RawPipelineResponse): boolean =>
+  expectField<{ value: boolean }>(resp, 'boolVal').value;
+
+const decodeGet = (resp: RawPipelineResponse): Buffer | null =>
+  expectField<{ value?: Buffer }>(resp, 'get').value ?? null;
+
+const decodeDel = (resp: RawPipelineResponse): number =>
+  expectField<{ deleted: number }>(resp, 'del').deleted;
+
+const decodeTtl = (resp: RawPipelineResponse): number =>
+  expectField<{ value: number }>(resp, 'ttl').value;
 
 /**
  * Batches multiple commands over a single bidirectional gRPC `Pipeline` stream.
@@ -215,16 +228,20 @@ export class Pipeline {
       // Write with backpressure awareness so large batches do not deadlock.
       let writeIdx = 0;
       const pumpWrites = () => {
-        while (!settled && writeIdx < entries.length) {
-          const payload = { id: writeIdx + 1, ...entries[writeIdx].command };
-          writeIdx++;
-          if (!stream.write(payload)) {
-            stream.once('drain', pumpWrites);
-            return;
+        try {
+          while (!settled && writeIdx < entries.length) {
+            const payload = { id: writeIdx + 1, ...entries[writeIdx].command };
+            writeIdx++;
+            if (!stream.write(payload)) {
+              stream.once('drain', pumpWrites);
+              return;
+            }
           }
-        }
-        if (!settled) {
-          stream.end();
+          if (!settled) {
+            stream.end();
+          }
+        } catch (err) {
+          fail(wrapGrpcError(err));
         }
       };
       pumpWrites();
@@ -234,16 +251,11 @@ export class Pipeline {
   // strings
 
   get(key: string): this {
-    return this.queue({ get: { key } }, resp => expectField<{ value?: Buffer }>(resp, 'get').value ?? null);
+    return this.queue({ get: { key } }, decodeGet);
   }
 
   set(key: string, value: Buffer | string, opts: SetOptions = {}): this {
-    const req: Record<string, unknown> = { key, value: toBuffer(value) };
-    if (opts.ex) req.expireSeconds = opts.ex;
-    if (opts.px) req.expireMillis = opts.px;
-    if (opts.nx) req.nx = true;
-    if (opts.xx) req.xx = true;
-    return this.queue({ set: req }, resp => expectField<{ ok: boolean }>(resp, 'set').ok);
+    return this.queue({ set: buildSetReq(key, value, opts) }, resp => expectField<{ ok: boolean }>(resp, 'set').ok);
   }
 
   mGet(keys: string[]): this {
@@ -253,30 +265,26 @@ export class Pipeline {
   }
 
   mSet(entries: Record<string, Buffer | string>): this {
-    const pairs = Object.entries(entries).map(([key, value]) => ({
-      key,
-      value: toBuffer(value),
-    }));
-    return this.queue({ mset: { pairs } }, resp => {
+    return this.queue({ mset: buildMSetReq(entries) }, resp => {
       expectField(resp, 'mset');
       return undefined;
     });
   }
 
   incr(key: string): this {
-    return this.queue({ incr: { key } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ incr: { key } }, decodeInt);
   }
 
   incrBy(key: string, delta: number): this {
-    return this.queue({ incrBy: { key, delta } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ incrBy: { key, delta } }, decodeInt);
   }
 
   decr(key: string): this {
-    return this.queue({ decr: { key } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ decr: { key } }, decodeInt);
   }
 
   decrBy(key: string, delta: number): this {
-    return this.queue({ decrBy: { key, delta } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ decrBy: { key, delta } }, decodeInt);
   }
 
   incrByFloat(key: string, delta: number): this {
@@ -286,49 +294,45 @@ export class Pipeline {
   }
 
   append(key: string, value: Buffer | string): this {
-    return this.queue({ append: { key, value: toBuffer(value) } }, resp =>
-      expectField<{ value: number }>(resp, 'intVal').value,
-    );
+    return this.queue({ append: { key, value: toBuffer(value) } }, decodeInt);
   }
 
   strlen(key: string): this {
-    return this.queue({ strlen: { key } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ strlen: { key } }, decodeInt);
   }
 
   // keys
 
   del(...keys: string[]): this {
-    return this.queue({ del: { keys } }, resp => expectField<{ deleted: number }>(resp, 'del').deleted);
+    return this.queue({ del: { keys } }, decodeDel);
   }
 
   unlink(...keys: string[]): this {
-    return this.queue({ unlink: { keys } }, resp => expectField<{ deleted: number }>(resp, 'del').deleted);
+    return this.queue({ unlink: { keys } }, decodeDel);
   }
 
   exists(...keys: string[]): this {
-    return this.queue({ exists: { keys } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ exists: { keys } }, decodeInt);
   }
 
   expire(key: string, seconds: number): this {
-    return this.queue({ expire: { key, seconds } }, resp => expectField<{ value: boolean }>(resp, 'boolVal').value);
+    return this.queue({ expire: { key, seconds } }, decodeBool);
   }
 
   pExpire(key: string, milliseconds: number): this {
-    return this.queue({ pexpire: { key, milliseconds } }, resp =>
-      expectField<{ value: boolean }>(resp, 'boolVal').value,
-    );
+    return this.queue({ pexpire: { key, milliseconds } }, decodeBool);
   }
 
   persist(key: string): this {
-    return this.queue({ persist: { key } }, resp => expectField<{ value: boolean }>(resp, 'boolVal').value);
+    return this.queue({ persist: { key } }, decodeBool);
   }
 
   ttl(key: string): this {
-    return this.queue({ ttl: { key } }, resp => expectField<{ value: number }>(resp, 'ttl').value);
+    return this.queue({ ttl: { key } }, decodeTtl);
   }
 
   pTtl(key: string): this {
-    return this.queue({ pttl: { key } }, resp => expectField<{ value: number }>(resp, 'ttl').value);
+    return this.queue({ pttl: { key } }, decodeTtl);
   }
 
   type(key: string): this {
@@ -338,23 +342,19 @@ export class Pipeline {
   // lists
 
   lPush(key: string, ...values: (Buffer | string)[]): this {
-    return this.queue({ lpush: { key, values: values.map(toBuffer) } }, resp =>
-      expectField<{ value: number }>(resp, 'intVal').value,
-    );
+    return this.queue({ lpush: { key, values: values.map(toBuffer) } }, decodeInt);
   }
 
   rPush(key: string, ...values: (Buffer | string)[]): this {
-    return this.queue({ rpush: { key, values: values.map(toBuffer) } }, resp =>
-      expectField<{ value: number }>(resp, 'intVal').value,
-    );
+    return this.queue({ rpush: { key, values: values.map(toBuffer) } }, decodeInt);
   }
 
   lPop(key: string): this {
-    return this.queue({ lpop: { key } }, resp => expectField<{ value?: Buffer }>(resp, 'get').value ?? null);
+    return this.queue({ lpop: { key } }, decodeGet);
   }
 
   rPop(key: string): this {
-    return this.queue({ rpop: { key } }, resp => expectField<{ value?: Buffer }>(resp, 'get').value ?? null);
+    return this.queue({ rpop: { key } }, decodeGet);
   }
 
   lRange(key: string, start: number, stop: number): this {
@@ -364,23 +364,17 @@ export class Pipeline {
   }
 
   lLen(key: string): this {
-    return this.queue({ llen: { key } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ llen: { key } }, decodeInt);
   }
 
   // hashes
 
   hSet(key: string, fields: Record<string, Buffer | string>): this {
-    const fieldValues = Object.entries(fields).map(([field, value]) => ({
-      field,
-      value: toBuffer(value),
-    }));
-    return this.queue({ hset: { key, fields: fieldValues } }, resp =>
-      expectField<{ value: number }>(resp, 'intVal').value,
-    );
+    return this.queue({ hset: buildHSetReq(key, fields) }, decodeInt);
   }
 
   hGet(key: string, field: string): this {
-    return this.queue({ hget: { key, field } }, resp => expectField<{ value?: Buffer }>(resp, 'get').value ?? null);
+    return this.queue({ hget: { key, field } }, decodeGet);
   }
 
   hGetAll(key: string): this {
@@ -390,23 +384,21 @@ export class Pipeline {
   }
 
   hDel(key: string, ...fields: string[]): this {
-    return this.queue({ hdel: { key, fields } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ hdel: { key, fields } }, decodeInt);
   }
 
   hIncrBy(key: string, field: string, delta: number): this {
-    return this.queue({ hincrBy: { key, field, delta } }, resp =>
-      expectField<{ value: number }>(resp, 'intVal').value,
-    );
+    return this.queue({ hincrBy: { key, field, delta } }, decodeInt);
   }
 
   // sets
 
   sAdd(key: string, ...members: string[]): this {
-    return this.queue({ sadd: { key, members } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ sadd: { key, members } }, decodeInt);
   }
 
   sRem(key: string, ...members: string[]): this {
-    return this.queue({ srem: { key, members } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ srem: { key, members } }, decodeInt);
   }
 
   sMembers(key: string): this {
@@ -414,27 +406,21 @@ export class Pipeline {
   }
 
   sIsMember(key: string, member: string): this {
-    return this.queue({ sismember: { key, member } }, resp => expectField<{ value: boolean }>(resp, 'boolVal').value);
+    return this.queue({ sismember: { key, member } }, decodeBool);
   }
 
   sCard(key: string): this {
-    return this.queue({ scard: { key } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ scard: { key } }, decodeInt);
   }
 
   // sorted sets
 
   zAdd(key: string, members: ScoreMember[], opts: ZAddOptions = {}): this {
-    const req: Record<string, unknown> = { key, members };
-    if (opts.nx) req.nx = true;
-    if (opts.xx) req.xx = true;
-    if (opts.gt) req.gt = true;
-    if (opts.lt) req.lt = true;
-    if (opts.ch) req.ch = true;
-    return this.queue({ zadd: req }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ zadd: buildZAddReq(key, members, opts) }, decodeInt);
   }
 
   zRem(key: string, ...members: string[]): this {
-    return this.queue({ zrem: { key, members } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ zrem: { key, members } }, decodeInt);
   }
 
   zScore(key: string, member: string): this {
@@ -450,7 +436,7 @@ export class Pipeline {
   }
 
   zCard(key: string): this {
-    return this.queue({ zcard: { key } }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ zcard: { key } }, decodeInt);
   }
 
   zRange(key: string, start: number, stop: number, withScores = false): this {
@@ -462,32 +448,25 @@ export class Pipeline {
   // vectors
 
   vAdd(key: string, element: string, vector: number[], opts: VAddOptions = {}): this {
-    const req: Record<string, unknown> = { key, element, vector };
-    if (opts.metric) req.metric = opts.metric;
-    if (opts.quantization) req.quantization = opts.quantization;
-    if (opts.connectivity != null) req.connectivity = opts.connectivity;
-    if (opts.efConstruction != null) req.efConstruction = opts.efConstruction;
-    return this.queue({ vadd: req }, resp => expectField<{ value: boolean }>(resp, 'boolVal').value);
+    return this.queue({ vadd: buildVAddReq(key, element, vector, opts) }, decodeBool);
   }
 
   vSim(key: string, query: number[], count: number, opts: VSimOptions = {}): this {
-    const req: Record<string, unknown> = { key, query, count };
-    if (opts.efSearch != null) req.efSearch = opts.efSearch;
-    return this.queue({ vsim: req }, resp => expectField<{ results: VSimResult[] }>(resp, 'vsim').results);
+    return this.queue({ vsim: buildVSimReq(key, query, count, opts) }, resp =>
+      expectField<{ results: VSimResult[] }>(resp, 'vsim').results,
+    );
   }
 
   // pub/sub & server
 
   publish(channel: string, message: Buffer | string): this {
-    return this.queue({ publish: { channel, message: toBuffer(message) } }, resp =>
-      expectField<{ value: number }>(resp, 'intVal').value,
-    );
+    return this.queue({ publish: { channel, message: toBuffer(message) } }, decodeInt);
   }
 
   ping(message?: string): this {
-    const req: Record<string, unknown> = {};
-    if (message != null) req.message = message;
-    return this.queue({ ping: req }, resp => expectField<{ message: string }>(resp, 'ping').message);
+    return this.queue({ ping: buildPingReq(message) }, resp =>
+      expectField<{ message: string }>(resp, 'ping').message,
+    );
   }
 
   echo(message: string): this {
@@ -495,6 +474,6 @@ export class Pipeline {
   }
 
   dbSize(): this {
-    return this.queue({ dbsize: {} }, resp => expectField<{ value: number }>(resp, 'intVal').value);
+    return this.queue({ dbsize: {} }, decodeInt);
   }
 }

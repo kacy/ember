@@ -14,8 +14,8 @@ export class EmberPool {
   private closed = false;
 
   /**
-   * @param address - `host:port` of the ember server. defaults to `localhost:6380`.
-   * @param options - pool size (default `4`) plus auth and TLS options.
+   * @param address - `host:port` of the ember server. Defaults to `localhost:6380`.
+   * @param options - Pool size (default `4`) plus auth and TLS options.
    */
   constructor(address = 'localhost:6380', options: PoolOptions = {}) {
     const { size = 4, ...clientOpts } = options;

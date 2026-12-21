@@ -385,6 +385,9 @@ func TestSubscriptionEventForwardingAndEOF(t *testing.T) {
 	if err := sub.Err(); err != nil {
 		t.Fatalf("expected nil error on clean io.EOF, got %v", err)
 	}
+	if err := sub.Err(); err != nil {
+		t.Fatalf("expected second Err() call to return nil, got %v", err)
+	}
 	if len(got) != 2 {
 		t.Fatalf("expected 2 events, got %d", len(got))
 	}
@@ -414,6 +417,20 @@ func TestSubscriptionPropagatesStreamErrorAndIgnoresCancel(t *testing.T) {
 	}
 	if !errors.Is(sub.Err(), streamErr) {
 		t.Fatalf("expected %v, got %v", streamErr, sub.Err())
+	}
+	// Err() must be idempotent across repeated calls.
+	if !errors.Is(sub.Err(), streamErr) {
+		t.Fatalf("second sub.Err() call = %v, want %v", sub.Err(), streamErr)
+	}
+
+	var nilSub *Subscription
+	if err := nilSub.Err(); err != nil {
+		t.Fatalf("nil Subscription.Err() = %v, want nil", err)
+	}
+
+	var nilClient *Client
+	if err := nilClient.Close(); err != nil {
+		t.Fatalf("nil Client.Close() = %v, want nil", err)
 	}
 
 	// Context cancellation suppresses Recv errors as a clean shutdown.

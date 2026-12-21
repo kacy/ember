@@ -62,34 +62,33 @@ def _has_word_prefix(msg: str, prefix: str) -> bool:
     return msg[len(prefix)] in (" ", "\t", ":", ";", ",", "\r", "\n")
 
 
+_STATUS_TO_ERROR: dict[grpc.StatusCode, type[EmberError]] = {
+    grpc.StatusCode.UNAUTHENTICATED: AuthError,
+    grpc.StatusCode.PERMISSION_DENIED: AclError,
+    grpc.StatusCode.INVALID_ARGUMENT: InvalidArgumentError,
+    grpc.StatusCode.UNAVAILABLE: UnavailableError,
+    grpc.StatusCode.DEADLINE_EXCEEDED: TimeoutError,
+}
+
+
 def _classify_status(code: grpc.StatusCode | None, details: str) -> type[EmberError]:
     """Map a gRPC StatusCode and server details to an EmberError subclass.
 
     Matches the status mapping in ``crates/ember-server/src/grpc/mod.rs``.
     """
+    if code is None:
+        return EmberError
     if code == grpc.StatusCode.FAILED_PRECONDITION:
         # FailedPrecondition is shared by WRONGTYPE and cluster/replica errors
         # (MOVED, ASK, READONLY, CROSSSLOT). Only WRONGTYPE maps to WrongTypeError.
-        if _has_word_prefix(details, "WRONGTYPE"):
-            return WrongTypeError
-        return EmberError
-    if code == grpc.StatusCode.UNAUTHENTICATED:
-        return AuthError
-    if code == grpc.StatusCode.PERMISSION_DENIED:
-        return AclError
+        return WrongTypeError if _has_word_prefix(details, "WRONGTYPE") else EmberError
     if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
         # AuthInterceptor uses ResourceExhausted for auth failure lockouts; do not
         # misclassify those as OOM.
         if details.lower().startswith("too many authentication failures"):
             return EmberError
         return OutOfMemoryError
-    if code == grpc.StatusCode.INVALID_ARGUMENT:
-        return InvalidArgumentError
-    if code == grpc.StatusCode.UNAVAILABLE:
-        return UnavailableError
-    if code == grpc.StatusCode.DEADLINE_EXCEEDED:
-        return TimeoutError
-    return EmberError
+    return _STATUS_TO_ERROR.get(code, EmberError)
 
 
 def wrap_grpc_error(exc: BaseException) -> EmberError:

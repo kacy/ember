@@ -67,7 +67,7 @@ func (e *Error) Is(target error) bool {
 	if e == nil || target == nil {
 		return false
 	}
-	return e.Kind != nil && target == e.Kind
+	return e.Kind != nil && errors.Is(e.Kind, target)
 }
 
 // GRPCStatus returns the gRPC status for this error, preserving full

@@ -1,67 +1,67 @@
 import type * as grpc from '@grpc/grpc-js';
 
 export interface ClientOptions {
-  /** sent as the `authorization` metadata header. */
+  /** Sent as the `authorization` metadata header. */
   password?: string;
-  /** ACL user for `password` (`username` header). defaults to the default user. */
+  /** ACL user for `password` (`username` header). Defaults to the default user. */
   username?: string;
-  /** connect over TLS (required when the server sets `tls-port`). */
+  /** Connect over TLS (required when the server sets `tls-port`). */
   tls?: boolean;
   /** PEM CA certificates to trust instead of the system CAs; implies `tls: true`. */
   rootCerts?: Buffer;
-  /** optional low-level gRPC channel arguments forwarded to `@grpc/grpc-js`. */
+  /** Optional low-level gRPC channel arguments forwarded to `@grpc/grpc-js`. */
   channelOptions?: grpc.ChannelOptions;
 }
 
 export interface PoolOptions extends ClientOptions {
-  /** number of independent gRPC channels in the pool; defaults to `4`. */
+  /** Number of independent gRPC channels in the pool; defaults to `4`. */
   size?: number;
 }
 
 export interface SetOptions {
-  /** expire after this many seconds. */
+  /** Expire after this many seconds. */
   ex?: number;
-  /** expire after this many milliseconds. */
+  /** Expire after this many milliseconds. */
   px?: number;
-  /** only set if the key does not exist. */
+  /** Only set if the key does not exist. */
   nx?: boolean;
-  /** only set if the key already exists. */
+  /** Only set if the key already exists. */
   xx?: boolean;
 }
 
 export interface GetExOptions {
-  /** set expiry in seconds. */
+  /** Set expiry in seconds. */
   ex?: number;
-  /** set expiry in milliseconds (takes precedence over `ex`). */
+  /** Set expiry in milliseconds (takes precedence over `ex`). */
   px?: number;
-  /** remove the existing expiry. */
+  /** Remove the existing expiry. */
   persist?: boolean;
 }
 
 export interface ScanOptions {
-  /** glob-style pattern to filter returned keys or members. */
+  /** Glob-style pattern to filter returned keys or members. */
   pattern?: string;
-  /** page-size hint; the server may return more or fewer items. */
+  /** Page-size hint; the server may return more or fewer items. */
   count?: number;
 }
 
 export interface BitRange {
   start: number;
   end: number;
-  /** defaults to `'BYTE'`. */
+  /** Defaults to `'BYTE'`. */
   unit?: 'BYTE' | 'BIT';
 }
 
 export interface ZAddOptions {
-  /** only add new members; do not update existing scores. */
+  /** Only add new members; do not update existing scores. */
   nx?: boolean;
-  /** only update existing members; do not add new ones. */
+  /** Only update existing members; do not add new ones. */
   xx?: boolean;
-  /** only update when the new score is greater than the current score. */
+  /** Only update when the new score is greater than the current score. */
   gt?: boolean;
-  /** only update when the new score is less than the current score. */
+  /** Only update when the new score is less than the current score. */
   lt?: boolean;
-  /** return count of elements changed (added + updated) instead of added only. */
+  /** Return count of elements changed (added + updated) instead of added only. */
   ch?: boolean;
 }
 
@@ -82,12 +82,12 @@ export type VectorQuantization =
   | 'VECTOR_QUANTIZATION_I8';
 
 export interface VAddOptions {
-  /** distance metric; defaults to cosine. */
+  /** Distance metric; defaults to cosine. */
   metric?: VectorMetric;
   quantization?: VectorQuantization;
-  /** HNSW M parameter — connections per node. */
+  /** HNSW M parameter (connections per node). */
   connectivity?: number;
-  /** HNSW ef_construction parameter — search width during index build. */
+  /** HNSW ef_construction parameter (search width during index build). */
   efConstruction?: number;
 }
 
@@ -99,7 +99,7 @@ export interface VAddBatchEntry {
 }
 
 export interface VSimOptions {
-  /** HNSW ef_search parameter — recall vs. latency trade-off. */
+  /** HNSW ef_search parameter (recall vs. latency trade-off). */
   efSearch?: number;
 }
 
@@ -115,7 +115,7 @@ export interface VSimResult {
 
 export interface SlowLogEntry {
   id: number;
-  /** unix timestamp when the command ran. */
+  /** Unix timestamp when the command ran. */
   timestamp: number;
   durationMicros: number;
   command: string;
@@ -126,30 +126,30 @@ export interface SubscribeEvent {
   kind: string;
   channel: string;
   data: Buffer | null;
-  /** set for `"pmessage"` events. */
+  /** Set for `"pmessage"` events. */
   pattern?: string;
 }
 
 export interface ScanPage {
-  /** cursor for the next call; `0` means the scan is complete. */
+  /** Cursor for the next call; `0` means the scan is complete. */
   cursor: number;
   keys: string[];
 }
 
 export interface HScanPage {
-  /** cursor for the next call; `0` means the scan is complete. */
+  /** Cursor for the next call; `0` means the scan is complete. */
   cursor: number;
   fields: Record<string, Buffer>;
 }
 
 export interface ZScanPage {
-  /** cursor for the next call; `0` means the scan is complete. */
+  /** Cursor for the next call; `0` means the scan is complete. */
   cursor: number;
   members: ScoreMember[];
 }
 
 export interface SScanPage {
-  /** cursor for the next call; `0` means the scan is complete. */
+  /** Cursor for the next call; `0` means the scan is complete. */
   cursor: number;
   members: string[];
 }

@@ -302,6 +302,12 @@ func TestWrapErrContextDeadlineExceededAndNilErrorMethods(t *testing.T) {
 	if st := nilErr.GRPCStatus(); st.Code() != codes.OK {
 		t.Fatalf("nil *Error GRPCStatus = %v, want OK", st.Code())
 	}
+
+	// Nil *PipelineError receiver safety.
+	var nilPipeErr *PipelineError
+	if nilPipeErr.Error() != "<nil>" || nilPipeErr.Is(ErrWrongType) {
+		t.Fatal("nil *PipelineError methods did not behave safely")
+	}
 }
 
 func TestClientAndStreamMethodsWrapGRPCErrors(t *testing.T) {
