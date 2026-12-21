@@ -140,7 +140,7 @@ Per-item memory overhead measured via `INFO memory` delta divided by key or memb
 | Sorted set | 115 B/member | **97 B/member** |
 | Vector (128-dim, cosine, M=16) | 853 B/vector | - |
 
-Redis uses less memory for small strings and hashes because of its compact `listpack` and `embstr` encodings and single-threaded table layout. Ember stores per-entry metadata (expiry, LRU timestamp, cached size) across 32 shard tables.
+Redis uses less memory for small strings and hashes because of its compact `listpack` and `embstr` encodings and single-threaded table layout. Ember stores per-entry metadata (expiry and LRU timestamp) across 32 shard tables.
 
 ## Vector similarity
 

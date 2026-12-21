@@ -533,7 +533,7 @@ pub struct SimResult {
 | `Server` | Server error reply (`WRONGTYPE`, `NOAUTH`, etc.) |
 | `Disconnected` | Server closed the connection or client disconnected |
 | `AuthFailed` | `AUTH` rejected the credentials |
-| `Timeout` | Connect, write, or per-frame read timed out (5s, 30s, and 10s defaults) |
+| `Timeout` | Connect, write, per-frame read, or pool acquire timed out (5s, 30s, 10s, and 5s defaults) |
 | `ResponseTooLarge` | Reply exceeded the read buffer limit (64 MiB default) |
 | `InvalidArgument` | Invalid command argument passed by the caller |
 
