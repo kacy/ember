@@ -28,26 +28,89 @@ fn parse_info_field<'a>(info: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// Polls `CLUSTER INFO` on `client` until it reports the expected node count,
-/// all 16,384 slots assigned, and `cluster_state:ok`.
+/// Polls `CLUSTER INFO` and `CLUSTER NODES` on `client` until it reports the
+/// expected node count with zero `handshake` placeholders, all 16,384 slots
+/// assigned, and `cluster_state:ok`.
 async fn wait_cluster_converged(client: &mut TestClient, expected_nodes: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     let expected_nodes_str = expected_nodes.to_string();
     loop {
-        let resp = client.cmd(&["CLUSTER", "INFO"]).await;
-        if let Frame::Bulk(ref data) = resp {
+        let info_resp = client.cmd(&["CLUSTER", "INFO"]).await;
+        let info_ok = if let Frame::Bulk(ref data) = info_resp {
             let text = String::from_utf8_lossy(data);
-            if parse_info_field(&text, "cluster_state") == Some("ok")
+            parse_info_field(&text, "cluster_state") == Some("ok")
                 && parse_info_field(&text, "cluster_slots_assigned") == Some("16384")
                 && parse_info_field(&text, "cluster_known_nodes")
                     == Some(expected_nodes_str.as_str())
-            {
+        } else {
+            false
+        };
+        if info_ok {
+            let nodes_resp = client.cmd(&["CLUSTER", "NODES"]).await;
+            if let Frame::Bulk(ref data) = nodes_resp {
+                let nodes = String::from_utf8_lossy(data);
+                let lines: Vec<&str> = nodes.lines().filter(|l| !l.trim().is_empty()).collect();
+                if lines.len() == expected_nodes && lines.iter().all(|l| !l.contains("handshake")) {
+                    return;
+                }
+            }
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "cluster did not converge to {expected_nodes} non-handshake nodes within {timeout:?}; \
+             last CLUSTER INFO: {info_resp:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Polls `CLUSTER NODES` on `client` until `replica_id` is visible as a
+/// non-handshake `slave` replicating `primary_id`, and every ID in
+/// `primary_ids` is visible as a non-handshake `master`.
+///
+/// Automatic failover voters (`failover.rs`) only grant votes to a known
+/// replica of the failed primary (`candidate.replicates == Some(failed_primary)`),
+/// so every voting primary must observe `RoleChanged` before any primary is killed.
+async fn wait_topology_roles_converged(
+    client: &mut TestClient,
+    label: &str,
+    primary_ids: &[&str],
+    replica_id: &str,
+    replicated_primary_id: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let resp = client.cmd(&["CLUSTER", "NODES"]).await;
+        if let Frame::Bulk(ref data) = resp {
+            let text = String::from_utf8_lossy(data);
+            let lines: Vec<Vec<&str>> = text
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<&str>>())
+                .filter(|parts| parts.len() >= 4)
+                .collect();
+
+            let replica_ok = lines.iter().any(|parts| {
+                parts[0] == replica_id
+                    && parts[2].split(',').any(|f| f == "slave")
+                    && !parts[2].contains("handshake")
+                    && parts[3] == replicated_primary_id
+            });
+            let primaries_ok = primary_ids.iter().all(|pid| {
+                lines.iter().any(|parts| {
+                    parts[0] == *pid
+                        && parts[2].split(',').any(|f| f == "master")
+                        && !parts[2].contains("handshake")
+                })
+            });
+            if replica_ok && primaries_ok {
                 return;
             }
         }
         assert!(
             Instant::now() <= deadline,
-            "cluster did not converge to {expected_nodes} nodes within {timeout:?}; last CLUSTER INFO: {resp:?}"
+            "{label}: topology roles did not converge (replica={replica_id} -> {replicated_primary_id}) \
+             within {timeout:?}; last CLUSTER NODES: {resp:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -168,32 +231,67 @@ async fn start_four_node_ha_cluster(
     let mut cc = primary_c.connect().await;
     let mut cr = replica_a.connect().await;
 
-    // Explicit full-mesh MEET so all voting primaries and the replica know each other.
-    for port in [primary_b.port, primary_c.port, replica_a.port] {
-        ca.ok(&["CLUSTER", "MEET", "127.0.0.1", &port.to_string()])
-            .await;
-    }
-    for port in [primary_c.port, replica_a.port] {
-        cb.ok(&["CLUSTER", "MEET", "127.0.0.1", &port.to_string()])
-            .await;
-    }
-    cc.ok(&["CLUSTER", "MEET", "127.0.0.1", &replica_a.port.to_string()])
+    // Stage 1: Pair `primary_a` and `replica_a` first so `replica_a` transitions
+    // to `slave <primary_a_id>` while `primary_a` is its sole peer (guaranteeing
+    // 100% delivery of `RoleChanged` to `primary_a`).
+    ca.ok(&["CLUSTER", "ADDSLOTSRANGE", "0", "5460"]).await;
+    ca.ok(&["CLUSTER", "MEET", "127.0.0.1", &replica_a.port.to_string()])
         .await;
 
-    // Assign full slot coverage across the three primaries.
-    ca.ok(&["CLUSTER", "ADDSLOTSRANGE", "0", "5460"]).await;
+    let primary_a_id = ca.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on A");
+    let primary_b_id = cb.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on B");
+    let primary_c_id = cc.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on C");
+    let replica_a_id = cr.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on R");
+
+    wait_replicate(&mut cr, &primary_a_id, Duration::from_secs(30)).await;
+    wait_topology_roles_converged(
+        &mut ca,
+        "primary_a (stage 1)",
+        &[primary_a_id.as_str()],
+        &replica_a_id,
+        &primary_a_id,
+        Duration::from_secs(30),
+    )
+    .await;
+
+    // Stage 2: Bring voting primaries `primary_b` and `primary_c` into the
+    // cluster via `primary_a` so `primary_a`'s `Welcome` reply delivers
+    // `replica_a`'s `slave <primary_a_id>` role immediately and deterministically.
     cb.ok(&["CLUSTER", "ADDSLOTSRANGE", "5461", "10922"]).await;
     cc.ok(&["CLUSTER", "ADDSLOTSRANGE", "10923", "16383"]).await;
+    cb.ok(&["CLUSTER", "MEET", "127.0.0.1", &primary_a.port.to_string()])
+        .await;
+    cc.ok(&["CLUSTER", "MEET", "127.0.0.1", &primary_a.port.to_string()])
+        .await;
 
-    // Attach replica_a to primary_a once gossip delivers primary_a's ID.
-    let primary_a_id = ca.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on A");
-    wait_replicate(&mut cr, &primary_a_id, Duration::from_secs(30)).await;
-
-    // Wait for all 4 nodes to see the full topology and slot table.
+    // Confirm all 4 nodes converge on the full non-handshake membership, all
+    // 16,384 slots, and exact primary/replica roles before any chaos begins.
     wait_cluster_converged(&mut ca, 4, Duration::from_secs(30)).await;
     wait_cluster_converged(&mut cb, 4, Duration::from_secs(30)).await;
     wait_cluster_converged(&mut cc, 4, Duration::from_secs(30)).await;
     wait_cluster_converged(&mut cr, 4, Duration::from_secs(30)).await;
+
+    let primary_ids = [
+        primary_a_id.as_str(),
+        primary_b_id.as_str(),
+        primary_c_id.as_str(),
+    ];
+    for (label, client) in [
+        ("primary_a", &mut ca),
+        ("primary_b", &mut cb),
+        ("primary_c", &mut cc),
+        ("replica_a", &mut cr),
+    ] {
+        wait_topology_roles_converged(
+            client,
+            label,
+            &primary_ids,
+            &replica_a_id,
+            &primary_a_id,
+            Duration::from_secs(30),
+        )
+        .await;
+    }
     wait_slot_ranges(&mut cr, 3, Duration::from_secs(30)).await;
 
     (primary_a, primary_b, primary_c, replica_a)
