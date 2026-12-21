@@ -11,14 +11,14 @@ ember speaks RESP3 on port `6379` by default, so most existing Redis client libr
 
 ## command compatibility
 
-ember implements 171 top-level Redis commands (210 including subcommands). see [compatibility.md](compatibility.md) for the complete, authoritative command support matrix.
+ember registers 180 top-level commands in `COMMAND_TABLE` (161 Redis commands plus optional vector `V*` and protobuf `PROTO.*` commands; 220 distinct commands and subcommands). see [compatibility.md](compatibility.md) for the complete, authoritative command support matrix.
 
 before migrating, check your application for the main unsupported commands and behavioral caveats:
 
-- **not implemented**: Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT *`, `FCALL`, `FUNCTION *`), Streams (`XADD`, `XREAD`, etc.), multiple databases (`SELECT`, `MOVE`, `SWAPDB`), `BITFIELD`/`BITFIELD_RO`, Geo (`GEOADD`, `GEOSEARCH`, etc., not implemented yet), HyperLogLog (`PFADD`, `PFCOUNT`, `PFMERGE`), `HMSET` (use `HSET`), `SAVE` (use `BGSAVE`), `SHUTDOWN` (send `SIGTERM`), `CLUSTER REPLICAS`.
-- **same-shard requirement**: `RENAME` and `COPY` require both keys to hash to the same shard. use `{tag}` hash tags to co-locate keys you plan to rename or copy.
+- **not implemented**: Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT *`, `FCALL`, `FUNCTION *`), Streams (`XADD`, `XREAD`, etc.), multiple databases (`SELECT`, `MOVE`, `SWAPDB`), `BITFIELD`/`BITFIELD_RO`, Geo (`GEOADD`, `GEOSEARCH`, etc., not implemented yet), HyperLogLog (`PFADD`, `PFCOUNT`, `PFMERGE`), `SAVE` (use `BGSAVE`), `SHUTDOWN` (send `SIGTERM`).
+- **same-shard requirement**: `RENAME`, `RENAMENX`, and `COPY` require both keys to hash to the same shard. use `{tag}` hash tags to co-locate keys you plan to rename or copy.
 - **transactions**: `MULTI`/`EXEC` is atomic within a single shard; cross-shard transactions run in order without global rollback (matching Redis Cluster).
-- **legacy aliases that work as-is**: `SETNX`, `SETEX`, `PSETEX`, `SUBSTR`, `GETSET`, `FLUSHALL`, `HINCRBYFLOAT`, and `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE` (including cross-shard) are all supported.
+- **supported parity and legacy commands**: `HMSET`, `RENAMENX`, `LPUSHX`, `RPUSHX`, `ZMSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `BZPOPMIN`, `BZPOPMAX`, `CLIENT KILL`, `CLUSTER REPLICAS`, `ACL SAVE`/`LOAD`/`LOG`, `SETNX`, `SETEX`, `PSETEX`, `SUBSTR`, `GETSET`, `FLUSHALL`, `HINCRBYFLOAT`, and `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE` (including cross-shard) all work as-is.
 
 ## configuration mapping
 
@@ -68,7 +68,7 @@ eviction begins at 90% of `maxmemory` (`max_memory_effective`), using random sam
 | `appendfilename` / `dbfilename` | - | managed per shard (`shard-{id}.aof`, `shard-{id}.snap`) |
 | `rdbcompression yes` | - | not applicable |
 
-ember writes one AOF and one snapshot file per shard inside `data-dir`, and replays shards in parallel on startup.
+ember writes one AOF and one snapshot file per shard inside `data-dir`, and replays shards in parallel on startup. `BGSAVE` and `BGREWRITEAOF` run forkless point-in-time snapshots in the background without calling `fork()` or blocking shard traffic on disk or encryption I/O; monitor progress with `INFO persistence`.
 
 ### monitoring
 
@@ -122,9 +122,9 @@ Redis processes commands on a single main thread. ember runs a shared-nothing sh
 
 Redis writes a single `appendonly.aof` and `dump.rdb`. ember writes `shard-{id}.aof` and `shard-{id}.snap` per shard inside `data-dir` so startup recovers shards in parallel. back up the entire `data-dir` rather than a single file, and keep `shards` unchanged across restarts.
 
-### RENAME and COPY same-shard constraint
+### RENAME, RENAMENX, and COPY same-shard constraint
 
-`RENAME` and `COPY` return an error if the source and destination keys hash to different shards. use `{tag}` hash tags (such as `{user:1}:old` and `{user:1}:new`) to place both keys on the same shard.
+`RENAME`, `RENAMENX`, and `COPY` return an error if the source and destination keys hash to different shards. use `{tag}` hash tags (such as `{user:1}:old` and `{user:1}:new`) to place both keys on the same shard.
 
 ### cluster configuration and failover
 
@@ -152,13 +152,12 @@ ember serves `/metrics` and `/health` directly when `metrics-port` is set, witho
 
 check your codebase against [compatibility.md](compatibility.md). the most common changes needed when coming from Redis are:
 
-- `HMSET key field value ...` -> `HSET key field value ...`
 - `SHUTDOWN` -> send `SIGTERM` to `ember-server`
 - `SELECT <db>` -> key prefixes or separate instances
 - `INFO all` -> `INFO` (with no arguments)
 - Lua scripts (`EVAL`/`EVALSHA`) -> move logic to the application or use `WATCH`/`MULTI`/`EXEC`
 
-commands like `SETNX`, `SETEX`, `PSETEX`, `FLUSHALL`, `SUBSTR`, `HINCRBYFLOAT`, and `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE` already work in ember and do not need rewriting.
+commands like `HMSET`, `SETNX`, `SETEX`, `PSETEX`, `FLUSHALL`, `SUBSTR`, `HINCRBYFLOAT`, `LPUSHX`, `RPUSHX`, `ZMSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `BZPOPMIN`, `BZPOPMAX`, `CLIENT KILL`, `CLUSTER REPLICAS`, `ACL SAVE`/`LOAD`/`LOG`, and `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE` already work in ember and do not need rewriting.
 
 ### 2. translate your config
 
@@ -197,10 +196,11 @@ ember-server --port 6381 --config /etc/ember/ember.toml
 ### 5. verify with ember-cli
 
 ```bash
+ember-cli --port 6381 -a your-password doctor
 ember-cli --port 6381 -a your-password
 ```
 
-run a quick smoke test in the REPL:
+`ember-cli doctor` prints a one-shot health summary (ping latency, memory, persistence, stats, and cluster state). you can also run a quick smoke test in the REPL:
 
 ```text
 > PING

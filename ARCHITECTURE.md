@@ -28,8 +28,8 @@ ember is split into a few crates with fairly clear boundaries:
 | `crates/ember-persistence` | AOF, snapshots, recovery, and optional encryption-at-rest support |
 | `crates/ember-cluster` | slot routing, gossip, config epochs, migration machinery |
 | `crates/ember-server` | TCP/TLS listeners, auth, ACL, connection handlers, metrics, replication, cluster integration |
-| `crates/ember-cli` | interactive client and benchmark tool |
-| `crates/ember-client` | reusable client-side helpers used by other binaries and tools |
+| `crates/ember-cli` | interactive client, `doctor` health check, cluster management, and benchmark tool |
+| `crates/ember-client` | async RESP3 Rust client library with connection pooling, pipelining, pub/sub, and TLS |
 
 the split is intentional: `ember-core` does not know about sockets or RESP, and `ember-protocol` does not know about the keyspace.
 
@@ -69,11 +69,12 @@ the engine exposes a small set of routing primitives:
 | `send_to_shard()` | direct shard access, mainly for shard-aware scans |
 | `dispatch_to_shard()` / `dispatch_batch_to_shard()` | non-blocking dispatch used by the connection layer |
 
-inside each shard, the main loop waits on three kinds of work:
+inside each shard, the main loop waits on four kinds of work:
 
 - inbound requests from the engine
 - active expiry ticks
-- fsync ticks, which fsync the AOF under `appendfsync everysec` and retry a failed AOF write
+- fsync ticks, which fsync the AOF under `appendfsync everysec`, retry a failed AOF write, and trigger auto-rekey background snapshots for encrypted AOFs
+- background snapshot events (`ReadyToFeed`, `WriterChannelClosed`, `Completed`) while a forkless point-in-time snapshot is running
 
 after the loop wakes up for a request, it drains as much queued work as it can before going back to `select!`. that is a simple optimization, but it matters a lot for pipelined clients. at the end of each burst the shard writes the burst's AOF records to the OS in one call, then sends the replies it held, so a process crash can't lose a write that was acknowledged.
 
@@ -158,7 +159,7 @@ TLS is not a separate server architecture. it uses the same connection machinery
 
 ## persistence and recovery
 
-**main code:** `crates/ember-persistence/src/aof/`, `crates/ember-persistence/src/snapshot.rs`, `crates/ember-persistence/src/recovery.rs`, `crates/ember-core/src/shard/persistence.rs`
+**main code:** `crates/ember-persistence/src/aof/`, `crates/ember-persistence/src/snapshot.rs`, `crates/ember-persistence/src/recovery.rs`, `crates/ember-persistence/src/rotate.rs`, `crates/ember-core/src/shard/persistence.rs`
 
 persistence is per-shard:
 
@@ -166,15 +167,27 @@ persistence is per-shard:
 - each shard has its own snapshot file
 - recovery can run shard-by-shard in parallel
 
-the AOF and snapshot files share one layout: a header with a version and flags, then one frame per record or entry. a frame holds its length twice, the second time inverted, then the body and a CRC32 of the body. that lets recovery tell a last frame cut short by a crash, which it drops, from damage elsewhere, which stops the start. snapshots store each key's expiry as a unix time, so a snapshot restored later doesn't bring back keys that expired in between. snapshots are written by streaming the live keyspace once.
+the AOF and snapshot files share one layout: a header with a version and flags, then one frame per record or entry. a frame holds its length twice, the second time inverted, then the body and a CRC32 of the body. that lets recovery tell a last frame cut short by a crash, which it drops, from damage elsewhere, which stops the start. snapshots store each key's expiry as a unix time, so a snapshot restored later doesn't bring back keys that expired in between.
 
 both snapshot writes and AOF rewrites use the usual safe pattern:
 
 1. write a temporary file next to the real one
 2. flush and fsync it
-3. atomically rename it into place
+3. atomically rename it into place and fsync the parent directory
 
 that way a crash during the write does not corrupt the last good file.
+
+### forkless background snapshots and shutdown
+
+`BGSAVE`, `BGREWRITEAOF`, periodic `--save-interval` saves, and encrypted AOF auto-rekey all run a non-blocking, forkless point-in-time snapshot per shard (`BgSaveState` in `crates/ember-core/src/shard/persistence.rs`). `BGSAVE` and `BGREWRITEAOF` return immediately once started; a server-level `op_lock` serializes complementary operations so shards never collide on temporary files.
+
+1. at snapshot start (`T0`), each shard inserts every currently live key into an `unemitted` `IndexSet`, snapshots any registered protobuf schemas when AOF is active, and spawns a blocking writer on Tokio's blocking pool (`tokio::task::spawn_blocking`) behind a bounded 32-batch channel.
+2. while the snapshot is active, pre-mutation copy-on-write capture checks every write, delete, rename, copy, or LRU eviction: if a touched key is still in `unemitted`, the shard removes it and captures its pre-mutation `SnapEntry` before mutating the keyspace (`FLUSHDB` captures all remaining unemitted keys first).
+3. the shard's `select!` loop drains up to 256 unemitted keys (`BG_SAVE_CHUNK_SIZE`) whenever the bounded writer channel has capacity, keeping live commands responsive. encoding, CRC32 framing, optional AES-256-GCM encryption, `sync_all`, atomic rename, and parent-directory fsync all execute inside `spawn_blocking`.
+4. the writer commits the rename over `shard-{id}.snap` only after receiving an explicit `SnapshotMsg::Finish` sentinel. if the shard drops the channel early on error or panic, the temporary file guard deletes `.snap.tmp` and leaves the previous snapshot intact.
+5. writes arriving between `T0` and completion (`T1`) still append to the live AOF and are buffered in `post_snapshot_aof`. once the writer finishes with a new 64-bit `snapshot_id`, the shard atomically resets the AOF to `[Checkpoint(snapshot_id), ...schema_records, ...post_snapshot_aof]`. if the server stops after the snapshot is saved but before the AOF is re-anchored, recovery sees that the old AOF checkpoint names an earlier snapshot and skips it instead of replaying stale writes.
+
+on `SIGINT` or `SIGTERM`, `ember-server` runs a two-phase shutdown (`crates/ember-server/src/server.rs`). phase 1 stops listeners (RESP, TLS, and gRPC) and drains active client connections (up to a 5-second drain timeout). phase 2 signals every shard (`shard_shutdown_tx`) to drain remaining queued requests, drive any in-flight background snapshot to completion (`finish_on_shutdown`, sending `SnapshotMsg::Finish` and re-anchoring the AOF), and flush and fsync its AOF before worker runtimes exit.
 
 recovery reads the files in `ember-persistence` and writes into the shard's keyspace in `ember-core` (`shard/persistence.rs`):
 
@@ -185,8 +198,6 @@ recovery reads the files in `ember-persistence` and writes into the shard's keys
 
 memory limits are off during replay, since every recovered key was stored once already.
 
-`BGREWRITEAOF` works by writing a fresh snapshot of the current shard state and then truncating the shard's AOF back to its header before new writes continue. the truncated AOF starts with a checkpoint record that names the snapshot by its random 64-bit `snapshot_id`. if the server stops after the snapshot is saved but before the AOF is truncated, recovery sees that the AOF's checkpoint names an older snapshot and skips it instead of applying its writes a second time.
-
 ### encryption at rest
 
 when the `encryption` feature is enabled and a key file is given, AOF records and snapshot entries are encrypted with AES-256-GCM. a header flag marks an encrypted file (see `crates/ember-persistence/src/frame.rs`).
@@ -196,6 +207,11 @@ encryption is done per record, keeping incremental replay simple and avoiding de
 each file header holds a random 16-byte salt, and the file's records are encrypted with a subkey derived from the master key and that salt using HKDF-SHA256 (bound to the file header: magic, version, flags, and for v7 shard-bound AOFs, shard ID). no subkey encrypts more than one file, so a record copied into another file or shard fails to decrypt. each record is also authenticated with its 0-based frame position as AAD, so records can't be reordered, repeated, or removed from the middle. to append to an existing AOF, the writer first counts the records already in it.
 
 with a key, plaintext files are refused, since anyone who can write to the data directory could otherwise swap one in. two changes go undetected: an AOF cut short after a whole record, which looks the same as a crash during a write, and a whole file replaced by an older one encrypted with the same key.
+
+offline key rotation (`ember-server --rotate-key --data-dir ... --encryption-key-file ... --new-encryption-key-file ...`, implemented in `crates/ember-persistence/src/rotate.rs`) rotates all encrypted shard snapshots and AOFs in two phases while the server is stopped and `data-dir/.lock` is held:
+
+1. stage and verify: every `shard-*.snap` and `shard-*.aof` is decrypted and validated under the current key, re-encrypted with a fresh random salt under the new key into a sibling `*.rotate.tmp` file (preserving each snapshot's `snapshot_id` so AOF checkpoints stay valid and upgrading legacy v6 encrypted AOFs to v7 shard-bound AOFs), fsynced, and read back end-to-end under the new key to verify decryptability and entry/record counts. any failure deletes all `*.rotate.tmp` files and leaves live files untouched.
+2. atomic swap: every verified `*.rotate.tmp` file is atomically renamed over its live target, and `data-dir` is fsynced.
 
 ## clustering and replication
 
@@ -217,6 +233,8 @@ slot ownership is tracked separately from local shard ownership. first a request
 ### membership and topology changes
 
 membership and failure detection use SWIM-style gossip. cluster configuration follows the Redis Cluster model: each primary owns its slots at a config epoch and announces them over gossip. when two nodes claim the same slot, the higher epoch wins, and ties go to the higher node id. a replica that wins a failover election claims its primary's slots at a new epoch. there is no separate consensus group. normal reads and writes stay local to the node that owns the slot.
+
+`GossipEngine` (`crates/ember-cluster/src/gossip/`) relays accepted `RoleChanged` and `SlotsChanged` updates epidemically through its bounded `DisseminationQueue` (piggybacked on outgoing `Ping` and `Ack` datagrams, capped at 40 KiB) and attaches periodic anti-entropy reminders of the sender's local slot claim and `local_role` so peers converge even after packet loss. it tracks `role_incarnations` separately from `MemberState::incarnation` so liveness `Alive` updates cannot mask pending `RoleChanged` anti-entropy at the same incarnation, stale `Welcome` entries cannot certify outdated roles, and empty `SlotsChanged` updates cannot flip a replica back to primary.
 
 `crates/ember-server/src/cluster/` is the bridge between the generic cluster crate and the running server. it owns the local `ClusterState`, the gossip engine and the migration manager.
 
@@ -261,7 +279,8 @@ a few subsystems run off the main request path:
 | subsystem | purpose |
 |---|---|
 | drop thread | frees large collections without stalling a shard |
-| metrics tasks | collect stats for Prometheus and health endpoints |
+| background snapshot writers | encode, encrypt, fsync, and commit per-shard snapshots via `spawn_blocking` |
+| metrics and ops-rate tasks | collect stats for Prometheus, `/health`, and `instantaneous_ops_per_sec` |
 | keyspace notification task | listens for expired-key broadcasts when enabled |
 | gossip / cluster tasks | drive membership, reconciliation, and failover work |
 | replication server | streams snapshots and AOF records to replicas |

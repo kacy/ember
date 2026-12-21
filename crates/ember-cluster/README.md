@@ -6,7 +6,7 @@ distributed coordination for [ember](https://github.com/kacy/ember). provides cl
 
 - slot management: 16,384 hash slots with CRC16 hashing (Redis Cluster compatible)
 - topology tracking: node identity, roles (primary/replica), health status
-- SWIM gossip: failure detection with configurable probe intervals and suspicion timeouts
+- SWIM gossip: failure detection with configurable probe intervals and suspicion timeouts, epidemic relay of `RoleChanged` and `SlotsChanged` updates, periodic `local_role` and `local_slots` anti-entropy on `Ping`/`Ack`, and separate `role_incarnations` tracking to prevent stale role or empty slot flips
 - config epochs: slot claims spread over gossip, with higher epochs resolving conflicts
 - live migration: slot resharding without downtime via `MOVED` and `ASK` redirects
 - authentication: HMAC-SHA256 signing and constant-time verification for cluster transport messages
@@ -54,10 +54,12 @@ the following CLUSTER commands are supported at the protocol layer:
 | `CLUSTER MYID` | local node's ID |
 | `CLUSTER MEET <ip> <port>` | add a node to the cluster |
 | `CLUSTER ADDSLOTS <slot>...` | assign slots to local node |
+| `CLUSTER ADDSLOTSRANGE <start> <end>` | assign a contiguous slot range to local node |
 | `CLUSTER DELSLOTS <slot>...` | remove slots from local node |
 | `CLUSTER SETSLOT <slot> IMPORTING/MIGRATING/NODE/STABLE` | migration control |
 | `CLUSTER FORGET <node-id>` | remove a node |
 | `CLUSTER REPLICATE <node-id>` | become a replica |
+| `CLUSTER REPLICAS <node-id>` | list replicas of a primary |
 | `CLUSTER FAILOVER [FORCE\|TAKEOVER]` | manual failover |
 | `CLUSTER COUNTKEYSINSLOT <slot>` | key count in slot |
 | `CLUSTER GETKEYSINSLOT <slot> <count>` | get keys in slot |
@@ -67,6 +69,7 @@ the following CLUSTER commands are supported at the protocol layer:
 ## design notes
 
 - epoch-based configuration follows the Redis Cluster model, and each node persists its view to `nodes.conf` for restart recovery
+- `GossipEngine` tracks `role_incarnations` separately from `MemberState::incarnation` so liveness `Alive` updates cannot mask pending `RoleChanged` anti-entropy, stale `Welcome` entries do not certify outdated roles, and empty `SlotsChanged` updates do not flip a replica back to primary
 - cluster mode is wired directly into `ember-server` with gossip, slot routing, `MOVED`/`ASK` redirects, live migration, replication, and automatic failover
 
 ## related crates

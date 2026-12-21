@@ -22,7 +22,7 @@ if the process is running, check:
 
 - `bind`: if set to `127.0.0.1`, remote hosts cannot connect
 - `port`: defaults to `6379` (`port = 0` disables the plaintext listener)
-- `maxclients`: if reached, new connections are rejected; compare `connected_clients` against `max_clients` in `INFO clients` and check `ember_connections_rejected` on `/metrics`
+- `maxclients`: if reached, new connections are rejected; compare `connected_clients` against `max_clients` in `INFO clients`, check `rejected_connections` in `INFO stats`, and check `ember_connections_rejected` on `/metrics`
 
 **TLS handshake failure**
 
@@ -42,11 +42,12 @@ also make sure you are connecting to `tls-port` (for RESP over TLS) or `grpc-por
 
 **"too many connections"**
 
-`INFO clients` reports `connected_clients` and `max_clients`. if you are hitting `maxclients` (default `10000`):
+`INFO clients` reports `connected_clients` and `max_clients`, and `INFO stats` tracks `rejected_connections`. if you are hitting `maxclients` (default `10000`):
 
 - increase `maxclients` in `ember.toml` or via `--maxclients`
 - check applications for connection leaks where clients open connections without closing or pooling them
 - use a bounded client-side connection pool and configure `idle-timeout-secs` so abandoned connections are closed
+- inspect active sessions with `CLIENT LIST` and drop stuck or leaked clients with `CLIENT KILL ID <id>` or `CLIENT KILL ADDR <ip:port>`
 
 ## memory issues
 
@@ -86,7 +87,7 @@ if many keys return `-1` (no expiry), set TTLs in your application or switch `ma
 
 **high resident memory (RSS vs tracked memory)**
 
-compare `used_memory_rss` against `used_memory` in `INFO memory`. a large gap usually points to allocator fragmentation from workloads that allocate and delete values of varying sizes, or transparent huge pages on builds without jemalloc.
+check `used_memory`, `used_memory_peak`, `used_memory_rss`, and `mem_fragmentation_ratio` in `INFO memory`. a `mem_fragmentation_ratio` well above `1.5` (or a wide gap between `used_memory_rss` and `used_memory`) usually points to allocator fragmentation from workloads that allocate and delete values of varying sizes, or transparent huge pages on builds without jemalloc.
 
 - a rolling restart compacts heap memory immediately
 - default builds use jemalloc with THP disabled (`thp:never`); if you built without the `jemalloc` feature, check that host THP is set to `madvise` or `never`
@@ -100,7 +101,7 @@ a shard failed to write or fsync its AOF, usually because the disk holding `data
 1. free disk space on the volume (logs, old backups, etc.)
 2. or move `data-dir` to a larger volume and restart
 
-note that `BGREWRITEAOF` writes temporary snapshot files alongside existing data before replacing them, so leave sufficient disk headroom.
+note that `BGSAVE` and `BGREWRITEAOF` run asynchronously in the background without blocking shards on disk or encryption I/O, and write temporary `.snap.tmp` files alongside existing data before renaming them into place. leave sufficient disk headroom, and check `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, and `aof_last_bgrewrite_status` in `INFO persistence` if a save fails or returns `ERR Background save already in progress`.
 
 **slow startup**
 
@@ -113,7 +114,7 @@ startup time scales with the size of the largest shard's snapshot and AOF tail.
 
 a shard could not read one of its files, so the server exited without modifying anything on disk. the error message names the file and reason:
 
-- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `encryption-key-file` that wrote those files
+- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `encryption-key-file` that wrote those files. if you need to switch to a new key, stop the server and rotate offline with `ember-server --rotate-key --data-dir <dir> --encryption-key-file <old> --new-encryption-key-file <new>` (`--rotate-key` requires all files in `data-dir` to be encrypted and acquires `data-dir/.lock` so it cannot run while the server is up)
 - `file is not encrypted but an encryption key was provided`: the files on disk are plaintext, and a server configured with an encryption key refuses plaintext files. start without `encryption-key-file`, or move the files out of `data-dir`. to encrypt existing data, start an empty server with `--encryption-key-file` and `--appendonly` as a replica of the unencrypted instance so it writes all replicated data encrypted
 - `unsupported format version`: another version of ember wrote the files in an incompatible layout. start that version again, or move the files out of `data-dir` to start clean
 - `crc32 mismatch`, `frame length failed its check`, `invalid magic bytes`, or `unknown record tag`: the file is corrupted. restore from a backup, or remove the file to start without it (which loses that shard's data)
@@ -160,7 +161,7 @@ check these three factors first:
 ember uses one worker thread per shard. if CPU usage stays low under load:
 
 - verify `shards` matches the cores allocated to the process (especially inside containers with CPU limits)
-- verify clients are actually generating concurrent or pipelined traffic by checking `total_commands_processed` in `INFO stats` or `rate(ember_commands_total[1m])` on `/metrics`
+- verify clients are actually generating concurrent or pipelined traffic by checking `instantaneous_ops_per_sec` and `total_commands_processed` in `INFO stats`, or `rate(ember_commands_total[1m])` on `/metrics`
 
 ## cluster issues
 
@@ -175,7 +176,7 @@ when bringing up a cluster:
 - every node must be reachable on both its data port (default `6379`) and its gossip port (`port + cluster.port-offset`, `16379` by default)
 - if `cluster.auth-pass` is set (required off loopback), it must match on every node or gossip packets are dropped silently
 - keep system clocks within 30 seconds of each other via NTP (signed gossip messages older or newer than 30 seconds are dropped)
-- inspect `CLUSTER INFO` and `CLUSTER NODES` on each node to check its topology view
+- inspect `CLUSTER INFO`, `CLUSTER NODES`, and `CLUSTER REPLICAS <primary-id>` on each node to check its topology view and replica attachment
 
 **split-brain**
 
@@ -203,21 +204,54 @@ this returns the slot to stable ownership so you can retry resharding once both 
 
 ## debugging tools
 
+**ember-cli doctor**
+
+run a quick server health snapshot from the CLI:
+
+```bash
+ember-cli -H 127.0.0.1 -p 6379 doctor
+```
+
+`doctor` measures `PING` latency, summarizes `INFO`, `DBSIZE`, `SLOWLOG LEN`, and `CLUSTER INFO`, and prints `[WARN]` lines for OOM rejections, failed `BGSAVE`/`BGREWRITEAOF` runs, near-limit client counts, and unhealthy cluster state.
+
 **INFO**
 
 run `INFO` with no arguments for all seven sections, or pass a single section name:
 
 - `INFO server`: version, PID, uptime, shard count, port, `hz`, config file path
 - `INFO clients`: `connected_clients`, `max_clients`
-- `INFO memory`: `used_memory`, `used_memory_rss`, `max_memory`, `max_memory_effective`
-- `INFO persistence`: `aof_enabled`, `aof_last_bgrewrite_status`, `rdb_last_save_time`
-- `INFO stats`: total connections/commands, expired/evicted keys, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
+- `INFO memory`: `used_memory`, `used_memory_peak`, `used_memory_rss`, `mem_fragmentation_ratio`, `max_memory`, `max_memory_effective`
+- `INFO persistence`: `persistence_enabled`, `aof_enabled`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`, `rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`
+- `INFO stats`: total connections/commands, `instantaneous_ops_per_sec`, `rejected_connections`, expired/evicted keys, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
 - `INFO keyspace`: `db0` key count, expires, and `used_bytes`
 - `INFO replication`: role, connected replicas, `sync_full`, or primary link info
 
 ```text
 INFO
 INFO memory
+INFO persistence
+```
+
+**ACL LOG, ACL LOAD, and ACL SAVE**
+
+when clients hit `WRONGPASS` or `NOPERM` errors, inspect the bounded 128-entry ACL denial log (auth, command, key, and channel denials):
+
+```text
+ACL LOG 10
+ACL LOG RESET
+```
+
+when `--aclfile` is configured, reload updated rules from disk with `ACL LOAD` or flush in-memory `ACL SETUSER` edits back to disk with `ACL SAVE`.
+
+**CLIENT LIST and CLIENT KILL**
+
+inspect active connections and disconnect misbehaving clients without restarting:
+
+```text
+CLIENT LIST
+CLIENT KILL ID 42
+CLIENT KILL ADDR 10.0.1.50:48210
+CLIENT KILL TYPE pubsub SKIPME yes
 ```
 
 **SLOWLOG**
@@ -262,13 +296,14 @@ CONFIG GET "*"
 
 when enabled with `--metrics-port` / `metrics-port` (disabled by default; `0`), ember serves `/metrics` (per-command counters and latency histograms, memory and key gauges, connection and auth counters, replication lag) and `/health`.
 
-**CLUSTER INFO / CLUSTER NODES**
+**CLUSTER INFO / CLUSTER NODES / CLUSTER REPLICAS**
 
 for cluster deployments, start here:
 
 ```text
 CLUSTER INFO
 CLUSTER NODES
+CLUSTER REPLICAS <primary-node-id>
 ```
 
 a healthy cluster reports `cluster_state:ok` and `cluster_slots_assigned:16384`.

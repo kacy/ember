@@ -73,7 +73,7 @@ in practice:
 
 ## key layout for sharding
 
-ember routes keys by hashing their `{tag}` hash tag (or the full key when no tag is present). if related keys land on different shards, multi-key operations fan out across shards, and `RENAME`/`COPY` return an error.
+ember routes keys by hashing their `{tag}` hash tag (or the full key when no tag is present). if related keys land on different shards, multi-key operations fan out across shards, and `RENAME`/`RENAMENX`/`COPY` return an error.
 
 use hash tags when you want related keys on the same shard:
 

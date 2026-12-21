@@ -20,24 +20,24 @@ a low-latency, memory-efficient, distributed cache written in Rust. ember speaks
 ### data types and commands
 
 - strings: `GET`, `SET` (`NX`/`XX`/`EX`/`PX`), `MGET`, `MSET`, `MSETNX`, `INCR`/`DECR`, `INCRBY`/`DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `GETRANGE`/`SUBSTR`, `SETRANGE`, `GETSET`, `GETDEL`, `GETEX`
-- lists: `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LINSERT`, `LREM`, `LPOS`, `LMOVE`, `LMPOP`, `BLPOP`, `BRPOP`
-- sorted sets: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`), `ZREM`, `ZSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZINCRBY`, `ZCOUNT`, `ZPOPMIN`, `ZPOPMAX`, `ZCARD`, `ZSCAN`, `ZUNION`, `ZINTER`, `ZDIFF`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZMPOP`, `ZRANDMEMBER`
-- hashes: `HSET`, `HGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HKEYS`, `HVALS`, `HMGET`, `HSCAN`, `HRANDFIELD`
+- lists: `LPUSH`, `LPUSHX`, `RPUSH`, `RPUSHX`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LINSERT`, `LREM`, `LPOS`, `LMOVE`, `LMPOP`, `BLPOP`, `BRPOP`
+- sorted sets: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `ZINCRBY`, `ZCOUNT`, `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `BZPOPMAX`, `ZCARD`, `ZSCAN`, `ZUNION`, `ZINTER`, `ZDIFF`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZMPOP`, `ZRANDMEMBER`
+- hashes: `HSET`, `HMSET`, `HGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HKEYS`, `HVALS`, `HMGET`, `HSCAN`, `HRANDFIELD`
 - sets: `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SCARD`, `SMISMEMBER`, `SUNION`, `SINTER`, `SDIFF`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SRANDMEMBER`, `SPOP`, `SSCAN`, `SMOVE`, `SINTERCARD`
 - bitmaps: `GETBIT`, `SETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`
-- keys and lifecycle: `DEL`, `UNLINK`, `EXISTS`, `EXPIRE`, `EXPIREAT`, `EXPIRETIME`, `TTL`, `PEXPIRE`, `PEXPIREAT`, `PEXPIRETIME`, `PTTL`, `PERSIST`, `TYPE`, `SCAN`, `KEYS`, `RENAME`, `COPY`, `TOUCH`, `RANDOMKEY`, `SORT`, `OBJECT ENCODING`/`REFCOUNT`, `WAIT`
+- keys and lifecycle: `DEL`, `UNLINK`, `EXISTS`, `EXPIRE`, `EXPIREAT`, `EXPIRETIME`, `TTL`, `PEXPIRE`, `PEXPIREAT`, `PEXPIRETIME`, `PTTL`, `PERSIST`, `TYPE`, `SCAN`, `KEYS`, `RENAME`, `RENAMENX`, `COPY`, `TOUCH`, `RANDOMKEY`, `SORT`, `OBJECT ENCODING`/`REFCOUNT`, `WAIT`
 - transactions and pub/sub: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB`
-- server and ACLs: `PING`, `ECHO`, `INFO` (7 sections), `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `MEMORY USAGE`, `BGSAVE`, `BGREWRITEAOF`, `AUTH`, `QUIT`, `CONFIG GET`/`SET`/`REWRITE`, `SLOWLOG`, `CLIENT ID`/`SETNAME`/`GETNAME`/`LIST`, `TIME`, `LASTSAVE`, `ROLE`, `MONITOR`, `COMMAND`, and `ACL` (`SETUSER`, `GETUSER`, `DELUSER`, `LIST`, `WHOAMI`, `CAT`, `USERS`)
+- server and ACLs: `PING`, `ECHO`, `INFO` (7 sections), `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `MEMORY USAGE`, `BGSAVE`, `BGREWRITEAOF`, `AUTH`, `QUIT`, `CONFIG GET`/`SET`/`REWRITE`, `SLOWLOG`, `CLIENT ID`/`SETNAME`/`GETNAME`/`LIST`/`KILL`, `TIME`, `LASTSAVE`, `ROLE`, `MONITOR`, `COMMAND`, and `ACL` (`SETUSER`, `GETUSER`, `DELUSER`, `LIST`, `WHOAMI`, `CAT`, `USERS`, `LOG`, `SAVE`, `LOAD`)
 
 ### engine, durability, and security
 
-ember uses a shared-nothing, thread-per-core engine with pipelined batch dispatch, lazy and active key expiration, per-shard memory tracking with approximate `allkeys-lru` eviction, and graceful shutdown draining on `SIGINT`/`SIGTERM`.
+ember uses a shared-nothing, thread-per-core engine with pipelined batch dispatch, lazy and active key expiration, per-shard memory tracking with approximate `allkeys-lru` eviction, and two-phase graceful shutdown draining on `SIGINT`/`SIGTERM`.
 
-persistence writes per-shard append-only logs (AOF) and point-in-time snapshots (`BGSAVE` and `--save-interval`), with parallel recovery on startup and optional AES-256-GCM encryption at rest (`--features encryption`).
+persistence writes per-shard append-only logs (AOF) and non-blocking forkless point-in-time snapshots (`BGSAVE`, `BGREWRITEAOF`, and `--save-interval`) with background disk/crypto I/O and AOF delta replay, parallel recovery on startup, and optional AES-256-GCM encryption at rest (`--features encryption`) with offline key rotation (`--rotate-key`).
 
-for production deployments, ember includes cluster mode (16,384 hash slots, SWIM gossip, epoch-based failover, live slot migration), `--requirepass` and `--aclfile` authentication, protected mode for public binds, TLS and mTLS (`--tls-port`), Prometheus `/metrics` and `/health` (`--metrics-port`), and `ember-cli` (REPL with autocomplete and hints, cluster subcommands, and a built-in benchmark tool).
+for production deployments, ember includes cluster mode (16,384 hash slots, SWIM gossip, epoch-based failover, live slot migration), `--requirepass` and `--aclfile` authentication, protected mode for public binds, TLS and mTLS (`--tls-port`), Prometheus `/metrics` and `/health` (`--metrics-port`), `ember-client` (async RESP3 Rust client with `Pool` connection pooling), and `ember-cli` (REPL with `COMMAND_TABLE`-driven autocomplete and hints, `doctor` health check, cluster subcommands, and a built-in benchmark tool).
 
-optional compile-time features add HNSW vector similarity search (`--features vector`), schema-validated protobuf storage (`--features protobuf`), and a typed gRPC API (`--features grpc`) with Go, Python, and TypeScript clients.
+optional compile-time features add HNSW vector similarity search (`--features vector`), schema-validated protobuf storage (`--features protobuf`), and a typed gRPC API (`--features grpc`) with Go, Python, and TypeScript clients covering all 130 RPCs and bidirectional streaming `Pipeline`.
 
 ## quickest start
 
@@ -69,7 +69,7 @@ see [docs/compatibility.md](docs/compatibility.md) for the full command support 
 
 ## notable differences from redis
 
-- `RENAME` and `COPY` require source and destination keys to hash to the same shard. use `{tag}` hash tags to co-locate related keys.
+- `RENAME`, `RENAMENX`, and `COPY` require source and destination keys to hash to the same shard. use `{tag}` hash tags to co-locate related keys.
 - transactions (`MULTI`/`EXEC`) are atomic within a single shard. cross-shard transactions execute in order without global rollback, matching Redis Cluster.
 - geo commands (`GEOADD`, `GEOSEARCH`, etc.) are not implemented yet.
 - `redis-cli` connects on port `6379` (RESP3). when compiled with `--features grpc`, the typed gRPC API listens on port `6380` by default (switching to TLS automatically when `tls-port` is configured).
@@ -147,6 +147,9 @@ ember-cli -a mypassword         # authenticate (or set EMBER_PASSWORD / --passwo
 # one-shot mode
 ember-cli SET hello world       # => OK
 ember-cli GET hello             # => "world"
+
+# health check and diagnostics
+ember-cli doctor
 
 # cluster management subcommands
 ember-cli cluster info          # cluster state
@@ -263,6 +266,7 @@ make cluster-clean  # stop + delete ./data/cluster/
 | `CLUSTER DELSLOTS slot [slot ...]` | remove slot assignments from this node |
 | `CLUSTER FORGET node-id` | remove a node from the cluster view |
 | `CLUSTER REPLICATE node-id` | configure this node as a replica of a primary |
+| `CLUSTER REPLICAS node-id` | list replicas replicating a primary |
 | `CLUSTER FAILOVER [FORCE\|TAKEOVER]` | promote a replica to primary |
 | `CLUSTER SETSLOT slot IMPORTING\|MIGRATING\|NODE\|STABLE ...` | manage slot migration state |
 | `CLUSTER COUNTKEYSINSLOT slot` | count keys owned by a slot on this node |
@@ -385,6 +389,8 @@ runtime changes via `CONFIG SET` persist in memory; `CONFIG REWRITE` writes them
 | `--tls-ca-cert-file` | none | path to CA certificate for client verification |
 | `--tls-auth-clients` | `auto` | require client certificates (`auto`, `yes`, or `no`; `auto` enables mTLS when CA cert is set) |
 | `--encryption-key-file` | none | path to 32-byte key file for AES-256-GCM encryption at rest (`--features encryption`) |
+| `--rotate-key` | `false` | rotate at-rest encryption keys offline for `--data-dir` and exit (`--features encryption`) |
+| `--new-encryption-key-file` | none | path to new 32-byte key file used with `--rotate-key` (`--features encryption`) |
 | `--protobuf` | `false` | enable `PROTO.*` commands (`--features protobuf`) |
 | `--grpc-port` | `6380` | gRPC listener port (`--features grpc`; `0` or `--no-grpc` disables) |
 | `--cluster-enabled` | `false` | enable cluster mode with gossip discovery and slot routing |
@@ -441,12 +447,13 @@ crates/
   ember-protocol/     RESP3 wire protocol
   ember-persistence/  AOF and snapshot durability
   ember-cluster/      gossip, failover, slot management, migration
-  ember-client/       async RESP3 client library
-  ember-cli/          interactive CLI client (REPL, cluster subcommands, benchmark)
+  ember-client/       async RESP3 client library with connection pooling (`Pool`)
+  ember-cli/          interactive CLI client (REPL, doctor, cluster subcommands, benchmark)
 clients/
-  ember-go/           Go gRPC client
-  ember-py/           Python gRPC client
-  ember-ts/           TypeScript gRPC client (npm: emberdb)
+  ember-go/           Go gRPC client (130/130 RPCs + streaming Pipeline)
+  ember-py/           Python gRPC client (130/130 RPCs + streaming Pipeline)
+  ember-ts/           TypeScript gRPC client (npm: emberdb; 130/130 RPCs + streaming Pipeline)
+fuzz/                 cargo-fuzz targets for RESP, AOF, snapshot, and gossip codecs
 ```
 
 ## benchmarks
@@ -478,7 +485,7 @@ key results:
 ./bench/bench-all.sh         # run everything
 ```
 
-171 commands (210 with subcommands), 2,140 tests. see [bench/README.md](bench/README.md) for full methodology and results.
+180 top-level commands (220 with subcommands), 2,271 workspace tests. see [bench/README.md](bench/README.md) for full methodology and results.
 
 ## architecture
 
@@ -504,7 +511,7 @@ contributions are welcome. see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## security
 
-see [SECURITY.md](SECURITY.md) for vulnerability reporting, deployment hardening, and encryption key management. use `--requirepass` or `--aclfile` for authentication. protected mode is active by default when the `default` user has no password on public binds, rejecting remote connections. for encryption at rest, back up your `--encryption-key-file` separately from your data directory; key loss means data loss, and live key rotation is not supported.
+see [SECURITY.md](SECURITY.md) for vulnerability reporting, deployment hardening, and encryption key management. use `--requirepass` or `--aclfile` for authentication. protected mode is active by default when the `default` user has no password on public binds, rejecting remote connections. for encryption at rest, back up your `--encryption-key-file` separately from your data directory; key loss means data loss. live key rotation is not supported; stop the server and run `--rotate-key` to re-encrypt a data directory under a new key.
 
 ## license
 

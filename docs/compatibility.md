@@ -2,7 +2,7 @@
 
 ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. clients that speak RESP2 also work out of the box.
 
-ember implements 171 top-level commands (210 including subcommands), plus optional vector (`V*`) and protobuf (`PROTO.*`) extension commands.
+ember registers 180 top-level commands in `COMMAND_TABLE` (161 Redis commands, 8 optional vector `V*` commands, and 11 optional protobuf `PROTO.*` commands; 220 distinct commands and subcommands).
 
 legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
@@ -60,7 +60,7 @@ legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 | OBJECT REFCOUNT | ✓ | |
 | WAIT | ✓ | waits for replica acknowledgements (capped at 300s) |
 | RESTORE | ~ | used by cluster MIGRATE |
-| RENAMENX | ✗ | not implemented |
+| RENAMENX | ✓ | renames only if destination does not exist; same-shard requirement as RENAME (use `{tag}` hash tags) |
 | MOVE | ✗ | single database only |
 | SELECT | ✗ | single database only |
 | SWAPDB | ✗ | single database only |
@@ -87,8 +87,8 @@ legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 | BLPOP | ✓ | multi-key with timeout |
 | BRPOP | ✓ | multi-key with timeout |
 | BLMOVE | ✗ | not implemented |
-| LPUSHX | ✗ | not implemented |
-| RPUSHX | ✗ | not implemented |
+| LPUSHX | ✓ | multi-value; pushes only if key already exists |
+| RPUSHX | ✓ | multi-value; pushes only if key already exists |
 
 ## hashes
 
@@ -107,7 +107,7 @@ legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 | HMGET | ✓ | |
 | HSCAN | ✓ | |
 | HRANDFIELD | ✓ | optional count with WITHVALUES |
-| HMSET | ✗ | deprecated in Redis; use HSET with multiple fields |
+| HMSET | ✓ | multi-field; returns OK (legacy alias for HSET) |
 
 ## sets
 
@@ -158,12 +158,12 @@ legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 | ZINTERSTORE | ✓ | cross-shard supported (single-shard path runs in one step) |
 | ZDIFFSTORE | ✓ | cross-shard supported (single-shard path runs in one step) |
 | ZMPOP | ✓ | |
-| ZRANGEBYLEX | ✗ | not implemented |
+| ZRANGEBYLEX | ✓ | `-`, `+`, `[`, `(` bounds with optional `LIMIT offset count` |
 | ZRANGESTORE | ✗ | not implemented |
-| ZLEXCOUNT | ✗ | not implemented |
-| BZPOPMIN | ✗ | not implemented |
-| BZPOPMAX | ✗ | not implemented |
-| ZMSCORE | ✗ | not implemented |
+| ZLEXCOUNT | ✓ | `-`, `+`, `[`, `(` bounds |
+| BZPOPMIN | ✓ | multi-key with timeout |
+| BZPOPMAX | ✓ | multi-key with timeout |
+| ZMSCORE | ✓ | multi-member score lookup |
 
 ## bitmaps
 
@@ -203,12 +203,12 @@ legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 | ECHO | ✓ | |
 | AUTH | ✓ | password and username/password forms |
 | QUIT | ✓ | |
-| INFO | ✓ | 7 sections: `server`, `clients`, `memory`, `persistence`, `stats`, `keyspace`, `replication` (call with no args for all sections) |
+| INFO | ✓ | 7 sections: `server`, `clients`, `memory` (with `used_memory_peak`, `mem_fragmentation_ratio`), `persistence` (with `rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`), `stats` (with `instantaneous_ops_per_sec`, `rejected_connections`, `expired_keys`, `evicted_keys`, `keyspace_hits`/`misses`), `keyspace`, `replication` (call with no args for all sections) |
 | DBSIZE | ✓ | |
 | FLUSHDB | ✓ | ASYNC mode supported |
 | FLUSHALL | ✓ | ASYNC mode supported; single-database, equivalent to FLUSHDB |
-| BGSAVE | ✓ | writes per-shard snapshots to `data-dir` (awaits completion across shards) |
-| BGREWRITEAOF | ✓ | writes a fresh snapshot and truncates each shard's AOF |
+| BGSAVE | ✓ | non-blocking forkless point-in-time snapshot per shard; background disk/crypto I/O with AOF delta replay; returns immediately (check `INFO persistence` or `LASTSAVE`) |
+| BGREWRITEAOF | ✓ | non-blocking forkless background snapshot and AOF re-anchoring with post-snapshot delta replay; returns immediately (check `INFO persistence`) |
 | TIME | ✓ | |
 | LASTSAVE | ✓ | unix timestamp of last successful save |
 | ROLE | ✓ | returns master/slave role and replication info |
@@ -234,7 +234,7 @@ legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 | SHUTDOWN | ✗ | send SIGTERM to `ember-server` |
 | DEBUG | ✗ | not implemented |
 | CONFIG RESETSTAT | ✗ | not implemented |
-| CLIENT KILL | ✗ | not implemented |
+| CLIENT KILL | ✓ | legacy `ip:port` and filter forms (`ID`, `ADDR`, `TYPE`, `SKIPME`) |
 | CLIENT PAUSE | ✗ | not implemented |
 | CLIENT UNPAUSE | ✗ | not implemented |
 | CLIENT NO-EVICT | ✗ | not implemented |
@@ -261,7 +261,7 @@ single-shard transactions are atomic because each shard executes requests serial
 
 cross-shard transactions execute commands in order but are not globally atomic, and a mid-transaction error does not roll back commands already applied to other shards (the same constraint as Redis Cluster). to guarantee atomicity across related keys, co-locate them on the same shard using a `{tag}` hash tag such as `{user:42}:balance` and `{user:42}:name`.
 
-blocking commands (`BLPOP`, `BRPOP`) inside `MULTI` return an error.
+blocking commands (`BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`) inside `MULTI` return an error.
 
 ## cluster commands
 
@@ -287,7 +287,7 @@ see [production-checklist.md](production-checklist.md#7-clustering) for setup an
 | MIGRATE | ✓ | cluster mode only; targets known cluster nodes |
 | RESTORE | ~ | used by MIGRATE |
 | ASKING | ✓ | allows access to importing slots during migration |
-| CLUSTER REPLICAS | ✗ | not implemented |
+| CLUSTER REPLICAS | ✓ | lists replicas of a primary in `CLUSTER NODES` format |
 | CLUSTER SLAVES | ✗ | not implemented |
 | CLUSTER RESET | ✗ | not implemented |
 | CLUSTER SAVECONFIG | ✗ | not implemented |
@@ -305,9 +305,9 @@ see [production-checklist.md](production-checklist.md#7-clustering) for setup an
 | ACL SETUSER | ✓ | commands, categories, key patterns, channel patterns |
 | ACL DELUSER | ✓ | |
 | ACL CAT | ✓ | lists command categories |
-| ACL LOG | ✗ | not implemented |
-| ACL SAVE | ✗ | not implemented; use `--aclfile` to persist users across restarts |
-| ACL LOAD | ✗ | not implemented |
+| ACL LOG | ✓ | bounded 128-entry ring buffer of coalesced security denials (`ACL LOG [count \| RESET]`) |
+| ACL SAVE | ✓ | atomically persists active ACL users to the configured `--aclfile` |
+| ACL LOAD | ✓ | validates and reloads ACL users from the configured `--aclfile` at runtime |
 
 ## commands out of scope or unimplemented
 

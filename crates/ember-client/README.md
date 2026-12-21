@@ -4,7 +4,8 @@ async Rust client for [ember](https://github.com/kacy/ember), a low-latency dist
 
 ## features
 
-- typed API for common commands (strings, keys, lists, hashes, sets, sorted sets, bitmaps, server, pub/sub, slowlog)
+- typed API for common commands (strings, keys, lists, hashes, sets, sorted sets, bitmaps, server/config/ACL/client, pub/sub, slowlog)
+- async connection pooling (`Pool`, `PoolConfig`, `PooledClient`, `PoolStatus`)
 - pipelining to batch commands into a single round trip
 - optional TLS via the `tls` cargo feature (enabled by default)
 - optional vector commands via the `vector` cargo feature
@@ -34,6 +35,39 @@ async fn main() -> Result<(), ember_client::ClientError> {
     Ok(())
 }
 ```
+
+## connection pooling
+
+`Pool` manages a bounded set of reusable connections backed by a Tokio semaphore and a LIFO idle queue. cloning a `Pool` is cheap and shares the same connection limit across tasks.
+
+```rust
+use std::time::Duration;
+use ember_client::{Pool, PoolConfig};
+
+#[tokio::main]
+async fn main() -> Result<(), ember_client::ClientError> {
+    let config = PoolConfig::new("127.0.0.1", 6379)
+        .with_max_size(16)
+        .with_acquire_timeout(Duration::from_secs(5))
+        .with_idle_timeout(Duration::from_secs(60))
+        .with_test_on_checkout(false);
+
+    let pool = Pool::new(config);
+
+    let mut conn = pool.get().await?;
+    conn.set("greeting", "hello").await?;
+    let val = conn.get("greeting").await?;
+    println!("{val:?}");
+    // healthy connections return to the pool automatically on drop
+    Ok(())
+}
+```
+
+`PoolConfig` defaults to `max_size = 16` (`0` is clamped to `1`), `acquire_timeout = 5s`, `idle_timeout = Some(60s)`, and `test_on_checkout = false`. builder methods cover auth (`with_password`, `with_username`, `with_credentials`), TLS (`with_tls`), per-connection timeouts (`with_client_config`), and pool sizing/health (`with_max_size`, `with_acquire_timeout`, `with_idle_timeout`, `with_test_on_checkout`).
+
+`Pool::status()` returns a `PoolStatus` snapshot (`size`, `available`, `max_size`), and `Pool::config()` returns `&PoolConfig`.
+
+`PooledClient` implements `Deref<Target = Client>` and `DerefMut`, so every typed command method works directly. broken connections are discarded on drop rather than recycled; callers can also inspect `is_broken()`, call `mark_broken()` to dispose a connection on drop, or call `detach()` to take ownership of the underlying `Client` (for example before `subscribe` or `psubscribe`).
 
 ## pipelining
 
@@ -71,7 +105,13 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `get` | `get(key)` | `Option<Bytes>` |
 | `set` | `set(key, value)` | `()` |
 | `set_ex` | `set_ex(key, value, seconds)` | `()` |
+| `set_px` | `set_px(key, value, millis)` | `()` |
+| `set_nx` | `set_nx(key, value)` | `bool` |
+| `set_xx` | `set_xx(key, value)` | `bool` |
 | `getdel` | `getdel(key)` | `Option<Bytes>` |
+| `getex` | `getex(key, option)` | `Option<Bytes>` (`option` is `Option<GetExOption>`) |
+| `getrange` | `getrange(key, start, end)` | `Bytes` |
+| `setrange` | `setrange(key, offset, value)` | `i64` (new length) |
 | `getset` | `getset(key, value)` | `Option<Bytes>` (old value) |
 | `append` | `append(key, value)` | `i64` (new length) |
 | `strlen` | `strlen(key)` | `i64` |
@@ -103,7 +143,12 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `key_type` | `key_type(key)` | `String` |
 | `keys` | `keys(pattern)` | `Vec<Bytes>` |
 | `rename` | `rename(key, newkey)` | `()` |
-| `scan` | `scan(cursor, match, count)` | `ScanPage` |
+| `copy` | `copy(source, destination, replace)` | `bool` |
+| `touch` | `touch(&[key, ...])` | `i64` |
+| `randomkey` | `randomkey()` | `Option<Bytes>` |
+| `memory_usage` | `memory_usage(key)` | `Option<i64>` |
+| `object_encoding` | `object_encoding(key)` | `Option<String>` |
+| `scan` | `scan(cursor, count, pattern)` | `ScanPage` |
 
 ### lists
 
@@ -113,8 +158,17 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `rpush` | `rpush(key, &[value, ...])` | `i64` |
 | `lpop` | `lpop(key)` | `Option<Bytes>` |
 | `rpop` | `rpop(key)` | `Option<Bytes>` |
+| `lpop_count` | `lpop_count(key, count)` | `Vec<Bytes>` |
+| `rpop_count` | `rpop_count(key, count)` | `Vec<Bytes>` |
 | `lrange` | `lrange(key, start, stop)` | `Vec<Bytes>` |
 | `llen` | `llen(key)` | `i64` |
+| `lindex` | `lindex(key, index)` | `Option<Bytes>` |
+| `lset` | `lset(key, index, value)` | `()` |
+| `ltrim` | `ltrim(key, start, stop)` | `()` |
+| `lrem` | `lrem(key, count, value)` | `i64` |
+| `lpos` | `lpos(key, element)` | `Option<i64>` |
+| `linsert` | `linsert(key, position, pivot, value)` | `i64` (`position` is `ListInsertPosition`) |
+| `lmove` | `lmove(source, destination, src_dir, dst_dir)` | `Option<Bytes>` |
 | `lmpop` | `lmpop(&[key, ...], direction, count)` | `Option<(String, Vec<Bytes>)>` |
 
 ### hashes
@@ -129,10 +183,12 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `hexists` | `hexists(key, field)` | `bool` |
 | `hlen` | `hlen(key)` | `i64` |
 | `hincrby` | `hincrby(key, field, delta)` | `i64` |
+| `hincrbyfloat` | `hincrbyfloat(key, field, delta)` | `f64` |
 | `hkeys` | `hkeys(key)` | `Vec<Bytes>` |
 | `hvals` | `hvals(key)` | `Vec<Bytes>` |
 | `hrandfield` | `hrandfield(key, count)` | `Vec<Bytes>` |
 | `hrandfield_withvalues` | `hrandfield_withvalues(key, count)` | `Vec<(Bytes, Bytes)>` |
+| `hscan` | `hscan(key, cursor, count, pattern)` | `HashScanPage` |
 
 ### sets
 
@@ -142,9 +198,19 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `srem` | `srem(key, &[member, ...])` | `i64` |
 | `smembers` | `smembers(key)` | `Vec<Bytes>` |
 | `sismember` | `sismember(key, member)` | `bool` |
+| `smismember` | `smismember(key, &[member, ...])` | `Vec<bool>` |
 | `scard` | `scard(key)` | `i64` |
+| `spop` | `spop(key, count)` | `Vec<Bytes>` (`count` is `Option<usize>`) |
+| `srandmember` | `srandmember(key, count)` | `Vec<Bytes>` (`count` is `Option<i64>`) |
 | `smove` | `smove(src, dst, member)` | `bool` |
+| `sunion` | `sunion(&[key, ...])` | `Vec<Bytes>` |
+| `sinter` | `sinter(&[key, ...])` | `Vec<Bytes>` |
+| `sdiff` | `sdiff(&[key, ...])` | `Vec<Bytes>` |
+| `sunionstore` | `sunionstore(dest, &[key, ...])` | `i64` |
+| `sinterstore` | `sinterstore(dest, &[key, ...])` | `i64` |
+| `sdiffstore` | `sdiffstore(dest, &[key, ...])` | `i64` |
 | `sintercard` | `sintercard(&[key, ...], limit)` | `i64` (`None` = no limit) |
+| `sscan` | `sscan(key, cursor, count, pattern)` | `SetScanPage` |
 
 ### sorted sets
 
@@ -153,13 +219,25 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `zadd` | `zadd(key, &[(score, member), ...])` | `i64` (new members) |
 | `zrange` | `zrange(key, start, stop)` | `Vec<Bytes>` |
 | `zrange_withscores` | `zrange_withscores(key, start, stop)` | `Vec<(Bytes, f64)>` |
+| `zrevrange` | `zrevrange(key, start, stop)` | `Vec<Bytes>` |
+| `zrevrange_withscores` | `zrevrange_withscores(key, start, stop)` | `Vec<(Bytes, f64)>` |
+| `zrangebyscore` | `zrangebyscore(key, min, max)` | `Vec<Bytes>` |
+| `zrangebyscore_withscores` | `zrangebyscore_withscores(key, min, max)` | `Vec<(Bytes, f64)>` |
+| `zrevrangebyscore` | `zrevrangebyscore(key, max, min)` | `Vec<Bytes>` |
+| `zrevrangebyscore_withscores` | `zrevrangebyscore_withscores(key, max, min)` | `Vec<(Bytes, f64)>` |
+| `zcount` | `zcount(key, min, max)` | `i64` |
+| `zincrby` | `zincrby(key, increment, member)` | `f64` |
 | `zscore` | `zscore(key, member)` | `Option<f64>` |
 | `zrank` | `zrank(key, member)` | `Option<i64>` |
+| `zrevrank` | `zrevrank(key, member)` | `Option<i64>` |
 | `zrem` | `zrem(key, &[member, ...])` | `i64` |
 | `zcard` | `zcard(key)` | `i64` |
+| `zpopmin` | `zpopmin(key, count)` | `Vec<(Bytes, f64)>` (`count` is `Option<usize>`) |
+| `zpopmax` | `zpopmax(key, count)` | `Vec<(Bytes, f64)>` (`count` is `Option<usize>`) |
 | `zmpop` | `zmpop(&[key, ...], order, count)` | `Option<(String, Vec<(Bytes, f64)>)>` |
 | `zrandmember` | `zrandmember(key, count)` | `Vec<Bytes>` |
 | `zrandmember_withscores` | `zrandmember_withscores(key, count)` | `Vec<(Bytes, f64)>` |
+| `zscan` | `zscan(key, cursor, count, pattern)` | `ZScanPage` |
 
 ### bitmaps
 
@@ -171,7 +249,7 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `bitpos` | `bitpos(key, bit, range)` | `i64` (position of first matching bit, or `-1`) |
 | `bitop` | `bitop(op, dest, &[key, ...])` | `i64` (length of result string; `op` is `BitOp`) |
 
-### server
+### server, config, client, and ACL
 
 | command | signature | returns |
 |---------|-----------|---------|
@@ -179,9 +257,20 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `echo` | `echo(message)` | `Bytes` |
 | `dbsize` | `dbsize()` | `i64` |
 | `flushdb` | `flushdb()` | `()` |
+| `flushall` | `flushall()` | `()` |
 | `info` | `info(section)` | `String` |
 | `bgsave` | `bgsave()` | `String` |
 | `bgrewriteaof` | `bgrewriteaof()` | `String` |
+| `lastsave` | `lastsave()` | `i64` |
+| `time` | `time()` | `(u64, u64)` |
+| `acl_whoami` | `acl_whoami()` | `String` |
+| `acl_list` | `acl_list()` | `Vec<String>` |
+| `acl_users` | `acl_users()` | `Vec<String>` |
+| `client_id` | `client_id()` | `i64` |
+| `client_getname` | `client_getname()` | `Option<String>` |
+| `client_setname` | `client_setname(name)` | `()` |
+| `config_get` | `config_get(pattern)` | `Vec<(String, String)>` |
+| `config_set` | `config_set(param, value)` | `()` |
 
 ### slowlog
 
@@ -272,12 +361,54 @@ for r in results {
 
 ## public types
 
-### `ScanPage`
+### `PoolStatus`
+
+```rust
+pub struct PoolStatus {
+    pub size: usize,      // live connections (in-use + idle)
+    pub available: usize, // idle connections ready for reuse
+    pub max_size: usize,  // configured concurrency limit
+}
+```
+
+### `ScanPage`, `HashScanPage`, `SetScanPage`, `ZScanPage`
 
 ```rust
 pub struct ScanPage {
-    pub cursor: u64,  // 0 means iteration is complete
+    pub cursor: u64, // 0 means iteration is complete
     pub keys: Vec<Bytes>,
+}
+
+pub struct HashScanPage {
+    pub cursor: u64,
+    pub fields: Vec<(Bytes, Bytes)>,
+}
+
+pub struct SetScanPage {
+    pub cursor: u64,
+    pub members: Vec<Bytes>,
+}
+
+pub struct ZScanPage {
+    pub cursor: u64,
+    pub members: Vec<(Bytes, f64)>,
+}
+```
+
+### `GetExOption` and `ListInsertPosition`
+
+```rust
+pub enum GetExOption {
+    Ex(u64),
+    Px(u64),
+    ExAt(u64),
+    PxAt(u64),
+    Persist,
+}
+
+pub enum ListInsertPosition {
+    Before,
+    After,
 }
 ```
 
@@ -313,46 +444,82 @@ pub struct SimResult {
 
 ## pipeline builder
 
-all pipeline methods mirror the async API. the builder is chainable and defers framing until `execute_pipeline` is called.
+`Pipeline` methods mirror the async API. the builder is chainable and defers framing until `execute_pipeline` is called (`Pipeline::with_capacity`, `len`, `is_empty`, `clear`, and `push_cmd` are also available for building batches in loops).
 
 | method | notes |
 |--------|-------|
 | `get(key)` | |
 | `set(key, value)` | |
+| `set_ex(key, value, seconds)` | |
+| `set_px(key, value, millis)` | |
+| `set_nx(key, value)` | |
+| `getdel(key)` | |
+| `getset(key, value)` | |
+| `append(key, value)` | |
+| `strlen(key)` | |
+| `incr(key)` | |
+| `decr(key)` | |
+| `incrby(key, delta)` | |
+| `decrby(key, delta)` | |
+| `incr_by_float(key, delta)` | |
+| `mget(&[key, ...])` | |
+| `mset(&[(key, value), ...])` | |
 | `del(&[key, ...])` | |
+| `unlink(&[key, ...])` | |
 | `exists(&[key, ...])` | |
 | `expire(key, seconds)` | |
 | `pexpire(key, millis)` | |
 | `ttl(key)` | |
-| `incr(key)` | |
-| `decr(key)` | |
-| `incrby(key, delta)` | |
-| `strlen(key)` | |
-| `incr_by_float(key, delta)` | |
-| `unlink(&[key, ...])` | |
-| `rename(key, newkey)` | |
+| `pttl(key)` | |
+| `persist(key)` | |
 | `key_type(key)` | |
 | `keys(pattern)` | |
-| `echo(message)` | |
+| `rename(key, newkey)` | |
+| `copy(source, destination, replace)` | |
+| `touch(&[key, ...])` | |
 | `lpush(key, &[value, ...])` | |
 | `rpush(key, &[value, ...])` | |
 | `lpop(key)` | |
 | `rpop(key)` | |
 | `llen(key)` | |
+| `lrange(key, start, stop)` | |
+| `lindex(key, index)` | |
+| `ltrim(key, start, stop)` | |
 | `hget(key, field)` | |
+| `hgetall(key)` | |
 | `hset(key, &[(field, value), ...])` | |
 | `hdel(key, &[field, ...])` | |
+| `hexists(key, field)` | |
+| `hlen(key)` | |
+| `hkeys(key)` | |
+| `hvals(key)` | |
 | `hincrby(key, field, delta)` | |
+| `hincrbyfloat(key, field, delta)` | |
 | `hmget(key, &[field, ...])` | |
 | `sadd(key, &[member, ...])` | |
 | `srem(key, &[member, ...])` | |
+| `smembers(key)` | |
+| `sismember(key, member)` | |
 | `scard(key)` | |
+| `smove(src, dst, member)` | |
 | `zadd(key, &[(score, member), ...])` | |
+| `zrem(key, &[member, ...])` | |
 | `zcard(key)` | |
 | `zscore(key, member)` | |
-| `publish(channel, message)` | |
+| `zrank(key, member)` | |
+| `zrevrank(key, member)` | |
+| `zrange(key, start, stop)` | |
+| `zrevrange(key, start, stop)` | |
+| `zcount(key, min, max)` | |
+| `zincrby(key, increment, member)` | |
 | `ping()` | |
-| `send(&[arg, ...])` | raw escape hatch |
+| `echo(message)` | |
+| `dbsize()` | |
+| `info(section)` | |
+| `lastsave()` | |
+| `publish(channel, message)` | |
+| `send(&[arg, ...])` | raw escape hatch (chainable) |
+| `push_cmd(&[arg, ...])` | raw escape hatch (in-place `&mut self`) |
 
 ## errors
 

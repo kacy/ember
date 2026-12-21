@@ -16,7 +16,7 @@ ember supports two client paths:
 
 ### rust (`ember-client`, RESP3)
 
-`ember-client` is an async RESP3 Rust client with pipelining, pub/sub, TLS, and optional `vector` commands. see [crates/ember-client/README.md](../crates/ember-client/README.md) for the full API.
+`ember-client` is an async RESP3 Rust client with connection pooling (`Pool`), pipelining, pub/sub, TLS, and optional `vector` commands. see [crates/ember-client/README.md](../crates/ember-client/README.md) for the full API.
 
 ```toml
 [dependencies]
@@ -40,7 +40,7 @@ async fn main() -> Result<(), ember_client::ClientError> {
 
 ### go (`ember-go`, gRPC)
 
-see [clients/ember-go/README.md](../clients/ember-go/README.md). requires `ember-server` built with `--features grpc` (listens on port `6380` by default).
+see [clients/ember-go/README.md](../clients/ember-go/README.md). implements all 130 gRPC RPCs including bidirectional streaming `Pipeline`; requires `ember-server` built with `--features grpc` (listens on port `6380` by default).
 
 ```bash
 go get github.com/kacy/ember-go
@@ -80,7 +80,7 @@ for authentication and TLS, pass `ember.WithPassword("secret")`, `ember.WithUser
 
 ### python (`ember-py`, gRPC)
 
-see [clients/ember-py/README.md](../clients/ember-py/README.md).
+see [clients/ember-py/README.md](../clients/ember-py/README.md). implements all 130 gRPC RPCs including bidirectional streaming `Pipeline`.
 
 ```bash
 pip install ember-py
@@ -98,7 +98,7 @@ pass `password="secret"`, `username="alice"`, and `tls=True` (or `root_certifica
 
 ### typescript / node.js (`emberdb`, gRPC)
 
-see [clients/ember-ts/README.md](../clients/ember-ts/README.md). the npm package is published as `emberdb`.
+see [clients/ember-ts/README.md](../clients/ember-ts/README.md). implements all 130 gRPC RPCs including bidirectional streaming `Pipeline`; the npm package is published as `emberdb`.
 
 ```bash
 npm install emberdb
@@ -318,7 +318,7 @@ rdb := redis.NewClient(&redis.Options{
 })
 ```
 
-when using ACL users loaded via `--aclfile` or created with `ACL SETUSER`, pass both `username` and `password` in your client config.
+when using ACL users loaded via `--aclfile` (or persisted with `ACL SAVE`) or created with `ACL SETUSER`, pass both `username` and `password` in your client config.
 
 ## cluster mode
 
@@ -334,11 +334,12 @@ redis-cli -h 127.0.0.1 -p 6379 -a secret
 redis-cli -h 127.0.0.1 -p 6381 --tls --cacert ca.crt
 ```
 
-`ember-cli` adds tab completion, syntax highlighting, inline help, cluster subcommands, and a built-in benchmark tool:
+`ember-cli` adds dynamic `COMMAND_TABLE`-driven tab completion, syntax highlighting, inline help, `doctor` health checks, cluster subcommands, and a built-in benchmark tool:
 
 ```bash
 ember-cli
 ember-cli -a secret
+ember-cli doctor
 ember-cli -p 6381 --tls --tls-ca-cert ca.crt PING
 ember-cli cluster info
 ember-cli cluster nodes

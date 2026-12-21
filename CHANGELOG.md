@@ -3,11 +3,21 @@
 ## unreleased
 
 ### added
+- offline at-rest encryption key rotation (`ember-server --rotate-key --data-dir ... --encryption-key-file ... --new-encryption-key-file ...`) using a two-phase stage, read-back verify, and atomic swap protocol with data directory locking (#493)
+- standalone `cargo-fuzz` suite (`fuzz/`) covering RESP parsing, AOF decoding, snapshot decoding, and gossip/cluster codecs, plus deterministic stable-Rust regression suites (`fuzz_regression.rs`) and multi-node cluster chaos integration tests (#493)
+- 130/130 gRPC RPC parity and bidirectional streaming `Pipeline` across `ember-go`, `ember-py`, and `ember-ts` (`emberdb`), backed by live-server E2E CI suites (#493)
+- production ops commands: `ACL SAVE`, `ACL LOAD`, `ACL LOG [count | RESET]`, `CLIENT KILL` (legacy `ip:port` and `ID`/`ADDR`/`TYPE`/`SKIPME` filters), and `CLUSTER REPLICAS`
+- Redis parity commands: `HMSET`, `RENAMENX`, `LPUSHX`, `RPUSHX`, `ZMSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `BZPOPMIN`, and `BZPOPMAX`
+- expanded `INFO` observability fields: `instantaneous_ops_per_sec` and `rejected_connections` in `INFO stats`; `used_memory_peak`, `used_memory_peak_human`, and `mem_fragmentation_ratio` in `INFO memory`; `persistence_enabled`, `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, and `aof_rewrite_in_progress` in `INFO persistence`
+- async connection pooling (`Pool`, `PoolConfig`, `PooledClient`, `PoolStatus`) and expanded typed command and `Pipeline` coverage in `ember-client`
+- `ember-cli doctor` health diagnostic command and dynamic `COMMAND_TABLE`-driven REPL completions and help catalog
+- expanded Criterion micro-benchmarks and automated benchmark regression CI (`bench/check-regression.py`, `.github/workflows/bench.yml`)
 - ACL pub/sub channel rules matching Redis 7 (`&pattern`, `allchannels`/`&*`, `resetchannels`), shown in `ACL LIST` and `ACL GETUSER`. new users start with no channel access (default user keeps all channels), `PSUBSCRIBE` requires an exact pattern rule match, and active subscribers disconnect if their channel permission is revoked (#483)
 - `protected-mode` config (`--protected-mode`, `EMBER_PROTECTED_MODE`, default `yes`); docker compose and Helm chart (`ember.protectedMode`) default to `no` for private container networks (#479)
 - TLS and ACL username support in `ember-go` (`WithTLS`, `WithUsername`), `ember-py` (`tls`, `root_certificates`, `username`), and `ember-ts` (`tls`, `rootCerts`, `username`) (#478)
 
 ### changed
+- `BGSAVE`, `BGREWRITEAOF`, `--save-interval`, and encrypted AOF auto-rekey now run non-blocking forkless point-in-time background snapshots with pre-mutation CoW capture, 256-key cooperative draining, `spawn_blocking` I/O and encryption with an explicit `SnapshotMsg::Finish` sentinel, `post_snapshot_aof` delta replay, and two-phase `SIGTERM` shutdown draining (#493)
 - pub/sub now uses one bounded inbox per subscriber (1,024 messages) instead of polling per-channel receivers, preventing missed messages when subscribed to many channels; `UNSUBSCRIBE` stops delivery immediately and `PUBLISH` counts only delivered subscribers (#487)
 - failover elections now rank replicas by replication offset carried in gossip pings/acks (500 ms base delay + 1 s per further-ahead replica + up to 500 ms jitter). gossip wire format changed and is incompatible with older nodes (#486)
 - local shard routing now hashes cluster `{tag}` hash tags (`extract_hash_tag`) so tagged keys land on the same shard for `RENAME`, `COPY`, and single-shard transactions; existing persisted data using tagged keys may map to different shards (#482)
@@ -23,6 +33,7 @@
 - cluster mode command hot path now reads cluster and migration state once under a shared lock instead of taking a global async mutex per command, lifting throughput from 320k to ~860k ops/s (P=1) and ~2.3M ops/s (P=16) on 32 cores (#453)
 
 ### fixes
+- cluster gossip now relays `RoleChanged` and `SlotsChanged` updates epidemically, piggybacks `local_role` anti-entropy on `Ping`/`Ack`, tracks `role_incarnations` separately from liveness incarnations, and avoids certifying stale `Welcome` roles or empty `SlotsChanged` role flips
 - `CLUSTER REPLICATE` now wakes and clears blocked `BLPOP`/`BRPOP` clients so streamed primary pushes cannot diverge replica list state (#485)
 - expiry and `MIGRATE` fixes: lazy expiration emits `expired` keyspace events, `EXPIREAT`/`EXPIRETIME` follow wall-clock steps (NTP/VM resume), and `MIGRATE` retries if the source key changes before deletion (#484)
 - config and command edge cases: reject zero `stats-poll-interval-secs` / `replication-broadcast-capacity`; support IPv6 `--host` (`::`, `::1`); reject `CONFIG SET maxmemory` below 1 byte/shard; serialize `CONFIG REWRITE`; fix `slowlog-max-len 0`; keep 300 s write timeout active when `idle-timeout-secs = 0`; `BITOP` over empty keys deletes destination; fix `PEXPIRETIME` overflow past `i64::MAX`, exact `2^63` float formatting, and trailing `VADD_BATCH` options (#481)

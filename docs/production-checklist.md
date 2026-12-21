@@ -123,7 +123,7 @@ under every policy, writes reach the OS before their replies are sent, so a cras
 
 **snapshots**
 
-`BGSAVE` writes a point-in-time snapshot per shard (`shard-{id}.snap`) into `data-dir`. unlike Redis, ember does not `fork()`; each shard streams its keyspace to a temporary file, fsyncs it, and renames it into place, and `BGSAVE` awaits completion across all shards before returning.
+`BGSAVE` triggers a non-blocking, forkless point-in-time snapshot per shard (`shard-{id}.snap`) in `data-dir` and returns `Background saving started` immediately. unlike Redis, ember does not call `fork()` and does not block shards on disk or encryption I/O: pre-mutation copy-on-write capture preserves the point-in-time view while cooperative 256-key chunks stream to a background writer that fsyncs and atomically renames each snapshot into place. concurrent `BGSAVE` calls return `ERR Background save already in progress`. track progress and results with `rdb_bgsave_in_progress`, `rdb_last_save_time`, and `rdb_last_bgsave_status` in `INFO persistence` (or `LASTSAVE`).
 
 for periodic automatic snapshots, set `save-interval-secs` (or `--save-interval`):
 
@@ -139,7 +139,7 @@ put `data-dir` on an SSD. AOF writes are sequential, but spinning disks become a
 
 **aof compaction**
 
-over time the AOF grows as writes accumulate. run `BGREWRITEAOF` during low-traffic windows to write a fresh snapshot and truncate each shard's AOF back to a checkpoint for that snapshot. ensure the volume has enough free space for temporary snapshot files alongside existing data.
+over time the AOF grows as writes accumulate. run `BGREWRITEAOF` to trigger a non-blocking background snapshot and atomically re-anchor each shard's AOF with a checkpoint plus any writes that arrived during the save. it returns `Background append only file rewriting started` immediately and rejects overlapping rewrites with `ERR Background append only file rewriting already in progress`. monitor `aof_rewrite_in_progress` and `aof_last_bgrewrite_status` in `INFO persistence`, and ensure the volume has enough free space for temporary `.snap.tmp` files alongside existing data.
 
 ## 4. monitoring
 
@@ -188,13 +188,23 @@ use `SLOWLOG GET` to inspect commands that exceeded `slowlog-log-slower-than` (d
 
 - `INFO server`: `ember_version`, `process_id`, `uptime_in_seconds`, `shard_count`, `tcp_port`, `hz`, `config_file`
 - `INFO clients`: `connected_clients`, `max_clients`
-- `INFO memory`: `used_memory`, `used_memory_human`, `used_memory_rss`, `used_memory_rss_human`, `max_memory`, `max_memory_human`, `max_memory_effective`, `max_memory_effective_human`
-- `INFO persistence`: `aof_enabled`, `aof_last_bgrewrite_status`, `rdb_last_save_time`
-- `INFO stats`: `total_connections_received`, `total_commands_processed`, `expired_keys`, `evicted_keys`, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
+- `INFO memory`: `used_memory`, `used_memory_human`, `used_memory_peak`, `used_memory_peak_human`, `used_memory_rss`, `used_memory_rss_human`, `mem_fragmentation_ratio`, `max_memory`, `max_memory_human`, `max_memory_effective`, `max_memory_effective_human`
+- `INFO persistence`: `persistence_enabled`, `aof_enabled`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`, `rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`
+- `INFO stats`: `total_connections_received`, `total_commands_processed`, `instantaneous_ops_per_sec`, `rejected_connections`, `expired_keys`, `evicted_keys`, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
 - `INFO keyspace`: `db0:keys=...,expires=...,used_bytes=...`
 - `INFO replication`: `role`, `connected_replicas`, `sync_full` (on primaries) or `master_host`, `master_port`, `master_link_status` (on replicas)
 
 do not pass `INFO all`: ember matches exact section names and returns an empty string for unknown section names.
+
+**quick health check (`ember-cli doctor`)**
+
+run `ember-cli doctor` for a one-shot diagnostic report covering `PING` latency, server metadata, client utilization, memory, `DBSIZE`, `SLOWLOG LEN`, hit rate, persistence status, and cluster state:
+
+```bash
+ember-cli -H 10.0.1.42 -p 6379 --password-file /etc/ember/pass doctor
+```
+
+`doctor` flags warnings for OOM rejections, failed `BGSAVE` or `BGREWRITEAOF` runs, client counts at or above 90% of `maxclients`, and non-`ok` cluster states.
 
 ## 5. tls
 
@@ -235,15 +245,49 @@ requirepass = "a-long-random-string"
 
 **acl**
 
-for multi-tenant or multi-service setups, use ACLs to restrict each user's commands, key patterns, and pub/sub channel patterns. users created with `ACL SETUSER` live in memory only and are lost on restart. to persist users across restarts, store them in a separate ACL file (one `user <name> <rules...>` line per user, matching Redis syntax) and load it with `aclfile` (or `--aclfile`):
+for multi-tenant or multi-service setups, use ACLs to restrict each user's commands, key patterns, and pub/sub channel patterns. store users in an ACL file (one `user <name> <rules...>` line per user, matching Redis syntax) and load it at startup with `aclfile` (or `--aclfile`):
 
 ```toml
 aclfile = "/etc/ember/users.acl"
 ```
 
+with `aclfile` configured, you can manage persistence and auditing live:
+
+- `ACL SAVE`: atomically writes the active user list back to `aclfile` (temp file with `0600` permissions for new files or preserved existing permissions, fsync, atomic rename, and parent-directory fsync). without `aclfile`, runtime `ACL SETUSER` changes stay in memory only.
+- `ACL LOAD`: reads, validates, and atomically reloads all users from `aclfile` without a restart, invalidating open sessions whose credentials changed.
+- `ACL LOG [count | RESET]`: inspects or clears the bounded 128-entry ring buffer of coalesced authentication, command, key, and channel denials.
+
 as in Redis 7, a newly created user has no pub/sub channel access until granted `&pattern` rules or `allchannels`, which prevents arbitrary users from subscribing to keyspace notification channels.
 
 the same ACL users and rules apply to gRPC. gRPC clients send the password in the `authorization` metadata header and the username in the `username` header (defaulting to `default` when omitted).
+
+**terminating client connections**
+
+use `CLIENT LIST` to inspect active connections and `CLIENT KILL` to disconnect misbehaving or revoked clients without restarting:
+
+```text
+CLIENT KILL 10.0.1.50:48210
+CLIENT KILL ID 42
+CLIENT KILL TYPE normal SKIPME yes
+```
+
+**encryption at rest and offline key rotation**
+
+builds compiled with `--features encryption` encrypt `.snap` and `.aof` files with AES-256-GCM when `encryption-key-file` (or `--encryption-key-file`) is set. keep the 32-byte key file at `0600` permissions and back it up separately from `data-dir`.
+
+live in-place key rotation is not supported. to rotate keys offline, stop `ember-server`, run `--rotate-key` to re-encrypt every shard snapshot and AOF under the new key, then start the server with the new key file:
+
+```bash
+ember-server --rotate-key \
+  --data-dir /var/lib/ember \
+  --encryption-key-file /etc/ember/old.key \
+  --new-encryption-key-file /etc/ember/new.key
+
+ember-server --data-dir /var/lib/ember --appendonly \
+  --encryption-key-file /etc/ember/new.key
+```
+
+`--rotate-key` acquires `data-dir/.lock` so it cannot race a running server, stages and read-back verifies every file into `*.rotate.tmp` under the new key (preserving snapshot IDs and upgrading legacy v6 encrypted AOFs to v7), and only then atomically renames the files into place. any failure during staging removes all temporary files and leaves live data untouched.
 
 **protected mode**
 
@@ -304,7 +348,7 @@ for fault tolerance:
 - attach at least 1 replica per primary
 - place primaries and their replicas on separate hosts or availability zones
 
-a 3-primary / 3-replica cluster (6 nodes) tolerates the loss of any single node without downtime.
+a 3-primary / 3-replica cluster (6 nodes) tolerates the loss of any single node without downtime. verify replica attachment on any primary with `CLUSTER REPLICAS <primary-node-id>`.
 
 **failover**
 
@@ -333,13 +377,13 @@ while a slot migrates, the source serves keys it still owns and returns `ASK` re
 BGSAVE
 ```
 
-this writes a consistent per-shard snapshot (`shard-{id}.snap`) to `data-dir` and updates `LASTSAVE` once every shard finishes. with AOF enabled, the snapshots plus the AOF files together hold the full durable state.
+this triggers a non-blocking per-shard snapshot (`shard-{id}.snap`) in `data-dir` and updates `LASTSAVE` (and `rdb_last_save_time` / `rdb_last_bgsave_status` in `INFO persistence`) once every shard finishes. with AOF enabled, the snapshots plus the AOF files together hold the full durable state.
 
 **automated backups**
 
 either enable `save-interval-secs` in `ember.toml` or schedule a cron job that:
 
-1. runs `ember-cli BGSAVE` (or checks `LASTSAVE`)
+1. runs `ember-cli BGSAVE` and waits until `INFO persistence` reports `rdb_bgsave_in_progress:0` and `rdb_last_bgsave_status:ok` (or `LASTSAVE` advances)
 2. copies the contents of `data-dir` to remote storage (S3, GCS, etc.), copying `.snap` files before `.aof` files so the AOF tail is at least as recent as the snapshot
 
 if encryption at rest is enabled, back up your encryption key separately from the data directory.
