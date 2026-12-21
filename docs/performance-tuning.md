@@ -1,16 +1,10 @@
 # performance tuning
 
-most ember deployments do not need heroic tuning. the defaults are reasonable. when performance is off, the usual culprits are pipeline depth, connection behavior, key layout, or a memory limit that was set without much margin.
+most ember deployments run well on defaults. when throughput or latency is off, the usual causes are pipeline depth, client connection behavior, key layout, shard count, or a tight memory limit.
 
-this guide focuses on the knobs that actually matter first.
+## shard count
 
----
-
-## start with the default shard count
-
-by default, ember uses one shard per available CPU core. that is usually the right place to start.
-
-override it only when you have a specific reason:
+by default, ember runs one shard per logical CPU core (`std::thread::available_parallelism()`). override it when your hardware or container topology warrants it:
 
 ```bash
 # cli
@@ -20,85 +14,68 @@ ember-server --shards 8
 shards = 8
 ```
 
-practical advice:
+guidelines:
 
-- if the host has 8 real cores available to ember, start with 8 shards
-- if you run inside a container with a CPU limit, set `shards` explicitly
-- do not crank the shard count above the cores you can actually use and expect a free win
+- inside a container with a CPU quota, set `shards` explicitly to match the allocated cores so ember does not spawn shards for the entire host
+- on multi-socket or multi-CCD CPUs (such as a 16-core / 32-thread dual-CCD Ryzen 9 9950X), pinning `shards` to one L3 cache domain (for example `--shards 8`) can outperform using every logical thread (peaking at `6.96M` SET/s and `11µs` p99 vs `4.78M` SET/s at 32 shards in local benchmarks)
+- keep `shards` constant across restarts when persistence is enabled, because each shard owns its own `.aof` and `.snap` files
 
-more shards than cores usually just buys you more scheduler noise. fewer shards than cores can be fine for light workloads, but it leaves throughput on the table once the server gets busy.
+## pipeline depth
 
-## pipeline depth is the biggest lever
+pipeline depth is usually the biggest throughput lever. sending one command per round trip leaves shards mostly idle waiting on network I/O; batching commands lets the connection handler group requests per shard and dispatch them in batches.
 
-if you care about throughput, pipeline depth matters more than almost anything else.
+reference numbers from `ember-cli benchmark` (64B values, 50 clients, Ryzen 9 9950X, 32 shards; see [bench/README.md](../bench/README.md) for full `memtier_benchmark` and shard-scaling tables):
 
-one command at a time is easy to reason about, but it leaves a lot of performance sitting on the floor. once you start batching commands, ember can keep shards busy instead of waiting on round trips.
+| pipeline depth | SET throughput | GET throughput | notes |
+|---|---:|---:|---|
+| `P=1` | ~869k ops/s | ~879k ops/s | lowest latency (`689k-696k` ops/s on `memtier_benchmark`, 48c) |
+| `P=4` | ~2.44M ops/s | ~2.52M ops/s | strong gain with modest batching |
+| `P=16` | ~4.72M ops/s | ~4.97M ops/s | general throughput sweet spot (`3.86M` SET / `4.14M` GET on `memtier_benchmark`, `0.45-0.48ms` p99) |
+| `P=64` | ~6.71M ops/s | ~6.13M ops/s | higher in-flight memory; peak for large batches |
+| `P=256` | ~1.96M ops/s | ~3.32M ops/s | degrades due to cross-shard channel-batching fan-out |
 
-illustrative numbers from the repo benchmarks:
+use `P=1` when tail latency matters more than raw throughput, `P=4` to `P=16` for bulk writes and cache warmups, and avoid very deep pipelines (`P>=256`) unless you measure a real gain on your workload.
 
-| pipeline depth | typical SET throughput | notes |
-|---|---|---|
-| `P=1` | ~133k ops/sec | lowest latency |
-| `P=8` | ~900k ops/sec | good general-purpose setting |
-| `P=16` | ~1.76M ops/sec | common throughput sweet spot |
-| `P=64+` | diminishing returns | more in-flight memory, smaller gains |
+`max-pipeline-depth` (default `10000`) caps how many commands one connection can buffer at once. leave it alone unless you need to bound noisy clients further.
 
-good defaults:
+## connection behavior
 
-- use `P=1` when latency matters more than raw throughput
-- use `P=8` or `P=16` for bulk writes, cache warmups, and batch-heavy services
-- be skeptical of very deep pipelines unless you measured a real gain
+poor client connection habits hurt latency and memory even on a fast server:
 
-`max-pipeline-depth` exists to keep one noisy client from buffering an absurd amount of work on a single connection. leave it alone unless you have a reason to tighten it.
+- reuse connections through a bounded client-side pool instead of connecting per request
+- keep `idle-timeout-secs` (default `300`) enabled so leaked or idle clients are closed
+- tune `maxclients` (default `10000`) to match real concurrency; idle connections still hold read buffers
 
-## connection behavior matters more than people expect
+check connection health with:
 
-ember can handle a lot of clients, but lots of bad client behavior still adds up.
+- `INFO clients` (`connected_clients`, `max_clients`)
+- `/metrics` gauge `ember_connections_active`
+- `/metrics` counter `ember_connections_rejected`
 
-the basics:
+if `ember_connections_active` keeps rising while request rate stays flat, check client services for connection leaks.
 
-- reuse connections
-- use a bounded client-side pool
-- stop opening one connection per request
-- close dead or idle clients with `idle-timeout-secs` if your environment tends to leak them
+## memory tuning and key shape
 
-`maxclients` defaults to `10000`. that is generous, but it is not free. idle clients still hold buffers, and thousands of pointless connections are just wasted memory.
+shorter keys are often the simplest memory win. keys up to 24 bytes stay inline inside `CompactString` with zero heap allocation; longer keys allocate on the heap for every entry.
 
-watch these when things look odd:
+rough guidelines from local memory benchmarks:
 
-- `INFO clients` for current connection counts
-- `/metrics` for `ember_connected_clients`
-- `/metrics` for `ember_rejected_connections_total`
+- strings are the cheapest type (~200 B/key for short keys and 64B values)
+- small hashes (up to 32 fields) use a packed byte representation (~235 B/key for 5-field hashes) before promoting to an `IndexMap`
+- sorted sets use a dual-indexed `BlockList` + `AHashMap` (~115 B/member)
+- large collections are convenient, but giant single-key collections increase memory spikes and latency
 
-if connection count keeps climbing while traffic does not, assume a leak until proven otherwise.
+in practice:
 
-## memory tuning starts with key shape
+- keep key names short and consistent (ideally 24 bytes or less)
+- group related small attributes into hashes where appropriate
+- set TTLs on cache keys and check tracked vs resident memory with `INFO memory` and `ember_memory_used_bytes`
 
-the easiest memory win is usually shorter keys, not a different server setting.
+## key layout for sharding
 
-an 8-byte key and a 64-byte key both point to the same value, but the longer one keeps costing you memory on every entry. at scale, that difference is real.
+ember routes keys by hashing their `{tag}` hash tag (or the full key when no tag is present). if related keys land on different shards, multi-key operations fan out across shards, and `RENAME`/`COPY` return an error.
 
-rough rules of thumb:
-
-- strings are the cheapest data type
-- lists, sets, hashes, and sorted sets have extra container overhead
-- hashes are pretty efficient when you have a handful of related fields
-- very large collections are convenient, but they are not cheap
-
-the exact number depends on key length, value length, and data type, so treat any fixed "bytes per key" number as a ballpark figure, not gospel.
-
-what to do in practice:
-
-- keep keys short and boring
-- pack related fields into hashes when it makes sense
-- avoid giant one-key collections if you care about memory or latency
-- validate your assumptions with `INFO memory` and `ember_memory_used_bytes`
-
-## design keys for the execution model
-
-ember is sharded. if related keys always land on different shards, some operations get more expensive than they need to be.
-
-use hash tags when you want related keys to stay together:
+use hash tags when you want related keys on the same shard:
 
 ```text
 {user:1234}:profile
@@ -106,63 +83,43 @@ use hash tags when you want related keys to stay together:
 {user:1234}:sessions
 ```
 
-that keeps those keys on the same shard and helps commands like `MGET` avoid extra fan-out.
+co-locating related keys keeps `MGET`/`MSET` on one shard and makes `MULTI`/`EXEC` transactions over those keys single-shard atomic.
 
-two more habits help a lot:
+avoid unbounded O(N) reads on large collections: use `SSCAN`, `HSCAN`, and `ZSCAN` instead of `SMEMBERS`, `HGETALL`, or `LRANGE 0 -1` when collections can grow large.
 
-- set TTLs on data that is supposed to expire
-- paginate large collections instead of reading them all in one command
+## benchmarking your workload
 
-`SMEMBERS`, `HGETALL`, and `LRANGE 0 -1` are fine on small collections. they are a bad surprise on huge ones.
-
-if a collection can grow without a hard ceiling, plan on using:
-
-- `SSCAN`
-- `HSCAN`
-- `ZSCAN`
-
-## benchmark like you mean it
-
-the built-in benchmark command is the fastest way to get a feel for how your setup behaves:
+use the built-in benchmark tool to measure your actual payload sizes and pipeline depths:
 
 ```bash
-# simple GET/SET run
+# standard GET/SET run
 ember-cli benchmark -t set,get -P 16 -c 50
 
-# mix in other data types
+# other data types
 ember-cli benchmark -t lpush,sadd,zadd,hset,hget -P 16
 
 # larger payloads
 ember-cli benchmark -d 1024 -P 16
 
-# avoid hammering the same tiny keyset
+# realistic keyspace size
 ember-cli benchmark -t get,set --keyspace 1000000
 ```
 
-`redis-benchmark` also works directly against ember:
+`memtier_benchmark` and `redis-benchmark` also work directly against ember (note that Redis 7's `redis-benchmark` uses a 250 ms timer loop that can clip throughput above 1-2M ops/s on fast CPUs, so prefer `memtier_benchmark` or `ember-cli benchmark` for multi-million ops/s tests).
 
-```bash
-redis-benchmark -h 127.0.0.1 -p 6379 -n 1000000 -c 50 -P 16 -t set,get
-```
+when evaluating results:
 
-when reading results:
+- warm the keyspace before measuring read latency
+- size `--keyspace` to avoid testing only a handful of hot keys
+- track p99 latency alongside ops/sec
 
-- warm the keyspace before judging read performance
-- use a realistic keyspace size so one hot key does not fake a great result
-- compare on the same hardware, not across random machines
-- care about p99, not just average latency
+## quick tuning checklist
 
-if you only remember one thing from this section, make it this: benchmark the shape of traffic you actually have, not the traffic that makes the graph look nicest.
+when ember is slower than expected, check these in order:
 
-## a short checklist
-
-if ember is slower than you expected, check these in order:
-
-1. are clients pipelining at all?
-2. are you using one shard per available core?
-3. are clients reusing connections instead of reconnecting constantly?
-4. are large collections or all-at-once reads blocking shards?
-5. are keys longer than they need to be?
-6. are you benchmarking a real keyspace or one hot key?
-
-that usually gets you to the answer faster than hunting for obscure kernel flags.
+1. are clients pipelining commands?
+2. does `shards` match the available CPU cores (or a single L3 cache domain on multi-CCD CPUs)?
+3. are clients pooling connections instead of reconnecting?
+4. are large O(N) commands showing up in `SLOWLOG GET`?
+5. are key names and values sized reasonably?
+6. is your benchmark testing a realistic keyspace rather than one hot key?

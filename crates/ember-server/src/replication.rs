@@ -883,6 +883,21 @@ impl ReplicationClient {
         info!(primary_id = %primary_id, "handshake ok, loading full sync");
         *backoff = INITIAL_BACKOFF;
 
+        let snapshot_offsets = self.run_full_sync(&mut stream, primary_shards).await?;
+        info!("full sync applied, starting incremental replay");
+
+        self.run_incremental_replay(&mut stream, &snapshot_offsets)
+            .await
+    }
+
+    /// Flushes local state, loads schemas and per-shard snapshots from the
+    /// primary, acknowledges their offsets, and returns the per-shard snapshot
+    /// offsets.
+    async fn run_full_sync(
+        &self,
+        stream: &mut BufReader<Conn>,
+        primary_shards: u16,
+    ) -> io::Result<Vec<u64>> {
         // Mark syncing and zero the advertised offset BEFORE flushing local
         // data so a mid-sync failure or failover election never treats an
         // empty/partial replica as caught up.
@@ -896,13 +911,48 @@ impl ReplicationClient {
             .await
             .map_err(|e| io::Error::other(format!("flush before sync failed: {e}")))?;
 
-        // receive per-shard snapshots and the offset each one covers
         let shard_count = usize::from(primary_shards);
         let mut batch = Batch::new(shard_count);
         let mut snapshot_offsets = vec![0u64; shard_count];
         // the snapshot buffer holds the largest shard's snapshot, so it is
         // freed once the full sync is in, not kept for the whole stream
         let mut snap_buf = Vec::new();
+
+        let mut tag = self.read_full_sync_schemas(stream, &mut snap_buf).await?;
+        for i in 0..primary_shards {
+            if i > 0 {
+                tag = stream.read_u8().await?;
+            }
+            let (shard_id, offset) = self
+                .read_and_apply_shard_snapshot(stream, tag, shard_count, &mut snap_buf, &mut batch)
+                .await?;
+            snapshot_offsets[usize::from(shard_id)] = offset;
+        }
+        drop(snap_buf);
+        batch.apply(&self.engine).await?;
+
+        let mut acks = Vec::with_capacity(shard_count.saturating_mul(ACK_FRAME_LEN));
+        for (shard, &offset) in snapshot_offsets.iter().enumerate() {
+            let shard_u16 = u16::try_from(shard)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shard id exceeds u16"))?;
+            encode_ack(&mut acks, shard_u16, offset);
+        }
+        if !acks.is_empty() {
+            stream.write_all(&acks).await?;
+        }
+        self.applied
+            .store(total_applied(&snapshot_offsets), Ordering::Release);
+        self.syncing.store(false, Ordering::Release);
+
+        Ok(snapshot_offsets)
+    }
+
+    /// Reads leading `MSG_SCHEMA` messages until the first non-schema tag.
+    async fn read_full_sync_schemas(
+        &self,
+        stream: &mut BufReader<Conn>,
+        snap_buf: &mut Vec<u8>,
+    ) -> io::Result<u8> {
         let mut schema_count = 0usize;
         let mut tag = stream.read_u8().await?;
         while tag == MSG_SCHEMA {
@@ -913,150 +963,64 @@ impl ReplicationClient {
                 ));
             }
             schema_count += 1;
-            self.load_schema(&mut stream, &mut snap_buf).await?;
+            self.load_schema(stream, snap_buf).await?;
             tag = stream.read_u8().await?;
         }
-        for i in 0..primary_shards {
-            if i > 0 {
-                tag = stream.read_u8().await?;
-            }
-            if tag != MSG_SHARD_SYNC {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("expected MSG_SHARD_SYNC ({MSG_SHARD_SYNC}), got {tag}"),
-                ));
-            }
-            let shard_id = stream.read_u16_le().await?;
-            if usize::from(shard_id) >= shard_count {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("snapshot shard_id {shard_id} out of range (shards={shard_count})"),
-                ));
-            }
-            let snap_len = stream.read_u32_le().await?;
-            read_body(&mut stream, snap_len, &mut snap_buf).await?;
-            self.apply_snapshot(&mut batch, shard_id, &snap_buf).await?;
+        Ok(tag)
+    }
 
-            expect_tag(&mut stream, MSG_SHARD_OFFSET, "MSG_SHARD_OFFSET").await?;
-            let offset_shard = stream.read_u16_le().await?;
-            if offset_shard != shard_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "snapshot offset shard mismatch: expected {shard_id}, got {offset_shard}"
-                    ),
-                ));
-            }
-            let offset = stream.read_u64_le().await?;
-            snapshot_offsets[usize::from(offset_shard)] = offset;
+    /// Reads one `MSG_SHARD_SYNC` + `MSG_SHARD_OFFSET` pair, queues its entries
+    /// into `batch`, and returns `(shard_id, offset)`.
+    async fn read_and_apply_shard_snapshot(
+        &self,
+        stream: &mut BufReader<Conn>,
+        tag: u8,
+        shard_count: usize,
+        snap_buf: &mut Vec<u8>,
+        batch: &mut Batch,
+    ) -> io::Result<(u16, u64)> {
+        if tag != MSG_SHARD_SYNC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected MSG_SHARD_SYNC ({MSG_SHARD_SYNC}), got {tag}"),
+            ));
         }
-        drop(snap_buf);
-        batch.apply(&self.engine).await?;
-
-        let mut applied = snapshot_offsets.clone();
-        let mut seen_offsets = snapshot_offsets.clone();
-        let mut acks = Vec::with_capacity(shard_count.saturating_mul(ACK_FRAME_LEN));
-        for (shard, &offset) in snapshot_offsets.iter().enumerate() {
-            let shard_u16 = u16::try_from(shard)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shard id exceeds u16"))?;
-            acks.push(MSG_ACK);
-            acks.extend_from_slice(&shard_u16.to_le_bytes());
-            acks.extend_from_slice(&offset.to_le_bytes());
+        let shard_id = stream.read_u16_le().await?;
+        if usize::from(shard_id) >= shard_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("snapshot shard_id {shard_id} out of range (shards={shard_count})"),
+            ));
         }
-        if !acks.is_empty() {
-            stream.write_all(&acks).await?;
+        let snap_len = stream.read_u32_le().await?;
+        read_body(stream, snap_len, snap_buf).await?;
+        self.apply_snapshot(batch, shard_id, snap_buf).await?;
+
+        expect_tag(stream, MSG_SHARD_OFFSET, "MSG_SHARD_OFFSET").await?;
+        let offset_shard = stream.read_u16_le().await?;
+        if offset_shard != shard_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("snapshot offset shard mismatch: expected {shard_id}, got {offset_shard}"),
+            ));
         }
-        self.applied
-            .store(total_applied(&applied), Ordering::Release);
-        self.syncing.store(false, Ordering::Release);
+        let offset = stream.read_u64_le().await?;
+        Ok((shard_id, offset))
+    }
 
-        info!("full sync applied, starting incremental replay");
+    /// Replays incremental `MSG_RECORD` frames, responds to heartbeats, and
+    /// acknowledges applied batches until resync or disconnect.
+    async fn run_incremental_replay(
+        &self,
+        stream: &mut BufReader<Conn>,
+        snapshot_offsets: &[u64],
+    ) -> io::Result<()> {
+        let mut state = ReplayState::new(snapshot_offsets);
 
-        // incremental stream. records are collected into a batch, which
-        // is applied and acknowledged once the buffered input is used up
-        let mut record_bytes = Vec::new();
         loop {
-            let msg = stream.read_u8().await?;
-            match msg {
-                MSG_RECORD => {
-                    let shard_id = stream.read_u16_le().await?;
-                    let shard_idx = usize::from(shard_id);
-                    if shard_idx >= shard_count {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "replication record shard_id {shard_id} out of range (shards={shard_count})"
-                            ),
-                        ));
-                    }
-                    let offset = stream.read_u64_le().await?;
-                    let record_len = stream.read_u32_le().await?;
-                    read_body(&mut stream, record_len, &mut record_bytes).await?;
-
-                    let record = AofRecord::from_bytes(&record_bytes).map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid AOF record: {e}"),
-                        )
-                    })?;
-
-                    // the primary subscribed before taking the snapshots, so
-                    // the stream may repeat events a snapshot already holds at
-                    // the start of replay. skip those overlaps without
-                    // regressing offsets, and reject any gap or regression once
-                    // replay moves past the snapshot.
-                    let snapshot_offset = snapshot_offsets[shard_idx];
-                    let last_seen = seen_offsets[shard_idx];
-                    if offset <= snapshot_offset {
-                        if last_seen > snapshot_offset {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "replication offset regressed on shard {shard_id}: \
-                                     got {offset}, last seen {last_seen}"
-                                ),
-                            ));
-                        }
-                    } else {
-                        let expected = last_seen.checked_add(1).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("replication offset overflow on shard {shard_id}"),
-                            )
-                        })?;
-                        if offset != expected {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "non-monotonic replication offset on shard {shard_id}: \
-                                     expected {expected}, got {offset}"
-                                ),
-                            ));
-                        }
-                        seen_offsets[shard_idx] = offset;
-
-                        // the handshake checked that both sides have the same shard
-                        // count, so the primary's shard id picks the same shard a
-                        // key lookup would, and it also covers keyless records
-                        let request = if matches!(record, AofRecord::Checkpoint { .. }) {
-                            None
-                        } else {
-                            Some(ember_core::from_aof_record(record).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!(
-                                        "unsupported or malformed AOF record on shard {shard_id} \
-                                         at offset {offset}"
-                                    ),
-                                )
-                            })?)
-                        };
-                        batch.push(shard_id, request, Some(offset));
-                    }
-                }
-                MSG_PING => {
-                    stream.write_u8(MSG_PING).await?;
-                }
+            match stream.read_u8().await? {
+                MSG_RECORD => self.read_and_queue_record(stream, &mut state).await?,
+                MSG_PING => stream.write_u8(MSG_PING).await?,
                 MSG_RESYNC => {
                     info!("primary requested resync; reconnecting");
                     return Ok(());
@@ -1071,23 +1035,117 @@ impl ReplicationClient {
 
             // acknowledge once the records are applied, so WAIT can count
             // this replica. skip empty batches (e.g. after MSG_PING).
-            if !batch.is_empty() && (stream.buffer().is_empty() || batch.is_full()) {
-                acks.clear();
-                for (shard, offset) in batch.apply(&self.engine).await? {
-                    acks.push(MSG_ACK);
-                    acks.extend_from_slice(&shard.to_le_bytes());
-                    acks.extend_from_slice(&offset.to_le_bytes());
-                    if let Some(slot) = applied.get_mut(usize::from(shard)) {
-                        *slot = (*slot).max(offset);
-                    }
-                }
-                if !acks.is_empty() {
-                    stream.write_all(&acks).await?;
-                    self.applied
-                        .store(total_applied(&applied), Ordering::Release);
-                }
+            if !state.batch.is_empty() && (stream.buffer().is_empty() || state.batch.is_full()) {
+                self.apply_and_ack_batch(stream, &mut state).await?;
             }
         }
+    }
+
+    /// Reads one `MSG_RECORD` frame, validates monotonic per-shard offsets,
+    /// and queues the decoded shard request into `state.batch`.
+    async fn read_and_queue_record(
+        &self,
+        stream: &mut BufReader<Conn>,
+        state: &mut ReplayState<'_>,
+    ) -> io::Result<()> {
+        let shard_count = state.snapshot_offsets.len();
+        let shard_id = stream.read_u16_le().await?;
+        let shard_idx = usize::from(shard_id);
+        if shard_idx >= shard_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "replication record shard_id {shard_id} out of range (shards={shard_count})"
+                ),
+            ));
+        }
+        let offset = stream.read_u64_le().await?;
+        let record_len = stream.read_u32_le().await?;
+        read_body(stream, record_len, &mut state.record_bytes).await?;
+
+        let record = AofRecord::from_bytes(&state.record_bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid AOF record: {e}"),
+            )
+        })?;
+
+        // the primary subscribed before taking the snapshots, so the stream may
+        // repeat events a snapshot already holds at the start of replay. skip
+        // those overlaps without regressing offsets, and reject any gap or
+        // regression once replay moves past the snapshot.
+        let snapshot_offset = state.snapshot_offsets[shard_idx];
+        let last_seen = state.seen_offsets[shard_idx];
+        if offset <= snapshot_offset {
+            if last_seen > snapshot_offset {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "replication offset regressed on shard {shard_id}: \
+                         got {offset}, last seen {last_seen}"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+
+        let expected = last_seen.checked_add(1).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("replication offset overflow on shard {shard_id}"),
+            )
+        })?;
+        if offset != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "non-monotonic replication offset on shard {shard_id}: \
+                     expected {expected}, got {offset}"
+                ),
+            ));
+        }
+        state.seen_offsets[shard_idx] = offset;
+
+        // the handshake checked that both sides have the same shard count, so
+        // the primary's shard id picks the same shard a key lookup would, and
+        // it also covers keyless records
+        let request = if matches!(record, AofRecord::Checkpoint { .. }) {
+            None
+        } else {
+            Some(ember_core::from_aof_record(record).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsupported or malformed AOF record on shard {shard_id} \
+                         at offset {offset}"
+                    ),
+                )
+            })?)
+        };
+        state.batch.push(shard_id, request, Some(offset));
+        Ok(())
+    }
+
+    /// Applies the queued replay batch to local shards and writes `MSG_ACK`
+    /// frames back to the primary.
+    async fn apply_and_ack_batch(
+        &self,
+        stream: &mut BufReader<Conn>,
+        state: &mut ReplayState<'_>,
+    ) -> io::Result<()> {
+        state.acks.clear();
+        for (shard, offset) in state.batch.apply(&self.engine).await? {
+            encode_ack(&mut state.acks, shard, offset);
+            if let Some(slot) = state.applied.get_mut(usize::from(shard)) {
+                *slot = (*slot).max(offset);
+            }
+        }
+        if !state.acks.is_empty() {
+            stream.write_all(&state.acks).await?;
+            self.applied
+                .store(total_applied(&state.applied), Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Checks the primary's version and shard count, and that both sides
@@ -1241,6 +1299,37 @@ impl ReplicationClient {
         }
         Ok(())
     }
+}
+
+/// Per-connection mutable state for incremental replication replay.
+struct ReplayState<'a> {
+    snapshot_offsets: &'a [u64],
+    seen_offsets: Vec<u64>,
+    applied: Vec<u64>,
+    batch: Batch,
+    acks: Vec<u8>,
+    record_bytes: Vec<u8>,
+}
+
+impl<'a> ReplayState<'a> {
+    fn new(snapshot_offsets: &'a [u64]) -> Self {
+        let shard_count = snapshot_offsets.len();
+        Self {
+            snapshot_offsets,
+            seen_offsets: snapshot_offsets.to_vec(),
+            applied: snapshot_offsets.to_vec(),
+            batch: Batch::new(shard_count),
+            acks: Vec::with_capacity(shard_count.saturating_mul(ACK_FRAME_LEN)),
+            record_bytes: Vec::new(),
+        }
+    }
+}
+
+/// Appends one `MSG_ACK` frame `(tag, shard_id, offset)` to `buf`.
+fn encode_ack(buf: &mut Vec<u8>, shard: u16, offset: u64) {
+    buf.push(MSG_ACK);
+    buf.extend_from_slice(&shard.to_le_bytes());
+    buf.extend_from_slice(&offset.to_le_bytes());
 }
 
 /// Aborts the task when dropped, so it doesn't outlive the connection it

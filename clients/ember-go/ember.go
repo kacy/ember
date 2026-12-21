@@ -7,7 +7,9 @@ package ember
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 
 	pb "github.com/kacy/ember-go/proto/ember/v1"
 	"google.golang.org/grpc"
@@ -90,7 +92,7 @@ func (c *Client) ctx(parent context.Context) context.Context {
 		return parent
 	}
 	if c.opts.username != "" {
-		parent = metadata.AppendToOutgoingContext(parent, "username", c.opts.username)
+		return metadata.AppendToOutgoingContext(parent, "username", c.opts.username, "authorization", c.opts.password)
 	}
 	return metadata.AppendToOutgoingContext(parent, "authorization", c.opts.password)
 }
@@ -150,20 +152,24 @@ func (c *Client) Set(ctx context.Context, key string, value []byte, opts ...SetO
 	return resp.Ok, nil
 }
 
-// Del removes the specified keys and returns the number deleted.
-func (c *Client) Del(ctx context.Context, keys ...string) (int64, error) {
-	resp, err := c.rpc.Del(c.ctx(ctx), &pb.DelRequest{Keys: keys})
+// Getset sets key to value and returns the old value. Returns nil if the key didn't exist.
+func (c *Client) Getset(ctx context.Context, key string, value []byte) ([]byte, error) {
+	resp, err := c.rpc.Getset(c.ctx(ctx), &pb.GetsetRequest{Key: key, Value: value})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return resp.Deleted, nil
+	return resp.Value, nil
 }
 
-// Exists returns the number of keys that exist.
-func (c *Client) Exists(ctx context.Context, keys ...string) (int64, error) {
-	resp, err := c.rpc.Exists(c.ctx(ctx), &pb.ExistsRequest{Keys: keys})
+// Msetnx sets multiple key-value pairs only if none exist. Returns true if all were set.
+func (c *Client) Msetnx(ctx context.Context, pairs map[string][]byte) (bool, error) {
+	kvs := make([]*pb.KeyValue, 0, len(pairs))
+	for k, v := range pairs {
+		kvs = append(kvs, &pb.KeyValue{Key: k, Value: v})
+	}
+	resp, err := c.rpc.Msetnx(c.ctx(ctx), &pb.MsetnxRequest{Pairs: kvs})
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	return resp.Value, nil
 }
@@ -186,6 +192,45 @@ func (c *Client) IncrBy(ctx context.Context, key string, delta int64) (int64, er
 	return resp.Value, nil
 }
 
+// Decr decrements a key by 1 and returns the new value.
+func (c *Client) Decr(ctx context.Context, key string) (int64, error) {
+	resp, err := c.rpc.Decr(c.ctx(ctx), &pb.DecrRequest{Key: key})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// --- keys ---
+
+// Del removes the specified keys and returns the number deleted.
+func (c *Client) Del(ctx context.Context, keys ...string) (int64, error) {
+	resp, err := c.rpc.Del(c.ctx(ctx), &pb.DelRequest{Keys: keys})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Deleted, nil
+}
+
+// Unlink removes keys asynchronously (background deallocation). Returns the
+// number of keys removed.
+func (c *Client) Unlink(ctx context.Context, keys ...string) (int64, error) {
+	resp, err := c.rpc.Unlink(c.ctx(ctx), &pb.UnlinkRequest{Keys: keys})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Deleted, nil
+}
+
+// Exists returns the number of keys that exist.
+func (c *Client) Exists(ctx context.Context, keys ...string) (int64, error) {
+	resp, err := c.rpc.Exists(c.ctx(ctx), &pb.ExistsRequest{Keys: keys})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
 // Expire sets a timeout on a key in seconds. Returns true if the timeout was set.
 func (c *Client) Expire(ctx context.Context, key string, seconds uint64) (bool, error) {
 	resp, err := c.rpc.Expire(c.ctx(ctx), &pb.ExpireRequest{Key: key, Seconds: seconds})
@@ -199,6 +244,104 @@ func (c *Client) Expire(ctx context.Context, key string, seconds uint64) (bool, 
 // has no expiry, -2 if the key does not exist.
 func (c *Client) TTL(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.Ttl(c.ctx(ctx), &pb.TtlRequest{Key: key})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// Expiretime returns the absolute unix expiry timestamp in seconds (-1 = no expiry, -2 = missing).
+func (c *Client) Expiretime(ctx context.Context, key string) (int64, error) {
+	resp, err := c.rpc.Expiretime(c.ctx(ctx), &pb.ExpiretimeRequest{Key: key})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// Pexpiretime returns the absolute unix expiry timestamp in milliseconds (-1 = no expiry, -2 = missing).
+func (c *Client) Pexpiretime(ctx context.Context, key string) (int64, error) {
+	resp, err := c.rpc.Pexpiretime(c.ctx(ctx), &pb.PexpiretimeRequest{Key: key})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// Expireat sets the expiry at an absolute unix timestamp (seconds). Returns true if set.
+func (c *Client) Expireat(ctx context.Context, key string, timestamp uint64) (bool, error) {
+	resp, err := c.rpc.Expireat(c.ctx(ctx), &pb.ExpireatRequest{Key: key, Timestamp: timestamp})
+	if err != nil {
+		return false, err
+	}
+	return resp.Value, nil
+}
+
+// Pexpireat sets the expiry at an absolute unix timestamp (milliseconds). Returns true if set.
+func (c *Client) Pexpireat(ctx context.Context, key string, timestampMs uint64) (bool, error) {
+	resp, err := c.rpc.Pexpireat(c.ctx(ctx), &pb.PexpireatRequest{Key: key, TimestampMs: timestampMs})
+	if err != nil {
+		return false, err
+	}
+	return resp.Value, nil
+}
+
+// --- bitmaps ---
+
+// Getbit returns the bit at offset in the string stored at key.
+func (c *Client) Getbit(ctx context.Context, key string, offset uint64) (int64, error) {
+	resp, err := c.rpc.Getbit(c.ctx(ctx), &pb.GetbitRequest{Key: key, Offset: offset})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// Setbit sets or clears the bit at offset. Returns the original bit value.
+func (c *Client) Setbit(ctx context.Context, key string, offset uint64, value uint32) (int64, error) {
+	resp, err := c.rpc.Setbit(c.ctx(ctx), &pb.SetbitRequest{Key: key, Offset: offset, Value: value})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// Bitcount counts set bits in the string at key. Set hasRange to true to restrict
+// counting to [start, end] in the given unit ("BYTE" or "BIT").
+func (c *Client) Bitcount(ctx context.Context, key string, start, end int64, unit string, hasRange bool) (int64, error) {
+	resp, err := c.rpc.Bitcount(c.ctx(ctx), &pb.BitcountRequest{
+		Key:      key,
+		HasRange: hasRange,
+		Start:    start,
+		End:      end,
+		Unit:     unit,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// Bitpos finds the first set (bit=1) or clear (bit=0) bit in the string at key.
+// Set hasRange to true to restrict the search to [start, end] in the given unit ("BYTE" or "BIT").
+func (c *Client) Bitpos(ctx context.Context, key string, bit uint32, start, end int64, unit string, hasRange bool) (int64, error) {
+	resp, err := c.rpc.Bitpos(c.ctx(ctx), &pb.BitposRequest{
+		Key:      key,
+		Bit:      bit,
+		HasRange: hasRange,
+		Start:    start,
+		End:      end,
+		Unit:     unit,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+// Bitop performs a bitwise operation between strings. op is "AND", "OR", "XOR", or "NOT".
+func (c *Client) Bitop(ctx context.Context, op, dest string, keys []string) (int64, error) {
+	resp, err := c.rpc.Bitop(c.ctx(ctx), &pb.BitopRequest{Op: op, Dest: dest, Keys: keys})
 	if err != nil {
 		return 0, err
 	}
@@ -261,6 +404,29 @@ func (c *Client) LLen(ctx context.Context, key string) (int64, error) {
 	return resp.Value, nil
 }
 
+// LmpopResult is the result of an LMPOP command.
+type LmpopResult struct {
+	Key      string
+	Elements [][]byte
+}
+
+// Lmpop pops elements from the first non-empty list. left=true for LEFT, false for RIGHT.
+// Returns nil if all lists are empty.
+func (c *Client) Lmpop(ctx context.Context, left bool, count uint32, keys ...string) (*LmpopResult, error) {
+	resp, err := c.rpc.Lmpop(c.ctx(ctx), &pb.LmpopRequest{
+		Keys:  keys,
+		Left:  left,
+		Count: count,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.Found {
+		return nil, nil
+	}
+	return &LmpopResult{Key: resp.Key, Elements: resp.Elements}, nil
+}
+
 // --- hashes ---
 
 // HSet sets fields in a hash. Returns the number of new fields added.
@@ -307,6 +473,21 @@ func (c *Client) HDel(ctx context.Context, key string, fields ...string) (int64,
 	return resp.Value, nil
 }
 
+// Hrandfield returns random fields from the hash at key.
+// count=nil returns a single field; positive = distinct fields, negative = allow repeats.
+func (c *Client) Hrandfield(ctx context.Context, key string, count *int32, withValues bool) ([][]byte, error) {
+	req := &pb.HrandfieldRequest{Key: key, WithValues: withValues}
+	if count != nil {
+		req.HasCount = true
+		req.Count = *count
+	}
+	resp, err := c.rpc.Hrandfield(c.ctx(ctx), req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Values, nil
+}
+
 // --- sets ---
 
 // SAdd adds members to a set. Returns the number of new members added.
@@ -336,6 +517,28 @@ func (c *Client) SCard(ctx context.Context, key string) (int64, error) {
 	return resp.Value, nil
 }
 
+// Smove atomically moves member from source to destination. Returns true if moved.
+func (c *Client) Smove(ctx context.Context, source, destination, member string) (bool, error) {
+	resp, err := c.rpc.Smove(c.ctx(ctx), &pb.SmoveRequest{
+		Source:      source,
+		Destination: destination,
+		Member:      member,
+	})
+	if err != nil {
+		return false, err
+	}
+	return resp.Value, nil
+}
+
+// Sintercard returns the cardinality of the set intersection. limit=0 means no limit.
+func (c *Client) Sintercard(ctx context.Context, limit uint64, keys ...string) (int64, error) {
+	resp, err := c.rpc.Sintercard(c.ctx(ctx), &pb.SintercardRequest{Keys: keys, Limit: limit})
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
 // --- sorted sets ---
 
 // ScoreMember is a member with its score for sorted set operations.
@@ -343,6 +546,9 @@ type ScoreMember struct {
 	Member string
 	Score  float64
 }
+
+// ScoreMemberResult is an alias for ScoreMember kept for backwards compatibility.
+type ScoreMemberResult = ScoreMember
 
 // ZAdd adds members to a sorted set. Returns the number added.
 func (c *Client) ZAdd(ctx context.Context, key string, members ...ScoreMember) (int64, error) {
@@ -373,6 +579,48 @@ func (c *Client) ZRange(ctx context.Context, key string, start, stop int64, with
 		result[i] = ScoreMember{Member: m.Member, Score: m.Score}
 	}
 	return result, nil
+}
+
+// ZmpopResult is the result of a ZMPOP command.
+type ZmpopResult struct {
+	Key     string
+	Members []ScoreMember
+}
+
+// Zmpop pops elements from the first non-empty sorted set. min=true for MIN, false for MAX.
+// Returns nil if all sorted sets are empty.
+func (c *Client) Zmpop(ctx context.Context, min bool, count uint32, keys ...string) (*ZmpopResult, error) {
+	resp, err := c.rpc.Zmpop(c.ctx(ctx), &pb.ZmpopRequest{
+		Keys:  keys,
+		Min:   min,
+		Count: count,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.Found {
+		return nil, nil
+	}
+	members := make([]ScoreMember, len(resp.Members))
+	for i, m := range resp.Members {
+		members[i] = ScoreMember{Member: m.Member, Score: m.Score}
+	}
+	return &ZmpopResult{Key: resp.Key, Members: members}, nil
+}
+
+// Zrandmember returns random members from the sorted set at key.
+// count=nil returns a single member; positive = distinct members, negative = allow repeats.
+func (c *Client) Zrandmember(ctx context.Context, key string, count *int32, withScores bool) ([][]byte, error) {
+	req := &pb.ZrandmemberRequest{Key: key, WithScores: withScores}
+	if count != nil {
+		req.HasCount = true
+		req.Count = *count
+	}
+	resp, err := c.rpc.Zrandmember(c.ctx(ctx), req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Values, nil
 }
 
 // --- vectors ---
@@ -456,122 +704,7 @@ func (c *Client) VSim(ctx context.Context, key string, query []float32, count ui
 	return results, nil
 }
 
-// --- server ---
-
-// Ping sends a PING and returns the response.
-func (c *Client) Ping(ctx context.Context) (string, error) {
-	resp, err := c.rpc.Ping(c.ctx(ctx), &pb.PingRequest{})
-	if err != nil {
-		return "", err
-	}
-	return resp.Message, nil
-}
-
-// FlushDB removes all keys from the database.
-func (c *Client) FlushDB(ctx context.Context) error {
-	_, err := c.rpc.FlushDb(c.ctx(ctx), &pb.FlushDbRequest{})
-	return err
-}
-
-// DBSize returns the total number of keys across all shards.
-func (c *Client) DBSize(ctx context.Context) (int64, error) {
-	resp, err := c.rpc.DbSize(c.ctx(ctx), &pb.DbSizeRequest{})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// Echo sends a message and returns it back.
-func (c *Client) Echo(ctx context.Context, message string) (string, error) {
-	resp, err := c.rpc.Echo(c.ctx(ctx), &pb.EchoRequest{Message: message})
-	if err != nil {
-		return "", err
-	}
-	return resp.Message, nil
-}
-
-// Decr decrements a key by 1 and returns the new value.
-func (c *Client) Decr(ctx context.Context, key string) (int64, error) {
-	resp, err := c.rpc.Decr(c.ctx(ctx), &pb.DecrRequest{Key: key})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// Unlink removes keys asynchronously (background deallocation). Returns the
-// number of keys removed.
-func (c *Client) Unlink(ctx context.Context, keys ...string) (int64, error) {
-	resp, err := c.rpc.Unlink(c.ctx(ctx), &pb.UnlinkRequest{Keys: keys})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Deleted, nil
-}
-
-// BgSave triggers a background snapshot.
-func (c *Client) BgSave(ctx context.Context) (string, error) {
-	resp, err := c.rpc.BgSave(c.ctx(ctx), &pb.BgSaveRequest{})
-	if err != nil {
-		return "", err
-	}
-	return resp.Status, nil
-}
-
-// BgRewriteAof triggers a background AOF rewrite.
-func (c *Client) BgRewriteAof(ctx context.Context) (string, error) {
-	resp, err := c.rpc.BgRewriteAof(c.ctx(ctx), &pb.BgRewriteAofRequest{})
-	if err != nil {
-		return "", err
-	}
-	return resp.Status, nil
-}
-
-// SlowLogEntry represents a single entry in the slow log.
-type SlowLogEntry struct {
-	ID            uint64
-	TimestampUnix uint64
-	DurationMicro uint64
-	Command       string
-}
-
-// SlowLogGet returns slow log entries.
-func (c *Client) SlowLogGet(ctx context.Context, count *uint32) ([]SlowLogEntry, error) {
-	req := &pb.SlowLogGetRequest{}
-	if count != nil {
-		req.Count = count
-	}
-	resp, err := c.rpc.SlowLogGet(c.ctx(ctx), req)
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]SlowLogEntry, len(resp.Entries))
-	for i, e := range resp.Entries {
-		entries[i] = SlowLogEntry{
-			ID:            e.Id,
-			TimestampUnix: e.TimestampUnix,
-			DurationMicro: e.DurationMicros,
-			Command:       e.Command,
-		}
-	}
-	return entries, nil
-}
-
-// SlowLogLen returns the number of slow log entries.
-func (c *Client) SlowLogLen(ctx context.Context) (int64, error) {
-	resp, err := c.rpc.SlowLogLen(c.ctx(ctx), &pb.SlowLogLenRequest{})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// SlowLogReset clears the slow log.
-func (c *Client) SlowLogReset(ctx context.Context) error {
-	_, err := c.rpc.SlowLogReset(c.ctx(ctx), &pb.SlowLogResetRequest{})
-	return err
-}
+// --- pub/sub ---
 
 // Publish sends a message to a channel. Returns the number of subscribers
 // that received the message.
@@ -634,8 +767,7 @@ func (c *Client) Subscribe(ctx context.Context, channels []string, patterns []st
 		for {
 			evt, recvErr := stream.Recv()
 			if recvErr != nil {
-				if ctx.Err() == nil {
-					// stream closed unexpectedly — propagate the error
+				if !errors.Is(recvErr, io.EOF) && ctx.Err() == nil {
 					errc <- recvErr
 				}
 				return
@@ -685,234 +817,102 @@ func (c *Client) PubSubNumSub(ctx context.Context, channels ...string) (map[stri
 	return result, nil
 }
 
-// Expiretime returns the absolute unix expiry timestamp in seconds (-1 = no expiry, -2 = missing).
-func (c *Client) Expiretime(ctx context.Context, key string) (int64, error) {
-	resp, err := c.rpc.Expiretime(c.ctx(ctx), &pb.ExpiretimeRequest{Key: key})
+// --- server ---
+
+// Ping sends a PING and returns the response.
+func (c *Client) Ping(ctx context.Context) (string, error) {
+	resp, err := c.rpc.Ping(c.ctx(ctx), &pb.PingRequest{})
+	if err != nil {
+		return "", err
+	}
+	return resp.Message, nil
+}
+
+// Echo sends a message and returns it back.
+func (c *Client) Echo(ctx context.Context, message string) (string, error) {
+	resp, err := c.rpc.Echo(c.ctx(ctx), &pb.EchoRequest{Message: message})
+	if err != nil {
+		return "", err
+	}
+	return resp.Message, nil
+}
+
+// FlushDB removes all keys from the database.
+func (c *Client) FlushDB(ctx context.Context) error {
+	_, err := c.rpc.FlushDb(c.ctx(ctx), &pb.FlushDbRequest{})
+	return err
+}
+
+// DBSize returns the total number of keys across all shards.
+func (c *Client) DBSize(ctx context.Context) (int64, error) {
+	resp, err := c.rpc.DbSize(c.ctx(ctx), &pb.DbSizeRequest{})
 	if err != nil {
 		return 0, err
 	}
 	return resp.Value, nil
 }
 
-// Pexpiretime returns the absolute unix expiry timestamp in milliseconds (-1 = no expiry, -2 = missing).
-func (c *Client) Pexpiretime(ctx context.Context, key string) (int64, error) {
-	resp, err := c.rpc.Pexpiretime(c.ctx(ctx), &pb.PexpiretimeRequest{Key: key})
+// BgSave triggers a background snapshot.
+func (c *Client) BgSave(ctx context.Context) (string, error) {
+	resp, err := c.rpc.BgSave(c.ctx(ctx), &pb.BgSaveRequest{})
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	return resp.Value, nil
+	return resp.Status, nil
 }
 
-// Expireat sets the expiry at an absolute unix timestamp (seconds). Returns true if set.
-func (c *Client) Expireat(ctx context.Context, key string, timestamp uint64) (bool, error) {
-	resp, err := c.rpc.Expireat(c.ctx(ctx), &pb.ExpireatRequest{Key: key, Timestamp: timestamp})
+// BgRewriteAof triggers a background AOF rewrite.
+func (c *Client) BgRewriteAof(ctx context.Context) (string, error) {
+	resp, err := c.rpc.BgRewriteAof(c.ctx(ctx), &pb.BgRewriteAofRequest{})
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	return resp.Value, nil
+	return resp.Status, nil
 }
 
-// Pexpireat sets the expiry at an absolute unix timestamp (milliseconds). Returns true if set.
-func (c *Client) Pexpireat(ctx context.Context, key string, timestampMs uint64) (bool, error) {
-	resp, err := c.rpc.Pexpireat(c.ctx(ctx), &pb.PexpireatRequest{Key: key, TimestampMs: timestampMs})
-	if err != nil {
-		return false, err
-	}
-	return resp.Value, nil
+// --- slowlog ---
+
+// SlowLogEntry represents a single entry in the slow log.
+type SlowLogEntry struct {
+	ID            uint64
+	TimestampUnix uint64
+	DurationMicro uint64
+	Command       string
 }
 
-// Getset sets key to value and returns the old value. Returns nil if the key didn't exist.
-func (c *Client) Getset(ctx context.Context, key string, value []byte) ([]byte, error) {
-	resp, err := c.rpc.Getset(c.ctx(ctx), &pb.GetsetRequest{Key: key, Value: value})
-	if err != nil {
-		return nil, err
-	}
-	return resp.Value, nil
-}
-
-// Msetnx sets multiple key-value pairs only if none exist. Returns true if all were set.
-func (c *Client) Msetnx(ctx context.Context, pairs map[string][]byte) (bool, error) {
-	kvs := make([]*pb.KeyValue, 0, len(pairs))
-	for k, v := range pairs {
-		kvs = append(kvs, &pb.KeyValue{Key: k, Value: v})
-	}
-	resp, err := c.rpc.Msetnx(c.ctx(ctx), &pb.MsetnxRequest{Pairs: kvs})
-	if err != nil {
-		return false, err
-	}
-	return resp.Value, nil
-}
-
-// Getbit returns the bit at offset in the string stored at key.
-func (c *Client) Getbit(ctx context.Context, key string, offset uint64) (int64, error) {
-	resp, err := c.rpc.Getbit(c.ctx(ctx), &pb.GetbitRequest{Key: key, Offset: offset})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// Setbit sets or clears the bit at offset. Returns the original bit value.
-func (c *Client) Setbit(ctx context.Context, key string, offset uint64, value uint32) (int64, error) {
-	resp, err := c.rpc.Setbit(c.ctx(ctx), &pb.SetbitRequest{Key: key, Offset: offset, Value: value})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// Bitcount counts set bits in the string at key. Pass nil range for the whole string.
-func (c *Client) Bitcount(ctx context.Context, key string, start, end int64, unit string, hasRange bool) (int64, error) {
-	resp, err := c.rpc.Bitcount(c.ctx(ctx), &pb.BitcountRequest{
-		Key:      key,
-		HasRange: hasRange,
-		Start:    start,
-		End:      end,
-		Unit:     unit,
-	})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// Bitpos finds the first set or clear bit in the string at key.
-func (c *Client) Bitpos(ctx context.Context, key string, bit uint32, start, end int64, unit string, hasRange bool) (int64, error) {
-	resp, err := c.rpc.Bitpos(c.ctx(ctx), &pb.BitposRequest{
-		Key:      key,
-		Bit:      bit,
-		HasRange: hasRange,
-		Start:    start,
-		End:      end,
-		Unit:     unit,
-	})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// Bitop performs a bitwise operation between strings. op is "AND", "OR", "XOR", or "NOT".
-func (c *Client) Bitop(ctx context.Context, op, dest string, keys []string) (int64, error) {
-	resp, err := c.rpc.Bitop(c.ctx(ctx), &pb.BitopRequest{Op: op, Dest: dest, Keys: keys})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// Smove atomically moves member from source to destination. Returns true if moved.
-func (c *Client) Smove(ctx context.Context, source, destination, member string) (bool, error) {
-	resp, err := c.rpc.Smove(c.ctx(ctx), &pb.SmoveRequest{
-		Source:      source,
-		Destination: destination,
-		Member:      member,
-	})
-	if err != nil {
-		return false, err
-	}
-	return resp.Value, nil
-}
-
-// Sintercard returns the cardinality of the set intersection. limit=0 means no limit.
-func (c *Client) Sintercard(ctx context.Context, limit uint64, keys ...string) (int64, error) {
-	resp, err := c.rpc.Sintercard(c.ctx(ctx), &pb.SintercardRequest{Keys: keys, Limit: limit})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
-}
-
-// LmpopResult is the result of an LMPOP command.
-type LmpopResult struct {
-	Key      string
-	Elements [][]byte
-}
-
-// Lmpop pops elements from the first non-empty list. left=true for LEFT, false for RIGHT.
-// Returns nil if all lists are empty.
-func (c *Client) Lmpop(ctx context.Context, left bool, count uint32, keys ...string) (*LmpopResult, error) {
-	resp, err := c.rpc.Lmpop(c.ctx(ctx), &pb.LmpopRequest{
-		Keys:  keys,
-		Left:  left,
-		Count: count,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !resp.Found {
-		return nil, nil
-	}
-	return &LmpopResult{Key: resp.Key, Elements: resp.Elements}, nil
-}
-
-// ZmpopResult is the result of a ZMPOP command.
-type ZmpopResult struct {
-	Key     string
-	Members []ScoreMemberResult
-}
-
-// ScoreMemberResult is a member-score pair from ZMPOP.
-type ScoreMemberResult struct {
-	Member string
-	Score  float64
-}
-
-// Zmpop pops elements from the first non-empty sorted set. min=true for MIN, false for MAX.
-// Returns nil if all sorted sets are empty.
-func (c *Client) Zmpop(ctx context.Context, min bool, count uint32, keys ...string) (*ZmpopResult, error) {
-	resp, err := c.rpc.Zmpop(c.ctx(ctx), &pb.ZmpopRequest{
-		Keys:  keys,
-		Min:   min,
-		Count: count,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !resp.Found {
-		return nil, nil
-	}
-	members := make([]ScoreMemberResult, len(resp.Members))
-	for i, m := range resp.Members {
-		members[i] = ScoreMemberResult{Member: m.Member, Score: m.Score}
-	}
-	return &ZmpopResult{Key: resp.Key, Members: members}, nil
-}
-
-// Hrandfield returns random fields from the hash at key.
-// count=nil returns a single field; positive = distinct fields, negative = allow repeats.
-func (c *Client) Hrandfield(ctx context.Context, key string, count *int32, withValues bool) ([][]byte, error) {
-	req := &pb.HrandfieldRequest{Key: key, WithValues: withValues}
+// SlowLogGet returns slow log entries.
+func (c *Client) SlowLogGet(ctx context.Context, count *uint32) ([]SlowLogEntry, error) {
+	req := &pb.SlowLogGetRequest{}
 	if count != nil {
-		req.HasCount = true
-		req.Count = *count
+		req.Count = count
 	}
-	resp, err := c.rpc.Hrandfield(c.ctx(ctx), req)
+	resp, err := c.rpc.SlowLogGet(c.ctx(ctx), req)
 	if err != nil {
 		return nil, err
 	}
-	result := make([][]byte, len(resp.Values))
-	for i, v := range resp.Values {
-		result[i] = v
+	entries := make([]SlowLogEntry, len(resp.Entries))
+	for i, e := range resp.Entries {
+		entries[i] = SlowLogEntry{
+			ID:            e.Id,
+			TimestampUnix: e.TimestampUnix,
+			DurationMicro: e.DurationMicros,
+			Command:       e.Command,
+		}
 	}
-	return result, nil
+	return entries, nil
 }
 
-// Zrandmember returns random members from the sorted set at key.
-// count=nil returns a single member; positive = distinct members, negative = allow repeats.
-func (c *Client) Zrandmember(ctx context.Context, key string, count *int32, withScores bool) ([][]byte, error) {
-	req := &pb.ZrandmemberRequest{Key: key, WithScores: withScores}
-	if count != nil {
-		req.HasCount = true
-		req.Count = *count
-	}
-	resp, err := c.rpc.Zrandmember(c.ctx(ctx), req)
+// SlowLogLen returns the number of slow log entries.
+func (c *Client) SlowLogLen(ctx context.Context) (int64, error) {
+	resp, err := c.rpc.SlowLogLen(c.ctx(ctx), &pb.SlowLogLenRequest{})
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	result := make([][]byte, len(resp.Values))
-	for i, v := range resp.Values {
-		result[i] = v
-	}
-	return result, nil
+	return resp.Value, nil
+}
+
+// SlowLogReset clears the slow log.
+func (c *Client) SlowLogReset(ctx context.Context) error {
+	_, err := c.rpc.SlowLogReset(c.ctx(ctx), &pb.SlowLogResetRequest{})
+	return err
 }

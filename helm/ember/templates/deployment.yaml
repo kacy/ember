@@ -1,3 +1,6 @@
+{{- if and .Values.persistence.enabled (eq .Values.persistence.accessMode "ReadWriteOnce") (gt (int .Values.replicaCount) 1) }}
+{{- fail "persistence.accessMode=ReadWriteOnce cannot be mounted by multiple replicas; set replicaCount=1 or use a ReadWriteMany storage class" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,6 +9,12 @@ metadata:
     {{- include "ember.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- if .Values.persistence.enabled }}
+  # ReadWriteOnce PVCs cannot be attached to two pods simultaneously; Recreate
+  # avoids deadlocking rolling updates on volume attachment.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "ember.selectorLabels" . | nindent 6 }}

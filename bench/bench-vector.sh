@@ -24,7 +24,7 @@
 #   VECTOR_DIM       vector dimensions      (default: 128)
 #   QUERY_COUNT      query vector count     (default: 1000)
 #   BATCH_SIZE       vectors per batch      (default: 2000)
-#   PIPELINE_DEPTH   redis pipeline depth   (default: 1, ember only)
+#   PIPELINE_DEPTH   redis pipeline depth   (default: 4, ember only)
 #   EMBER_BIN        ember-server binary    (default: ./target/release/ember-server)
 
 set -euo pipefail
@@ -56,7 +56,7 @@ SIFT_MODE=false
 
 for arg in "$@"; do
     case "$arg" in
-        --ember-only) EMBER_ONLY=true ;;
+        --ember-only) EMBER_ONLY=true; QDRANT=false ;;
         --qdrant) QDRANT=true ;;
         --no-qdrant) QDRANT=false ;;
         --ember-grpc) EMBER_GRPC=true ;;
@@ -162,8 +162,9 @@ wait_for_chroma() {
 
 wait_for_pgvector() {
     local container=$1
+    local port=${2:-5432}
     local retries=60
-    while ! docker exec "$container" pg_isready -U postgres > /dev/null 2>&1; do
+    while ! docker exec "$container" pg_isready -U postgres -p "$port" > /dev/null 2>&1; do
         retries=$((retries - 1))
         if [[ $retries -le 0 ]]; then
             echo "error: pgvector did not start" >&2
@@ -325,6 +326,9 @@ if [[ "$EMBER_GRPC" == "true" ]]; then
     EMBER_ARGS+=(--grpc-port "$EMBER_GRPC_PORT")
     echo "  starting ember on port $EMBER_PORT (gRPC: $EMBER_GRPC_PORT)..."
 else
+    if "$EMBER_BIN" --help 2>&1 | grep -q -- '--no-grpc'; then
+        EMBER_ARGS+=(--no-grpc)
+    fi
     echo "  starting ember on port $EMBER_PORT..."
 fi
 "$EMBER_BIN" "${EMBER_ARGS[@]}" > /dev/null 2>&1 &
@@ -332,19 +336,22 @@ EMBER_PID=$!
 wait_for_ember "$EMBER_PORT"
 
 EMBER_JSON="/tmp/bench_vector_ember.json"
-python3 "$BENCH_SCRIPT" --system ember "${BENCH_ARGS[@]}" --output "$EMBER_JSON"
+python3 "$BENCH_SCRIPT" --system ember "${BENCH_ARGS[@]}" --keep-data --output "$EMBER_JSON"
+
+EMBER_RSS=$(get_rss_mb "$EMBER_PID")
+echo "  memory (RSS): ${EMBER_RSS} MB"
 
 # also run gRPC benchmark if requested
 EMBER_GRPC_JSON="/tmp/bench_vector_ember_grpc.json"
+EMBER_GRPC_RSS="—"
 if [[ "$EMBER_GRPC" == "true" ]]; then
     echo ""
     echo "--- ember (gRPC) ---"
     echo ""
-    python3 "$BENCH_SCRIPT" --system ember-grpc "${BENCH_ARGS[@]}" --output "$EMBER_GRPC_JSON"
+    python3 "$BENCH_SCRIPT" --system ember-grpc "${BENCH_ARGS[@]}" --keep-data --output "$EMBER_GRPC_JSON"
+    EMBER_GRPC_RSS=$(get_rss_mb "$EMBER_PID")
+    echo "  memory (RSS): ${EMBER_GRPC_RSS} MB"
 fi
-
-EMBER_RSS=$(get_rss_mb "$EMBER_PID")
-echo "  memory (RSS): ${EMBER_RSS} MB"
 
 kill "$EMBER_PID" 2>/dev/null && wait "$EMBER_PID" 2>/dev/null || true
 EMBER_PID=""
@@ -360,10 +367,14 @@ if [[ "$EMBER_ONLY" == "false" ]]; then
     echo "--- chromadb ---"
     echo ""
     echo "  starting chromadb container on port $CHROMA_PORT..."
-    CHROMA_CONTAINER=$(docker run -d --rm -p "$CHROMA_PORT:8000" chromadb/chroma 2>/dev/null)
+    if [[ "$(uname)" == "Linux" ]]; then
+        CHROMA_CONTAINER=$(docker run -d --rm --network=host -e CHROMA_SERVER_PORT="$CHROMA_PORT" chromadb/chroma 2>/dev/null)
+    else
+        CHROMA_CONTAINER=$(docker run -d --rm -p "$CHROMA_PORT:8000" chromadb/chroma 2>/dev/null)
+    fi
     wait_for_chroma "$CHROMA_PORT"
 
-    python3 "$BENCH_SCRIPT" --system chromadb "${BENCH_ARGS[@]}" --output "$CHROMA_JSON"
+    python3 "$BENCH_SCRIPT" --system chromadb "${BENCH_ARGS[@]}" --keep-data --output "$CHROMA_JSON"
 
     CHROMA_RSS=$(get_container_rss_mb "$CHROMA_CONTAINER")
     echo "  memory (RSS): ${CHROMA_RSS} MB"
@@ -383,18 +394,27 @@ if [[ "$EMBER_ONLY" == "false" ]]; then
     echo "--- pgvector ---"
     echo ""
     echo "  starting pgvector container on port $PGVECTOR_PORT..."
+    if [[ "$(uname)" == "Linux" ]]; then
+        PGVECTOR_NET_ARGS=(--network=host)
+        PGVECTOR_PG_PORT_ARGS=(-p "$PGVECTOR_PORT")
+        PGVECTOR_READY_PORT="$PGVECTOR_PORT"
+    else
+        PGVECTOR_NET_ARGS=(-p "$PGVECTOR_PORT:5432")
+        PGVECTOR_PG_PORT_ARGS=()
+        PGVECTOR_READY_PORT=5432
+    fi
     PGVECTOR_CONTAINER=$(docker run -d --rm \
         --shm-size=512m \
-        -p "$PGVECTOR_PORT:5432" \
+        "${PGVECTOR_NET_ARGS[@]}" \
         -e POSTGRES_PASSWORD=postgres \
         -e POSTGRES_DB=vectordb \
         -e POSTGRES_HOST_AUTH_METHOD=trust \
-        pgvector/pgvector:pg17 \
-        postgres -c shared_buffers=256MB -c maintenance_work_mem=256MB \
+        pgvector/pgvector:pg18 \
+        postgres ${PGVECTOR_PG_PORT_ARGS[@]+"${PGVECTOR_PG_PORT_ARGS[@]}"} -c shared_buffers=256MB -c maintenance_work_mem=256MB \
         2>/dev/null)
-    wait_for_pgvector "$PGVECTOR_CONTAINER"
+    wait_for_pgvector "$PGVECTOR_CONTAINER" "$PGVECTOR_READY_PORT"
 
-    python3 "$BENCH_SCRIPT" --system pgvector "${BENCH_ARGS[@]}" --output "$PGVECTOR_JSON"
+    python3 "$BENCH_SCRIPT" --system pgvector "${BENCH_ARGS[@]}" --keep-data --output "$PGVECTOR_JSON"
 
     PGVECTOR_RSS=$(get_container_rss_mb "$PGVECTOR_CONTAINER")
     echo "  memory (RSS): ${PGVECTOR_RSS} MB"
@@ -414,13 +434,21 @@ if [[ "$QDRANT" == "true" ]]; then
     echo "--- qdrant ---"
     echo ""
     echo "  starting qdrant container on port $QDRANT_PORT..."
-    QDRANT_CONTAINER=$(docker run -d --rm \
-        -p "$QDRANT_PORT:6333" \
-        qdrant/qdrant \
-        2>/dev/null)
+    if [[ "$(uname)" == "Linux" ]]; then
+        QDRANT_CONTAINER=$(docker run -d --rm \
+            --network=host \
+            -e QDRANT__SERVICE__HTTP_PORT="$QDRANT_PORT" \
+            qdrant/qdrant \
+            2>/dev/null)
+    else
+        QDRANT_CONTAINER=$(docker run -d --rm \
+            -p "$QDRANT_PORT:6333" \
+            qdrant/qdrant \
+            2>/dev/null)
+    fi
     wait_for_qdrant "$QDRANT_PORT"
 
-    python3 "$BENCH_SCRIPT" --system qdrant "${BENCH_ARGS[@]}" --output "$QDRANT_JSON"
+    python3 "$BENCH_SCRIPT" --system qdrant "${BENCH_ARGS[@]}" --keep-data --output "$QDRANT_JSON"
 
     QDRANT_RSS=$(get_container_rss_mb "$QDRANT_CONTAINER")
     echo "  memory (RSS): ${QDRANT_RSS} MB"
@@ -639,12 +667,16 @@ RESULT_FILE="$RESULTS_DIR/${TIMESTAMP}-vector.csv"
     echo "query_p50_ms,$E_P50,$EG_P50,$C_P50,$P_P50,$Q_P50"
     echo "query_p95_ms,$E_P95,$EG_P95,$C_P95,$P_P95,$Q_P95"
     echo "query_p99_ms,$E_P99,$EG_P99,$C_P99,$P_P99,$Q_P99"
-    echo "memory_mb,$EMBER_RSS,—,$CHROMA_RSS,$PGVECTOR_RSS,$QDRANT_RSS"
+    echo "memory_mb,$EMBER_RSS,$EMBER_GRPC_RSS,$CHROMA_RSS,$PGVECTOR_RSS,$QDRANT_RSS"
     if [[ "$SIFT_MODE" == "true" ]]; then
         E_RECALL=$(extract "$EMBER_JSON" "recall.recall_at_k")
+        EG_RECALL="—"
         C_RECALL="—"
         P_RECALL="—"
         Q_RECALL="—"
+        if [[ "$EMBER_GRPC" == "true" ]] && [[ -f "$EMBER_GRPC_JSON" ]]; then
+            EG_RECALL=$(extract "$EMBER_GRPC_JSON" "recall.recall_at_k")
+        fi
         if [[ "$EMBER_ONLY" == "false" ]]; then
             C_RECALL=$(extract "$CHROMA_JSON" "recall.recall_at_k")
             P_RECALL=$(extract "$PGVECTOR_JSON" "recall.recall_at_k")
@@ -652,7 +684,7 @@ RESULT_FILE="$RESULTS_DIR/${TIMESTAMP}-vector.csv"
         if [[ "$QDRANT" == "true" ]]; then
             Q_RECALL=$(extract "$QDRANT_JSON" "recall.recall_at_k")
         fi
-        echo "recall_at_$K,$E_RECALL,$C_RECALL,$P_RECALL,$Q_RECALL"
+        echo "recall_at_$K,$E_RECALL,$EG_RECALL,$C_RECALL,$P_RECALL,$Q_RECALL"
     fi
 } > "$RESULT_FILE"
 

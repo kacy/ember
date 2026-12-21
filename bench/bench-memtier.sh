@@ -206,6 +206,11 @@ if [[ ! -x "$EMBER_BIN" ]]; then
     cargo build --release -p ember-server
 fi
 
+EMBER_GRPC_ARGS=()
+if "$EMBER_BIN" --help 2>&1 | grep -q -- '--no-grpc'; then
+    EMBER_GRPC_ARGS=(--no-grpc)
+fi
+
 HAS_REDIS=false
 HAS_DRAGONFLY=false
 
@@ -320,7 +325,7 @@ declare -a D_P99=()
 
 # ember
 start_server "ember" "$EMBER_SHARDED_PORT" \
-    "$EMBER_BIN" --port "$EMBER_SHARDED_PORT"
+    "$EMBER_BIN" --port "$EMBER_SHARDED_PORT" ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"}
 run_server_tests "$EMBER_SHARDED_PORT" "ember" ES_OPS ES_P99
 stop_server
 

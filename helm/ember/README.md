@@ -21,7 +21,7 @@ helm install ember ember/ember \
 ## uninstall
 
 ```bash
-helm uninstall my-ember
+helm uninstall ember
 ```
 
 ## configuration
@@ -46,6 +46,11 @@ helm uninstall my-ember
 | `resources` | CPU/memory resource requests and limits | `{}` |
 | `serviceAccount.create` | create a service account | `true` |
 | `serviceAccount.name` | override service account name | `""` |
+| `persistence.enabled` | enable PVC for `/data` (otherwise uses ephemeral `emptyDir`) | `false` |
+| `persistence.existingClaim` | use an existing PVC instead of creating one | `""` |
+| `persistence.size` | persistent volume size | `10Gi` |
+| `persistence.accessMode` | PVC access mode (`ReadWriteOnce` requires `replicaCount: 1`) | `ReadWriteOnce` |
+| `persistence.storageClass` | storage class name (empty uses cluster default) | `""` |
 
 ## examples
 
@@ -61,6 +66,10 @@ ember:
   appendonly: true
   appendfsync: everysec
   requirepass: "my-secret-password"
+
+persistence:
+  enabled: true
+  size: 10Gi
 
 resources:
   limits:

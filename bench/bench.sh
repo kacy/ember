@@ -2,7 +2,7 @@
 #
 # full benchmark suite comparing ember vs redis
 #
-# usage: ./scripts/bench.sh
+# usage: ./bench/bench.sh
 #
 # requirements:
 #   - ember built with: cargo build --release --features jemalloc
@@ -52,10 +52,15 @@ if ! command -v redis-server &> /dev/null; then
     exit 1
 fi
 
+EMBER_GRPC_ARGS=()
+if "$EMBER_BIN" --help 2>&1 | grep -q -- '--no-grpc'; then
+    EMBER_GRPC_ARGS=(--no-grpc)
+fi
+
 cleanup
 
 echo "starting servers..."
-$EMBER_BIN --port $EMBER_SHARDED_PORT > /dev/null 2>&1 &
+$EMBER_BIN --port $EMBER_SHARDED_PORT ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"} > /dev/null 2>&1 &
 redis-server --port $REDIS_PORT --daemonize yes --save "" --appendonly no > /dev/null 2>&1
 sleep 2
 
@@ -93,33 +98,6 @@ for P in 1 4 16 64 256; do
   echo -n "  P=$P GET: "
   redis-benchmark -p $EMBER_SHARDED_PORT -t get -n $REQUESTS -c $CLIENTS -P $P -d $VALUE_SIZE --threads $THREADS 2>/dev/null | grep "requests per second" | awk '{print $1}'
 done
-
-echo ""
-echo "=== TRANSACTION OVERHEAD ==="
-echo ""
-
-# compare bare SET vs MULTI+SET+EXEC to quantify transaction cost.
-# transactions force serial execution (no parallel shard dispatch).
-MULTI_REQUESTS=${MULTI_REQUESTS:-100000}
-
-echo "ember sharded (P=1):"
-echo -n "  bare SET:       "
-redis-benchmark -p $EMBER_SHARDED_PORT -t set -n $MULTI_REQUESTS -c $CLIENTS -P 1 -d $VALUE_SIZE 2>/dev/null | grep "requests per second" | awk '{print $1}'
-echo -n "  MULTI/SET/EXEC: "
-redis-benchmark -p $EMBER_SHARDED_PORT -n $MULTI_REQUESTS -c $CLIENTS -P 1 \
-  eval "redis.call('MULTI'); redis.call('SET','__rand_int__','__data__'); return redis.call('EXEC')" 0 \
-  2>/dev/null | grep "requests per second" | awk '{print $1}' || \
-  echo "(skipped — redis-benchmark eval not supported)"
-
-echo ""
-echo "redis (P=1):"
-echo -n "  bare SET:       "
-redis-benchmark -p $REDIS_PORT -t set -n $MULTI_REQUESTS -c $CLIENTS -P 1 -d $VALUE_SIZE 2>/dev/null | grep "requests per second" | awk '{print $1}'
-echo -n "  MULTI/SET/EXEC: "
-redis-benchmark -p $REDIS_PORT -n $MULTI_REQUESTS -c $CLIENTS -P 1 \
-  eval "redis.call('MULTI'); redis.call('SET','__rand_int__','__data__'); return redis.call('EXEC')" 0 \
-  2>/dev/null | grep "requests per second" | awk '{print $1}' || \
-  echo "(skipped — redis-benchmark eval not supported)"
 
 echo ""
 echo "=== LATENCY (P=1, single thread) ==="

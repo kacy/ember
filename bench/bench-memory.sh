@@ -36,9 +36,18 @@ done
 
 # --- helpers ---
 
-cleanup() {
+BULK_LOADER=""
+VECTOR_HELPER=""
+
+stop_servers() {
     pkill -f "ember-server.*${EMBER_SHARDED_PORT}" 2>/dev/null || true
     redis-cli -p $REDIS_PORT shutdown nosave 2>/dev/null || true
+}
+
+cleanup() {
+    stop_servers
+    [[ -n "$BULK_LOADER" ]] && rm -f "$BULK_LOADER"
+    [[ -n "$VECTOR_HELPER" ]] && rm -f "$VECTOR_HELPER"
 }
 
 trap cleanup EXIT
@@ -48,6 +57,11 @@ if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN"
     echo "run: cargo build --release"
     exit 1
+fi
+
+EMBER_GRPC_ARGS=()
+if "$EMBER_BIN" --help 2>&1 | grep -q -- '--no-grpc'; then
+    EMBER_GRPC_ARGS=(--no-grpc)
 fi
 
 if ! command -v redis-benchmark &> /dev/null; then
@@ -111,7 +125,7 @@ pipe.execute()
 r.close()
 PYEOF
 
-cleanup
+stop_servers
 
 echo "============================================="
 echo "MEMORY BENCHMARK"
@@ -128,6 +142,7 @@ echo ""
 # --- results arrays ---
 
 declare -a TYPE_LABELS=()
+declare -a TYPE_UNITS=()
 declare -a EMBER_SHARDED_BYTES=()
 declare -a REDIS_BYTES=()
 
@@ -178,10 +193,11 @@ measure_type() {
 echo "--- string (${VALUE_SIZE}B) ($STRING_KEYS keys) ---"
 echo ""
 TYPE_LABELS+=("string (${VALUE_SIZE}B)")
+TYPE_UNITS+=("B/key")
 
 # ember
 echo "  starting ember sharded..."
-$EMBER_BIN --port $EMBER_SHARDED_PORT > /dev/null 2>&1 &
+$EMBER_BIN --port $EMBER_SHARDED_PORT ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"} > /dev/null 2>&1 &
 ES_PID=$!
 wait_for_server $EMBER_SHARDED_PORT
 
@@ -215,9 +231,10 @@ echo ""
 echo "--- hash (5 fields) ($COMPLEX_KEYS keys) ---"
 echo ""
 TYPE_LABELS+=("hash (5 fields)")
+TYPE_UNITS+=("B/key")
 
 echo "  starting ember sharded..."
-$EMBER_BIN --port $EMBER_SHARDED_PORT > /dev/null 2>&1 &
+$EMBER_BIN --port $EMBER_SHARDED_PORT ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"} > /dev/null 2>&1 &
 ES_PID=$!
 wait_for_server $EMBER_SHARDED_PORT
 
@@ -250,9 +267,10 @@ echo ""
 echo "--- sorted set ($COMPLEX_KEYS members) ---"
 echo ""
 TYPE_LABELS+=("sorted set")
+TYPE_UNITS+=("B/member")
 
 echo "  starting ember sharded..."
-$EMBER_BIN --port $EMBER_SHARDED_PORT > /dev/null 2>&1 &
+$EMBER_BIN --port $EMBER_SHARDED_PORT ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"} > /dev/null 2>&1 &
 ES_PID=$!
 wait_for_server $EMBER_SHARDED_PORT
 
@@ -287,6 +305,7 @@ if [[ "$VECTOR_MODE" == "true" ]]; then
     echo ""
 
     TYPE_LABELS+=("vector (${VECTOR_DIM}-dim)")
+    TYPE_UNITS+=("B/vector")
 
     if ! command -v python3 &> /dev/null; then
         echo "  error: python3 required for vector benchmark"
@@ -324,7 +343,7 @@ for start in range(0, count, batch_size):
 PYEOF
 
         echo "  starting ember sharded..."
-        $EMBER_BIN --port $EMBER_SHARDED_PORT > /dev/null 2>&1 &
+        $EMBER_BIN --port $EMBER_SHARDED_PORT ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"} > /dev/null 2>&1 &
         VEC_PID=$!
         wait_for_server $EMBER_SHARDED_PORT
 
@@ -364,9 +383,10 @@ printf "$fmt\n" "---------" "-----" "-----"
 for i in "${!TYPE_LABELS[@]}"; do
     es="${EMBER_SHARDED_BYTES[$i]}"
     r="${REDIS_BYTES[$i]}"
+    unit="${TYPE_UNITS[$i]}"
 
-    [[ "$es" != "—" ]] && es="${es}B/key"
-    [[ "$r" != "—" ]] && r="${r}B/key"
+    [[ "$es" != "—" ]] && es="${es} ${unit}"
+    [[ "$r" != "—" ]] && r="${r} ${unit}"
 
     printf "$fmt\n" "${TYPE_LABELS[$i]}" "$es" "$r"
 done
@@ -381,9 +401,9 @@ TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 RESULT_FILE="$RESULTS_DIR/${TIMESTAMP}-memory.csv"
 
 {
-    echo "data_type,ember_sharded_bytes_per_key,redis_bytes_per_key"
+    echo "data_type,unit,ember_sharded_bytes,redis_bytes"
     for i in "${!TYPE_LABELS[@]}"; do
-        echo "${TYPE_LABELS[$i]},${EMBER_SHARDED_BYTES[$i]},${REDIS_BYTES[$i]}"
+        echo "${TYPE_LABELS[$i]},${TYPE_UNITS[$i]},${EMBER_SHARDED_BYTES[$i]},${REDIS_BYTES[$i]}"
     done
 } > "$RESULT_FILE"
 

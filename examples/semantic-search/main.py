@@ -182,7 +182,7 @@ def query_cache_key(query: str) -> str:
 def seed_catalog(client: EmberClient) -> None:
     print(f"seeding {len(PRODUCTS)} products...")
 
-    entries: dict[str, list[float]] = {}
+    entries: list[tuple[str, list[float]]] = []
     for p in PRODUCTS:
         client.hset(
             f"product:{p['id']}",
@@ -193,7 +193,7 @@ def seed_catalog(client: EmberClient) -> None:
                 "description": p["description"].encode(),
             },
         )
-        entries[p["id"]] = embed(f"{p['name']} {p['description']}")
+        entries.append((p["id"], embed(f"{p['name']} {p['description']}")))
 
     added = client.vadd_batch(VECTOR_INDEX, entries)
     print(f"  indexed {added} product embeddings (dim={DIM})\n")
@@ -220,9 +220,9 @@ def search(client: EmberClient, query: str, top_k: int = 5) -> None:
         results.append(
             {
                 "id": element,
-                "name": meta[b"name"].decode(),
-                "category": meta[b"category"].decode(),
-                "price": meta[b"price"].decode(),
+                "name": meta["name"].decode(),
+                "category": meta["category"].decode(),
+                "price": meta["price"].decode(),
                 "similarity": round(1 - distance, 3),
             }
         )

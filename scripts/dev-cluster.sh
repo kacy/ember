@@ -69,11 +69,16 @@ cmd_start() {
     local p2; p2=$(node_port 2)
     local p3; p3=$(node_port 3)
 
-    echo "starting node 1 (port ${p1}, bootstrap)..."
+    local grpc_args=()
+    if "$SERVER" --help 2>&1 | grep -q -- '--no-grpc'; then
+        grpc_args=(--no-grpc)
+    fi
+
+    echo "starting node 1 (port ${p1})..."
     "$SERVER" \
         --port "$p1" \
+        ${grpc_args[@]+"${grpc_args[@]}"} \
         --cluster-enabled \
-        --cluster-bootstrap \
         --data-dir "${DATA_DIR}/node-1" \
         >"${DATA_DIR}/logs/node-1.log" 2>&1 &
     echo $! >"$(pid_file 1)"
@@ -81,6 +86,7 @@ cmd_start() {
     echo "starting node 2 (port ${p2})..."
     "$SERVER" \
         --port "$p2" \
+        ${grpc_args[@]+"${grpc_args[@]}"} \
         --cluster-enabled \
         --data-dir "${DATA_DIR}/node-2" \
         >"${DATA_DIR}/logs/node-2.log" 2>&1 &
@@ -89,6 +95,7 @@ cmd_start() {
     echo "starting node 3 (port ${p3})..."
     "$SERVER" \
         --port "$p3" \
+        ${grpc_args[@]+"${grpc_args[@]}"} \
         --cluster-enabled \
         --data-dir "${DATA_DIR}/node-3" \
         >"${DATA_DIR}/logs/node-3.log" 2>&1 &
@@ -103,7 +110,7 @@ cmd_start() {
     "$CLI" -p "$p1" cluster meet 127.0.0.1 "$p3" >/dev/null
 
     echo "assigning slots..."
-    # node-1 already owns slots 0-5460 via bootstrap; nodes 2 and 3 take their ranges
+    "$CLI" -p "$p1" cluster addslotsrange 0 5460 >/dev/null
     "$CLI" -p "$p2" cluster addslotsrange 5461 10922 >/dev/null
     "$CLI" -p "$p3" cluster addslotsrange 10923 16383 >/dev/null
 

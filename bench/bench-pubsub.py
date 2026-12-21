@@ -45,9 +45,13 @@ def run_subscriber(host, port, channel, pattern, msg_count, result_queue, ready_
         msg = ps.get_message(timeout=1)
         if msg and msg["type"] in ("message", "pmessage"):
             t_recv = time.perf_counter()
+            parts = msg["data"].split("|", 1)
+            # ignore warmup messages so they don't pollute timed counts or latency
+            if len(parts) > 1 and parts[1].startswith("warmup"):
+                continue
             # extract publish timestamp from message data
             try:
-                t_pub = float(msg["data"].split("|")[0])
+                t_pub = float(parts[0])
                 timestamps.append(t_recv - t_pub)
             except (ValueError, IndexError):
                 timestamps.append(0)

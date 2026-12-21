@@ -56,6 +56,32 @@ pub(super) struct EventOutcome {
     pub(super) gossip_remove: Option<NodeId>,
 }
 
+impl EventOutcome {
+    fn noop() -> Self {
+        Self {
+            needs_save: false,
+            post_action: PostAction::None,
+            gossip_remove: None,
+        }
+    }
+
+    fn saved(needs_save: bool) -> Self {
+        Self {
+            needs_save,
+            post_action: PostAction::None,
+            gossip_remove: None,
+        }
+    }
+
+    fn post_action(post_action: PostAction) -> Self {
+        Self {
+            needs_save: false,
+            post_action,
+            gossip_remove: None,
+        }
+    }
+}
+
 /// What to do after `owner` took slots from this node: follow it if this
 /// primary has none left, or else announce the slots it still has.
 fn after_losing_slots(state: &ClusterState, local: NodeId, owner: NodeId) -> PostAction {
@@ -87,6 +113,63 @@ fn tracked_replica_primary(
         .filter(|&primary| {
             primary != claimant && !state.slot_map.slots_for_node(primary).is_empty()
         })
+}
+
+fn on_member_suspected(state: &mut ClusterState, id: NodeId) -> EventOutcome {
+    info!("cluster: node {} suspected", id.short());
+    if let Some(node) = state.nodes.get_mut(&id) {
+        node.flags.pfail = true;
+    }
+    state.update_health();
+    EventOutcome::saved(false) // suspicion is transient, don't persist
+}
+
+fn on_member_failed(state: &mut ClusterState, id: NodeId) -> EventOutcome {
+    warn!("cluster: node {} confirmed failed", id.short());
+    if let Some(node) = state.nodes.get_mut(&id) {
+        node.flags.fail = true;
+        node.flags.pfail = false;
+    }
+    state.update_health();
+    // if we are a replica of the failed node, start an election
+    let replicates_failed = state
+        .local_node()
+        .and_then(|n| n.replicates)
+        .is_some_and(|primary_id| primary_id == id);
+    let post_action = if replicates_failed {
+        PostAction::StartElection(id)
+    } else {
+        PostAction::None
+    };
+    EventOutcome {
+        needs_save: true,
+        post_action,
+        gossip_remove: None,
+    }
+}
+
+fn on_member_alive(state: &mut ClusterState, id: NodeId) -> EventOutcome {
+    debug!("cluster: node {} alive", id.short());
+    if let Some(node) = state.nodes.get_mut(&id) {
+        node.flags.pfail = false;
+        node.flags.fail = false;
+    }
+    state.update_health();
+    EventOutcome::saved(false)
+}
+
+fn on_role_changed(state: &mut ClusterState, id: NodeId, role: PeerRole) -> EventOutcome {
+    debug!(
+        "cluster: node {} role changed to {}",
+        id.short(),
+        role.node_role()
+    );
+    if let Some(node) = state.nodes.get_mut(&id) {
+        node.role = role.node_role();
+        node.replicates = role.replicates();
+    }
+    state.update_health();
+    EventOutcome::saved(true)
 }
 
 /// Non-blocking forward from the UDP I/O loop into the bounded event channel,
@@ -317,210 +400,177 @@ impl ClusterCoordinator {
             }
         }
 
-        let mut post_action = PostAction::None;
-        let mut gossip_remove = None;
+        let mut state = self.write_state();
+        match event {
+            GossipEvent::MemberJoined {
+                node,
+                addr,
+                slots,
+                config_epoch,
+            } => self.on_member_joined(&mut state, node, addr, &slots, config_epoch),
+            GossipEvent::MemberSuspected { node } => on_member_suspected(&mut state, node),
+            GossipEvent::MemberFailed { node } => on_member_failed(&mut state, node),
+            GossipEvent::MemberAlive { node } => on_member_alive(&mut state, node),
+            GossipEvent::SlotsChanged {
+                node,
+                slots,
+                config_epoch,
+            } => self.on_slots_changed(&mut state, node, &slots, config_epoch),
+            GossipEvent::RoleChanged { node, role } => on_role_changed(&mut state, node, role),
+            GossipEvent::VoteRequested {
+                candidate,
+                failed_primary,
+                epoch,
+                offset,
+            } => EventOutcome::post_action(PostAction::HandleVoteRequest {
+                candidate,
+                failed_primary,
+                epoch,
+                offset,
+            }),
+            GossipEvent::VoteGranted {
+                voter,
+                candidate,
+                epoch,
+            } => EventOutcome::post_action(PostAction::HandleVoteGranted {
+                voter,
+                candidate,
+                epoch,
+            }),
+        }
+    }
 
-        let needs_save = {
-            let mut state = self.write_state();
-            match event {
-                GossipEvent::MemberJoined {
-                    node: id,
-                    addr: gossip_addr,
-                    slots,
-                    config_epoch,
-                } => {
-                    info!("cluster: node {} joined at {gossip_addr}", id.short());
-                    if state.nodes.contains_key(&id) {
-                        false
-                    } else {
-                        // cluster_meet creates a handshake placeholder with a
-                        // random id but the right addresses. Only such a
-                        // placeholder at this exact gossip address is replaced:
-                        // matching on the port alone replaced real nodes on
-                        // other hosts that use the same port.
-                        let stale_id = state
-                            .nodes
-                            .values()
-                            .find(|n| {
-                                n.flags.handshake && n.id != id && n.cluster_bus_addr == gossip_addr
-                            })
-                            .map(|n| n.id);
+    /// Handles a `MemberJoined` event: replaces any matching `CLUSTER MEET`
+    /// handshake placeholder, registers the node, applies its claimed slots,
+    /// and updates cluster health.
+    fn on_member_joined(
+        &self,
+        state: &mut ClusterState,
+        id: NodeId,
+        gossip_addr: SocketAddr,
+        slots: &[SlotRange],
+        config_epoch: u64,
+    ) -> EventOutcome {
+        info!("cluster: node {} joined at {gossip_addr}", id.short());
+        if state.nodes.contains_key(&id) {
+            return EventOutcome::noop();
+        }
 
-                        let data_addr = if let Some(stale) = stale_id {
-                            if let Some(removed) = state.nodes.remove(&stale) {
-                                gossip_remove = Some(stale);
-                                removed.addr
-                            } else {
-                                let data_port =
-                                    gossip_addr.port().saturating_sub(self.gossip_port_offset);
-                                SocketAddr::new(gossip_addr.ip(), data_port)
-                            }
-                        } else {
-                            let data_port =
-                                gossip_addr.port().saturating_sub(self.gossip_port_offset);
-                            SocketAddr::new(gossip_addr.ip(), data_port)
-                        };
+        let (data_addr, gossip_remove) = self.resolve_join_data_addr(state, id, gossip_addr);
 
-                        let tracked_primary = tracked_replica_primary(&state, self.local_id, id);
+        // Do NOT assign `node.config_epoch = config_epoch` before
+        // `apply_slot_claim`: `apply_slot_claim` clamps forged epochs to
+        // `MAX_CONFIG_EPOCH` and updates the node's epoch itself; setting an
+        // unclamped epoch first would cause `apply_slot_claim` to reject the claim.
+        let node = ClusterNode::new(id, data_addr, PeerRole::Primary, self.gossip_port_offset);
+        state.add_node(node);
 
-                        // Do NOT assign `node.config_epoch = config_epoch`
-                        // before `apply_slot_claim`: `apply_slot_claim` clamps
-                        // forged epochs to `MAX_CONFIG_EPOCH` and updates the
-                        // node's epoch itself; setting an unclamped epoch first
-                        // would cause `apply_slot_claim` to reject the claim.
-                        let node = ClusterNode::new(
-                            id,
-                            data_addr,
-                            PeerRole::Primary,
-                            self.gossip_port_offset,
-                        );
-                        state.add_node(node);
-                        let result = state.apply_slot_claim(id, &slots, config_epoch);
-                        if result.local_lost {
-                            post_action = after_losing_slots(&state, self.local_id, id);
-                        } else if result.changed {
-                            if let Some(old_primary) = tracked_primary {
-                                if state.slot_map.slots_for_node(old_primary).is_empty() {
-                                    info!(
-                                        old_primary = %old_primary.short(),
-                                        new_primary = %id.short(),
-                                        "cluster: primary lost all slots; repointing replica to new owner"
-                                    );
-                                    if let Some(local) = state.nodes.get_mut(&self.local_id) {
-                                        local.replicates = Some(id);
-                                    }
-                                    post_action = PostAction::FollowNewOwner(id);
-                                }
-                            }
-                        }
-                        state.update_health();
-
-                        true
-                    }
-                }
-                GossipEvent::MemberSuspected { node: id } => {
-                    info!("cluster: node {} suspected", id.short());
-                    if let Some(node) = state.nodes.get_mut(&id) {
-                        node.flags.pfail = true;
-                    }
-                    state.update_health();
-                    false // suspicion is transient, don't persist
-                }
-                GossipEvent::MemberFailed { node: id } => {
-                    warn!("cluster: node {} confirmed failed", id.short());
-                    if let Some(node) = state.nodes.get_mut(&id) {
-                        node.flags.fail = true;
-                        node.flags.pfail = false;
-                    }
-                    state.update_health();
-                    // if we are a replica of the failed node, start an election
-                    let replicates_failed = state
-                        .local_node()
-                        .and_then(|n| n.replicates)
-                        .is_some_and(|primary_id| primary_id == id);
-                    if replicates_failed {
-                        post_action = PostAction::StartElection(id);
-                    }
-                    true
-                }
-                GossipEvent::MemberAlive { node: id } => {
-                    debug!("cluster: node {} alive", id.short());
-                    if let Some(node) = state.nodes.get_mut(&id) {
-                        node.flags.pfail = false;
-                        node.flags.fail = false;
-                    }
-                    state.update_health();
-                    false
-                }
-                GossipEvent::SlotsChanged {
-                    node: id,
-                    slots,
-                    config_epoch,
-                } => {
-                    // The local node is authoritative for its own slot ownership;
-                    // external gossip about it must never overwrite canonical state.
-                    if id == self.local_id {
-                        false
-                    } else {
-                        debug!(
-                            "cluster: node {} claims {} slot ranges at epoch {config_epoch}",
-                            id.short(),
-                            slots.len()
-                        );
-                        let tracked_primary = tracked_replica_primary(&state, self.local_id, id);
-                        let result = state.apply_slot_claim(id, &slots, config_epoch);
-                        if result.local_lost {
-                            warn!(
-                                "cluster: node {} took slots from this node at epoch {config_epoch}",
-                                id.short()
-                            );
-                            post_action = after_losing_slots(&state, self.local_id, id);
-                        } else if result.changed {
-                            if let Some(old_primary) = tracked_primary {
-                                if state.slot_map.slots_for_node(old_primary).is_empty() {
-                                    info!(
-                                        old_primary = %old_primary.short(),
-                                        new_primary = %id.short(),
-                                        "cluster: primary lost all slots; repointing replica to new owner"
-                                    );
-                                    if let Some(local) = state.nodes.get_mut(&self.local_id) {
-                                        local.replicates = Some(id);
-                                    }
-                                    post_action = PostAction::FollowNewOwner(id);
-                                }
-                            }
-                        }
-                        state.update_health();
-                        result.changed
-                    }
-                }
-                GossipEvent::RoleChanged { node: id, role } => {
-                    debug!(
-                        "cluster: node {} role changed to {}",
-                        id.short(),
-                        role.node_role()
-                    );
-                    if let Some(node) = state.nodes.get_mut(&id) {
-                        node.role = role.node_role();
-                        node.replicates = role.replicates();
-                    }
-                    state.update_health();
-                    true
-                }
-                GossipEvent::VoteRequested {
-                    candidate,
-                    failed_primary,
-                    epoch,
-                    offset,
-                } => {
-                    post_action = PostAction::HandleVoteRequest {
-                        candidate,
-                        failed_primary,
-                        epoch,
-                        offset,
-                    };
-                    false
-                }
-                GossipEvent::VoteGranted {
-                    voter,
-                    candidate,
-                    epoch,
-                } => {
-                    post_action = PostAction::HandleVoteGranted {
-                        voter,
-                        candidate,
-                        epoch,
-                    };
-                    false
-                }
-            }
-        };
+        let (_, post_action) =
+            self.apply_slot_claim_and_follow(state, id, slots, config_epoch, false);
+        state.update_health();
 
         EventOutcome {
-            needs_save,
+            needs_save: true,
             post_action,
             gossip_remove,
         }
+    }
+
+    /// Replaces a `CLUSTER MEET` handshake placeholder matching `gossip_addr`
+    /// (if any) and returns `(data_addr, stale_placeholder_id)`.
+    fn resolve_join_data_addr(
+        &self,
+        state: &mut ClusterState,
+        id: NodeId,
+        gossip_addr: SocketAddr,
+    ) -> (SocketAddr, Option<NodeId>) {
+        // cluster_meet creates a handshake placeholder with a random id but
+        // the right addresses. Only such a placeholder at this exact gossip
+        // address is replaced: matching on the port alone replaced real nodes
+        // on other hosts that use the same port.
+        let stale_id = state
+            .nodes
+            .values()
+            .find(|n| n.flags.handshake && n.id != id && n.cluster_bus_addr == gossip_addr)
+            .map(|n| n.id);
+
+        if let Some(stale) = stale_id {
+            if let Some(removed) = state.nodes.remove(&stale) {
+                return (removed.addr, Some(stale));
+            }
+        }
+        let data_port = gossip_addr.port().saturating_sub(self.gossip_port_offset);
+        (SocketAddr::new(gossip_addr.ip(), data_port), None)
+    }
+
+    /// Handles a `SlotsChanged` event from a peer node.
+    fn on_slots_changed(
+        &self,
+        state: &mut ClusterState,
+        id: NodeId,
+        slots: &[SlotRange],
+        config_epoch: u64,
+    ) -> EventOutcome {
+        // The local node is authoritative for its own slot ownership;
+        // external gossip about it must never overwrite canonical state.
+        if id == self.local_id {
+            return EventOutcome::noop();
+        }
+        debug!(
+            "cluster: node {} claims {} slot ranges at epoch {config_epoch}",
+            id.short(),
+            slots.len()
+        );
+        let (changed, post_action) =
+            self.apply_slot_claim_and_follow(state, id, slots, config_epoch, true);
+        state.update_health();
+        EventOutcome {
+            needs_save: changed,
+            post_action,
+            gossip_remove: None,
+        }
+    }
+
+    /// Applies `claimant`'s slot claim and determines any follow-up action
+    /// (announcing remaining local slots, or repointing replication when our
+    /// primary loses all of its slots).
+    fn apply_slot_claim_and_follow(
+        &self,
+        state: &mut ClusterState,
+        claimant: NodeId,
+        slots: &[SlotRange],
+        config_epoch: u64,
+        log_local_loss: bool,
+    ) -> (bool, PostAction) {
+        let tracked_primary = tracked_replica_primary(state, self.local_id, claimant);
+        let result = state.apply_slot_claim(claimant, slots, config_epoch);
+        let post_action = if result.local_lost {
+            if log_local_loss {
+                warn!(
+                    "cluster: node {} took slots from this node at epoch {config_epoch}",
+                    claimant.short()
+                );
+            }
+            after_losing_slots(state, self.local_id, claimant)
+        } else if result.changed {
+            match tracked_primary {
+                Some(old_primary) if state.slot_map.slots_for_node(old_primary).is_empty() => {
+                    info!(
+                        old_primary = %old_primary.short(),
+                        new_primary = %claimant.short(),
+                        "cluster: primary lost all slots; repointing replica to new owner"
+                    );
+                    if let Some(local) = state.nodes.get_mut(&self.local_id) {
+                        local.replicates = Some(claimant);
+                    }
+                    PostAction::FollowNewOwner(claimant)
+                }
+                _ => PostAction::None,
+            }
+        } else {
+            PostAction::None
+        };
+        (result.changed, post_action)
     }
 
     /// Executes the post-lock follow-up action emitted by [`apply_gossip_event`](Self::apply_gossip_event).

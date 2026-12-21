@@ -2,16 +2,16 @@
 
 the storage engine for [ember](https://github.com/kacy/ember). owns the keyspace, data types, sharding, expiration, and memory management.
 
-this is the heart of ember — it implements the shared-nothing, shard-per-core architecture where each shard independently manages a partition of keys with no cross-thread synchronization on the hot path.
+each shard runs independently on its own partition of keys with no cross-thread synchronization on the hot path.
 
 ## what's in here
 
-- **engine** — routes requests to shards by key hash, supports single-key, multi-key, and broadcast operations
-- **shard** — the single-threaded event loop per partition: dispatch, AOF recording, expiration ticks, fsync ticks
-- **keyspace** — the key-value store itself: strings, lists, sorted sets, hashes, sets, TTL, LRU eviction
-- **types** — `Value` enum with `String(Bytes)`, `List(VecDeque<Bytes>)`, `SortedSet` (BTreeMap + HashMap dual-index), `Hash(HashMap)`, `Set(HashSet)`
-- **memory** — per-shard memory tracking and entry size estimation
-- **expiry** — lazy (on access) and active (background sampling) TTL expiration
+- `engine`: routes requests to shards by hashing the key's `{tag}` hash tag with 64-bit FNV-1a; supports single-key, multi-key, and broadcast operations
+- `shard`: single-threaded event loop per partition handling command dispatch, AOF recording, active expiry ticks, and fsync ticks
+- `keyspace`: `IndexMap`-backed key-value store with O(1) random sampling, TTL tracking via `ExpirySet`, approximate LRU eviction, and lazy `WATCH` version tracking
+- `types`: `Value` enum with `String(Bytes)`, `List(ListValue)` (`VecDeque<Bytes>` + running byte count), `SortedSet(Box<SortedSet>)` (`BlockList` + `AHashMap` dual index sharing `Arc<str>` members), `Hash(Box<HashValue>)` (packed bytes for small hashes promoting to `IndexMap`), `Set(Box<SetValue>)` (`IndexSet`), plus optional `Vector(Box<VectorSet>)` (`--features vector`) and `Proto { type_name, data }` (`--features protobuf`)
+- `memory`: per-shard memory tracking and O(1) entry size estimation
+- `expiry`: lazy (on access) and active (background sampling) TTL expiration
 
 ## key types
 
@@ -35,4 +35,5 @@ let response = engine.route("mykey", ShardRequest::Get {
 | [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
 | [ember-server](../ember-server) | TCP server and connection handling |
 | [ember-cluster](../ember-cluster) | distributed coordination |
-| [ember-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |
+| [ember-client](../ember-client) | async Rust RESP3 client library |
+| [emberkv-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |

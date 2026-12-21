@@ -4,9 +4,9 @@ use bytes::Bytes;
 use ember_core::{BroadcastError, Engine, ShardRequest, ShardResponse, Value};
 use ember_protocol::Frame;
 
-use crate::connection_common::Session;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
+use crate::session::Session;
 use crate::slowlog::SlowLog;
 
 pub(super) mod cluster;

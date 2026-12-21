@@ -62,7 +62,7 @@ func dashboard(client *ember.Client, wg *sync.WaitGroup, done <-chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	events, err := client.Subscribe(ctx, []string{pubChannel}, nil)
+	sub, err := client.Subscribe(ctx, []string{pubChannel}, nil)
 	if err != nil {
 		log.Fatalf("subscribe: %v", err)
 	}
@@ -70,19 +70,24 @@ func dashboard(client *ember.Client, wg *sync.WaitGroup, done <-chan struct{}) {
 	for {
 		select {
 		case <-done:
+			cancel()
 			return
-		case evt, ok := <-events:
+		case evt, ok := <-sub.C:
 			if !ok {
+				if err := sub.Err(); err != nil {
+					log.Printf("subscribe: %v", err)
+				}
 				return
 			}
 
-			top, err := client.ZRange(context.Background(), leaderboardKey, 0, 9, true)
+			top, err := client.ZRange(context.Background(), leaderboardKey, -10, -1, true)
 			if err != nil {
 				log.Printf("zrange: %v", err)
 				continue
 			}
 
-			// ZRange returns ascending order; sort descending for display.
+			// ZRange returns ascending order; negative indices fetch the top 10
+			// highest scores, which we sort descending for display.
 			sort.Slice(top, func(i, j int) bool {
 				return top[i].Score > top[j].Score
 			})
@@ -123,7 +128,7 @@ func main() {
 	wg.Wait()
 
 	fmt.Println("\nfinal standings:")
-	top, err := client.ZRange(ctx, leaderboardKey, 0, 4, true)
+	top, err := client.ZRange(ctx, leaderboardKey, -10, -1, true)
 	if err != nil {
 		log.Fatalf("zrange: %v", err)
 	}

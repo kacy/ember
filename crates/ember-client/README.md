@@ -1,22 +1,21 @@
 # ember-client
 
-async Rust client for [ember](https://github.com/yourorg/ember), a high-performance distributed cache.
+async Rust client for [ember](https://github.com/kacy/ember), a low-latency distributed cache.
 
 ## features
 
-- typed API for all common commands (strings, keys, lists, hashes, sets, sorted sets, server, pub/sub, slowlog)
-- pipelining — batch commands into a single round-trip
+- typed API for common commands (strings, keys, lists, hashes, sets, sorted sets, bitmaps, server, pub/sub, slowlog)
+- pipelining to batch commands into a single round trip
 - optional TLS via the `tls` cargo feature (enabled by default)
 - optional vector commands via the `vector` cargo feature
-- binary-safe values: inputs accept `&str`, `String`, `Vec<u8>`, or `bytes::Bytes`
-- outputs return `Bytes` — zero-copy where possible
-- `Subscriber` type for pub/sub with typed message frames
+- binary-safe values: inputs accept `&str`, `String`, `Vec<u8>`, or `bytes::Bytes`, and outputs return `Bytes`
+- dedicated `Subscriber` type for pub/sub with typed message frames
 
 ## quick start
 
 ```toml
 [dependencies]
-ember-client = "0.1"
+ember-client = "0.4.10"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -38,7 +37,7 @@ async fn main() -> Result<(), ember_client::ClientError> {
 
 ## pipelining
 
-Send multiple commands in a single network round-trip:
+send multiple commands in a single network round trip:
 
 ```rust
 use ember_client::{Client, Pipeline};
@@ -200,8 +199,8 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `pubsub_channels` | `pubsub_channels(pattern)` | `Vec<Bytes>` |
 | `pubsub_numsub` | `pubsub_numsub(&[channel, ...])` | `Vec<(Bytes, i64)>` |
 | `pubsub_numpat` | `pubsub_numpat()` | `i64` |
-| `subscribe` | `subscribe(&[channel, ...])` — consumes `self` | `Subscriber` |
-| `psubscribe` | `psubscribe(&[pattern, ...])` — consumes `self` | `Subscriber` |
+| `subscribe` | `subscribe(&[channel, ...])` (consumes `self`) | `Subscriber` |
+| `psubscribe` | `psubscribe(&[pattern, ...])` (consumes `self`) | `Subscriber` |
 
 ### raw
 
@@ -211,7 +210,7 @@ client.send(&["COMMAND", "arg1", "arg2"]).await?;
 
 ## pub/sub
 
-`subscribe` and `psubscribe` consume the `Client`, returning a dedicated `Subscriber` handle. This prevents accidentally mixing pub/sub and regular commands on the same connection. Call `into_client` to unsubscribe cleanly from all active channels and patterns and reclaim the `Client`.
+`subscribe` and `psubscribe` consume the `Client` and return a dedicated `Subscriber` handle so pub/sub traffic cannot be mixed with regular commands on the same connection. call `into_client` to unsubscribe from all active channels and patterns and reclaim the `Client`.
 
 ```rust
 use ember_client::Client;
@@ -234,14 +233,14 @@ let mut client = sub.into_client().await?;
 client.ping().await?;
 ```
 
-Pattern subscriptions work the same way via `psubscribe`. The `Message` type also carries the `pattern` field when using pattern subscriptions.
+pattern subscriptions work the same way via `psubscribe`. the `Message` type also carries the `pattern` field when using pattern subscriptions.
 
 ## vector commands
 
-Requires the `vector` cargo feature:
+requires the `vector` cargo feature:
 
 ```toml
-ember-client = { version = "0.1", features = ["vector"] }
+ember-client = { version = "0.4.10", features = ["vector"] }
 ```
 
 | command | signature | returns |
@@ -314,7 +313,7 @@ pub struct SimResult {
 
 ## pipeline builder
 
-All pipeline methods mirror the async API. The builder is chainable and zero-alloc until `execute_pipeline` is called.
+all pipeline methods mirror the async API. the builder is chainable and defers framing until `execute_pipeline` is called.
 
 | method | notes |
 |--------|-------|
@@ -373,12 +372,23 @@ All pipeline methods mirror the async API. The builder is chainable and zero-all
 ## tls
 
 ```toml
-ember-client = { version = "0.1", features = ["tls"] }
+ember-client = { version = "0.4.10", features = ["tls"] }
 ```
 
 ```rust
 use ember_client::{Client, TlsClientConfig};
 
 let tls = TlsClientConfig::new().prepare()?; // caches native root certs across connections
-let mut client = Client::connect_tls("my-ember-host", 6380, &tls).await?;
+let mut client = Client::connect_tls("my-ember-host", 6381, &tls).await?;
 ```
+
+## related crates
+
+| crate | what it does |
+|-------|-------------|
+| [emberkv-core](../ember-core) | storage engine, keyspace, sharding |
+| [ember-protocol](../ember-protocol) | RESP3 parsing and command dispatch |
+| [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
+| [ember-server](../ember-server) | TCP server and connection handling |
+| [ember-cluster](../ember-cluster) | distributed coordination |
+| [emberkv-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |

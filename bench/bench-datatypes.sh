@@ -40,6 +40,11 @@ if [[ ! -x "$EMBER_BIN" ]]; then
     exit 1
 fi
 
+EMBER_GRPC_ARGS=()
+if "$EMBER_BIN" --help 2>&1 | grep -q -- '--no-grpc'; then
+    EMBER_GRPC_ARGS=(--no-grpc)
+fi
+
 EMBER_CLI="./target/release/ember-cli"
 if [[ ! -x "$EMBER_CLI" ]]; then
     echo "error: ember-cli not found at $EMBER_CLI"
@@ -61,7 +66,7 @@ echo ""
 
 # start ember
 echo "starting ember on port $EMBER_PORT..."
-$EMBER_BIN --port $EMBER_PORT > /dev/null 2>&1 &
+$EMBER_BIN --port $EMBER_PORT ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"} > /dev/null 2>&1 &
 sleep 1
 redis-cli -p $EMBER_PORT PING > /dev/null || { echo "ember failed to start"; exit 1; }
 

@@ -73,11 +73,11 @@ ember-server --data-dir ./data --appendonly --encryption-key-file /path/to/ember
 
 key management considerations:
 
-- **key loss = data loss** — there is no recovery mechanism if the key file is lost. back it up separately from your data directory
-- **use a secrets manager** in production (e.g., HashiCorp Vault, AWS Secrets Manager) rather than storing the key file on the same disk as the data
-- **key file permissions** — restrict to `600` (owner read/write only)
-- **key rotation** — run `BGREWRITEAOF` and `BGSAVE` after swapping the key file to re-encrypt all persistence files with the new key. the old key is no longer needed once rewriting completes
-- **transparent migration** — existing plaintext files are read normally even after enabling encryption. they are migrated to the encrypted format on the next `BGREWRITEAOF` or `BGSAVE`
+- key loss means data loss. there is no recovery mechanism if the key file is lost, so back it up separately from your data directory.
+- in production, store the key in a secrets manager (such as HashiCorp Vault or AWS Secrets Manager) rather than keeping it on the same disk as the data.
+- restrict the key file permissions to `0600` (owner read/write only). on Unix, ember refuses to start if the key file is readable or writable by group or others.
+- live in-place key rotation is not supported. `ember-server` loads `--encryption-key-file` once at startup and never re-reads it, so replacing the file on disk and running `BGREWRITEAOF` or `BGSAVE` continues encrypting with the original in-memory key. never delete the old key while the server is running or while any data files or backups encrypted with it still exist. to rotate to a new key, bring up a new instance configured with the new key (for example as a replica, which re-encrypts incoming data under its own key) and cut traffic over before retiring the old key.
+- plaintext files are not read when encryption is enabled. if `--encryption-key-file` is set and `data-dir` contains unencrypted AOF or snapshot files, recovery refuses them and the server exits without modifying them. to migrate an existing unencrypted dataset, replicate it to a fresh instance started with `--encryption-key-file` and `--appendonly` (see [docs/troubleshooting.md](docs/troubleshooting.md)).
 
 ## security updates
 

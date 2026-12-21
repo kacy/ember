@@ -8,7 +8,7 @@ use bytes::Bytes;
 use ember_core::{Engine, ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
-use crate::connection_common::{get_rss_bytes, human_bytes};
+use crate::process_stats::{get_rss_bytes, human_bytes};
 use crate::server::ServerContext;
 
 use super::{broadcast_error, ExecCtx};
@@ -45,6 +45,62 @@ pub(in crate::connection) fn config_get(pattern: String, cx: &ExecCtx<'_>) -> Fr
         frames.push(Frame::Bulk(Bytes::from(value)));
     }
     Frame::Array(frames)
+}
+
+/// Handles CONFIG SET: stores the value, then applies it to the running server.
+pub(in crate::connection) async fn config_set(param: &str, value: &str, cx: &ExecCtx<'_>) -> Frame {
+    // each shard enforces its share of maxmemory, and a share of 0 bytes
+    // would refuse every write
+    if param.eq_ignore_ascii_case("maxmemory") {
+        if let Ok(total) = crate::config::parse_byte_size(value) {
+            if total > 0 && crate::config::per_shard_memory(total, cx.engine.shard_count()) == 0 {
+                return Frame::Error(format!(
+                    "ERR maxmemory {value} is less than one byte per shard ({} shards)",
+                    cx.engine.shard_count()
+                ));
+            }
+        }
+    }
+    if let Err(e) = cx.ctx.config.set(param, value) {
+        return Frame::Error(e);
+    }
+    // `set` has already validated the value, so these parses succeed
+    match param.to_ascii_lowercase().as_str() {
+        "slowlog-log-slower-than" => {
+            if let Ok(us) = value.parse() {
+                cx.slow_log.update_threshold(us);
+            }
+        }
+        "slowlog-max-len" => {
+            if let Ok(len) = value.parse() {
+                cx.slow_log.update_max_len(len);
+            }
+        }
+        "maxmemory" | "maxmemory-policy" => {
+            let limit = cx.ctx.config.memory_limit();
+            let policy = cx.ctx.config.eviction_policy();
+            // each shard enforces its share of the total, as at startup
+            let per_shard =
+                limit.map(|total| crate::config::per_shard_memory(total, cx.engine.shard_count()));
+            // the value is already stored, so a failed broadcast is not fatal
+            let _ = cx
+                .engine
+                .broadcast(move || ShardRequest::UpdateMemoryConfig {
+                    max_memory: per_shard,
+                    eviction_policy: policy,
+                })
+                .await;
+            cx.ctx
+                .max_memory_limit
+                .store(limit.unwrap_or(0) as u64, Ordering::Relaxed);
+        }
+        "notify-keyspace-events" => {
+            let flags = crate::keyspace_notifications::parse_keyspace_event_flags(value);
+            cx.ctx.keyspace_event_flags.store(flags, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    Frame::Simple("OK".into())
 }
 
 pub(in crate::connection) async fn config_rewrite(cx: &ExecCtx<'_>) -> Frame {

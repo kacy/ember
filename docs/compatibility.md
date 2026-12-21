@@ -1,23 +1,20 @@
 # redis compatibility
 
-Ember speaks RESP3, so any Redis client works out of the box. Point your existing client at the same host and port and it connects — no code changes needed.
+ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. clients that speak RESP2 also work out of the box.
 
-## how it works
+ember implements 171 top-level commands (210 including subcommands), plus optional vector (`V*`) and protobuf (`PROTO.*`) extension commands.
 
-Ember parses the Redis serialization protocol (RESP3) on the wire. Clients that speak RESP3 or RESP2 (the vast majority of Redis clients) are fully compatible. The server advertises itself as protocol-compatible so clients that auto-negotiate protocol version work without configuration.
-
-Ember also exposes port `6379` by default, the same as Redis, so most default configurations work without any change at all.
-
----
+legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
 ## strings
 
 | command | status | notes |
 |---------|--------|-------|
 | GET | ✓ | |
-| SET | ✓ | EX, PX, NX, XX flags all supported |
+| SET | ✓ | EX, PX, NX, XX flags supported |
 | MGET | ✓ | |
 | MSET | ✓ | |
+| MSETNX | ✓ | |
 | INCR | ✓ | |
 | DECR | ✓ | |
 | INCRBY | ✓ | |
@@ -26,53 +23,48 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | APPEND | ✓ | |
 | STRLEN | ✓ | |
 | GETRANGE | ✓ | |
+| SUBSTR | ✓ | alias for GETRANGE |
 | SETRANGE | ✓ | |
-| GETSET | ✓ | atomic get-and-set; deprecated in Redis 6.2 but supported |
+| GETSET | ✓ | atomic get-and-set; deprecated in Redis 6.2 |
 | GETDEL | ✓ | |
 | GETEX | ✓ | |
 | SETNX | ✓ | legacy alias; prefer `SET key value NX` |
 | SETEX | ✓ | legacy alias; prefer `SET key value EX seconds` |
 | PSETEX | ✓ | legacy alias; prefer `SET key value PX millis` |
-| MSETNX | ✓ | |
-| SUBSTR | ✗ | deprecated; use GETRANGE instead |
-
----
 
 ## key lifecycle
 
 | command | status | notes |
 |---------|--------|-------|
 | DEL | ✓ | multi-key supported |
-| UNLINK | ✓ | async background free |
+| UNLINK | ✓ | async background free for large collections |
 | EXISTS | ✓ | multi-key supported |
 | EXPIRE | ✓ | |
-| TTL | ✓ | |
-| PERSIST | ✓ | |
-| PTTL | ✓ | |
 | PEXPIRE | ✓ | |
-| RENAME | ~ | source and destination must hash to the same shard |
+| EXPIREAT | ✓ | |
+| PEXPIREAT | ✓ | |
+| EXPIRETIME | ✓ | |
+| PEXPIRETIME | ✓ | |
+| TTL | ✓ | |
+| PTTL | ✓ | |
+| PERSIST | ✓ | |
+| RENAME | ~ | source and destination must hash to the same shard (use `{tag}` hash tags) |
+| COPY | ~ | source and destination must hash to the same shard (use `{tag}` hash tags) |
 | TYPE | ✓ | |
 | KEYS | ✓ | glob patterns supported |
-| SCAN | ✓ | cursor encoding is shard-aware but opaque to clients — functionally identical |
-| COPY | ✓ | |
-| TOUCH | ✓ | |
+| SCAN | ✓ | cursor encoding is shard-aware and opaque to clients |
+| TOUCH | ✓ | multi-key supported |
 | RANDOMKEY | ✓ | |
-| SORT | ✓ | basic sorting with ALPHA, ASC/DESC, LIMIT |
+| SORT | ✓ | ALPHA, ASC/DESC, LIMIT, STORE |
 | OBJECT ENCODING | ✓ | |
 | OBJECT REFCOUNT | ✓ | |
-| RESTORE | ~ | supported for cluster MIGRATE only |
+| WAIT | ✓ | waits for replica acknowledgements (capped at 300s) |
+| RESTORE | ~ | used by cluster MIGRATE |
 | RENAMENX | ✗ | not implemented |
 | MOVE | ✗ | single database only |
 | SELECT | ✗ | single database only |
 | SWAPDB | ✗ | single database only |
 | DUMP | ✗ | not implemented |
-| WAIT | ✓ | waits for replica acknowledgements |
-| EXPIREAT | ✓ | |
-| PEXPIREAT | ✓ | |
-| EXPIRETIME | ✓ | |
-| PEXPIRETIME | ✓ | |
-
----
 
 ## lists
 
@@ -80,8 +72,8 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 |---------|--------|-------|
 | LPUSH | ✓ | multi-value |
 | RPUSH | ✓ | multi-value |
-| LPOP | ✓ | |
-| RPOP | ✓ | |
+| LPOP | ✓ | optional count argument |
+| RPOP | ✓ | optional count argument |
 | LRANGE | ✓ | |
 | LLEN | ✓ | |
 | LINDEX | ✓ | |
@@ -90,15 +82,13 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | LINSERT | ✓ | BEFORE and AFTER |
 | LREM | ✓ | |
 | LPOS | ✓ | |
-| BLPOP | ✓ | multi-key with timeout, blocks until element available |
-| BRPOP | ✓ | multi-key with timeout, blocks until element available |
 | LMOVE | ✓ | |
 | LMPOP | ✓ | |
+| BLPOP | ✓ | multi-key with timeout |
+| BRPOP | ✓ | multi-key with timeout |
 | BLMOVE | ✗ | not implemented |
 | LPUSHX | ✗ | not implemented |
 | RPUSHX | ✗ | not implemented |
-
----
 
 ## hashes
 
@@ -111,15 +101,13 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | HEXISTS | ✓ | |
 | HLEN | ✓ | |
 | HINCRBY | ✓ | |
+| HINCRBYFLOAT | ✓ | |
 | HKEYS | ✓ | |
 | HVALS | ✓ | |
 | HMGET | ✓ | |
 | HSCAN | ✓ | |
-| HMSET | ✗ | deprecated; use HSET with multiple fields instead |
-| HINCRBYFLOAT | ✓ | |
 | HRANDFIELD | ✓ | optional count with WITHVALUES |
-
----
+| HMSET | ✗ | deprecated in Redis; use HSET with multiple fields |
 
 ## sets
 
@@ -143,43 +131,39 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | SMOVE | ✓ | cross-shard moves are sequential (not atomic) |
 | SINTERCARD | ✓ | optional LIMIT cap |
 
----
-
 ## sorted sets
 
 | command | status | notes |
 |---------|--------|-------|
-| ZADD | ✓ | NX, XX, GT, LT, CH flags all supported |
+| ZADD | ✓ | NX, XX, GT, LT, CH flags supported |
 | ZREM | ✓ | multi-member |
 | ZSCORE | ✓ | |
 | ZRANK | ✓ | |
 | ZREVRANK | ✓ | |
 | ZCARD | ✓ | |
 | ZRANGE | ✓ | rank-based with optional WITHSCORES |
-| ZREVRANGE | ✓ | with optional WITHSCORES |
+| ZREVRANGE | ✓ | optional WITHSCORES |
 | ZINCRBY | ✓ | |
-| ZRANGEBYSCORE | ✓ | with optional WITHSCORES and LIMIT |
-| ZREVRANGEBYSCORE | ✓ | with optional WITHSCORES and LIMIT |
+| ZRANGEBYSCORE | ✓ | optional WITHSCORES and LIMIT |
+| ZREVRANGEBYSCORE | ✓ | optional WITHSCORES and LIMIT |
 | ZCOUNT | ✓ | |
 | ZPOPMIN | ✓ | optional count argument |
 | ZPOPMAX | ✓ | optional count argument |
 | ZSCAN | ✓ | |
+| ZRANDMEMBER | ✓ | optional count with WITHSCORES |
+| ZUNION | ✓ | cross-shard supported |
+| ZINTER | ✓ | cross-shard supported |
+| ZDIFF | ✓ | cross-shard supported |
+| ZUNIONSTORE | ✓ | cross-shard supported (single-shard path runs in one step) |
+| ZINTERSTORE | ✓ | cross-shard supported (single-shard path runs in one step) |
+| ZDIFFSTORE | ✓ | cross-shard supported (single-shard path runs in one step) |
+| ZMPOP | ✓ | |
 | ZRANGEBYLEX | ✗ | not implemented |
 | ZRANGESTORE | ✗ | not implemented |
 | ZLEXCOUNT | ✗ | not implemented |
 | BZPOPMIN | ✗ | not implemented |
 | BZPOPMAX | ✗ | not implemented |
-| ZRANDMEMBER | ✓ | optional count with WITHSCORES |
-| ZUNIONSTORE | ✓ | dest and source keys must hash to the same shard |
-| ZINTERSTORE | ✓ | dest and source keys must hash to the same shard |
-| ZDIFFSTORE | ✓ | dest and source keys must hash to the same shard |
-| ZUNION | ✓ | |
-| ZINTER | ✓ | |
-| ZDIFF | ✓ | |
-| ZMPOP | ✓ | |
 | ZMSCORE | ✗ | not implemented |
-
----
 
 ## bitmaps
 
@@ -188,12 +172,10 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | BITCOUNT | ✓ | optional byte/bit range |
 | GETBIT | ✓ | |
 | SETBIT | ✓ | |
-| BITOP | ✓ | AND, OR, XOR, NOT |
+| BITOP | ✓ | AND, OR, XOR, NOT (cross-shard supported) |
 | BITPOS | ✓ | optional byte/bit range |
 | BITFIELD | ✗ | out of scope |
 | BITFIELD_RO | ✗ | out of scope |
-
----
 
 ## pub/sub
 
@@ -213,8 +195,6 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | SUNSUBSCRIBE | ✗ | not implemented |
 | SPUBLISH | ✗ | not implemented |
 
----
-
 ## server & connection
 
 | command | status | notes |
@@ -223,11 +203,12 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | ECHO | ✓ | |
 | AUTH | ✓ | password and username/password forms |
 | QUIT | ✓ | |
-| INFO | ✓ | server, keyspace, replication, clients, memory, stats sections |
+| INFO | ✓ | 7 sections: `server`, `clients`, `memory`, `persistence`, `stats`, `keyspace`, `replication` (call with no args for all sections) |
 | DBSIZE | ✓ | |
 | FLUSHDB | ✓ | ASYNC mode supported |
-| BGSAVE | ✓ | triggers background snapshot |
-| BGREWRITEAOF | ✓ | rewrites AOF from current snapshot |
+| FLUSHALL | ✓ | ASYNC mode supported; single-database, equivalent to FLUSHDB |
+| BGSAVE | ✓ | writes per-shard snapshots to `data-dir` (awaits completion across shards) |
+| BGREWRITEAOF | ✓ | writes a fresh snapshot and truncates each shard's AOF |
 | TIME | ✓ | |
 | LASTSAVE | ✓ | unix timestamp of last successful save |
 | ROLE | ✓ | returns master/slave role and replication info |
@@ -236,58 +217,55 @@ Ember also exposes port `6379` by default, the same as Redis, so most default co
 | SLOWLOG LEN | ✓ | |
 | SLOWLOG RESET | ✓ | |
 | CONFIG GET | ✓ | glob pattern matching |
-| CONFIG SET | ✓ | runtime-mutable parameters |
+| CONFIG SET | ✓ | runtime-mutable: `slowlog-log-slower-than`, `slowlog-max-len`, `maxmemory`, `maxmemory-policy`, `notify-keyspace-events` |
 | CONFIG REWRITE | ✓ | flushes runtime config back to file |
 | CLIENT ID | ✓ | |
 | CLIENT SETNAME | ✓ | |
 | CLIENT GETNAME | ✓ | |
 | CLIENT LIST | ✓ | |
-| FLUSHALL | ✓ | ASYNC mode supported; single-database, equivalent to FLUSHDB |
+| COMMAND | ✓ | static metadata for all supported commands |
+| COMMAND COUNT | ✓ | |
+| COMMAND INFO | ✓ | metadata for named commands |
+| COMMAND DOCS | ✓ | empty docs map for client compatibility |
+| COMMAND LIST | ✓ | |
+| COMMAND GETKEYS | ~ | returns empty array |
+| MEMORY USAGE | ✓ | estimated key memory in bytes; SAMPLES option accepted and ignored |
 | SAVE | ✗ | use BGSAVE instead |
-| SHUTDOWN | ✗ | use SIGTERM instead |
+| SHUTDOWN | ✗ | send SIGTERM to `ember-server` |
 | DEBUG | ✗ | not implemented |
 | CONFIG RESETSTAT | ✗ | not implemented |
-| COMMAND | ✓ | returns static metadata for all supported commands |
-| COMMAND COUNT | ✓ | |
-| COMMAND INFO | ✓ | returns metadata for named commands |
-| COMMAND DOCS | ✓ | returns empty docs map (sufficient for client compat) |
 | CLIENT KILL | ✗ | not implemented |
 | CLIENT PAUSE | ✗ | not implemented |
 | CLIENT UNPAUSE | ✗ | not implemented |
 | CLIENT NO-EVICT | ✗ | not implemented |
 | CLIENT NO-TOUCH | ✗ | not implemented |
-| LATENCY | ✗ | not implemented |
-| MEMORY USAGE | ✓ | returns estimated key memory in bytes; SAMPLES option accepted and ignored |
+| LATENCY | ✗ | use `/metrics` Prometheus histograms instead |
 | MEMORY STATS | ✗ | not implemented |
 | MEMORY DOCTOR | ✗ | not implemented |
 | RESET | ✗ | not implemented |
 | REPLICAOF | ✗ | use CLUSTER REPLICATE instead |
 | SLAVEOF | ✗ | use CLUSTER REPLICATE instead |
-| PSYNC | ✗ | internal protocol, not for client use |
-
----
+| PSYNC | ✗ | internal replication protocol |
 
 ## transactions
 
 | command | status | notes |
 |---------|--------|-------|
 | MULTI | ✓ | starts command queuing |
-| EXEC | ✓ | executes queued commands atomically (single-shard) |
+| EXEC | ✓ | executes queued commands atomically within a single shard |
 | DISCARD | ✓ | discards queued commands |
-| WATCH | ✓ | accepts keys for optimistic locking |
+| WATCH | ✓ | optimistic locking on one or more keys |
 | UNWATCH | ✓ | clears watched keys |
 
-**single-shard transactions** are truly atomic — the shard processes them serially with no interleaving.
+single-shard transactions are atomic because each shard executes requests serially without interleaving.
 
-**cross-shard transactions** (keys on different shards) execute commands in order but are not globally atomic. a failure mid-transaction does not roll back commands already applied to other shards. this is the same limitation Redis Cluster has. if your application requires cross-key atomicity, keep all transaction keys on the same shard by using a hash tag: `{user:42}:balance` and `{user:42}:name` always co-locate.
+cross-shard transactions execute commands in order but are not globally atomic, and a mid-transaction error does not roll back commands already applied to other shards (the same constraint as Redis Cluster). to guarantee atomicity across related keys, co-locate them on the same shard using a `{tag}` hash tag such as `{user:42}:balance` and `{user:42}:name`.
 
-blocking commands (BLPOP, BRPOP) inside MULTI return an error.
-
----
+blocking commands (`BLPOP`, `BRPOP`) inside `MULTI` return an error.
 
 ## cluster commands
 
-all cluster commands are implemented. see the cluster documentation for operational details.
+see [production-checklist.md](production-checklist.md#7-clustering) for setup and operational guidance, and [ARCHITECTURE.md](../ARCHITECTURE.md#clustering-and-replication) for how gossip, epochs, and slot migration work.
 
 | command | status | notes |
 |---------|--------|-------|
@@ -306,15 +284,15 @@ all cluster commands are implemented. see the cluster documentation for operatio
 | CLUSTER FAILOVER | ✓ | FORCE and TAKEOVER modes |
 | CLUSTER COUNTKEYSINSLOT | ✓ | |
 | CLUSTER GETKEYSINSLOT | ✓ | |
-| MIGRATE | ✓ | used internally during resharding |
-| RESTORE | ~ | used internally by MIGRATE |
+| MIGRATE | ✓ | cluster mode only; targets known cluster nodes |
+| RESTORE | ~ | used by MIGRATE |
 | ASKING | ✓ | allows access to importing slots during migration |
+| CLUSTER REPLICAS | ✗ | not implemented |
+| CLUSTER SLAVES | ✗ | not implemented |
 | CLUSTER RESET | ✗ | not implemented |
 | CLUSTER SAVECONFIG | ✗ | not implemented |
 | CLUSTER FLUSHSLOTS | ✗ | not implemented |
 | CLUSTER LINKS | ✗ | not implemented |
-
----
 
 ## acl
 
@@ -324,31 +302,35 @@ all cluster commands are implemented. see the cluster documentation for operatio
 | ACL LIST | ✓ | |
 | ACL USERS | ✓ | |
 | ACL GETUSER | ✓ | |
-| ACL SETUSER | ✓ | permissions, key patterns, channel patterns, command categories |
+| ACL SETUSER | ✓ | commands, categories, key patterns, channel patterns |
 | ACL DELUSER | ✓ | |
 | ACL CAT | ✓ | lists command categories |
 | ACL LOG | ✗ | not implemented |
-| ACL SAVE | ✗ | not implemented |
+| ACL SAVE | ✗ | not implemented; use `--aclfile` to persist users across restarts |
 | ACL LOAD | ✗ | not implemented |
 
----
-
-## commands out of scope
-
-some Redis commands are explicitly not planned for Ember:
+## commands out of scope or unimplemented
 
 **scripting**
-- `EVAL`, `EVALSHA`, `EVALRO`, `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIPT FLUSH` — Lua scripting is explicitly not planned. if you need server-side logic, WASM-based extensions may be supported in a future release.
-- `FCALL`, `FUNCTION LOAD`, `FUNCTION LIST`, `FUNCTION DELETE` — same reasoning as EVAL.
+
+- `EVAL`, `EVALSHA`, `EVALRO`, `SCRIPT *`, `FCALL`, `FUNCTION *`: Lua scripting is not planned.
 
 **streams**
-- `XADD`, `XREAD`, `XRANGE`, `XREVRANGE`, `XLEN`, `XACK`, `XGROUP`, `XDEL`, `XTRIM`, `XINFO` — streams are a complex, purpose-built data type. Ember focuses on caching workloads; use a dedicated stream store for this.
 
-**bit operations**
-- `BITFIELD`, `BITFIELD_RO` — not planned; use application-level serialization if needed.
+- `XADD`, `XREAD`, `XRANGE`, `XREVRANGE`, `XLEN`, `XACK`, `XGROUP`, `XDEL`, `XTRIM`, `XINFO`: not planned. use a dedicated stream store (such as Kafka or Redpanda).
+
+**bitfield**
+
+- `BITFIELD`, `BITFIELD_RO`: not planned; use application-level serialization instead.
 
 **geo**
-- `GEOADD`, `GEOPOS`, `GEODIST`, `GEORADIUS`, `GEORADIUSBYMEMBER`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEOHASH` — coming in a future release.
+
+- `GEOADD`, `GEOPOS`, `GEODIST`, `GEORADIUS`, `GEORADIUSBYMEMBER`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEOHASH`: not implemented yet.
+
+**hyperloglog**
+
+- `PFADD`, `PFCOUNT`, `PFMERGE`: not implemented.
 
 **other**
-- `LOLWUT` — not implemented.
+
+- `LOLWUT`: not implemented.

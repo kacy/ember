@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Verifies that every RPC in the canonical proto exists in each client's
-# generated stubs (and the TS client's vendored proto copy). Catches
-# clients whose codegen wasn't re-run after the proto changed — in #337
-# only the Go client was regenerated and the Python/TS clients silently
-# fell 17 RPCs behind.
+# Verifies that every RPC in the canonical proto exists in the Go and Python
+# generated stubs and the TypeScript client's vendored proto copy (which it
+# loads dynamically via @grpc/proto-loader). Catches clients whose codegen or
+# proto sync wasn't re-run after the proto changed — in #337 only the Go client
+# was regenerated and the Python/TS clients silently fell 17 RPCs behind.
 #
 # Name-presence checking is deliberate: byte-exact regeneration in CI is
 # brittle across protoc/plugin versions, and missing RPCs are the drift
@@ -15,7 +15,6 @@ cd "$(dirname "$0")/.."
 PROTO=proto/ember/v1/ember.proto
 GO_STUB=clients/ember-go/proto/ember/v1/ember_grpc.pb.go
 PY_STUB=clients/ember-py/ember/proto/ember/v1/ember_pb2_grpc.py
-TS_STUB=clients/ember-ts/src/generated/ember/v1/EmberCache.ts
 TS_PROTO=clients/ember-ts/proto/ember/v1/ember.proto
 
 rpcs=$(grep -oE '^[[:space:]]*rpc [A-Za-z0-9]+' "$PROTO" | awk '{print $2}')
@@ -23,7 +22,6 @@ missing=0
 for rpc in $rpcs; do
   grep -qw "$rpc" "$GO_STUB" || { echo "go client missing rpc: $rpc"; missing=1; }
   grep -q "ember.v1.EmberCache/$rpc'" "$PY_STUB" || { echo "python client missing rpc: $rpc"; missing=1; }
-  grep -qw "$rpc" "$TS_STUB" || { echo "ts client missing rpc: $rpc"; missing=1; }
   grep -qE "rpc $rpc\(" "$TS_PROTO" || { echo "ts vendored proto missing rpc: $rpc"; missing=1; }
 done
 

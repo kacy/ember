@@ -4,8 +4,6 @@ this doc explains how ember is put together today: which crates own which parts 
 
 if you only need the user-facing overview, start with the [readme](README.md).
 
----
-
 ## table of contents
 
 1. [crate map](#crate-map)
@@ -18,8 +16,6 @@ if you only need the user-facing overview, start with the [readme](README.md).
 8. [clustering and replication](#clustering-and-replication)
 9. [optional features](#optional-features)
 10. [background work](#background-work)
-
----
 
 ## crate map
 
@@ -61,7 +57,7 @@ ember's default execution model is shared-nothing sharding:
 
 by default, `Engine::with_available_cores()` uses `std::thread::available_parallelism()` and creates one shard per logical CPU. `Engine::prepare()` exists for thread-per-core deployment where each OS thread runs its own single-threaded Tokio runtime and one shard.
 
-single-key routing uses deterministic FNV-1a hashing. that matters because persistence recovery has to send a key back to the same shard after restart. cluster slot routing is a separate layer and uses CRC16, not the engine hash.
+single-key routing hashes the key's cluster hash tag (`ember_protocol::slots::extract_hash_tag`, in `crates/ember-core/src/engine.rs`) with 64-bit FNV-1a, using a bitmask for power-of-two shard counts and 64-bit modulo otherwise. hashing the tag puts keys that share a `{tag}` on the same shard (so `RENAME`, `COPY`, and single-shard transactions work on them), and deterministic hashing ensures persistence recovery maps every key back to the same shard after restart. cluster slot routing is a separate layer that uses CRC16 over the same hash tag.
 
 the engine exposes a small set of routing primitives:
 
@@ -89,14 +85,13 @@ the other important optimization lives one layer up: the RESP connection handler
 
 each shard owns a `Keyspace`, backed by an `IndexMap<CompactString, Entry, ahash::RandomState>`. using `IndexMap` keeps hash lookups fast while enabling O(1) random sampling for active expiry/eviction and backward cursor-stable `SCAN`.
 
-an `Entry` stores:
+an `Entry` stores three fields (ordered for cache-line packing):
 
-- the `Value`
-- `expires_at_ms`
-- `cached_value_size`
-- `last_access_secs`
+- `value` (`Value`)
+- `expires_at_ms` (`u64`, monotonic expiry timestamp in milliseconds, or `NO_EXPIRY`)
+- `last_access_secs` (`u32`, monotonic last access time in seconds for approximate LRU)
 
-that cached size is there so write-heavy operations can update memory accounting without re-walking the whole value every time.
+each value type tracks its own byte count, so `Entry::value_size()` runs in O(1) without storing a separate cached size field on `Entry`.
 
 WATCH support does not store a version counter on every key. instead, `Keyspace` keeps a lazy side table of watched-key versions. if nobody has watched a key, mutations do not pay for version tracking.
 
@@ -105,11 +100,11 @@ the value enum covers the Redis-style core types plus optional feature-gated one
 | type | backing structure | notes |
 |---|---|---|
 | string | `Bytes` | cheap cloning and slicing |
-| list | `VecDeque<Bytes>` | efficient push/pop at both ends |
-| sorted set | boxed `SortedSet` | custom structure, exposed as `zset` |
+| list | `ListValue` | `VecDeque<Bytes>` with running byte count for O(1) memory accounting |
+| sorted set | boxed `SortedSet` | `BlockList` + `AHashMap` dual index sharing `Arc<str>` members, exposed as `zset` |
 | hash | boxed `HashValue` | packed representation for small hashes, `IndexMap` for larger ones |
 | set | boxed `SetValue` | `IndexSet<String, ahash::RandomState>` for O(1) random sampling and cursor-stable `SSCAN` |
-| vector | `VectorSet` | only when `--features vector` is enabled |
+| vector | boxed `VectorSet` | only when `--features vector` is enabled |
 | proto | `{ type_name, data }` | only when `--features protobuf` is enabled |
 
 the hash implementation is worth calling out. small hashes stay in a compact packed layout for better locality and lower overhead, then promote to an `IndexMap` once they grow (giving O(count) `HSCAN` and O(1) `HRANDFIELD`). that keeps common cases like user-profile style hashes cheap.
@@ -123,7 +118,7 @@ expiration happens in two ways:
 - **lazy expiration**: any access checks whether the key has expired and removes it on the spot
 - **active expiration**: every shard runs a periodic sampler that checks a small random set of keys and deletes expired ones in the background
 
-the active expiry code uses the same general idea Redis uses: random sampling instead of a global time wheel or sorted expiry heap. it is boring, but it keeps the write path simple and avoids an extra index for every TTL-bearing key.
+the active expiry code uses random sampling from a dedicated `ExpirySet` (`IndexSet<CompactString, ahash::RandomState>`) of keys that have a TTL. sampling from that set in O(1) finds expired keys even when most keys in the shard have no TTL, without maintaining a sorted timer heap.
 
 memory accounting is explicit. `MemoryTracker` updates on every mutation and keeps a running total of estimated bytes used by the shard. there is no full keyspace scan in the normal path.
 
@@ -135,7 +130,7 @@ large collections are also freed lazily. if dropping a value would be expensive,
 
 ## protocol and connection handling
 
-**main code:** `crates/ember-protocol/src/parse.rs`, `crates/ember-server/src/connection/`, `crates/ember-server/src/connection_common.rs`
+**main code:** `crates/ember-protocol/src/parse.rs`, `crates/ember-server/src/connection/`
 
 the RESP3 request parser (`parse_request`) scans flat command arrays in two passes using `memchr` and a stack span array, so incomplete frames allocate nothing and parsed bulk values are copied out rather than pinning large read buffers in the keyspace. the general frame parser (`parse_frame`) enforces hard limits on nesting depth, array size, and bulk string size so malformed input cannot force absurd allocations.
 
@@ -190,15 +185,15 @@ recovery reads the files in `ember-persistence` and writes into the shard's keys
 
 memory limits are off during replay, since every recovered key was stored once already.
 
-`BGREWRITEAOF` works by writing a fresh snapshot of the current shard state and then truncating the shard's AOF back to its header before new writes continue. the truncated AOF starts with a checkpoint record that names the snapshot by its footer CRC. if the server stops after the snapshot is saved but before the AOF is truncated, recovery sees that the AOF's checkpoint names an older snapshot and skips it instead of applying its writes a second time.
+`BGREWRITEAOF` works by writing a fresh snapshot of the current shard state and then truncating the shard's AOF back to its header before new writes continue. the truncated AOF starts with a checkpoint record that names the snapshot by its random 64-bit `snapshot_id`. if the server stops after the snapshot is saved but before the AOF is truncated, recovery sees that the AOF's checkpoint names an older snapshot and skips it instead of applying its writes a second time.
 
 ### encryption at rest
 
-when the `encryption` feature is enabled and a key file is given, AOF records and snapshot entries are encrypted with AES-256-GCM. a header flag marks an encrypted file (see `ember-persistence/src/frame.rs`).
+when the `encryption` feature is enabled and a key file is given, AOF records and snapshot entries are encrypted with AES-256-GCM. a header flag marks an encrypted file (see `crates/ember-persistence/src/frame.rs`).
 
-encryption is done per record, not per file. that keeps incremental replay simple and avoids decrypting an entire file just to read one record. each record uses a deterministic counter nonce derived from its record position under a per-file key, eliminating nonce reuse risk.
+encryption is done per record, keeping incremental replay simple and avoiding decrypting an entire file just to read one record. each record is encrypted with a fresh random 12-byte nonce from `OsRng` and stored inline as `[nonce: 12B][ciphertext][tag: 16B]`. each file is capped at `MAX_ENCRYPTED_FRAMES = 1 << 30` encrypted frames (with a soft rekey threshold at `REKEY_THRESHOLD_FRAMES = 1 << 29`) to keep AES-GCM random-nonce collision probability well below NIST SP 800-38D limits (`crates/ember-persistence/src/encryption.rs`, `crates/ember-persistence/src/frame.rs`).
 
-each file header holds a random 16-byte salt, and the file's records are encrypted with a key derived from the master key and that salt using HKDF-SHA256 (bound to the file type, format version, and shard ID). no key encrypts more than one file, so a record copied into another file or shard fails to decrypt. each record is also authenticated with its position in the file, so records can't be reordered, repeated, or removed from the middle. to append to an existing AOF, the writer first counts the records already in it.
+each file header holds a random 16-byte salt, and the file's records are encrypted with a subkey derived from the master key and that salt using HKDF-SHA256 (bound to the file header: magic, version, flags, and for v7 shard-bound AOFs, shard ID). no subkey encrypts more than one file, so a record copied into another file or shard fails to decrypt. each record is also authenticated with its 0-based frame position as AAD, so records can't be reordered, repeated, or removed from the middle. to append to an existing AOF, the writer first counts the records already in it.
 
 with a key, plaintext files are refused, since anyone who can write to the data directory could otherwise swap one in. two changes go undetected: an AOF cut short after a whole record, which looks the same as a crash during a write, and a whole file replaced by an older one encrypted with the same key.
 
@@ -272,8 +267,6 @@ a few subsystems run off the main request path:
 | replication server | streams snapshots and AOF records to replicas |
 
 the general pattern in ember is consistent: keep the shard loop focused on request execution, and push blocking or cleanup-heavy work to dedicated background tasks when that makes latency more predictable.
-
----
 
 if you are tracing a bug through the stack, the usual starting points are:
 

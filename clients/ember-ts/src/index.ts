@@ -4,6 +4,7 @@ export type {
   SetOptions,
   GetExOptions,
   ScanOptions,
+  BitRange,
   ZAddOptions,
   ZRangeByScoreOptions,
   VectorMetric,

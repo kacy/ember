@@ -1,6 +1,7 @@
 .PHONY: build release test fmt fmt-check clippy check clean docker-build docker-run \
        release-patch release-minor release-major github-release \
        publish publish-dry-run bench bench-core bench-protocol bench-compare bench-quick \
+       bench-memory bench-full \
        helm-lint helm-template proto-gen proto-go proto-py proto-ts \
        cluster cluster-stop cluster-status cluster-clean
 
@@ -14,7 +15,7 @@ release:
 	cargo build --release
 
 test:
-	cargo test --workspace --features protobuf,grpc -- --test-threads=1
+	cargo test --workspace --features protobuf,grpc,vector,encryption -- --test-threads=1
 
 fmt:
 	cargo fmt --all
@@ -23,7 +24,7 @@ fmt-check:
 	cargo fmt --all --check
 
 clippy:
-	cargo clippy --workspace --features protobuf,grpc -- -D warnings
+	cargo clippy --workspace --features protobuf,grpc,vector,encryption -- -D warnings
 
 check: fmt-check clippy test
 
@@ -83,7 +84,7 @@ bench-full:
 
 define do-release
 	@echo "bumping version: $(VERSION) -> $(1)"
-	@sed -i '' 's/^version = "$(VERSION)"/version = "$(1)"/' Cargo.toml
+	@sed 's/^version = "$(VERSION)"/version = "$(1)"/' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
 	@$(MAKE) check
 	git add Cargo.toml Cargo.lock
 	git commit -m "release: v$(1)"
@@ -117,10 +118,11 @@ github-release:
 # crates are published in dependency order:
 #   1. ember-persistence, ember-protocol, ember-cluster (no internal deps)
 #   2. emberkv-core (depends on persistence, protocol)
-#   3. ember-server (depends on core, protocol, persistence)
-#   4. emberkv-cli (standalone)
+#   3. ember-server (depends on core, protocol, persistence, cluster)
+#   4. ember-client (depends on protocol)
+#   5. emberkv-cli (depends on protocol, client)
 
-CRATES_ORDER = ember-persistence ember-protocol ember-cluster emberkv-core ember-server emberkv-cli
+CRATES_ORDER = ember-persistence ember-protocol ember-cluster emberkv-core ember-server ember-client emberkv-cli
 
 publish-dry-run:
 	@echo "dry run: checking all crates can be packaged..."

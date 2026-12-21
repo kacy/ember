@@ -1,6 +1,6 @@
 # emberkv-cli
 
-interactive command-line client for [ember](https://github.com/kacy/ember). a thin client that tokenizes input, sends RESP3 frames to the server, and pretty-prints responses — no client-side command validation.
+interactive command-line client for [ember](https://github.com/kacy/ember). tokenizes input, sends RESP3 frames over TCP or TLS, and pretty-prints responses without client-side command validation.
 
 ## usage
 
@@ -9,12 +9,12 @@ interactive command-line client for [ember](https://github.com/kacy/ember). a th
 ember-cli
 
 # connect to a specific host and port
-ember-cli -H 10.0.0.1 -p 6380
+ember-cli -H 10.0.0.1 -p 6379
 
-# authenticate
+# authenticate (or set EMBER_PASSWORD / --password-file)
 ember-cli -a mypassword
 
-# one-shot mode — run a single command and exit
+# one-shot mode: run a single command and exit
 ember-cli PING
 ember-cli SET greeting hello
 ember-cli GET greeting
@@ -25,46 +25,47 @@ ember-cli SET msg "hello world"
 
 ## TLS
 
-connect to a TLS-enabled server:
+connect to a TLS-enabled server (for example on `--tls-port 6381`):
 
 ```bash
 # with system CA trust store
-ember-cli -p 6380 --tls PING
+ember-cli -p 6381 --tls PING
 
-# with a custom CA certificate
-ember-cli -p 6380 --tls --tls-ca-cert /path/to/ca.pem PING
+# with a custom CA certificate (--tls-ca-cert enables TLS automatically)
+ember-cli -p 6381 --tls-ca-cert /path/to/ca.pem PING
 
 # skip certificate verification (self-signed certs, development only)
-ember-cli -p 6380 --tls --tls-insecure PING
+ember-cli -p 6381 --tls-insecure PING
 
 # REPL over TLS
-ember-cli -p 6380 --tls --tls-insecure
+ember-cli -p 6381 --tls-insecure
 
 # benchmark over TLS
-ember-cli -p 6380 --tls --tls-insecure benchmark -n 10000
+ember-cli -p 6381 --tls-insecure benchmark -n 10000
 ```
 
 ## options
 
 | flag | default | description |
 |------|---------|-------------|
-| `-H`, `--host` | 127.0.0.1 | server hostname |
-| `-p`, `--port` | 6379 | server port |
-| `-a`, `--password` | — | password for AUTH |
-| `--tls` | — | enable TLS for the connection |
-| `--tls-ca-cert` | — | path to CA certificate (PEM) for server verification |
-| `--tls-insecure` | — | skip server certificate verification |
+| `-H`, `--host` | `127.0.0.1` | server hostname |
+| `-p`, `--port` | `6379` | server port |
+| `-a`, `--password` | none | password for AUTH (also `EMBER_PASSWORD`) |
+| `--password-file` | none | path to file containing AUTH password (also `EMBER_PASSWORD_FILE`) |
+| `--tls` | false | enable TLS for the connection |
+| `--tls-ca-cert` | none | path to CA certificate (PEM) for server verification (enables TLS) |
+| `--tls-insecure` | false | skip server certificate verification (enables TLS) |
 
 ## repl features
 
-- **tab completion** — press tab to autocomplete command names and subcommands
-- **syntax highlighting** — known commands in cyan, unknown in red, quoted strings in green
-- **inline hints** — shows argument synopsis and subcommand options as you type
-- **history** — command history persisted to `~/.emberkv_history`
-- **inline help** — type `help` for all commands, `help SET` for details
-- **reconnection** — automatically reconnects if the server disconnects
-- **quoted strings** — double and single quoted arguments with backslash escapes
-- **timeouts** — 5s connect timeout, 10s read timeout to avoid hanging
+- tab completion for command names and subcommands
+- syntax highlighting (known commands in cyan, unknown in red, quoted strings in green)
+- inline argument hints as you type
+- command history persisted to `~/.emberkv_history` (excluding commands carrying credentials)
+- inline help (`help` for all commands, `help SET` for details)
+- automatic reconnection if the server disconnects
+- double and single quoted arguments with backslash escapes
+- 5s connect timeout and 10s read timeout to avoid hanging
 
 ## cluster subcommands
 
@@ -108,19 +109,19 @@ ember-cli benchmark -t set,get,ping
 # customize data size and keyspace
 ember-cli benchmark -d 128 --keyspace 1000000
 
-# quiet mode — summary lines only
+# quiet mode: summary lines only
 ember-cli benchmark -q
 ```
 
 | flag | default | description |
 |------|---------|-------------|
-| `-n`, `--requests` | 100,000 | total number of requests |
-| `-c`, `--clients` | 50 | concurrent client connections |
-| `-P`, `--pipeline` | 1 | commands per pipeline batch |
-| `-d`, `--data-size` | 64 | value payload size in bytes |
-| `-t`, `--tests` | set,get | comma-separated workloads (`set`, `get`, `ping`) |
-| `--keyspace` | 100,000 | number of unique keys |
-| `-q`, `--quiet` | — | only print summary lines |
+| `-n`, `--requests` | `100,000` | total number of requests |
+| `-c`, `--clients` | `50` | concurrent client connections |
+| `-P`, `--pipeline` | `1` | commands per pipeline batch |
+| `-d`, `--data-size` | `64` | value payload size in bytes |
+| `-t`, `--tests` | `set,get` | comma-separated workloads (`set`, `get`, `ping`, etc.) |
+| `--keyspace` | `100,000` | number of unique keys |
+| `-q`, `--quiet` | false | only print summary lines |
 
 output:
 
@@ -156,3 +157,4 @@ these are handled by the client and not sent to the server:
 | [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
 | [ember-server](../ember-server) | TCP server and connection handling |
 | [ember-cluster](../ember-cluster) | distributed coordination |
+| [ember-client](../ember-client) | async Rust RESP3 client library |

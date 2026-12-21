@@ -21,9 +21,9 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::connection::exec::ExecCtx;
-use crate::connection_common::Session;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
+use crate::session::Session;
 use crate::slowlog::SlowLog;
 
 pub mod proto {

@@ -118,9 +118,7 @@ pub fn build_engine_config(
     }
 }
 
-// ---------------------------------------------------------------------------
 // EmberConfig: unified TOML configuration
-// ---------------------------------------------------------------------------
 
 /// Resolves `tls-auth-clients` (`"auto"`, `""`, `"yes"`/`"true"`/`"1"`,
 /// `"no"`/`"false"`/`"0"`) given whether `tls-ca-cert-file` is configured.

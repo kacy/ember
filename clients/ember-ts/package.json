@@ -27,8 +27,8 @@
   ],
   "scripts": {
     "build": "tsc",
-    "proto-gen": "npx --yes --package=@grpc/proto-loader proto-loader-gen-types --proto_path=../../proto --outDir=src/generated ../../proto/ember/v1/ember.proto && mkdir -p proto/ember/v1 && cp ../../proto/ember/v1/ember.proto proto/ember/v1/ember.proto",
-    "test": "echo \"no tests yet\""
+    "proto-gen": "mkdir -p proto/ember/v1 && cp ../../proto/ember/v1/ember.proto proto/ember/v1/ember.proto",
+    "test": "tsc && node --test test/*.test.js"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.12.0",

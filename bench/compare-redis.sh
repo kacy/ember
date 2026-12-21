@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Comprehensive benchmark comparing Ember, Redis, and Dragonfly.
+# Benchmark comparing Ember, Redis, and Dragonfly.
 #
 # Usage:
 #   bash bench/compare-redis.sh              # full comparison
@@ -129,6 +129,11 @@ if [[ ! -x "$EMBER_BIN" ]]; then
     cargo build --release -p ember-server
 fi
 
+EMBER_GRPC_ARGS=()
+if "$EMBER_BIN" --help 2>&1 | grep -q -- '--no-grpc'; then
+    EMBER_GRPC_ARGS=(--no-grpc)
+fi
+
 HAS_REDIS=false
 HAS_DRAGONFLY=false
 
@@ -161,7 +166,7 @@ echo "threads:      $THREADS"
 echo ""
 
 echo "starting ember ($CPU_CORES shards) on port $EMBER_SHARDED_PORT..."
-"$EMBER_BIN" --port "$EMBER_SHARDED_PORT" > /dev/null 2>&1 &
+"$EMBER_BIN" --port "$EMBER_SHARDED_PORT" ${EMBER_GRPC_ARGS[@]+"${EMBER_GRPC_ARGS[@]}"} > /dev/null 2>&1 &
 EMBER_SHARDED_PID=$!
 wait_for_server "$EMBER_SHARDED_PORT" "ember-sharded"
 
