@@ -300,14 +300,41 @@ or run the included shell scripts directly (when `redis-server`, `redis-benchmar
 ### micro-benchmarks
 
 ```bash
-cargo bench -p emberkv-core   # keyspace + engine
-cargo bench -p ember-protocol # RESP3 parse/serialize
+cargo bench -p emberkv-core   # keyspace, sorted set, hash, expiry, engine
+cargo bench -p ember-protocol # RESP3 parse, pipeline, command dispatch, serialize
 ```
+
+### regression checks
+
+`bench/check-regression.py` (stdlib-only Python 3) captures Criterion microbenchmark estimates and local `ember-cli benchmark` throughput (P=1 and P=16 SET/GET, median of 3 rounds) as JSON and flags regressions past a configurable threshold:
+
+```bash
+# save a baseline before making changes
+python3 bench/check-regression.py --save-baseline /tmp/ember-base.json
+
+# after making changes, run and compare in one command
+python3 bench/check-regression.py --run-and-compare /tmp/ember-base.json \
+  --max-regression-pct 15 --markdown-out /tmp/ember-diff.md
+
+# or compare two saved reports directly
+python3 bench/check-regression.py --compare /tmp/ember-base.json /tmp/ember-head.json \
+  --max-regression-pct 15
+```
+
+Pass `--suite criterion` or `--suite throughput` to run only one half of the suite, or `--criterion-filter <regex>` to narrow the microbenchmarks.
+
+In GitHub Actions, `.github/workflows/bench.yml` compares base (`main`) vs head on the same runner to avoid cross-runner CPU variance, writes the diff table to the job summary, and uploads the JSON reports as artifacts. Trigger it by:
+
+- adding the `benchmark` label to a pull request (normal PRs skip it)
+- running **Actions → bench → Run workflow** (with optional `max_regression_pct` and `base_ref` inputs)
+- waiting for the weekly Monday 04:00 UTC scheduled run
 
 ## scripts
 
 | script | description |
 |--------|-------------|
+| `check-regression.py` | save and compare Criterion + throughput baselines, exit non-zero on regression |
+| `test_check_regression.py` | unit tests for `check-regression.py` |
 | `bench-all.sh` | run all benchmarks sequentially (builds with all features) |
 | `bench.sh` | full benchmark: ember vs redis |
 | `bench-quick.sh` | quick sanity check (~10 seconds) |
