@@ -1031,10 +1031,29 @@ async fn info_stats_and_memory_observability_counters() {
         ..Default::default()
     });
 
+    // Connect c1 first and wait for TestServer's startup readiness probe to
+    // release its semaphore permit before opening c2 against maxclients=2.
     let mut c1 = server.connect().await;
+    assert_eq!(c1.cmd(&["PING"]).await, Frame::Simple("PONG".into()));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let clients_info = parse_info_map(&c1.get_bulk(&["INFO", "clients"]).await.unwrap());
+        if clients_info
+            .get("connected_clients")
+            .and_then(|v| v.parse::<u64>().ok())
+            == Some(1)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "startup readiness probe never closed before maxclients test"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
     let mut c2 = server.connect().await;
     // Confirm both connections are accepted and active.
-    assert_eq!(c1.cmd(&["PING"]).await, Frame::Simple("PONG".into()));
     assert_eq!(c2.cmd(&["PING"]).await, Frame::Simple("PONG".into()));
 
     // 3rd connection exceeds maxclients=2 -> rejected and counter increments.
