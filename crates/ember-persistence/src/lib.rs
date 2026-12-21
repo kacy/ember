@@ -10,6 +10,8 @@ pub mod format;
 pub(crate) mod frame;
 pub mod manifest;
 pub mod recovery;
+#[cfg(feature = "encryption")]
+pub mod rotate;
 pub mod snapshot;
 
 pub use format::FormatError;
