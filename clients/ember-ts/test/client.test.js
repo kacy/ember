@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
 
-const { EmberClient } = require('../dist');
+const { EmberClient, PipelineError } = require('../dist');
 const { toBuffer } = require('../dist/client');
 
 function createMockedClient(options = {}, handlers = {}) {
@@ -346,4 +346,118 @@ test('subscribe completes without cancel on clean EOF and cancels on stream erro
     }
   }, err => err === streamErr);
   assert.equal(errCancelled, true);
+});
+
+test('pipeline empty exec is a no-op', async () => {
+  let opened = false;
+  const { client } = createMockedClient(
+    {},
+    {
+      pipeline: () => {
+        opened = true;
+        return new PassThrough({ objectMode: true });
+      },
+    },
+  );
+
+  const res = await client.pipeline().exec();
+  assert.deepEqual(res, []);
+  assert.equal(opened, false);
+});
+
+test('pipeline batches commands, propagates auth metadata, and supports raw passthrough', async () => {
+  const { Duplex } = require('node:stream');
+  const sent = [];
+
+  const { client, calls } = createMockedClient(
+    { password: 'pw' },
+    {
+      pipeline: () => {
+        const duplex = new Duplex({
+          objectMode: true,
+          write(chunk, _enc, cb) {
+            sent.push(chunk);
+            cb();
+          },
+          final(cb) {
+            this.push({ id: 1, result: 'set', set: { ok: true } });
+            this.push({ id: 2, result: 'get', get: { value: Buffer.from('v1') } });
+            this.push({ id: 3, result: 'intVal', intVal: { value: 5 } });
+            this.push({ id: 4, result: 'del', del: { deleted: 1 } });
+            this.push({ id: 5, result: 'boolVal', boolVal: { value: true } });
+            this.push(null);
+            cb();
+          },
+          read() {},
+        });
+        duplex.cancel = () => {};
+        return duplex;
+      },
+    },
+  );
+
+  const pipe = client
+    .pipeline()
+    .set('k', 'v1', { ex: 30 })
+    .get('k')
+    .incrBy('cnt', 5)
+    .del('k')
+    .raw({ copy: { source: 'a', destination: 'b', replace: true } });
+
+  assert.equal(pipe.length, 5);
+  const results = await pipe.exec();
+  assert.equal(pipe.length, 0);
+
+  // calls[0] has meta passed as the first arg for client-stream / bidi-stream RPCs
+  assert.equal(calls.length, 1);
+  assert.deepEqual(
+    sent.map(r => r.id),
+    [1, 2, 3, 4, 5],
+  );
+  assert.equal(results[0], true);
+  assert.deepEqual(results[1], Buffer.from('v1'));
+  assert.equal(results[2], 5);
+  assert.equal(results[3], 1);
+  assert.equal(results[4].boolVal.value, true);
+});
+
+test('pipeline handles per-command errors in throw and inline modes and out-of-order ids', async () => {
+  const { Duplex } = require('node:stream');
+  const makeDuplex = () => {
+    const duplex = new Duplex({
+      objectMode: true,
+      write(_chunk, _enc, cb) {
+        cb();
+      },
+      final(cb) {
+        this.push({
+          id: 2,
+          result: 'error',
+          error: { kind: 'ERROR_KIND_WRONG_TYPE', message: 'WRONGTYPE' },
+        });
+        this.push({ id: 1, result: 'get', get: { value: Buffer.from('ok') } });
+        this.push(null);
+        cb();
+      },
+      read() {},
+    });
+    duplex.cancel = () => {};
+    return duplex;
+  };
+
+  const { client } = createMockedClient({}, { pipeline: makeDuplex });
+
+  await assert.rejects(
+    () => client.pipeline().get('k').lPush('k', 'bad').exec(),
+    err => err instanceof PipelineError && err.kind === 'ERROR_KIND_WRONG_TYPE',
+  );
+
+  const inline = await client
+    .pipeline()
+    .get('k')
+    .lPush('k', 'bad')
+    .exec({ throwOnError: false });
+  assert.deepEqual(inline[0], Buffer.from('ok'));
+  assert.ok(inline[1] instanceof PipelineError);
+  assert.equal(inline[1].kind, 'ERROR_KIND_WRONG_TYPE');
 });

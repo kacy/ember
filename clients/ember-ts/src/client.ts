@@ -2,6 +2,7 @@ import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 
+import { Pipeline } from './pipeline';
 import type {
   BitRange,
   ClientOptions,
@@ -106,6 +107,11 @@ export class EmberClient {
   /** Closes the underlying gRPC connection. */
   close(): void {
     this.stub.close();
+  }
+
+  /** Creates a bidirectional streaming pipeline for batching commands. */
+  pipeline(): Pipeline {
+    return new Pipeline(() => (this.stub as any).pipeline(this.meta));
   }
 
   private call<T>(method: string, req: object): Promise<T> {

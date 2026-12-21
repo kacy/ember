@@ -159,3 +159,12 @@ export interface VInfoResult {
   exists: boolean;
   info: Record<string, string>;
 }
+
+export interface PipelineExecOptions {
+  /**
+   * When `true` (default), `exec()` rejects with the first `PipelineError` if
+   * any command failed on the server. When `false`, `PipelineError` instances
+   * are returned inline in the results array.
+   */
+  throwOnError?: boolean;
+}

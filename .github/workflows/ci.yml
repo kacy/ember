@@ -159,6 +159,78 @@ jobs:
       - name: check clients against canonical proto
         run: ./scripts/check-client-drift.sh
 
+  sdk-e2e:
+    name: sdk live e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '28.x'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: clients/ember-go/go.mod
+          cache-dependency-path: clients/ember-go/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: clients/ember-ts/package-lock.json
+      - name: build ember-server (grpc + vector)
+        run: cargo build --bin ember-server --features grpc,vector
+      - name: install python client and example dependencies
+        run: pip install -e "./clients/ember-py[dev]" numpy
+      - name: install and build ts client
+        working-directory: clients/ember-ts
+        run: npm ci && npm run build
+      - name: start ember-server
+        run: |
+          ./target/debug/ember-server --port 6379 --grpc-port 6380 > /tmp/ember-server.log 2>&1 < /dev/null &
+          echo $! > /tmp/ember-server.pid
+          for i in $(seq 1 60); do
+            if python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 6380), timeout=0.5); s.close()" 2>/dev/null; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "ember-server failed to start:"
+          cat /tmp/ember-server.log
+          exit 1
+      - name: go client live e2e
+        working-directory: clients/ember-go
+        env:
+          EMBER_TEST_ADDR: 127.0.0.1:6380
+        run: go test -v -race ./...
+      - name: python client live e2e
+        working-directory: clients/ember-py
+        env:
+          EMBER_TEST_ADDR: 127.0.0.1:6380
+        run: pytest -v
+      - name: ts client live e2e
+        working-directory: clients/ember-ts
+        env:
+          EMBER_TEST_ADDR: 127.0.0.1:6380
+        run: npm test
+      - name: smoke test examples
+        run: |
+          python3 examples/semantic-search/main.py
+          python3 examples/protobuf-profiles/generate.py
+          python3 examples/protobuf-profiles/main.py
+          (cd examples/live-leaderboard && go build ./...)
+      - name: stop ember-server
+        if: always()
+        run: |
+          if [ -f /tmp/ember-server.pid ]; then
+            kill "$(cat /tmp/ember-server.pid)" 2>/dev/null || true
+            rm -f /tmp/ember-server.pid
+          fi
+
   security:
     name: security
     runs-on: ubuntu-latest
