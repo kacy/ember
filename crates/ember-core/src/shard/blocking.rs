@@ -167,6 +167,9 @@ pub(super) struct HeldDelivery {
     data: Bytes,
     side: ListSide,
     expires_at_ms: u64,
+    /// Index of the pop's record in `bg_save.post_snapshot_aof`, if a background
+    /// snapshot was active when the pop ran (removed if the burst flush fails).
+    pub(super) bg_aof_index: Option<usize>,
 }
 
 impl HeldDelivery {
@@ -363,6 +366,38 @@ fn finish_pop(
         };
     }
 
+    let bg_aof_index = if logged {
+        if let Some(ref mut bg) = state.bg_save {
+            let idx = if state.replication.is_some() {
+                bg.push_post_aof_record(record.clone())
+            } else {
+                // Only clone when replication is active; otherwise move below.
+                let idx = bg.push_post_aof_record(record);
+                if state.hold_replies() {
+                    state.hold_delivery(HeldDelivery {
+                        permit,
+                        key,
+                        data,
+                        side,
+                        expires_at_ms,
+                        bg_aof_index: Some(idx),
+                    });
+                } else {
+                    let _ = permit.send(Some((key, data)));
+                }
+                return PopLogOutcome {
+                    logged,
+                    aof_ok: true,
+                };
+            };
+            Some(idx)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Some(ref mut replication) = state.replication {
         replication.push([record]);
     }
@@ -374,6 +409,7 @@ fn finish_pop(
             data,
             side,
             expires_at_ms,
+            bg_aof_index,
         });
     } else {
         let _ = permit.send(Some((key, data)));
@@ -478,6 +514,7 @@ mod tests {
             data,
             side: ListSide::Left,
             expires_at_ms,
+            bg_aof_index: None,
         };
         delivery.cancel(&mut ks);
 

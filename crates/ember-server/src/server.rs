@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ember_core::{Engine, EngineConfig, PreparedShard, ShardRequest};
+use ember_core::{Engine, EngineConfig, PreparedShard};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
@@ -39,6 +39,120 @@ const PROTECTED_MODE_REJECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// without spawning a task.
 const MAX_PROTECTED_MODE_REJECTS: usize = 64;
 
+/// Kind of server-level background persistence operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BgOpKind {
+    BgSave,
+    BgRewriteAof,
+}
+
+/// Shared state tracking background snapshot (`BGSAVE`) and AOF rewrite
+/// (`BGREWRITEAOF`) progress and outcomes across the server.
+#[derive(Debug)]
+pub(crate) struct BgPersistenceState {
+    pub(crate) bgsave_in_progress: AtomicBool,
+    pub(crate) aof_rewrite_in_progress: AtomicBool,
+    pub(crate) last_bgsave_ok: AtomicBool,
+    pub(crate) last_bgrewriteaof_ok: AtomicBool,
+    /// Unix timestamp (seconds) of the last successful background save or rewrite.
+    pub(crate) last_save_timestamp: AtomicU64,
+    /// Serializes shard-level background snapshot runs so `BGSAVE`,
+    /// `BGREWRITEAOF`, and periodic snapshots never collide on `.snap.tmp`.
+    pub(crate) op_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl BgPersistenceState {
+    pub(crate) fn new() -> Self {
+        Self {
+            bgsave_in_progress: AtomicBool::new(false),
+            aof_rewrite_in_progress: AtomicBool::new(false),
+            last_bgsave_ok: AtomicBool::new(true),
+            last_bgrewriteaof_ok: AtomicBool::new(true),
+            last_save_timestamp: AtomicU64::new(0),
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn try_claim(&self, kind: BgOpKind) -> bool {
+        let flag = match kind {
+            BgOpKind::BgSave => &self.bgsave_in_progress,
+            BgOpKind::BgRewriteAof => &self.aof_rewrite_in_progress,
+        };
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn in_progress(&self, kind: BgOpKind) -> bool {
+        match kind {
+            BgOpKind::BgSave => self.bgsave_in_progress.load(Ordering::Acquire),
+            BgOpKind::BgRewriteAof => self.aof_rewrite_in_progress.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn last_ok(&self, kind: BgOpKind) -> bool {
+        match kind {
+            BgOpKind::BgSave => self.last_bgsave_ok.load(Ordering::Acquire),
+            BgOpKind::BgRewriteAof => self.last_bgrewriteaof_ok.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn last_save_timestamp(&self) -> u64 {
+        self.last_save_timestamp.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_completion(&self, kind: BgOpKind, ok: bool) {
+        if ok {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.last_save_timestamp.store(ts, Ordering::Relaxed);
+        }
+        match kind {
+            BgOpKind::BgSave => self.last_bgsave_ok.store(ok, Ordering::Release),
+            BgOpKind::BgRewriteAof => self.last_bgrewriteaof_ok.store(ok, Ordering::Release),
+        }
+    }
+
+    pub(crate) fn clear_in_progress(&self, kind: BgOpKind) {
+        match kind {
+            BgOpKind::BgSave => self.bgsave_in_progress.store(false, Ordering::Release),
+            BgOpKind::BgRewriteAof => self.aof_rewrite_in_progress.store(false, Ordering::Release),
+        }
+    }
+}
+
+/// RAII guard ensuring an operation's `in_progress` flag is cleared even if its
+/// task exits early or is cancelled on shutdown.
+pub(crate) struct BgOpGuard {
+    pub(crate) bg: Arc<BgPersistenceState>,
+    kind: BgOpKind,
+    disarmed: bool,
+}
+
+impl BgOpGuard {
+    pub(crate) fn new(bg: Arc<BgPersistenceState>, kind: BgOpKind) -> Self {
+        Self {
+            bg,
+            kind,
+            disarmed: false,
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.bg.clear_in_progress(self.kind);
+        self.disarmed = true;
+    }
+}
+
+impl Drop for BgOpGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.bg.clear_in_progress(self.kind);
+        }
+    }
+}
+
 /// Metadata for a connected client. Stored in the client registry.
 #[derive(Debug)]
 pub(crate) struct ClientInfo {
@@ -57,6 +171,7 @@ pub(crate) struct ServerContext {
     pub(crate) version: &'static str,
     pub(crate) shard_count: usize,
     pub(crate) max_connections: usize,
+    pub(crate) persistence_enabled: bool,
     pub(crate) aof_enabled: bool,
     pub(crate) metrics_enabled: bool,
     pub(crate) connections_accepted: AtomicU64,
@@ -96,8 +211,8 @@ pub(crate) struct ServerContext {
     /// there are active replica connections. The write_offset advances inside
     /// the replication background task — zero overhead on the GET/SET path.
     pub(crate) replica_tracker: Arc<ReplicaTracker>,
-    /// Unix timestamp of the last successful save (BGSAVE/snapshot).
-    pub(crate) last_save_timestamp: AtomicU64,
+    /// Shared background snapshot / AOF rewrite status, timestamps, and serialization lock.
+    pub(crate) bg_persistence: Arc<BgPersistenceState>,
     /// Monotonically increasing client ID generator.
     pub(crate) next_client_id: AtomicU64,
     /// Connected client metadata. Only locked on accept, disconnect, and
@@ -432,6 +547,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
     // address for protected mode
     let plain_addr = (addr.port() != 0).then_some(addr);
 
+    let persistence_enabled = config.persistence.is_some();
     let aof_enabled = config.persistence.as_ref().is_some_and(|p| p.append_only);
     let max_memory = config
         .shard
@@ -467,6 +583,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         addr,
         shard_count,
         max_connections: max_conn,
+        persistence_enabled,
         aof_enabled,
         metrics_enabled: metrics.is_some(),
         protected_mode,
@@ -576,6 +693,7 @@ struct ServerContextInit {
     addr: SocketAddr,
     shard_count: usize,
     max_connections: usize,
+    persistence_enabled: bool,
     aof_enabled: bool,
     metrics_enabled: bool,
     protected_mode: bool,
@@ -603,6 +721,7 @@ fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
         version: env!("CARGO_PKG_VERSION"),
         shard_count: init.shard_count,
         max_connections: init.max_connections,
+        persistence_enabled: init.persistence_enabled,
         aof_enabled: init.aof_enabled,
         metrics_enabled: init.metrics_enabled,
         connections_accepted: AtomicU64::new(0),
@@ -619,7 +738,7 @@ fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
         monitor_tx: tokio::sync::broadcast::channel(256).0,
         max_memory_limit: AtomicU64::new(init.max_memory.unwrap_or(0) as u64),
         replica_tracker: init.replica_tracker,
-        last_save_timestamp: AtomicU64::new(0),
+        bg_persistence: Arc::new(BgPersistenceState::new()),
         next_client_id: AtomicU64::new(1),
         clients: Mutex::new(HashMap::new()),
         keyspace_event_flags: AtomicU32::new(initial_kn_flags),
@@ -669,7 +788,9 @@ fn spawn_expired_key_notifier(
     });
 }
 
-/// Spawns the periodic automatic snapshot task.
+/// Spawns the periodic automatic snapshot task using the non-blocking
+/// background snapshot path, skipping cleanly whenever a save or AOF rewrite is
+/// already in progress.
 fn spawn_auto_snapshot_task(
     save_interval_secs: u64,
     engine: Engine,
@@ -687,20 +808,49 @@ fn spawn_auto_snapshot_task(
                 _ = &mut stop => break,
                 _ = tokio::time::sleep(interval) => {}
             }
-            match engine.broadcast_ok(|| ShardRequest::Snapshot).await {
+            if !ctx.persistence_enabled {
+                continue;
+            }
+            let bg = &ctx.bg_persistence;
+            if bg.in_progress(BgOpKind::BgSave) || bg.in_progress(BgOpKind::BgRewriteAof) {
+                continue;
+            }
+            let Ok(permit) = Arc::clone(&bg.op_lock).try_lock_owned() else {
+                continue;
+            };
+            if !bg.try_claim(BgOpKind::BgSave) {
+                drop(permit);
+                continue;
+            }
+            let guard = BgOpGuard::new(Arc::clone(bg), BgOpKind::BgSave);
+
+            let result = match engine.start_background_snapshot().await {
+                Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
+                Err((err, started_rxs)) => {
+                    if !started_rxs.is_empty() {
+                        let _ = Engine::wait_background_snapshots(started_rxs).await;
+                    }
+                    Err(err.to_string())
+                }
+            };
+
+            let ok = match &result {
                 Ok(()) => {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    ctx.last_save_timestamp.store(ts, Ordering::Relaxed);
                     info!(
                         interval = save_interval_secs,
-                        "automatic snapshot completed"
+                        "automatic background snapshot completed"
                     );
+                    true
                 }
-                Err(e) => warn!("automatic snapshot failed: {e}"),
-            }
+                Err(e) => {
+                    warn!("automatic background snapshot failed: {e}");
+                    false
+                }
+            };
+
+            guard.bg.record_completion(BgOpKind::BgSave, ok);
+            drop(permit);
+            guard.finish();
         }
     });
 }

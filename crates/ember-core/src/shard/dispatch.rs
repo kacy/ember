@@ -893,6 +893,7 @@ pub(super) fn dispatch(
 
         // Admin and blocking requests are handled in ShardState::process_single before dispatch.
         ShardRequest::Snapshot
+        | ShardRequest::StartBackgroundSnapshot { .. }
         | ShardRequest::SerializeSnapshot
         | ShardRequest::RewriteAof
         | ShardRequest::UpdateMemoryConfig { .. }

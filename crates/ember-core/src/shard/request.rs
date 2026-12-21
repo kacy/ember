@@ -251,11 +251,21 @@ shard_request! {
     admin {
         /// Applies a live memory configuration update to this shard.
         UpdateMemoryConfig { max_memory: Option<usize>, eviction_policy: EvictionPolicy },
-        /// Triggers a snapshot write (and AOF truncation when AOF is enabled).
+        /// Triggers a synchronous snapshot write (and AOF truncation when AOF is enabled).
         Snapshot,
+        /// Starts a non-blocking point-in-time background snapshot on this shard.
+        ///
+        /// Replies `ShardResponse::Ok` immediately once the point-in-time key set
+        /// is captured and the background writer task is spawned, or `ShardResponse::Err`
+        /// if persistence is not configured or a background save is already in progress.
+        /// When the background snapshot (and any AOF reset) finishes, its final
+        /// result is sent on `done` if provided.
+        StartBackgroundSnapshot {
+            done: Option<oneshot::Sender<Result<(), String>>>,
+        },
         /// Serializes the current shard state to bytes in memory for replication.
         SerializeSnapshot,
-        /// Triggers an AOF rewrite (snapshot + truncate AOF).
+        /// Triggers a synchronous AOF rewrite (snapshot + truncate AOF).
         RewriteAof,
         /// Forgets clients blocked in BLPOP/BRPOP (used when becoming a replica).
         DropBlockedWaiters,
