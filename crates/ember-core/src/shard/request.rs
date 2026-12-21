@@ -9,10 +9,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::keyspace::{
     EvictionPolicy, ExpiryUpdate, InsertPosition, KeyspaceStats, ListSide, SetCondition, TtlResult,
 };
-use crate::types::sorted_set::{ScoreBound, ZAddFlags};
+use crate::types::sorted_set::{LexBound, ScoreBound, ZAddFlags};
 use crate::types::Value;
 
-use super::PopWaiter;
+use super::{PopWaiter, ZPopWaiter};
 
 /// End of a sorted set to pop from in `ZMPOP`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +30,24 @@ pub struct LInsertRequest {
     pub position: InsertPosition,
     pub pivot: Bytes,
     pub value: Bytes,
+}
+
+/// Boxed payload for [`ShardRequest::ZRangeByLex`].
+#[derive(Debug)]
+pub struct ZRangeByLexRequest {
+    pub key: String,
+    pub min: LexBound,
+    pub max: LexBound,
+    pub offset: usize,
+    pub count: Option<usize>,
+}
+
+/// Boxed payload for [`ShardRequest::ZLexCount`].
+#[derive(Debug)]
+pub struct ZLexCountRequest {
+    pub key: String,
+    pub min: LexBound,
+    pub max: LexBound,
 }
 
 /// Boxed payload for [`ShardRequest::VAdd`].
@@ -157,6 +175,7 @@ shard_request! {
         LPos { key: String, element: Bytes, rank: i64, count: usize, maxlen: usize },
 
         ZScore { key: String, member: String },
+        ZMScore { key: String, members: Vec<String> },
         ZRank { key: String, member: String },
         ZRevRank { key: String, member: String },
         ZCard { key: String },
@@ -165,6 +184,8 @@ shard_request! {
         ZCount { key: String, min: ScoreBound, max: ScoreBound },
         ZRangeByScore { key: String, min: ScoreBound, max: ScoreBound, offset: usize, count: Option<usize> },
         ZRevRangeByScore { key: String, min: ScoreBound, max: ScoreBound, offset: usize, count: Option<usize> },
+        ZRangeByLex(Box<ZRangeByLexRequest>),
+        ZLexCount(Box<ZLexCountRequest>),
         /// ZDIFF: returns members in the first sorted set not in the others.
         ZDiff { keys: Vec<String> },
         /// ZINTER: returns members present in all sorted sets, scores summed.
@@ -287,6 +308,8 @@ shard_request! {
 
         /// Renames a key within this shard.
         Rename { key: String, newkey: String },
+        /// Renames a key within this shard only if `newkey` does not exist.
+        RenameNx { key: String, newkey: String },
         /// Copies the value at `source` to `destination` within this shard.
         Copy { source: String, destination: String, replace: bool },
         Del { key: String },
@@ -317,7 +340,9 @@ shard_request! {
         RestoreKey { key: String, ttl_ms: u64, data: Bytes, replace: bool },
 
         LPush { key: String, values: Vec<Bytes> },
+        LPushX { key: String, values: Vec<Bytes> },
         RPush { key: String, values: Vec<Bytes> },
+        RPushX { key: String, values: Vec<Bytes> },
         LPop { key: String },
         RPop { key: String },
         /// LPOP key count — pops up to `count` elements from the list head.
@@ -342,6 +367,10 @@ shard_request! {
         ZIncrBy { key: String, increment: f64, member: String },
         ZPopMin { key: String, count: usize },
         ZPopMax { key: String, count: usize },
+        /// Blocking pop of the lowest-scoring member from a sorted set.
+        BZPopMin { key: String, waiter: ZPopWaiter },
+        /// Blocking pop of the highest-scoring member from a sorted set.
+        BZPopMax { key: String, waiter: ZPopWaiter },
         /// ZMPOP single-key sub-request: pops up to `count` items from one end of a sorted set.
         ZmpopSingle { key: String, side: ScoreSide, count: usize },
         /// ZDIFFSTORE destkey numkeys key [key ...] — stores diff result in `dest`.
@@ -464,6 +493,8 @@ pub enum ShardResponse {
     },
     /// `HMGET` result: array of optional values.
     OptionalArray(Vec<Option<Bytes>>),
+    /// `ZMSCORE` result: array of optional scores.
+    OptionalScores(Vec<Option<f64>>),
     /// `VSIM` result: nearest neighbors with distances.
     #[cfg(feature = "vector")]
     VSimResult(Vec<(String, f32)>),

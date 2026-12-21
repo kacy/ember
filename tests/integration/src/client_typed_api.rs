@@ -4,7 +4,11 @@
 //! connects with the typed `Client`. These tests exercise the full stack —
 //! TCP, RESP3 framing, command dispatch, and response decoding.
 
-use ember_client::{Client, ClientError, Pipeline};
+use std::time::Duration;
+
+use ember_client::{
+    Client, ClientError, GetExOption, ListDirection, ListInsertPosition, Pipeline, Pool, PoolConfig,
+};
 
 use crate::helpers::{ServerOptions, TestServer};
 
@@ -599,4 +603,496 @@ async fn a_message_during_subscribe_is_kept_and_unsubscribe_all_returns_the_clie
 
     let mut client = sub.into_client().await.unwrap();
     client.ping().await.unwrap();
+}
+
+// --- newly added typed command parity ---
+
+#[tokio::test]
+async fn string_parity_set_nx_xx_px_getex_and_ranges() {
+    let (_server, mut client) = connect().await;
+
+    assert!(client.set_nx("nx_key", "first").await.unwrap());
+    assert!(!client.set_nx("nx_key", "second").await.unwrap());
+    assert_eq!(
+        client.get("nx_key").await.unwrap().as_deref(),
+        Some(b"first" as &[u8])
+    );
+
+    assert!(!client.set_xx("missing_xx", "v").await.unwrap());
+    assert!(client.set_xx("nx_key", "updated").await.unwrap());
+    assert_eq!(
+        client.get("nx_key").await.unwrap().as_deref(),
+        Some(b"updated" as &[u8])
+    );
+
+    client.set_px("px_only", "ephemeral", 30_000).await.unwrap();
+    let pttl = client.pttl("px_only").await.unwrap();
+    assert!(pttl > 0 && pttl <= 30_000);
+
+    // GETEX sets expiry, then PERSIST clears it.
+    let val = client
+        .getex("nx_key", Some(GetExOption::Ex(60)))
+        .await
+        .unwrap();
+    assert_eq!(val.as_deref(), Some(b"updated" as &[u8]));
+    assert!(client.ttl("nx_key").await.unwrap() > 0);
+    let _ = client
+        .getex("nx_key", Some(GetExOption::Persist))
+        .await
+        .unwrap();
+    assert_eq!(client.ttl("nx_key").await.unwrap(), -1);
+
+    // GETRANGE / SETRANGE
+    client.set("msg", "hello world").await.unwrap();
+    assert_eq!(
+        client.getrange("msg", 0, 4).await.unwrap().as_ref(),
+        b"hello"
+    );
+    let new_len = client.setrange("msg", 6, "ember").await.unwrap();
+    assert_eq!(new_len, 11);
+    assert_eq!(
+        client.get("msg").await.unwrap().as_deref(),
+        Some(b"hello ember" as &[u8])
+    );
+}
+
+#[tokio::test]
+async fn keyspace_parity_copy_touch_randomkey_memory_and_encoding() {
+    let server = TestServer::start_with(ServerOptions {
+        shards: Some(1),
+        ..Default::default()
+    });
+    let mut client = Client::connect("127.0.0.1", server.port).await.unwrap();
+
+    assert!(client.randomkey().await.unwrap().is_none());
+
+    client.set("src_key", "payload").await.unwrap();
+    assert!(client.copy("src_key", "dst_key", false).await.unwrap());
+    assert!(!client.copy("src_key", "dst_key", false).await.unwrap());
+    client.set("src_key", "updated").await.unwrap();
+    assert!(client.copy("src_key", "dst_key", true).await.unwrap());
+    assert_eq!(
+        client.get("dst_key").await.unwrap().as_deref(),
+        Some(b"updated" as &[u8])
+    );
+
+    assert_eq!(
+        client
+            .touch(&["src_key", "dst_key", "missing"])
+            .await
+            .unwrap(),
+        2
+    );
+    assert!(client.randomkey().await.unwrap().is_some());
+    assert!(client.memory_usage("src_key").await.unwrap().is_some());
+    assert!(client.memory_usage("missing").await.unwrap().is_none());
+    assert!(client.object_encoding("src_key").await.unwrap().is_some());
+    assert!(client.object_encoding("missing").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn hash_parity_hincrbyfloat_and_hscan() {
+    let (_server, mut client) = connect().await;
+    client
+        .hset("metrics", &[("lat", "1.5"), ("cpu", "2.0"), ("mem", "3.0")])
+        .await
+        .unwrap();
+
+    let updated = client.hincrbyfloat("metrics", "lat", 0.25).await.unwrap();
+    assert!((updated - 1.75).abs() < 1e-9);
+    assert_eq!(client.hlen("metrics").await.unwrap(), 3);
+    assert!(client.hexists("metrics", "cpu").await.unwrap());
+
+    let mut collected = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let page = client
+            .hscan("metrics", cursor, Some(2), None)
+            .await
+            .unwrap();
+        collected.extend(page.fields);
+        cursor = page.cursor;
+        if cursor == 0 {
+            break;
+        }
+    }
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(collected.len(), 3);
+    assert_eq!(collected[0].0.as_ref(), b"cpu");
+    assert_eq!(collected[1].0.as_ref(), b"lat");
+    assert_eq!(collected[2].0.as_ref(), b"mem");
+}
+
+#[tokio::test]
+async fn list_parity_index_set_trim_rem_pos_insert_move_and_pop_count() {
+    let (_server, mut client) = connect().await;
+    client
+        .rpush("items", &["a", "b", "c", "b", "d"])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        client.lindex("items", 2).await.unwrap().as_deref(),
+        Some(b"c" as &[u8])
+    );
+    assert_eq!(client.lpos("items", "b").await.unwrap(), Some(1));
+
+    client.lset("items", 2, "C").await.unwrap();
+    assert_eq!(
+        client.lindex("items", 2).await.unwrap().as_deref(),
+        Some(b"C" as &[u8])
+    );
+
+    let len = client
+        .linsert("items", ListInsertPosition::Before, "C", "B2")
+        .await
+        .unwrap();
+    assert_eq!(len, 6);
+
+    assert_eq!(client.lrem("items", 1, "b").await.unwrap(), 1);
+    client.ltrim("items", 0, 3).await.unwrap();
+    assert_eq!(client.llen("items").await.unwrap(), 4);
+
+    let moved = client
+        .lmove(
+            "items",
+            "dest_items",
+            ListDirection::Right,
+            ListDirection::Left,
+        )
+        .await
+        .unwrap();
+    assert!(moved.is_some());
+    assert_eq!(client.llen("dest_items").await.unwrap(), 1);
+
+    let popped_l = client.lpop_count("items", 2).await.unwrap();
+    assert_eq!(popped_l.len(), 2);
+    let popped_r = client.rpop_count("items", 5).await.unwrap();
+    assert_eq!(popped_r.len(), 1);
+}
+
+#[tokio::test]
+async fn set_parity_ops_store_pop_rand_mismember_and_sscan() {
+    let (_server, mut client) = connect().await;
+    client.sadd("s1", &["a", "b", "c"]).await.unwrap();
+    client.sadd("s2", &["b", "c", "d"]).await.unwrap();
+
+    assert_eq!(
+        client.smismember("s1", &["a", "z", "c"]).await.unwrap(),
+        vec![true, false, true]
+    );
+
+    let mut union = client.sunion(&["s1", "s2"]).await.unwrap();
+    union.sort();
+    assert_eq!(union.len(), 4);
+
+    let mut inter = client.sinter(&["s1", "s2"]).await.unwrap();
+    inter.sort();
+    assert_eq!(inter.len(), 2);
+
+    let diff = client.sdiff(&["s1", "s2"]).await.unwrap();
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].as_ref(), b"a");
+
+    assert_eq!(client.sunionstore("su", &["s1", "s2"]).await.unwrap(), 4);
+    assert_eq!(client.sinterstore("si", &["s1", "s2"]).await.unwrap(), 2);
+    assert_eq!(client.sdiffstore("sd", &["s1", "s2"]).await.unwrap(), 1);
+
+    let sample = client.srandmember("s1", Some(2)).await.unwrap();
+    assert_eq!(sample.len(), 2);
+
+    let mut scanned = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let page = client.sscan("s1", cursor, Some(2), None).await.unwrap();
+        scanned.extend(page.members);
+        cursor = page.cursor;
+        if cursor == 0 {
+            break;
+        }
+    }
+    scanned.sort();
+    assert_eq!(scanned.len(), 3);
+
+    let popped = client.spop("s1", Some(2)).await.unwrap();
+    assert_eq!(popped.len(), 2);
+    assert_eq!(client.scard("s1").await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn sorted_set_parity_reverse_score_ranges_pop_incr_and_zscan() {
+    let (_server, mut client) = connect().await;
+    client
+        .zadd(
+            "lb",
+            &[
+                (10.0, "alice"),
+                (20.0, "bob"),
+                (30.0, "carol"),
+                (40.0, "dave"),
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(client.zrevrank("lb", "dave").await.unwrap(), Some(0));
+    assert_eq!(client.zrevrank("lb", "alice").await.unwrap(), Some(3));
+    assert_eq!(client.zrevrank("lb", "nobody").await.unwrap(), None);
+
+    let rev = client.zrevrange("lb", 0, 1).await.unwrap();
+    assert_eq!(rev[0].as_ref(), b"dave");
+    assert_eq!(rev[1].as_ref(), b"carol");
+
+    let rev_scored = client.zrevrange_withscores("lb", 0, 1).await.unwrap();
+    assert_eq!(rev_scored[0].1, 40.0);
+    assert_eq!(rev_scored[1].1, 30.0);
+
+    assert_eq!(client.zcount("lb", "15", "35").await.unwrap(), 2);
+    let new_score = client.zincrby("lb", 5.5, "alice").await.unwrap();
+    assert!((new_score - 15.5).abs() < 1e-9);
+
+    let by_score = client.zrangebyscore("lb", "15", "30").await.unwrap();
+    assert_eq!(by_score.len(), 3);
+    let by_score_s = client
+        .zrangebyscore_withscores("lb", "20", "30")
+        .await
+        .unwrap();
+    assert_eq!(by_score_s.len(), 2);
+
+    let rev_by_score = client.zrevrangebyscore("lb", "40", "25").await.unwrap();
+    assert_eq!(rev_by_score[0].as_ref(), b"dave");
+    assert_eq!(rev_by_score[1].as_ref(), b"carol");
+    let rev_by_score_s = client
+        .zrevrangebyscore_withscores("lb", "40", "30")
+        .await
+        .unwrap();
+    assert_eq!(rev_by_score_s.len(), 2);
+
+    let mut scanned = Vec::new();
+    let mut cursor = 0u64;
+    loop {
+        let page = client.zscan("lb", cursor, Some(2), None).await.unwrap();
+        scanned.extend(page.members);
+        cursor = page.cursor;
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(scanned.len(), 4);
+
+    let popped_min = client.zpopmin("lb", Some(1)).await.unwrap();
+    assert_eq!(popped_min.len(), 1);
+    assert_eq!(popped_min[0].0.as_ref(), b"alice");
+    let popped_max = client.zpopmax("lb", Some(1)).await.unwrap();
+    assert_eq!(popped_max.len(), 1);
+    assert_eq!(popped_max[0].0.as_ref(), b"dave");
+}
+
+#[tokio::test]
+async fn server_acl_client_and_config_typed_methods() {
+    let (_server, mut client) = connect().await;
+
+    assert_eq!(client.acl_whoami().await.unwrap(), "default");
+    assert!(client
+        .acl_list()
+        .await
+        .unwrap()
+        .iter()
+        .any(|line| line.starts_with("user default ")));
+    assert!(client
+        .acl_users()
+        .await
+        .unwrap()
+        .iter()
+        .any(|u| u == "default"));
+
+    let id = client.client_id().await.unwrap();
+    assert!(id > 0);
+    assert_eq!(client.client_getname().await.unwrap(), None);
+    client.client_setname("typed-test").await.unwrap();
+    assert_eq!(
+        client.client_getname().await.unwrap().as_deref(),
+        Some("typed-test")
+    );
+
+    let (secs, micros) = client.time().await.unwrap();
+    assert!(secs > 1_600_000_000);
+    assert!(micros < 1_000_000);
+    assert!(client.lastsave().await.unwrap() >= 0);
+
+    client
+        .config_set("slowlog-log-slower-than", "5000")
+        .await
+        .unwrap();
+    let cfg = client.config_get("slowlog-log-slower-than").await.unwrap();
+    assert_eq!(
+        cfg,
+        vec![("slowlog-log-slower-than".to_string(), "5000".to_string())]
+    );
+
+    client.set("to_flush", "1").await.unwrap();
+    assert_eq!(client.dbsize().await.unwrap(), 1);
+    client.flushall().await.unwrap();
+    assert_eq!(client.dbsize().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn extended_pipeline_roundtrip() {
+    let (_server, mut client) = connect().await;
+    let frames = client
+        .execute_pipeline(
+            Pipeline::new()
+                .set_ex("pk", "hello", 60)
+                .append("pk", " world")
+                .get("pk")
+                .persist("pk")
+                .hset("ph", &[("f", "1")])
+                .hgetall("ph")
+                .sadd("ps", &["m1", "m2"])
+                .smembers("ps")
+                .zadd("pz", &[(1.0, "a"), (2.0, "b")])
+                .zrevrange("pz", 0, -1)
+                .dbsize(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(frames.len(), 11);
+    assert_eq!(frames[1], ember_client::Frame::Integer(11));
+    assert_eq!(
+        frames[2],
+        ember_client::Frame::Bulk(bytes::Bytes::from_static(b"hello world"))
+    );
+    assert_eq!(frames[3], ember_client::Frame::Integer(1));
+}
+
+// --- async connection pool ---
+
+#[tokio::test]
+async fn pool_handles_20_concurrent_tasks_with_max_size_4() {
+    let server = TestServer::start();
+    let pool = Pool::new(
+        PoolConfig::new("127.0.0.1", server.port)
+            .with_max_size(4)
+            .with_acquire_timeout(Duration::from_secs(5)),
+    );
+
+    let mut handles = Vec::new();
+    for task_id in 0..20usize {
+        let pool = pool.clone();
+        handles.push(tokio::spawn(async move {
+            for iter in 0..5usize {
+                let mut conn = pool.get().await.expect("pool get failed");
+                let key = format!("pool:t{task_id}:i{iter}");
+                let val = format!("v{task_id}:{iter}");
+                conn.set(&key, &val).await.unwrap();
+                let got = conn.get(&key).await.unwrap();
+                assert_eq!(got.as_deref(), Some(val.as_bytes()));
+                conn.incr("pool:total_ops").await.unwrap();
+                assert!(pool.status().size <= 4);
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let status = pool.status();
+    assert_eq!(status.max_size, 4);
+    assert!(status.size >= 1 && status.size <= 4);
+    assert_eq!(status.available, status.size);
+
+    let mut conn = pool.get().await.unwrap();
+    let total = conn.get("pool:total_ops").await.unwrap();
+    assert_eq!(total.as_deref(), Some(b"100" as &[u8]));
+}
+
+#[tokio::test]
+async fn pool_acquire_timeout_under_exhaustion() {
+    let server = TestServer::start();
+    let pool = Pool::new(
+        PoolConfig::new("127.0.0.1", server.port)
+            .with_max_size(2)
+            .with_acquire_timeout(Duration::from_millis(80)),
+    );
+
+    let mut c1 = pool.get().await.unwrap();
+    let mut c2 = pool.get().await.unwrap();
+    c1.ping().await.unwrap();
+    c2.ping().await.unwrap();
+    assert_eq!(pool.status().size, 2);
+    assert_eq!(pool.status().available, 0);
+
+    let err = pool.get().await.unwrap_err();
+    assert!(
+        matches!(err, ClientError::Timeout),
+        "expected Timeout under pool exhaustion, got {err:?}"
+    );
+
+    drop(c1);
+    let mut c3 = pool.get().await.unwrap();
+    c3.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn pool_recovers_after_connection_drop_and_server_idle_close() {
+    let server = TestServer::start_with(ServerOptions {
+        idle_timeout_secs: Some(1),
+        ..Default::default()
+    });
+    let pool = Pool::new(
+        PoolConfig::new("127.0.0.1", server.port)
+            .with_max_size(2)
+            .with_test_on_checkout(true),
+    );
+
+    // 1. Explicitly disconnect a checked-out connection -> discarded on drop.
+    {
+        let mut conn = pool.get().await.unwrap();
+        conn.set("before_drop", "ok").await.unwrap();
+        conn.disconnect().await;
+        assert!(conn.is_broken());
+    }
+    assert_eq!(pool.status().size, 0);
+
+    // 2. Pool transparently opens a fresh connection.
+    {
+        let mut conn = pool.get().await.unwrap();
+        assert_eq!(
+            conn.get("before_drop").await.unwrap().as_deref(),
+            Some(b"ok" as &[u8])
+        );
+    }
+    assert_eq!(pool.status().available, 1);
+
+    // 3. Wait for the server's 1s idle timeout to close the idle socket;
+    //    test_on_checkout detects the dead socket and reconnects transparently.
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    let mut conn = pool.get().await.unwrap();
+    conn.set("after_idle_drop", "recovered").await.unwrap();
+    assert_eq!(
+        conn.get("after_idle_drop").await.unwrap().as_deref(),
+        Some(b"recovered" as &[u8])
+    );
+}
+
+#[tokio::test]
+async fn pool_authenticates_against_password_protected_server() {
+    let server = TestServer::start_with(ServerOptions {
+        requirepass: Some("pool-secret".into()),
+        ..Default::default()
+    });
+    let pool = Pool::new(
+        PoolConfig::new("127.0.0.1", server.port)
+            .with_password("pool-secret")
+            .with_max_size(2),
+    );
+
+    let mut conn = pool.get().await.unwrap();
+    conn.set("auth_key", "yes").await.unwrap();
+    assert_eq!(
+        conn.get("auth_key").await.unwrap().as_deref(),
+        Some(b"yes" as &[u8])
+    );
 }

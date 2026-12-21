@@ -6,15 +6,72 @@
 //! access to every command, key, and channel skips the detailed checks
 //! through three boolean flags (`allcommands`, `allkeys`, `allchannels`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard};
+use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 use ember_core::glob_match;
 use ember_protocol::command::category as cat;
 use ember_protocol::types::Frame;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+
+/// Maximum number of entries retained in the ACL security event log ring buffer.
+pub const ACL_LOG_MAX_ENTRIES: usize = 128;
+
+/// Category of security event recorded in `ACL LOG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AclDenialReason {
+    /// Authentication failure (wrong password, unknown user, or disabled user).
+    Auth,
+    /// Authenticated user lacked permission for a command.
+    Command,
+    /// Authenticated user lacked permission for a key pattern.
+    Key,
+    /// Authenticated user lacked permission for a pub/sub channel or pattern.
+    Channel,
+}
+
+impl AclDenialReason {
+    /// Returns the Redis `ACL LOG` string for this denial reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Command => "command",
+            Self::Key => "key",
+            Self::Channel => "channel",
+        }
+    }
+}
+
+/// One entry in the bounded `ACL LOG` ring buffer.
+#[derive(Debug, Clone)]
+pub struct AclLogEntry {
+    /// Number of coalesced matching denials.
+    pub count: u64,
+    /// Why access was denied (`auth`, `command`, `key`, `channel`).
+    pub reason: AclDenialReason,
+    /// Execution context (`toplevel`, `multi`, `pubsub`, `grpc`).
+    pub context: String,
+    /// Denied object: `"AUTH"`, command name, key name, or channel/pattern.
+    pub object: String,
+    /// Attempted or authenticated username.
+    pub username: String,
+    /// Timestamp of the most recent occurrence (for computing `age-seconds`).
+    pub last_seen: Instant,
+    /// Client metadata string (e.g. `id=... addr=... name=... user=...`).
+    pub client_info: String,
+}
+
+/// Detailed ACL denial returned by [`check_permission_detail`].
+#[derive(Debug)]
+pub struct AclDenial {
+    pub reason: AclDenialReason,
+    pub object: String,
+    pub frame: Frame,
+}
 
 /// All category flags OR'd together.
 const ALL_CATEGORIES: u64 = cat::READ
@@ -432,7 +489,7 @@ pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
 
 /// Checks whether a user has permission to execute a command.
 ///
-/// `cmd_name` must already be lowercase (as returned by `Command::command_name`).
+/// `cmd_name` must already be lowercase (as returned by `Command::acl_name`).
 /// Returns `None` if allowed, or `Some(Frame::Error(...))` if denied.
 /// The caller should check `allcommands && allkeys && allchannels` before
 /// calling this function as a fast path — this function handles the
@@ -443,40 +500,68 @@ pub fn check_permission(
     cmd_name: &str,
     categories: u64,
 ) -> Option<Frame> {
+    check_permission_detail(user, cmd, cmd_name, categories).map(|d| d.frame)
+}
+
+/// Like [`check_permission`], returning structured denial metadata for `ACL LOG`
+/// only when a permission check fails (zero allocations on the allowed path).
+pub fn check_permission_detail(
+    user: &AclUser,
+    cmd: &ember_protocol::Command,
+    cmd_name: &str,
+    categories: u64,
+) -> Option<AclDenial> {
     // check command permission
     if !user.allcommands && !user.may_run(cmd_name, categories) {
-        return Some(Frame::Error(format!(
-            "NOPERM this user has no permissions to run the '{cmd_name}' command"
-        )));
+        return Some(AclDenial {
+            reason: AclDenialReason::Command,
+            object: cmd_name.to_owned(),
+            frame: Frame::Error(format!(
+                "NOPERM this user has no permissions to run the '{cmd_name}' command"
+            )),
+        });
     }
 
     // check key permission
     if !user.allkeys {
         for key in cmd.keys().iter() {
             if !user.key_patterns.iter().any(|pat| glob_match(pat, key)) {
-                return Some(Frame::Error(format!(
-                    "NOPERM this user has no permissions to access the '{key}' key"
-                )));
+                return Some(AclDenial {
+                    reason: AclDenialReason::Key,
+                    object: key.to_owned(),
+                    frame: Frame::Error(format!(
+                        "NOPERM this user has no permissions to access the '{key}' key"
+                    )),
+                });
             }
         }
     }
 
-    check_channels(user, cmd)
+    check_channels_detail(user, cmd)
+}
+
+#[cfg(test)]
+fn check_channels(user: &AclUser, cmd: &ember_protocol::Command) -> Option<Frame> {
+    check_channels_detail(user, cmd).map(|d| d.frame)
 }
 
 /// Checks the channels a pub/sub command uses against the user's `&`
 /// patterns. As in Redis, a channel must match one of the patterns, and a
 /// pattern given to PSUBSCRIBE must be one of them exactly, since a broader
 /// pattern would reach channels the user may not read.
-fn check_channels(user: &AclUser, cmd: &ember_protocol::Command) -> Option<Frame> {
+fn check_channels_detail(user: &AclUser, cmd: &ember_protocol::Command) -> Option<AclDenial> {
     use ember_protocol::Command;
     if user.allchannels {
         return None;
     }
     let denied = |channel: &str| {
-        Some(Frame::Error(format!(
-            "NOPERM this user has no permissions to access the '{channel}' channel"
-        )))
+        Some(AclDenial {
+            reason: AclDenialReason::Channel,
+            object: channel.to_owned(),
+            frame: Frame::Error(format!(
+                "NOPERM this user has no permissions to access the '{channel}' channel"
+            )),
+        })
     };
     let matches = |channel: &str| user.channel_patterns.iter().any(|p| glob_match(p, channel));
     match cmd {
@@ -504,10 +589,11 @@ fn format_patterns(prefix: char, all: bool, patterns: &[String]) -> Vec<String> 
 }
 
 /// Shared ACL state. Protected by RwLock — writes happen only on
-/// ACL SETUSER/DELUSER (admin operations), reads on AUTH.
+/// ACL SETUSER/DELUSER/LOAD (admin operations) and denial logging, reads on AUTH.
 #[derive(Debug)]
 pub struct AclState {
     users: HashMap<String, AclUser>,
+    log: VecDeque<AclLogEntry>,
 }
 
 impl AclState {
@@ -524,19 +610,16 @@ impl AclState {
         }
         let mut users = HashMap::new();
         users.insert("default".into(), default);
-        Self { users }
+        Self {
+            users,
+            log: VecDeque::new(),
+        }
     }
 
-    /// Loads users from an ACL file in the Redis format: one
-    /// `user <name> <rule> ...` line per user. Blank lines and lines
-    /// starting with `#` are skipped.
-    ///
-    /// Each line builds a fresh user from [`AclUser::new`] and replaces any
-    /// existing entry with that name (including `default`), matching Redis
-    /// ACL file semantics so restricting `default` never inherits unrestricted
-    /// defaults. If any line fails to parse, no users are modified.
-    pub fn load_file(&mut self, contents: &str) -> Result<(), String> {
-        let mut staged: Vec<(String, AclUser)> = Vec::new();
+    /// Parses all `user <name> <rule> ...` lines from an ACL file into a fresh
+    /// map without mutating `self`. Each parsed user gets a fresh credential epoch.
+    fn parse_file_users(contents: &str) -> Result<HashMap<String, AclUser>, String> {
+        let mut parsed = HashMap::new();
         for (i, line) in contents.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -550,12 +633,102 @@ impl AclState {
             for rule in words {
                 apply_rule(&mut user, rule).map_err(|e| format!("line {}: {e}", i + 1))?;
             }
-            staged.push((name.to_owned(), user));
+            user.credential_epoch = next_credential_epoch();
+            parsed.insert(name.to_owned(), user);
         }
+        Ok(parsed)
+    }
+
+    /// Loads users from an ACL file in the Redis format: one
+    /// `user <name> <rule> ...` line per user. Blank lines and lines
+    /// starting with `#` are skipped.
+    ///
+    /// Each line builds a fresh user from [`AclUser::new`] and replaces any
+    /// existing entry with that name (including `default`), matching Redis
+    /// ACL file semantics so restricting `default` never inherits unrestricted
+    /// defaults. If any line fails to parse, no users are modified.
+    pub fn load_file(&mut self, contents: &str) -> Result<(), String> {
+        let staged = Self::parse_file_users(contents)?;
         for (name, user) in staged {
             self.users.insert(name, user);
         }
         Ok(())
+    }
+
+    /// Atomically replaces all users from an ACL file (for `ACL LOAD`).
+    ///
+    /// Validates the entire file before mutating state. Every user in the
+    /// resulting table receives a fresh `credential_epoch` so active sessions
+    /// revalidate immediately. If `"default"` is absent from the file, the
+    /// existing `"default"` user is preserved (with a freshly bumped epoch)
+    /// so `ACL LOAD` never strips `requirepass` or leaves the server without a
+    /// default user. The security log is preserved across reload.
+    pub fn replace_from_file(&mut self, contents: &str) -> Result<(), String> {
+        let mut new_users = Self::parse_file_users(contents)?;
+        if !new_users.contains_key("default") {
+            let mut default = self
+                .users
+                .get("default")
+                .cloned()
+                .unwrap_or_else(AclUser::unrestricted);
+            default.credential_epoch = next_credential_epoch();
+            new_users.insert("default".into(), default);
+        }
+        self.users = new_users;
+        Ok(())
+    }
+
+    /// Records a security denial in the bounded ring buffer (max [`ACL_LOG_MAX_ENTRIES`]).
+    ///
+    /// Coalesces consecutive or repeated denials with identical
+    /// `(reason, context, object, username, client_info)` by incrementing
+    /// `count`, refreshing `last_seen`, and moving the entry to the front.
+    pub fn record_log(
+        &mut self,
+        reason: AclDenialReason,
+        context: &str,
+        object: String,
+        username: String,
+        client_info: String,
+    ) {
+        let now = Instant::now();
+        if let Some(pos) = self.log.iter().position(|e| {
+            e.reason == reason
+                && e.context == context
+                && e.object == object
+                && e.username == username
+                && e.client_info == client_info
+        }) {
+            if let Some(mut entry) = self.log.remove(pos) {
+                entry.count = entry.count.saturating_add(1);
+                entry.last_seen = now;
+                self.log.push_front(entry);
+                return;
+            }
+        }
+        if self.log.len() >= ACL_LOG_MAX_ENTRIES {
+            self.log.pop_back();
+        }
+        self.log.push_front(AclLogEntry {
+            count: 1,
+            reason,
+            context: context.to_owned(),
+            object,
+            username,
+            last_seen: now,
+            client_info,
+        });
+    }
+
+    /// Returns up to `count` (or all) security log entries, newest first.
+    pub fn log_entries(&self, count: Option<usize>) -> Vec<AclLogEntry> {
+        let limit = count.unwrap_or(self.log.len());
+        self.log.iter().take(limit).cloned().collect()
+    }
+
+    /// Clears all entries from the ACL security log.
+    pub fn reset_log(&mut self) {
+        self.log.clear();
     }
 
     /// Returns a reference to a user by name.
@@ -773,6 +946,45 @@ impl Acl {
         Some(result)
     }
 
+    /// Runs a fallible mutation under the write lock, bumping the generation
+    /// only when `change` returns `Ok`.
+    fn try_modify<T, E>(
+        &self,
+        change: impl FnOnce(&mut AclState) -> Result<T, E>,
+    ) -> Option<Result<T, E>> {
+        let mut users = self.users.write().ok()?;
+        let result = change(&mut users);
+        if result.is_ok() {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+        Some(result)
+    }
+
+    /// Records a security denial in the ACL log without bumping the user
+    /// generation (so logging a denial never triggers session refreshes).
+    pub fn record_log(
+        &self,
+        reason: AclDenialReason,
+        context: &str,
+        object: String,
+        username: String,
+        client_info: String,
+    ) {
+        if let Ok(mut state) = self.users.write() {
+            state.record_log(reason, context, object, username, client_info);
+        }
+    }
+
+    /// Clears the ACL security log without bumping the user generation.
+    pub fn reset_log(&self) -> bool {
+        if let Ok(mut state) = self.users.write() {
+            state.reset_log();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -837,12 +1049,148 @@ pub fn run_admin_command(acl: &Acl, cmd: ember_protocol::Command) -> Frame {
             })
         }
         Command::AclCat { category } => Some(handle_acl_cat(category.as_deref())),
+        Command::AclLog { count, reset } => {
+            if reset {
+                acl.reset_log().then(|| Frame::Simple("OK".into()))
+            } else {
+                acl.read().ok().map(|state| {
+                    let entries = state.log_entries(count);
+                    Frame::Array(entries.into_iter().map(format_log_entry).collect())
+                })
+            }
+        }
         other => Some(Frame::Error(format!(
             "ERR '{}' is not an ACL admin command",
             other.command_name()
         ))),
     };
     reply.unwrap_or_else(|| Frame::Error(LOCK_POISONED.into()))
+}
+
+/// Formats one [`AclLogEntry`] as a Redis-compatible flat field-value array.
+fn format_log_entry(entry: AclLogEntry) -> Frame {
+    use bytes::Bytes;
+    let age = format!("{:.3}", entry.last_seen.elapsed().as_secs_f64());
+    Frame::Array(vec![
+        Frame::Bulk(Bytes::from_static(b"count")),
+        Frame::Integer(i64::try_from(entry.count).unwrap_or(i64::MAX)),
+        Frame::Bulk(Bytes::from_static(b"reason")),
+        Frame::Bulk(Bytes::from_static(entry.reason.as_str().as_bytes())),
+        Frame::Bulk(Bytes::from_static(b"context")),
+        Frame::Bulk(Bytes::from(entry.context)),
+        Frame::Bulk(Bytes::from_static(b"object")),
+        Frame::Bulk(Bytes::from(entry.object)),
+        Frame::Bulk(Bytes::from_static(b"username")),
+        Frame::Bulk(Bytes::from(entry.username)),
+        Frame::Bulk(Bytes::from_static(b"age-seconds")),
+        Frame::Bulk(Bytes::from(age)),
+        Frame::Bulk(Bytes::from_static(b"client-info")),
+        Frame::Bulk(Bytes::from(entry.client_info)),
+    ])
+}
+
+/// Serializes concurrent `ACL SAVE` and `ACL LOAD` disk operations so they
+/// never race on the shared `.tmp` file or observe half-swapped state.
+static ACL_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Atomically writes all current ACL users in Redis ACL file format to `path`
+/// (`.tmp` + `sync_all` + rename + parent directory fsync).
+///
+/// Designed to run inside `tokio::task::spawn_blocking`.
+pub fn save_to_file(acl: &Acl, path: &Path) -> Result<(), String> {
+    let _guard = ACL_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let contents = {
+        let state = acl.read().map_err(|_| LOCK_POISONED.to_string())?;
+        let mut buf = state.list().join("\n");
+        buf.push('\n');
+        buf
+    };
+    write_acl_file_atomic(path, contents.as_bytes())
+        .map_err(|e| format!("ERR There was an error trying to save the ACLs: {e}"))
+}
+
+/// Reads and validates an ACL file from `path`, atomically replaces the users
+/// in `acl`, and bumps both `acl.generation` and every user's `credential_epoch`.
+///
+/// Designed to run inside `tokio::task::spawn_blocking`.
+pub fn load_from_file(acl: &Acl, path: &Path) -> Result<(), String> {
+    let _guard = ACL_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let contents = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "ERR There was an error trying to load the ACLs from '{}': {e}",
+            path.display()
+        )
+    })?;
+    match acl.try_modify(|state| state.replace_from_file(&contents)) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(format!("ERR {e}")),
+        None => Err(LOCK_POISONED.to_string()),
+    }
+}
+
+/// Replaces `path` with `contents` atomically through a `0o600` temp file,
+/// `sync_all`, rename, and parent directory sync. Preserves existing file
+/// permissions when `path` already exists.
+fn write_acl_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    struct TempFileGuard {
+        path: PathBuf,
+        armed: bool,
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let existing_perms = match std::fs::metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&tmp_path)?;
+    let mut guard = TempFileGuard {
+        path: tmp_path,
+        armed: true,
+    };
+
+    file.write_all(contents)?;
+    if let Some(perms) = existing_perms {
+        file.set_permissions(perms)?;
+    }
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&guard.path, path)?;
+    guard.armed = false;
+
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir_file) = std::fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+    }
+
+    Ok(())
 }
 
 /// Handles the ACL CAT command.
@@ -1608,5 +1956,107 @@ mod tests {
         assert_eq!(category_from_name("READ"), Some(cat::READ));
         assert_eq!(category_from_name("Read"), Some(cat::READ));
         assert_eq!(category_from_name("nope"), None);
+    }
+
+    #[test]
+    fn acl_log_coalesces_caps_at_128_and_resets() {
+        let acl = Acl::new(AclState::new(None));
+        let gen0 = acl.generation();
+
+        acl.record_log(
+            AclDenialReason::Auth,
+            "toplevel",
+            "AUTH".into(),
+            "alice".into(),
+            "id=1 addr=127.0.0.1:1".into(),
+        );
+        acl.record_log(
+            AclDenialReason::Auth,
+            "toplevel",
+            "AUTH".into(),
+            "alice".into(),
+            "id=1 addr=127.0.0.1:1".into(),
+        );
+        // Logging denials must NOT bump ACL user generation.
+        assert_eq!(acl.generation(), gen0);
+
+        let entries = acl.read().unwrap().log_entries(None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 2);
+        assert_eq!(entries[0].reason, AclDenialReason::Auth);
+        assert_eq!(entries[0].username, "alice");
+
+        // Exceed ring cap of 128 distinct entries.
+        for i in 0..140 {
+            acl.record_log(
+                AclDenialReason::Key,
+                "toplevel",
+                format!("secret:{i}"),
+                "bob".into(),
+                "id=2 addr=127.0.0.1:2".into(),
+            );
+        }
+        let all = acl.read().unwrap().log_entries(None);
+        assert_eq!(all.len(), ACL_LOG_MAX_ENTRIES);
+        assert_eq!(all[0].object, "secret:139");
+
+        let top5 = acl.read().unwrap().log_entries(Some(5));
+        assert_eq!(top5.len(), 5);
+
+        assert!(acl.reset_log());
+        assert_eq!(acl.generation(), gen0);
+        assert!(acl.read().unwrap().log_entries(None).is_empty());
+    }
+
+    #[test]
+    fn acl_save_and_load_round_trip_and_epoch_bump() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.acl");
+
+        let acl = Acl::new(AclState::new(None));
+        acl.modify(|s| {
+            s.set_user(
+                "alice",
+                &[
+                    "on".into(),
+                    ">pw1".into(),
+                    "+@read".into(),
+                    "~app:*".into(),
+                    "&news.*".into(),
+                ],
+            )
+            .unwrap();
+        });
+        save_to_file(&acl, &path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("user alice "));
+        assert!(saved.contains("user default "));
+
+        let epoch_before = acl
+            .read()
+            .unwrap()
+            .get_user("alice")
+            .unwrap()
+            .credential_epoch;
+        let gen_before = acl.generation();
+
+        // Reloading from disk swaps users atomically and bumps both generation and epochs.
+        load_from_file(&acl, &path).unwrap();
+        assert!(acl.generation() > gen_before);
+        let epoch_after = acl
+            .read()
+            .unwrap()
+            .get_user("alice")
+            .unwrap()
+            .credential_epoch;
+        assert_ne!(epoch_before, epoch_after);
+        assert!(authenticate(&acl, "alice", "pw1").is_ok());
+
+        // Malformed file leaves existing ACL state and generation untouched.
+        let gen_mid = acl.generation();
+        std::fs::write(&path, "not a valid acl line\n").unwrap();
+        assert!(load_from_file(&acl, &path).is_err());
+        assert_eq!(acl.generation(), gen_mid);
+        assert!(authenticate(&acl, "alice", "pw1").is_ok());
     }
 }

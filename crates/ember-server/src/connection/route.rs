@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ember_core::ProtoSetRequest;
 use ember_core::{
     Engine, ExpiryUpdate, InsertPosition, LInsertRequest, SetCondition, ShardRequest, ZAddFlags,
+    ZLexCountRequest, ZRangeByLexRequest,
 };
 #[cfg(feature = "vector")]
 use ember_core::{VAddBatchRequest, VAddRequest};
@@ -276,6 +277,15 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
                 shard!(key, ShardRequest::Rename { key, newkey })
             }
         }
+        Command::RenameNx { key, newkey } => {
+            if !engine.same_shard(&key, &newkey) {
+                Routing::Reply(Frame::Error(
+                    "ERR source and destination keys must hash to the same shard".into(),
+                ))
+            } else {
+                shard!(key, ShardRequest::RenameNx { key, newkey })
+            }
+        }
         Command::Copy {
             source,
             destination,
@@ -303,10 +313,20 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             ShardRequest::LPush { key, values },
             notify(FLAG_L, "lpush", false)
         ),
+        Command::LPushX { key, values } => shard!(
+            key,
+            ShardRequest::LPushX { key, values },
+            notify(FLAG_L, "lpush", true)
+        ),
         Command::RPush { key, values } => shard!(
             key,
             ShardRequest::RPush { key, values },
             notify(FLAG_L, "rpush", false)
+        ),
+        Command::RPushX { key, values } => shard!(
+            key,
+            ShardRequest::RPushX { key, values },
+            notify(FLAG_L, "rpush", true)
         ),
         Command::LPop { key, count: None } => shard!(key, ShardRequest::LPop { key }),
         Command::LPop {
@@ -402,6 +422,7 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
         }
         Command::ZRem { key, members } => shard!(key, ShardRequest::ZRem { key, members }),
         Command::ZScore { key, member } => shard!(key, ShardRequest::ZScore { key, member }),
+        Command::ZMScore { key, members } => shard!(key, ShardRequest::ZMScore { key, members }),
         Command::ZRank { key, member } => shard!(key, ShardRequest::ZRank { key, member }),
         Command::ZRevRank { key, member } => shard!(key, ShardRequest::ZRevRank { key, member }),
         Command::ZCard { key } => shard!(key, ShardRequest::ZCard { key }),
@@ -474,6 +495,26 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             },
             score_tag(with_scores)
         ),
+        Command::ZRangeByLex {
+            key,
+            min,
+            max,
+            offset,
+            count,
+        } => shard!(
+            key,
+            ShardRequest::ZRangeByLex(Box::new(ZRangeByLexRequest {
+                key,
+                min,
+                max,
+                offset,
+                count,
+            }))
+        ),
+        Command::ZLexCount { key, min, max } => shard!(
+            key,
+            ShardRequest::ZLexCount(Box::new(ZLexCountRequest { key, min, max }))
+        ),
         Command::ZPopMin { key, count } => shard!(key, ShardRequest::ZPopMin { key, count }),
         Command::ZPopMax { key, count } => shard!(key, ShardRequest::ZPopMax { key, count }),
         Command::ZRandMember {
@@ -516,6 +557,21 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             ShardRequest::HSet { key, fields },
             notify(FLAG_H, "hset", false)
         ),
+        Command::HMSet { key, fields } => {
+            let shard_idx = engine.shard_for_key(&key);
+            let notify = notify.then(|| Notify {
+                flag: FLAG_H,
+                event: "hset",
+                key: key.clone(),
+                if_changed: false,
+            });
+            Routing::Shard(Route {
+                shard_idx,
+                request: ShardRequest::HSet { key, fields },
+                tag: ResponseTag::LenAsOk,
+                notify,
+            })
+        }
         Command::HGet { key, field } => shard!(key, ShardRequest::HGet { key, field }),
         Command::HGetAll { key } => shard!(key, ShardRequest::HGetAll { key }),
         Command::HDel { key, fields } => shard!(key, ShardRequest::HDel { key, fields }),

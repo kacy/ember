@@ -10,6 +10,7 @@ mod benchmark;
 mod cluster;
 mod commands;
 mod connect;
+mod doctor;
 mod format;
 mod repl;
 mod watch;
@@ -74,6 +75,9 @@ enum Mode {
     /// Run a built-in benchmark against the server.
     Benchmark(benchmark::BenchmarkArgs),
 
+    /// Check server health and print a diagnostic snapshot.
+    Doctor,
+
     /// Watch a key and print its value whenever it changes.
     ///
     /// Polls the server at the given interval. Press ctrl-c to stop.
@@ -118,6 +122,7 @@ fn main() -> ExitCode {
                 batch::run_batch(host, port, password, tls_ref)
             }
         }
+        Some(Mode::Doctor) => doctor::run_doctor(host, port, password, tls_ref),
         Some(Mode::Watch { key, interval_ms }) => {
             watch::run_watch(host, port, password, tls_ref, &key, interval_ms)
         }
@@ -249,6 +254,9 @@ mod tests {
 
         let parsed_pw = Args::try_parse_from(["ember-cli", "-a", "hunter2"]).unwrap();
         assert_eq!(parsed_pw.password.as_deref(), Some("hunter2"));
+
+        let parsed_doctor = Args::try_parse_from(["ember-cli", "doctor"]).unwrap();
+        assert!(matches!(parsed_doctor.mode, Some(super::Mode::Doctor)));
     }
 
     #[test]

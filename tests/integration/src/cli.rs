@@ -127,3 +127,57 @@ fn cli_connection_refused() {
         "expected non-zero exit code for refused connection"
     );
 }
+
+// -- doctor --
+
+#[test]
+fn cli_doctor_standalone_server() {
+    let server = plain_server();
+    let set_out = run_cli(server.port, &["SET", "doc_key", "doc_val"]);
+    assert!(set_out.status.success());
+
+    let output = run_cli(server.port, &["doctor"]);
+    assert!(
+        output.status.success(),
+        "doctor failed: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("=== ember doctor ==="), "stdout: {stdout}");
+    assert!(stdout.contains("ping "), "stdout: {stdout}");
+    assert!(stdout.contains("server:"), "stdout: {stdout}");
+    assert!(stdout.contains("clients:"), "stdout: {stdout}");
+    assert!(stdout.contains("memory:"), "stdout: {stdout}");
+    assert!(stdout.contains("1 keys"), "stdout: {stdout}");
+    assert!(stdout.contains("slowlog:"), "stdout: {stdout}");
+    assert!(stdout.contains("stats:"), "stdout: {stdout}");
+    assert!(stdout.contains("persistence:"), "stdout: {stdout}");
+    assert!(stdout.contains("disabled (standalone)"), "stdout: {stdout}");
+    assert!(stdout.contains("all checks passed"), "stdout: {stdout}");
+}
+
+#[test]
+fn cli_doctor_cluster_server() {
+    let server = cluster_server();
+    let output = run_cli(server.port, &["doctor"]);
+    assert!(
+        output.status.success(),
+        "doctor failed on cluster: {:?}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("=== ember doctor ==="), "stdout: {stdout}");
+    assert!(stdout.contains("16384/16384"), "stdout: {stdout}");
+    assert!(stdout.contains("all checks passed"), "stdout: {stdout}");
+}
+
+#[test]
+fn cli_doctor_unreachable_exits_nonzero() {
+    let output = run_cli(1, &["doctor"]);
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit code for unreachable server"
+    );
+}

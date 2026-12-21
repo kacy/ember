@@ -81,6 +81,7 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
             Frame::Simple("OK".into())
         }
         Command::ClientList => Frame::Bulk(Bytes::from(format_client_list(cx.ctx))),
+        Command::ClientKill { target } => exec::server::client_kill(target, cx, client_id),
 
         // -- multi-key string & bitmap commands --
         Command::BitOp { op, dest, keys } => exec::strings::bitop(op, dest, keys, cx).await,
@@ -137,7 +138,10 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
             dst_left,
         } => exec::lists::lmove(source, destination, src_left, dst_left, cx).await,
         Command::Lmpop { keys, left, count } => exec::lists::lmpop(keys, left, count, cx).await,
-        Command::BLPop { .. } | Command::BRPop { .. } => exec::lists::blocking_in_tx(),
+        Command::BLPop { .. }
+        | Command::BRPop { .. }
+        | Command::BZPopMin { .. }
+        | Command::BZPopMax { .. } => exec::lists::blocking_in_tx(),
 
         // -- multi-key sorted set commands --
         Command::Zmpop { keys, min, count } => exec::sorted_sets::zmpop(keys, min, count, cx).await,
@@ -212,6 +216,7 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
         Command::ClusterReplicate { node_id } => {
             exec::cluster::cluster_replicate(node_id, cx).await
         }
+        Command::ClusterReplicas { node_id } => exec::cluster::cluster_replicas(node_id, cx),
         Command::ClusterFailover { force, takeover } => {
             exec::cluster::cluster_failover(force, takeover, cx).await
         }
@@ -270,7 +275,20 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
             let username = username.unwrap_or_else(|| "default".into());
             match crate::acl::authenticate(&cx.ctx.acl, &username, &password) {
                 Ok(_) => Frame::Simple("OK".into()),
-                Err(msg) => Frame::Error(msg),
+                Err(msg) => {
+                    if msg.starts_with("WRONGPASS") {
+                        crate::metrics::on_auth_failure("wrongpass");
+                        let client_info = cx.ctx.format_client_info(client_id, "", &username);
+                        cx.ctx.acl.record_log(
+                            crate::acl::AclDenialReason::Auth,
+                            "multi",
+                            "AUTH".into(),
+                            username,
+                            client_info,
+                        );
+                    }
+                    Frame::Error(msg)
+                }
             }
         }
         Command::AclWhoAmI => Frame::Bulk(Bytes::from_static(b"default")),
@@ -279,7 +297,10 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
         | Command::AclGetUser { .. }
         | Command::AclDelUser { .. }
         | Command::AclSetUser { .. }
-        | Command::AclCat { .. }) => crate::acl::run_admin_command(&cx.ctx.acl, cmd),
+        | Command::AclCat { .. }
+        | Command::AclLog { .. }) => crate::acl::run_admin_command(&cx.ctx.acl, cmd),
+        Command::AclSave => exec::server::acl_save(cx).await,
+        Command::AclLoad => exec::server::acl_load(cx).await,
 
         // -- vector commands when compiled without feature --
         #[cfg(not(feature = "vector"))]

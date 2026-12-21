@@ -36,8 +36,10 @@ mod persistence;
 mod request;
 
 pub use aof::from_aof_record;
-pub use blocking::{PopDelivery, PopWaiter};
-pub use request::{LInsertRequest, ScoreSide, ShardRequest, ShardResponse};
+pub use blocking::{PopDelivery, PopWaiter, ZPopDelivery, ZPopWaiter};
+pub use request::{
+    LInsertRequest, ScoreSide, ShardRequest, ShardResponse, ZLexCountRequest, ZRangeByLexRequest,
+};
 #[cfg(feature = "protobuf")]
 pub use request::{ProtoFindRequest, ProtoSetRequest};
 #[cfg(feature = "vector")]
@@ -347,6 +349,7 @@ struct ShardState {
     replication: Option<aof::ReplicationLog>,
     expired_tx: Option<broadcast::Sender<String>>,
     waiters: blocking::WaiterMap,
+    zset_waiters: blocking::ZSetWaiterMap,
     #[cfg(feature = "protobuf")]
     schema_registry: Option<crate::schema::SharedSchemaRegistry>,
 }
@@ -479,6 +482,7 @@ impl ShardState {
             replication,
             expired_tx,
             waiters: blocking::WaiterMap::new(),
+            zset_waiters: blocking::ZSetWaiterMap::new(),
             #[cfg(feature = "protobuf")]
             schema_registry,
         };
@@ -572,6 +576,7 @@ impl ShardState {
         expiry::run_expiration_cycle(&mut self.keyspace);
         self.send_expired();
         blocking::prune_waiters(&mut self.waiters);
+        blocking::prune_waiters(&mut self.zset_waiters);
     }
 
     fn on_fsync_tick(&mut self) {
@@ -712,7 +717,9 @@ impl ShardState {
             | ShardRequest::GetEx { key, .. }
             | ShardRequest::RestoreKey { key, .. }
             | ShardRequest::LPush { key, .. }
+            | ShardRequest::LPushX { key, .. }
             | ShardRequest::RPush { key, .. }
+            | ShardRequest::RPushX { key, .. }
             | ShardRequest::LPop { key }
             | ShardRequest::RPop { key }
             | ShardRequest::LPopCount { key, .. }
@@ -728,6 +735,8 @@ impl ShardState {
             | ShardRequest::ZIncrBy { key, .. }
             | ShardRequest::ZPopMin { key, .. }
             | ShardRequest::ZPopMax { key, .. }
+            | ShardRequest::BZPopMin { key, .. }
+            | ShardRequest::BZPopMax { key, .. }
             | ShardRequest::ZmpopSingle { key, .. }
             | ShardRequest::HSet { key, .. }
             | ShardRequest::HDel { key, .. }
@@ -757,7 +766,7 @@ impl ShardState {
             }
 
             // Two-key mutations: both keys can be modified or overwritten.
-            ShardRequest::Rename { key, newkey } => {
+            ShardRequest::Rename { key, newkey } | ShardRequest::RenameNx { key, newkey } => {
                 bg.capture_key(key, &self.keyspace);
                 bg.capture_key(newkey, &self.keyspace);
             }
@@ -834,6 +843,7 @@ impl ShardState {
             | ShardRequest::LIndex { .. }
             | ShardRequest::LPos { .. }
             | ShardRequest::ZScore { .. }
+            | ShardRequest::ZMScore { .. }
             | ShardRequest::ZRank { .. }
             | ShardRequest::ZRevRank { .. }
             | ShardRequest::ZCard { .. }
@@ -842,6 +852,8 @@ impl ShardState {
             | ShardRequest::ZCount { .. }
             | ShardRequest::ZRangeByScore { .. }
             | ShardRequest::ZRevRangeByScore { .. }
+            | ShardRequest::ZRangeByLex(_)
+            | ShardRequest::ZLexCount(_)
             | ShardRequest::ZDiff { .. }
             | ShardRequest::ZInter { .. }
             | ShardRequest::ZUnion { .. }
@@ -956,8 +968,23 @@ impl ShardState {
                 blocking::handle_blocking_pop(key, waiter, ListSide::Right, reply, self);
                 return;
             }
+            ShardRequest::BZPopMin { key, waiter } => {
+                if self.bg_save.is_some() {
+                    self.cow_capture_key(&key);
+                }
+                blocking::handle_blocking_zpop(key, waiter, ScoreSide::Min, reply, self);
+                return;
+            }
+            ShardRequest::BZPopMax { key, waiter } => {
+                if self.bg_save.is_some() {
+                    self.cow_capture_key(&key);
+                }
+                blocking::handle_blocking_zpop(key, waiter, ScoreSide::Max, reply, self);
+                return;
+            }
             ShardRequest::DropBlockedWaiters => {
                 self.waiters.clear();
+                self.zset_waiters.clear();
                 self.respond(reply, ShardResponse::Ok);
                 return;
             }
@@ -1017,6 +1044,11 @@ impl ShardState {
             .flatten()
             .filter(|k| self.waiters.contains_key(k))
             .map(str::to_owned);
+        let zset_wake_key = (!self.zset_waiters.is_empty())
+            .then(|| zset_wake_target(&request))
+            .flatten()
+            .filter(|k| self.zset_waiters.contains_key(k))
+            .map(str::to_owned);
 
         let (response, logged) = if self.aof.is_some() || self.replication.is_some() {
             self.dispatch_logged(request)
@@ -1036,11 +1068,16 @@ impl ShardState {
             self.cow_capture_evicted();
         }
 
-        // Wake blocked list waiters AFTER the push is logged so their pop
-        // records always follow the push in the AOF and replication stream.
+        // Wake blocked waiters AFTER the write is logged so their pop
+        // records always follow the write in the AOF and replication stream.
         if let Some(key) = wake_key {
             if is_wake_success(&response) && !self.aof_failing() {
                 blocking::wake_blocked_waiters(&key, self);
+            }
+        }
+        if let Some(key) = zset_wake_key {
+            if is_zset_wake_success(&response) && !self.aof_failing() {
+                blocking::wake_blocked_zset_waiters(&key, self);
             }
         }
 
@@ -1104,12 +1141,14 @@ impl ShardState {
 fn wake_target(request: &ShardRequest) -> Option<&str> {
     match request {
         ShardRequest::LPush { key, .. }
+        | ShardRequest::LPushX { key, .. }
         | ShardRequest::RPush { key, .. }
+        | ShardRequest::RPushX { key, .. }
         | ShardRequest::RestoreKey { key, .. } => Some(key),
         ShardRequest::LMove { destination, .. } | ShardRequest::Copy { destination, .. } => {
             Some(destination)
         }
-        ShardRequest::Rename { newkey, .. } => Some(newkey),
+        ShardRequest::Rename { newkey, .. } | ShardRequest::RenameNx { newkey, .. } => Some(newkey),
         _ => None,
     }
 }
@@ -1120,8 +1159,36 @@ fn is_wake_success(response: &ShardResponse) -> bool {
     matches!(
         response,
         ShardResponse::Ok
-            | ShardResponse::Len(_)
+            | ShardResponse::Len(1..)
             | ShardResponse::Value(Some(_))
+            | ShardResponse::Bool(true)
+    )
+}
+
+/// Returns the destination key that could supply elements to blocked sorted-set
+/// waiters if `request` succeeds.
+fn zset_wake_target(request: &ShardRequest) -> Option<&str> {
+    match request {
+        ShardRequest::ZAdd { key, .. }
+        | ShardRequest::ZIncrBy { key, .. }
+        | ShardRequest::RestoreKey { key, .. } => Some(key),
+        ShardRequest::ZDiffStore { dest, .. }
+        | ShardRequest::ZInterStore { dest, .. }
+        | ShardRequest::ZUnionStore { dest, .. } => Some(dest),
+        ShardRequest::Copy { destination, .. } => Some(destination),
+        ShardRequest::Rename { newkey, .. } | ShardRequest::RenameNx { newkey, .. } => Some(newkey),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `response` represents a successful mutation for any of
+/// the commands matched by [`zset_wake_target`].
+fn is_zset_wake_success(response: &ShardResponse) -> bool {
+    matches!(
+        response,
+        ShardResponse::Ok
+            | ShardResponse::Len(1..)
+            | ShardResponse::Score(Some(_))
             | ShardResponse::Bool(true)
     )
 }

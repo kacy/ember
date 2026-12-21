@@ -31,6 +31,7 @@ pub use keyspace::{VAddResult, VectorSearchError, VectorWriteError};
 pub use shard::{
     from_aof_record, run_prepared, LInsertRequest, PopDelivery, PopWaiter, PreparedShard,
     ReplicationEvent, ScoreSide, ShardHandle, ShardPersistenceConfig, ShardRequest, ShardResponse,
+    ZLexCountRequest, ZPopDelivery, ZPopWaiter, ZRangeByLexRequest,
 };
 #[cfg(feature = "protobuf")]
 pub use shard::{ProtoFindRequest, ProtoSetRequest};

@@ -50,16 +50,21 @@ mod connection;
 mod decode;
 mod frame_builder;
 mod pipeline;
+mod pool;
 mod subscriber;
 #[cfg(feature = "tls")]
 mod tls;
 #[cfg(feature = "vector")]
 mod vector;
 
-pub use commands::{BitOp, BitUnit, ListDirection, PopOrder, ScanPage, SlowlogEntry};
+pub use commands::{
+    BitOp, BitUnit, GetExOption, HashScanPage, ListDirection, ListInsertPosition, PopOrder,
+    ScanPage, SetScanPage, SlowlogEntry, ZScanPage,
+};
 pub use connection::{Client, ClientConfig, ClientError};
 pub use ember_protocol::types::Frame;
 pub use pipeline::Pipeline;
+pub use pool::{Pool, PoolConfig, PoolStatus, PooledClient};
 pub use subscriber::{Message, Subscriber};
 #[cfg(feature = "tls")]
 pub use tls::TlsClientConfig;

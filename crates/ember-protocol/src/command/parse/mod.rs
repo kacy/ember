@@ -10,7 +10,7 @@ use crate::error::ProtocolError;
 use crate::parse::{parse_i64_bytes, parse_u64_bytes};
 use crate::types::Frame;
 
-use super::{Command, ScoreBound};
+use super::{Command, LexBound, ScoreBound};
 
 mod cluster;
 mod hashes;
@@ -291,6 +291,17 @@ fn parse_score_bound(frame: &Frame, cmd: &str) -> Result<ScoreBound, ProtocolErr
     })?;
     s.parse::<ScoreBound>().map_err(|_| {
         ProtocolError::InvalidCommandFrame(format!("min or max is not a float for '{cmd}'"))
+    })
+}
+
+/// Parses a Redis lexicographical range bound using [`LexBound::from_str`].
+fn parse_lex_bound(frame: &Frame) -> Result<LexBound, ProtocolError> {
+    let bytes = extract_raw_bytes(frame)?;
+    let s = std::str::from_utf8(bytes).map_err(|_| {
+        ProtocolError::InvalidCommandFrame("min or max not valid string range item".into())
+    })?;
+    s.parse::<LexBound>().map_err(|_| {
+        ProtocolError::InvalidCommandFrame("min or max not valid string range item".into())
     })
 }
 

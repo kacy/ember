@@ -396,8 +396,10 @@ pub fn spawn_stats_poller(
                     gauge!("ember_replication_connected_replicas").set(replica_count);
                     gauge!("ember_replication_max_lag_records").set(max_lag);
 
-                    // update atomic for /health endpoint
-                    ctx.memory_used_bytes.store(total.used_bytes as u64);
+                    // update atomics for /health endpoint and INFO memory peak
+                    let used_bytes = total.used_bytes as u64;
+                    ctx.memory_used_bytes.store(used_bytes);
+                    ctx.update_memory_peak(used_bytes);
                 }
                 Err(e) => {
                     warn!("stats poller broadcast failed: {e}");

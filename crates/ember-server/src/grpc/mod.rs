@@ -23,7 +23,7 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::connection::exec::ExecCtx;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
-use crate::session::Session;
+use crate::session::{AclAuditContext, Session};
 use crate::slowlog::SlowLog;
 
 pub mod proto {
@@ -91,8 +91,14 @@ impl EmberService {
             pubsub: &self.pubsub,
             session,
         };
+        let audit = AclAuditContext {
+            ctx: &self.ctx,
+            context: "grpc",
+            client_id: 0,
+            peer_addr: "",
+        };
         let frame =
-            crate::connection::dispatch::run_command(cmd, &cx, &mut false, 0, session).await;
+            crate::connection::dispatch::run_command(cmd, &cx, &mut false, 0, session, audit).await;
         match frame {
             Frame::Error(msg) => Err(error_status(msg)),
             frame => Ok(frame),
@@ -123,7 +129,17 @@ impl EmberService {
     /// Checks that the caller may run `cmd`, for handlers that answer from
     /// server state instead of running the command.
     pub(super) fn authorize<T>(&self, request: &Request<T>, cmd: &Command) -> Result<(), Status> {
-        match session_of(request).check(cmd) {
+        let peer_str = request
+            .remote_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        let audit = AclAuditContext {
+            ctx: &self.ctx,
+            context: "grpc",
+            client_id: 0,
+            peer_addr: &peer_str,
+        };
+        match session_of(request).check_audited(cmd, audit) {
             Some(Frame::Error(msg)) => Err(error_status(msg)),
             Some(other) => Err(Status::internal(format!("unexpected reply: {other:?}"))),
             None => Ok(()),
@@ -244,6 +260,13 @@ impl tonic::service::Interceptor for AuthInterceptor {
         let now = Instant::now();
         self.failures.check_lockout(peer_key, max_failures, now)?;
 
+        let peer_str = req.remote_addr().map(|a| a.to_string()).unwrap_or_default();
+        let audit = AclAuditContext {
+            ctx: &self.ctx,
+            context: "grpc",
+            client_id: 0,
+            peer_addr: &peer_str,
+        };
         let header = |name| req.metadata().get(name).and_then(|v| v.to_str().ok());
         let auth_result = match (header("username"), header("authorization")) {
             (None, password) => {
@@ -252,13 +275,14 @@ impl tonic::service::Interceptor for AuthInterceptor {
                 if open.is_authenticated() {
                     Ok(open)
                 } else if let Some(password) = password {
-                    Session::login(&self.ctx, "default", password).map_err(Status::unauthenticated)
+                    Session::login_audited("default", password, audit)
+                        .map_err(Status::unauthenticated)
                 } else {
                     Err(Status::unauthenticated("authentication required"))
                 }
             }
             (Some(username), Some(password)) => {
-                Session::login(&self.ctx, username, password).map_err(Status::unauthenticated)
+                Session::login_audited(username, password, audit).map_err(Status::unauthenticated)
             }
             (Some(_), None) => Err(Status::unauthenticated("authentication required")),
         };

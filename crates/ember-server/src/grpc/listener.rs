@@ -157,6 +157,7 @@ pub(crate) async fn incoming(
             }
             let Ok(permit) = Arc::clone(&clients).try_acquire_owned() else {
                 warn!("connection limit reached, dropping gRPC connection from {peer}");
+                ctx.connections_rejected.fetch_add(1, Ordering::Relaxed);
                 if ctx.metrics_enabled {
                     crate::metrics::on_connection_rejected();
                 }

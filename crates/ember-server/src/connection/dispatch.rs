@@ -10,7 +10,7 @@ use ember_protocol::{Command, Frame};
 use crate::cluster::SlotCheck;
 use crate::monitor::{frame_to_monitor_args, MonitorEvent};
 use crate::server::ServerContext;
-use crate::session::Session;
+use crate::session::{AclAuditContext, Session};
 use crate::slowlog::SlowLog;
 use crate::validation::validate_command_sizes;
 
@@ -70,7 +70,13 @@ enum PreCheck {
 
 /// Validates command sizes, checks ACL permissions, and handles
 /// connection-scoped `ACL WHOAMI` / `ASKING`.
-fn pre_check(cmd: Command, ctx: &ServerContext, asking: &mut bool, session: &Session) -> PreCheck {
+fn pre_check(
+    cmd: Command,
+    ctx: &ServerContext,
+    asking: &mut bool,
+    session: &Session,
+    audit: AclAuditContext<'_>,
+) -> PreCheck {
     if let Some(err) = validate_command_sizes(&cmd, &ctx.limits) {
         return PreCheck::Reply(err);
     }
@@ -78,7 +84,7 @@ fn pre_check(cmd: Command, ctx: &ServerContext, asking: &mut bool, session: &Ses
     // permission check — fast path skips when unrestricted; must run BEFORE
     // connection-scoped commands like ACL WHOAMI so unauthorized or revoked
     // sessions cannot bypass ACLs.
-    if let Some(err) = session.check(&cmd) {
+    if let Some(err) = session.check_audited(&cmd, audit) {
         return PreCheck::Reply(err);
     }
 
@@ -102,11 +108,22 @@ pub(super) async fn process(
     deps: &ConnDeps<'_>,
     asking: &mut bool,
     session: &Session,
+    context: &'static str,
 ) -> Frame {
     broadcast_monitor(&frame, deps.ctx, deps.peer_addr);
 
     match Command::from_frame(frame) {
-        Ok(cmd) => run_command(cmd, &deps.as_exec(session), asking, deps.client_id, session).await,
+        Ok(cmd) => {
+            run_command(
+                cmd,
+                &deps.as_exec(session),
+                asking,
+                deps.client_id,
+                session,
+                deps.audit(context),
+            )
+            .await
+        }
         Err(e) => {
             // ASKING covers only the next command, even one that fails
             *asking = false;
@@ -125,11 +142,12 @@ pub(crate) async fn run_command(
     asking: &mut bool,
     client_id: u64,
     session: &Session,
+    audit: AclAuditContext<'_>,
 ) -> Frame {
     // ASKING covers only the next command, as in Redis, even one refused below
     let was_asking = std::mem::take(asking);
 
-    let cmd = match pre_check(cmd, cx.ctx, asking, session) {
+    let cmd = match pre_check(cmd, cx.ctx, asking, session, audit) {
         PreCheck::Ready(cmd) => cmd,
         PreCheck::Reply(frame) => return frame,
     };
@@ -173,7 +191,7 @@ pub(super) async fn prepare_command(
         }
     };
 
-    let cmd = match pre_check(cmd, deps.ctx, asking, session) {
+    let cmd = match pre_check(cmd, deps.ctx, asking, session, deps.audit("toplevel")) {
         PreCheck::Ready(cmd) => cmd,
         PreCheck::Reply(frame) => {
             return PreparedDispatch::Immediate(PendingResponse::Immediate(frame));

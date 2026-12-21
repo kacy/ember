@@ -194,6 +194,10 @@ pub(in crate::connection) async fn cluster_replicate(node_id: String, cx: &ExecC
     with_cluster_async(cx, |c| async move { c.cluster_replicate(&node_id).await }).await
 }
 
+pub(in crate::connection) fn cluster_replicas(node_id: String, cx: &ExecCtx<'_>) -> Frame {
+    with_cluster(cx, |c| c.cluster_replicas(&node_id))
+}
+
 pub(in crate::connection) async fn cluster_failover(
     force: bool,
     takeover: bool,

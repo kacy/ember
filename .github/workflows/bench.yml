@@ -1,0 +1,158 @@
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_regression_pct:
+        description: 'Maximum allowed regression percentage before failing'
+        required: false
+        default: '20'
+        type: string
+      base_ref:
+        description: 'Base git ref to compare against (default: main)'
+        required: false
+        default: 'main'
+        type: string
+  schedule:
+    # Weekly regression check on Monday at 04:00 UTC
+    - cron: '0 4 * * 1'
+  pull_request:
+    branches: [main]
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  benchmark:
+    name: benchmark regression check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: >-
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'benchmark')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: resolve base and head refs
+        id: refs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_BASE_REF: ${{ inputs.base_ref || 'main' }}
+        run: |
+          HEAD_SHA="$(git rev-parse HEAD)"
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            BASE_SHA="$(git rev-list -n 1 --before="7 days ago" HEAD || true)"
+            if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "$HEAD_SHA" ]; then
+              BASE_SHA="$(git rev-parse HEAD~1 2>/dev/null || echo "$HEAD_SHA")"
+            fi
+          else
+            git fetch --no-tags --depth=50 origin "$INPUT_BASE_REF" 2>/dev/null || true
+            if git rev-parse --verify "origin/$INPUT_BASE_REF^{commit}" >/dev/null 2>&1; then
+              BASE_SHA="$(git rev-parse "origin/$INPUT_BASE_REF^{commit}")"
+            elif git rev-parse --verify "$INPUT_BASE_REF^{commit}" >/dev/null 2>&1; then
+              BASE_SHA="$(git rev-parse "$INPUT_BASE_REF^{commit}")"
+            else
+              echo "error: unable to resolve base ref '$INPUT_BASE_REF'" >&2
+              exit 1
+            fi
+            if [ "$BASE_SHA" = "$HEAD_SHA" ]; then
+              BASE_SHA="$(git rev-parse HEAD~1 2>/dev/null || echo "$HEAD_SHA")"
+            fi
+          fi
+
+          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "Comparing base=$BASE_SHA vs head=$HEAD_SHA on the same runner"
+
+      - name: prepare base worktree
+        env:
+          BASE_SHA: ${{ steps.refs.outputs.base_sha }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/bench-results"
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
+          git worktree add --detach "${RUNNER_TEMP}/ember-base" "$BASE_SHA"
+
+      - name: benchmark base
+        run: |
+          python3 "$GITHUB_WORKSPACE/bench/check-regression.py" \
+            --repo-root "${RUNNER_TEMP}/ember-base" \
+            --target-dir "$GITHUB_WORKSPACE/target" \
+            --save-baseline "${RUNNER_TEMP}/bench-results/base.json" \
+            --suite all \
+            --clients 16 \
+            --requests-p1 50000 \
+            --requests-p16 200000 \
+            --rounds 3 \
+            --criterion-sample-size 40 \
+            --criterion-warm-up-secs 1 \
+            --criterion-measurement-secs 2
+
+      - name: benchmark head
+        run: |
+          python3 "$GITHUB_WORKSPACE/bench/check-regression.py" \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --target-dir "$GITHUB_WORKSPACE/target" \
+            --save-baseline "${RUNNER_TEMP}/bench-results/head.json" \
+            --suite all \
+            --clients 16 \
+            --requests-p1 50000 \
+            --requests-p16 200000 \
+            --rounds 3 \
+            --criterion-sample-size 40 \
+            --criterion-warm-up-secs 1 \
+            --criterion-measurement-secs 2
+
+      - name: compare base vs head
+        env:
+          MAX_REGRESSION_PCT: ${{ inputs.max_regression_pct || '20' }}
+        run: |
+          set +e
+          python3 "$GITHUB_WORKSPACE/bench/check-regression.py" \
+            --compare "${RUNNER_TEMP}/bench-results/base.json" \
+            "${RUNNER_TEMP}/bench-results/head.json" \
+            --max-regression-pct "$MAX_REGRESSION_PCT" \
+            --min-criterion-delta-ns 2.0 \
+            --min-latency-delta-us 25.0 \
+            --markdown-out "${RUNNER_TEMP}/bench-results/summary.md"
+          status=$?
+          set -e
+
+          if [ -f "${RUNNER_TEMP}/bench-results/summary.md" ]; then
+            cat "${RUNNER_TEMP}/bench-results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: upload benchmark reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-regression-report
+          path: |
+            ${{ runner.temp }}/bench-results/base.json
+            ${{ runner.temp }}/bench-results/head.json
+            ${{ runner.temp }}/bench-results/summary.md
+          if-no-files-found: ignore
+
+      - name: cleanup base worktree
+        if: always()
+        run: |
+          git worktree remove --force "${RUNNER_TEMP}/ember-base" 2>/dev/null || true

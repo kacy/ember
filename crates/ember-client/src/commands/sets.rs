@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 
+use crate::commands::{key_scan_frame, SetScanPage};
 use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
@@ -71,5 +72,122 @@ impl Client {
             cmd = cmd.static_arg(b"LIMIT").display_arg(lim);
         }
         decode::integer(self.send_frame(cmd.build()).await?)
+    }
+
+    /// Checks whether each entry in `members` belongs to the set at `key`
+    /// (`SMISMEMBER`).
+    pub async fn smismember(
+        &mut self,
+        key: &str,
+        members: &[&str],
+    ) -> Result<Vec<bool>, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_key_args(b"SMISMEMBER", key, members))
+            .await?;
+        decode::bool_vec(frame)
+    }
+
+    /// Removes and returns random member(s) from the set at `key` (`SPOP`).
+    ///
+    /// Pass `count: None` to pop one member, or `Some(n)` to pop up to `n`.
+    pub async fn spop(
+        &mut self,
+        key: &str,
+        count: Option<usize>,
+    ) -> Result<Vec<Bytes>, ClientError> {
+        let cmd = match count {
+            Some(n) => Cmd::with_capacity(b"SPOP", 2)
+                .arg(key)
+                .display_arg(n)
+                .build(),
+            None => frame_builder::cmd2(b"SPOP", key),
+        };
+        decode::bytes_one_or_many(self.send_frame(cmd).await?, "SPOP")
+    }
+
+    /// Returns random member(s) from the set at `key` without removing them
+    /// (`SRANDMEMBER`).
+    pub async fn srandmember(
+        &mut self,
+        key: &str,
+        count: Option<i64>,
+    ) -> Result<Vec<Bytes>, ClientError> {
+        let cmd = match count {
+            Some(n) => Cmd::with_capacity(b"SRANDMEMBER", 2)
+                .arg(key)
+                .display_arg(n)
+                .build(),
+            None => frame_builder::cmd2(b"SRANDMEMBER", key),
+        };
+        decode::bytes_one_or_many(self.send_frame(cmd).await?, "SRANDMEMBER")
+    }
+
+    /// Returns the union of all sets at `keys` (`SUNION`).
+    pub async fn sunion(&mut self, keys: &[&str]) -> Result<Vec<Bytes>, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_args(b"SUNION", keys))
+            .await?;
+        decode::bytes_vec(frame)
+    }
+
+    /// Returns the intersection of all sets at `keys` (`SINTER`).
+    pub async fn sinter(&mut self, keys: &[&str]) -> Result<Vec<Bytes>, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_args(b"SINTER", keys))
+            .await?;
+        decode::bytes_vec(frame)
+    }
+
+    /// Returns members of the first set in `keys` that are not present in any
+    /// subsequent set (`SDIFF`).
+    pub async fn sdiff(&mut self, keys: &[&str]) -> Result<Vec<Bytes>, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_args(b"SDIFF", keys))
+            .await?;
+        decode::bytes_vec(frame)
+    }
+
+    /// Stores the union of `keys` into `dest` (`SUNIONSTORE`). Returns the
+    /// resulting cardinality.
+    pub async fn sunionstore(&mut self, dest: &str, keys: &[&str]) -> Result<i64, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_key_args(b"SUNIONSTORE", dest, keys))
+            .await?;
+        decode::integer(frame)
+    }
+
+    /// Stores the intersection of `keys` into `dest` (`SINTERSTORE`). Returns
+    /// the resulting cardinality.
+    pub async fn sinterstore(&mut self, dest: &str, keys: &[&str]) -> Result<i64, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_key_args(b"SINTERSTORE", dest, keys))
+            .await?;
+        decode::integer(frame)
+    }
+
+    /// Stores the difference of `keys` into `dest` (`SDIFFSTORE`). Returns the
+    /// resulting cardinality.
+    pub async fn sdiffstore(&mut self, dest: &str, keys: &[&str]) -> Result<i64, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_key_args(b"SDIFFSTORE", dest, keys))
+            .await?;
+        decode::integer(frame)
+    }
+
+    /// Incrementally iterates members of the set at `key` (`SSCAN`).
+    ///
+    /// Pass `cursor: 0` to start a new iteration and continue until the
+    /// returned cursor is `0`.
+    pub async fn sscan(
+        &mut self,
+        key: &str,
+        cursor: u64,
+        count: Option<u32>,
+        pattern: Option<&str>,
+    ) -> Result<SetScanPage, ClientError> {
+        let frame = self
+            .send_frame(key_scan_frame(b"SSCAN", key, cursor, count, pattern))
+            .await?;
+        decode::set_scan_page(frame)
     }
 }

@@ -2278,4 +2278,199 @@ mod tests {
             "aborted background snapshot must NEVER overwrite existing live snapshot"
         );
     }
+
+    #[tokio::test]
+    async fn bg_save_cow_captures_renamenx_pushx_and_bzpop() {
+        for append_only in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let make_pcfg = || ShardPersistenceConfig {
+                data_dir: dir.path().to_owned(),
+                append_only,
+                fsync_policy: FsyncPolicy::Always,
+                #[cfg(feature = "encryption")]
+                encryption_key: None,
+            };
+
+            let shard = RunningShard::start(ShardConfig::default(), make_pcfg());
+
+            // Seed enough keys to keep the background snapshot active while mutations arrive.
+            for i in 0..400 {
+                shard
+                    .handle
+                    .send(ShardRequest::Set {
+                        key: format!("pad:{i}"),
+                        value: Bytes::from(format!("v:{i}")),
+                        expire: None,
+                        condition: SetCondition::Always,
+                    })
+                    .await
+                    .unwrap();
+            }
+            shard
+                .handle
+                .send(ShardRequest::Set {
+                    key: "rn_src".into(),
+                    value: Bytes::from("original"),
+                    expire: None,
+                    condition: SetCondition::Always,
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::LPush {
+                    key: "px_list".into(),
+                    values: vec![Bytes::from("init")],
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::ZAdd {
+                    key: "bz_set".into(),
+                    members: vec![(1.0, "a".into()), (2.0, "b".into()), (3.0, "c".into())],
+                    flags: crate::types::sorted_set::ZAddFlags::default(),
+                })
+                .await
+                .unwrap();
+
+            let (done_tx, done_rx) = oneshot::channel();
+            let (min_waiter, mut min_rx) = crate::shard::ZPopWaiter::new();
+            let (max_waiter, mut max_rx) = crate::shard::ZPopWaiter::new();
+            let rxs = shard
+                .handle
+                .dispatch_batch(vec![
+                    ShardRequest::StartBackgroundSnapshot {
+                        done: Some(done_tx),
+                    },
+                    ShardRequest::RenameNx {
+                        key: "rn_src".into(),
+                        newkey: "rn_dst".into(),
+                    },
+                    ShardRequest::LPushX {
+                        key: "px_list".into(),
+                        values: vec![Bytes::from("head")],
+                    },
+                    ShardRequest::RPushX {
+                        key: "px_list".into(),
+                        values: vec![Bytes::from("tail")],
+                    },
+                    ShardRequest::BZPopMin {
+                        key: "bz_set".into(),
+                        waiter: min_waiter,
+                    },
+                    ShardRequest::BZPopMax {
+                        key: "bz_set".into(),
+                        waiter: max_waiter,
+                    },
+                ])
+                .await
+                .unwrap();
+
+            let mut responses = Vec::with_capacity(rxs.len());
+            for rx in rxs {
+                responses.push(rx.await.unwrap());
+            }
+            assert!(matches!(responses[0], ShardResponse::Ok));
+            assert!(matches!(responses[1], ShardResponse::Bool(true)));
+            assert!(matches!(responses[2], ShardResponse::Len(2)));
+            assert!(matches!(responses[3], ShardResponse::Len(3)));
+            assert!(matches!(responses[4], ShardResponse::Ok));
+            assert!(matches!(responses[5], ShardResponse::Ok));
+
+            let min_popped = min_rx.recv().await.unwrap().unwrap();
+            assert_eq!(min_popped, ("bz_set".into(), "a".into(), 1.0));
+            let max_popped = max_rx.recv().await.unwrap().unwrap();
+            assert_eq!(max_popped, ("bz_set".into(), "c".into(), 3.0));
+
+            done_rx.await.unwrap().unwrap();
+
+            // Snapshot file MUST match exact T_0 state before any of the new mutations.
+            let snap = read_snapshot_map(
+                dir.path(),
+                #[cfg(feature = "encryption")]
+                None,
+            );
+            assert_eq!(
+                snap.get("rn_src"),
+                Some(&SnapValue::String(Bytes::from("original")))
+            );
+            assert!(!snap.contains_key("rn_dst"));
+            match snap.get("px_list") {
+                Some(SnapValue::List(list)) => {
+                    assert_eq!(list.len(), 1);
+                    assert_eq!(list[0], Bytes::from("init"));
+                }
+                other => panic!("expected T_0 px_list, got {other:?}"),
+            }
+            match snap.get("bz_set") {
+                Some(SnapValue::SortedSet(members)) => {
+                    assert_eq!(members.len(), 3, "T_0 bz_set must retain all 3 members");
+                }
+                other => panic!("expected T_0 bz_set, got {other:?}"),
+            }
+
+            // Restart and verify recovery matches AOF+snapshot (or T_0 snapshot-only).
+            shard.shutdown().await;
+            let shard = RunningShard::start(ShardConfig::default(), make_pcfg());
+            if append_only {
+                assert_eq!(get(&shard.handle, "rn_src").await, None);
+                assert_eq!(
+                    get(&shard.handle, "rn_dst").await,
+                    Some(Bytes::from("original"))
+                );
+                let ShardResponse::Array(list) = shard
+                    .handle
+                    .send(ShardRequest::LRange {
+                        key: "px_list".into(),
+                        start: 0,
+                        stop: -1,
+                    })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected Array");
+                };
+                assert_eq!(
+                    list,
+                    vec![
+                        Bytes::from("head"),
+                        Bytes::from("init"),
+                        Bytes::from("tail")
+                    ]
+                );
+                let ShardResponse::ScoredArray(rem) = shard
+                    .handle
+                    .send(ShardRequest::ZRange {
+                        key: "bz_set".into(),
+                        start: 0,
+                        stop: -1,
+                    })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected ScoredArray");
+                };
+                assert_eq!(rem, vec![("b".into(), 2.0)]);
+            } else {
+                assert_eq!(
+                    get(&shard.handle, "rn_src").await,
+                    Some(Bytes::from("original"))
+                );
+                assert_eq!(get(&shard.handle, "rn_dst").await, None);
+                let ShardResponse::Len(card) = shard
+                    .handle
+                    .send(ShardRequest::ZCard {
+                        key: "bz_set".into(),
+                    })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected Len");
+                };
+                assert_eq!(card, 3);
+            }
+            shard.shutdown().await;
+        }
+    }
 }

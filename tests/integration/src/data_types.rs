@@ -988,3 +988,309 @@ async fn moves_between_shards_land_on_the_destination() {
     assert_eq!(c.get_int(&["LLEN", "list"]).await, 1);
     assert_eq!(c.get_int(&["SISMEMBER", "set", "x"]).await, 1);
 }
+
+#[tokio::test]
+async fn hmset_sets_and_overwrites_fields_returning_ok() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    c.ok(&["HMSET", "user:1", "name", "alice", "role", "admin"])
+        .await;
+    assert_eq!(
+        c.get_bulk(&["HGET", "user:1", "name"]).await,
+        Some("alice".into())
+    );
+    assert_eq!(
+        c.get_bulk(&["HGET", "user:1", "role"]).await,
+        Some("admin".into())
+    );
+
+    // Overwrite an existing field and add a new one.
+    c.ok(&["HMSET", "user:1", "role", "owner", "dept", "eng"])
+        .await;
+    assert_eq!(
+        c.get_bulk(&["HGET", "user:1", "role"]).await,
+        Some("owner".into())
+    );
+    assert_eq!(
+        c.get_bulk(&["HGET", "user:1", "dept"]).await,
+        Some("eng".into())
+    );
+
+    // Wrong type returns WRONGTYPE.
+    c.ok(&["SET", "strkey", "v"]).await;
+    let err = c.err(&["HMSET", "strkey", "f", "v"]).await;
+    assert!(err.starts_with("WRONGTYPE"), "{err}");
+}
+
+#[tokio::test]
+async fn lpushx_and_rpushx_only_push_to_existing_lists() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    // Missing keys return 0 and are not created.
+    assert_eq!(c.get_int(&["LPUSHX", "missing", "a"]).await, 0);
+    assert_eq!(c.get_int(&["RPUSHX", "missing", "a"]).await, 0);
+    assert_eq!(c.get_int(&["EXISTS", "missing"]).await, 0);
+
+    // Wrong type returns WRONGTYPE.
+    c.ok(&["SET", "notalist", "v"]).await;
+    assert!(c
+        .err(&["LPUSHX", "notalist", "a"])
+        .await
+        .starts_with("WRONGTYPE"));
+    assert!(c
+        .err(&["RPUSHX", "notalist", "a"])
+        .await
+        .starts_with("WRONGTYPE"));
+
+    // Existing list receives elements in standard LPUSH / RPUSH order.
+    assert_eq!(c.get_int(&["RPUSH", "q", "mid"]).await, 1);
+    assert_eq!(c.get_int(&["LPUSHX", "q", "b", "a"]).await, 3);
+    assert_eq!(c.get_int(&["RPUSHX", "q", "c", "d"]).await, 5);
+    let expected: Vec<Frame> = ["a", "b", "mid", "c", "d"]
+        .iter()
+        .map(|s| Frame::Bulk(bytes::Bytes::from(*s)))
+        .collect();
+    assert_eq!(
+        c.cmd(&["LRANGE", "q", "0", "-1"]).await,
+        Frame::Array(expected)
+    );
+
+    // A waiter blocked on an empty key is not woken by LPUSHX (returns 0),
+    // and still receives the subsequent RPUSH.
+    let mut blocked = server.connect().await;
+    let waiter = tokio::spawn(async move { blocked.cmd(&["BLPOP", "empty_q", "5"]).await });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(c.get_int(&["LPUSHX", "empty_q", "nope"]).await, 0);
+    assert_eq!(c.get_int(&["RPUSH", "empty_q", "real"]).await, 1);
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("BLPOP timed out")
+        .unwrap();
+    assert_eq!(
+        reply,
+        Frame::Array(vec![
+            Frame::Bulk(bytes::Bytes::from_static(b"empty_q")),
+            Frame::Bulk(bytes::Bytes::from_static(b"real")),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn zmscore_returns_scores_and_nulls() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    // Missing key returns Null for each requested member.
+    assert_eq!(
+        c.cmd(&["ZMSCORE", "missing", "a", "b"]).await,
+        Frame::Array(vec![Frame::Null, Frame::Null])
+    );
+
+    c.get_int(&["ZADD", "scores", "1.5", "a", "2", "b", "-3.25", "c"])
+        .await;
+    assert_eq!(
+        c.cmd(&["ZMSCORE", "scores", "a", "nope", "c", "b"]).await,
+        Frame::Array(vec![
+            Frame::Bulk(bytes::Bytes::from_static(b"1.5")),
+            Frame::Null,
+            Frame::Bulk(bytes::Bytes::from_static(b"-3.25")),
+            Frame::Bulk(bytes::Bytes::from_static(b"2")),
+        ])
+    );
+
+    c.ok(&["SET", "str", "x"]).await;
+    assert!(c
+        .err(&["ZMSCORE", "str", "a"])
+        .await
+        .starts_with("WRONGTYPE"));
+}
+
+#[tokio::test]
+async fn zrangebylex_and_zlexcount_ranges_limits_and_errors() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    let bulks = |items: &[&str]| {
+        Frame::Array(
+            items
+                .iter()
+                .map(|s| Frame::Bulk(bytes::Bytes::from(s.to_string())))
+                .collect(),
+        )
+    };
+
+    // Missing key returns empty / 0.
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "missing", "-", "+"]).await,
+        bulks(&[])
+    );
+    assert_eq!(c.get_int(&["ZLEXCOUNT", "missing", "-", "+"]).await, 0);
+
+    c.get_int(&[
+        "ZADD", "lex", "0", "alpha", "0", "beta", "0", "delta", "0", "gamma", "0", "omega",
+    ])
+    .await;
+
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "-", "+"]).await,
+        bulks(&["alpha", "beta", "delta", "gamma", "omega"])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "[beta", "[gamma"]).await,
+        bulks(&["beta", "delta", "gamma"])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "(beta", "(omega"]).await,
+        bulks(&["delta", "gamma"])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "-", "(delta"]).await,
+        bulks(&["alpha", "beta"])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "[beta", "+", "LIMIT", "1", "2"])
+            .await,
+        bulks(&["delta", "gamma"])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "-", "+", "LIMIT", "3", "-1"])
+            .await,
+        bulks(&["gamma", "omega"])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "-", "+", "LIMIT", "1", "0"])
+            .await,
+        bulks(&[])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYLEX", "lex", "-", "+", "LIMIT", "-1", "2"])
+            .await,
+        bulks(&[])
+    );
+
+    assert_eq!(c.get_int(&["ZLEXCOUNT", "lex", "-", "+"]).await, 5);
+    assert_eq!(c.get_int(&["ZLEXCOUNT", "lex", "[beta", "[gamma"]).await, 3);
+    assert_eq!(c.get_int(&["ZLEXCOUNT", "lex", "(beta", "(omega"]).await, 2);
+    assert_eq!(c.get_int(&["ZLEXCOUNT", "lex", "[z", "[a"]).await, 0);
+
+    // Malformed bounds return Redis-compatible error.
+    let err = c.err(&["ZRANGEBYLEX", "lex", "beta", "+"]).await;
+    assert!(
+        err.contains("min or max not valid string range item"),
+        "{err}"
+    );
+    let err = c.err(&["ZLEXCOUNT", "lex", "-", "omega"]).await;
+    assert!(
+        err.contains("min or max not valid string range item"),
+        "{err}"
+    );
+
+    // Wrong type returns WRONGTYPE.
+    c.ok(&["SET", "notz", "v"]).await;
+    assert!(c
+        .err(&["ZRANGEBYLEX", "notz", "-", "+"])
+        .await
+        .starts_with("WRONGTYPE"));
+    assert!(c
+        .err(&["ZLEXCOUNT", "notz", "-", "+"])
+        .await
+        .starts_with("WRONGTYPE"));
+}
+
+#[tokio::test]
+async fn bzpopmin_and_bzpopmax_immediate_blocking_and_edge_cases() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    let triple = |k: &str, m: &str, s: &str| {
+        Frame::Array(vec![
+            Frame::Bulk(bytes::Bytes::from(k.to_string())),
+            Frame::Bulk(bytes::Bytes::from(m.to_string())),
+            Frame::Bulk(bytes::Bytes::from(s.to_string())),
+        ])
+    };
+
+    // 1. Immediate multi-key pop obeys left-to-right key priority.
+    c.get_int(&["ZADD", "z2", "10", "x", "20", "y"]).await;
+    c.get_int(&["ZADD", "z3", "1", "low", "99", "high"]).await;
+    assert_eq!(
+        c.cmd(&["BZPOPMIN", "empty", "z2", "z3", "1"]).await,
+        triple("z2", "x", "10")
+    );
+    assert_eq!(
+        c.cmd(&["BZPOPMAX", "empty", "z3", "z2", "1"]).await,
+        triple("z3", "high", "99")
+    );
+
+    // 2. Blocking BZPOPMIN woken by ZADD on second key.
+    let mut blocked = server.connect().await;
+    let waiter = tokio::spawn(async move { blocked.cmd(&["BZPOPMIN", "zw1", "zw2", "5"]).await });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    c.get_int(&["ZADD", "zw2", "42.5", "first", "100", "second"])
+        .await;
+    let popped = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("BZPOPMIN was not woken")
+        .unwrap();
+    assert_eq!(popped, triple("zw2", "first", "42.5"));
+    assert_eq!(c.get_int(&["ZCARD", "zw2"]).await, 1);
+
+    // 3. Blocking BZPOPMAX woken by ZINCRBY creating a new sorted set.
+    let mut blocked2 = server.connect().await;
+    let waiter2 = tokio::spawn(async move { blocked2.cmd(&["BZPOPMAX", "zw3", "5"]).await });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    c.get_bulk(&["ZINCRBY", "zw3", "7.5", "inc"]).await;
+    let popped2 = tokio::time::timeout(std::time::Duration::from_secs(2), waiter2)
+        .await
+        .expect("BZPOPMAX was not woken by ZINCRBY")
+        .unwrap();
+    assert_eq!(popped2, triple("zw3", "inc", "7.5"));
+
+    // 4. Timeout returns Null.
+    assert_eq!(
+        c.cmd(&["BZPOPMIN", "never_populated", "0.1"]).await,
+        Frame::Null
+    );
+
+    // 5. Wrong type returns WRONGTYPE.
+    c.ok(&["SET", "strkey", "v"]).await;
+    assert!(c
+        .err(&["BZPOPMIN", "empty", "strkey", "1"])
+        .await
+        .starts_with("WRONGTYPE"));
+
+    // 6. Rejected inside MULTI/EXEC.
+    c.ok(&["MULTI"]).await;
+    assert_eq!(
+        c.cmd(&["BZPOPMIN", "zw1", "1"]).await,
+        Frame::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        c.cmd(&["BZPOPMAX", "zw1", "1"]).await,
+        Frame::Simple("QUEUED".into())
+    );
+    match c.cmd(&["EXEC"]).await {
+        Frame::Array(results) => {
+            assert_eq!(results.len(), 2);
+            for r in results {
+                assert!(
+                    matches!(r, Frame::Error(ref e) if e.contains("blocking commands are not allowed")),
+                    "expected blocking-in-tx error, got {r:?}"
+                );
+            }
+        }
+        other => panic!("expected EXEC array, got {other:?}"),
+    }
+
+    // 7. Disconnecting while blocked cancels the waiter so future ZADD is not lost.
+    let mut dropper = server.connect().await;
+    let req = b"*3\r\n$8\r\nBZPOPMIN\r\n$5\r\nzdrop\r\n$2\r\n10\r\n";
+    dropper.write_raw(req).await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    drop(dropper);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(c.get_int(&["ZADD", "zdrop", "1", "keepme"]).await, 1);
+    assert_eq!(c.get_int(&["ZCARD", "zdrop"]).await, 1);
+}

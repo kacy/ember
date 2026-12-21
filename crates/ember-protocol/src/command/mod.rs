@@ -125,6 +125,9 @@ pub enum Command {
     /// RENAME `key` `newkey`. Renames a key.
     Rename { key: String, newkey: String },
 
+    /// RENAMENX `key` `newkey`. Renames a key only if `newkey` does not exist.
+    RenameNx { key: String, newkey: String },
+
     /// DEL `key` \[key ...\]. Returns the number of keys removed.
     Del { keys: Vec<String> },
 
@@ -242,8 +245,14 @@ pub enum Command {
     /// LPUSH `key` `value` \[value ...\]. Pushes values to the head of a list.
     LPush { key: String, values: Vec<Bytes> },
 
+    /// LPUSHX `key` `value` \[value ...\]. Pushes values to the head of an existing list.
+    LPushX { key: String, values: Vec<Bytes> },
+
     /// RPUSH `key` `value` \[value ...\]. Pushes values to the tail of a list.
     RPush { key: String, values: Vec<Bytes> },
+
+    /// RPUSHX `key` `value` \[value ...\]. Pushes values to the tail of an existing list.
+    RPushX { key: String, values: Vec<Bytes> },
 
     /// LPOP `key` \[count\]. Pops one or more values from the head of a list.
     ///
@@ -385,6 +394,9 @@ pub enum Command {
     /// ZSCORE `key` `member`. Returns the score of a member.
     ZScore { key: String, member: String },
 
+    /// ZMSCORE `key` `member` \[member ...\]. Returns the scores of multiple members.
+    ZMScore { key: String, members: Vec<String> },
+
     /// ZRANK `key` `member`. Returns the rank of a member (0-based).
     ZRank { key: String, member: String },
 
@@ -444,11 +456,41 @@ pub enum Command {
         count: Option<usize>,
     },
 
+    /// ZRANGEBYLEX `key` `min` `max` \[LIMIT offset count\].
+    ZRangeByLex {
+        key: String,
+        min: LexBound,
+        max: LexBound,
+        offset: usize,
+        count: Option<usize>,
+    },
+
+    /// ZLEXCOUNT `key` `min` `max`. Counts members in a lexicographical range.
+    ZLexCount {
+        key: String,
+        min: LexBound,
+        max: LexBound,
+    },
+
     /// ZPOPMIN `key` \[count\]. Removes and returns the lowest scored members.
     ZPopMin { key: String, count: usize },
 
     /// ZPOPMAX `key` \[count\]. Removes and returns the highest scored members.
     ZPopMax { key: String, count: usize },
+
+    /// BZPOPMIN `key` \[key ...\] `timeout`. Blocks until a member is available
+    /// to pop from the lowest score of one of the given sorted sets, or the timeout expires.
+    BZPopMin {
+        keys: Vec<String>,
+        timeout_secs: f64,
+    },
+
+    /// BZPOPMAX `key` \[key ...\] `timeout`. Blocks until a member is available
+    /// to pop from the highest score of one of the given sorted sets, or the timeout expires.
+    BZPopMax {
+        keys: Vec<String>,
+        timeout_secs: f64,
+    },
 
     /// LMPOP `numkeys` `key` \[key ...\] LEFT|RIGHT \[COUNT n\].
     /// Tries keys left-to-right, popping up to `count` elements from the first
@@ -470,6 +512,12 @@ pub enum Command {
 
     /// HSET `key` `field` `value` \[field value ...\]. Sets field-value pairs in a hash.
     HSet {
+        key: String,
+        fields: Vec<(String, Bytes)>,
+    },
+
+    /// HMSET `key` `field` `value` \[field value ...\]. Sets field-value pairs in a hash and returns OK.
+    HMSet {
         key: String,
         fields: Vec<(String, Bytes)>,
     },
@@ -630,6 +678,9 @@ pub enum Command {
 
     /// CLUSTER REPLICATE `node-id`. Make this node a replica of another.
     ClusterReplicate { node_id: String },
+
+    /// CLUSTER REPLICAS `node-id`. List replica nodes of the specified primary.
+    ClusterReplicas { node_id: String },
 
     /// CLUSTER FAILOVER [FORCE|TAKEOVER]. Trigger a manual failover.
     ClusterFailover { force: bool, takeover: bool },
@@ -837,6 +888,10 @@ pub enum Command {
     /// CLIENT LIST. Returns info about all connected clients.
     ClientList,
 
+    /// CLIENT KILL `ip:port` | `\[ID id\] \[ADDR ip:port\] \[TYPE type\] \[SKIPME yes|no\]`.
+    /// Closes matching client connections.
+    ClientKill { target: ClientKillTarget },
+
     /// AUTH \[username\] password. Authenticate the connection.
     Auth {
         /// Username for ACL-style auth. None for legacy AUTH.
@@ -869,6 +924,15 @@ pub enum Command {
 
     /// ACL CAT \[category\]. Lists categories, or commands in a category.
     AclCat { category: Option<String> },
+
+    /// ACL LOG \[count | RESET\]. Inspects or resets the ACL security event log.
+    AclLog { count: Option<usize>, reset: bool },
+
+    /// ACL SAVE. Persists the current ACL rules to the configured aclfile.
+    AclSave,
+
+    /// ACL LOAD. Reloads ACL rules from the configured aclfile.
+    AclLoad,
 
     /// WATCH `key` \[key ...\]. Marks keys for optimistic locking.
     /// If any watched key is modified before EXEC, the transaction aborts.
@@ -1066,6 +1130,75 @@ pub struct ZAddFlags {
     pub lt: bool,
     /// Return count of changed members (added + updated) instead of just added.
     pub ch: bool,
+}
+
+/// Error returned when parsing a [`LexBound`] from a string fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("min or max not valid string range item")]
+pub struct ParseLexBoundError;
+
+/// A lexicographical bound for sorted set lex range queries (ZRANGEBYLEX, ZLEXCOUNT).
+///
+/// Redis supports `-` (negative infinity), `+` (positive infinity),
+/// `[value` (inclusive), and `(value` (exclusive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LexBound {
+    /// `-` — smaller than every possible string.
+    NegInf,
+    /// `+` — greater than every possible string.
+    PosInf,
+    /// `[value` — inclusive bound.
+    Inclusive(String),
+    /// `(value` — exclusive bound.
+    Exclusive(String),
+}
+
+impl FromStr for LexBound {
+    type Err = ParseLexBoundError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "-" => Ok(Self::NegInf),
+            "+" => Ok(Self::PosInf),
+            _ => {
+                if let Some(rest) = s.strip_prefix('[') {
+                    Ok(Self::Inclusive(rest.to_owned()))
+                } else if let Some(rest) = s.strip_prefix('(') {
+                    Ok(Self::Exclusive(rest.to_owned()))
+                } else {
+                    Err(ParseLexBoundError)
+                }
+            }
+        }
+    }
+}
+
+/// Client connection type filter for `CLIENT KILL TYPE <type>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientType {
+    /// Normal RESP client connections (including MONITOR).
+    Normal,
+    /// Pub/Sub subscriber connections.
+    PubSub,
+    /// Primary / master replication links.
+    Master,
+    /// Replica / slave connections.
+    Replica,
+}
+
+/// Target selector for `CLIENT KILL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientKillTarget {
+    /// Legacy `CLIENT KILL ip:port` — returns `+OK` or an error if not found.
+    Addr(String),
+    /// Filter form `CLIENT KILL [ID id] [ADDR ip:port] [TYPE type] [SKIPME yes|no]`
+    /// — returns the number of connections closed.
+    Filter {
+        id: Option<u64>,
+        addr: Option<String>,
+        client_type: Option<ClientType>,
+        skip_me: bool,
+    },
 }
 
 mod attributes;

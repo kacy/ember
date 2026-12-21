@@ -1252,3 +1252,199 @@ async fn chaos_replica_disconnect_and_full_resync_recovery() {
         );
     }
 }
+
+/// Scenario 5: Unstaged `CLUSTER REPLICATE` on an already-meshed 4-node cluster
+/// followed by primary SIGKILL and automatic quorum failover.
+///
+/// Forms a full-mesh 4-node cluster FIRST while every node is still a primary,
+/// then issues `CLUSTER REPLICATE` on the 4th node without staged formation.
+/// Verifies SWIM epidemic `RoleChanged` relay and periodic role anti-entropy
+/// converge all three primaries onto the replica role, then SIGKILLs its
+/// primary and confirms automatic quorum failover promotes the replica and
+/// converges `MOVED` redirects across surviving primaries.
+#[tokio::test]
+async fn chaos_meshed_cluster_replicate_converges_and_fails_over() {
+    let make = || {
+        TestServer::start_with(ServerOptions {
+            cluster_enabled: true,
+            cluster_node_timeout_ms: Some(1500),
+            ..Default::default()
+        })
+    };
+
+    let mut primary_a = make();
+    let primary_b = make();
+    let primary_c = make();
+    let node_d = make();
+
+    let mut ca = primary_a.connect().await;
+    let mut cb = primary_b.connect().await;
+    let mut cc = primary_c.connect().await;
+    let mut cd = node_d.connect().await;
+
+    let primary_a_id = ca.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on A");
+    let primary_b_id = cb.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on B");
+    let primary_c_id = cc.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on C");
+    let node_d_id = cd.get_bulk(&["CLUSTER", "MYID"]).await.expect("MYID on D");
+
+    // Assign all 16,384 slots across A, B, C while leaving D an empty primary.
+    ca.ok(&["CLUSTER", "ADDSLOTSRANGE", "0", "5460"]).await;
+    cb.ok(&["CLUSTER", "ADDSLOTSRANGE", "5461", "10922"]).await;
+    cc.ok(&["CLUSTER", "ADDSLOTSRANGE", "10923", "16383"]).await;
+
+    // Form a fully meshed 4-node cluster BEFORE any CLUSTER REPLICATE runs.
+    ca.ok(&["CLUSTER", "MEET", "127.0.0.1", &primary_b.port.to_string()])
+        .await;
+    ca.ok(&["CLUSTER", "MEET", "127.0.0.1", &primary_c.port.to_string()])
+        .await;
+    ca.ok(&["CLUSTER", "MEET", "127.0.0.1", &node_d.port.to_string()])
+        .await;
+    cb.ok(&["CLUSTER", "MEET", "127.0.0.1", &primary_c.port.to_string()])
+        .await;
+    cb.ok(&["CLUSTER", "MEET", "127.0.0.1", &node_d.port.to_string()])
+        .await;
+    cc.ok(&["CLUSTER", "MEET", "127.0.0.1", &node_d.port.to_string()])
+        .await;
+
+    wait_cluster_converged(&mut ca, 4, Duration::from_secs(30)).await;
+    wait_cluster_converged(&mut cb, 4, Duration::from_secs(30)).await;
+    wait_cluster_converged(&mut cc, 4, Duration::from_secs(30)).await;
+    wait_cluster_converged(&mut cd, 4, Duration::from_secs(30)).await;
+
+    // Confirm every node currently views all 4 nodes as non-handshake primaries.
+    let all_ids = [
+        primary_a_id.as_str(),
+        primary_b_id.as_str(),
+        primary_c_id.as_str(),
+        node_d_id.as_str(),
+    ];
+    for (label, client) in [
+        ("primary_a", &mut ca),
+        ("primary_b", &mut cb),
+        ("primary_c", &mut cc),
+        ("node_d", &mut cd),
+    ] {
+        let nodes = client
+            .get_bulk(&["CLUSTER", "NODES"])
+            .await
+            .expect("CLUSTER NODES");
+        for id in all_ids {
+            assert!(
+                nodes.lines().any(|line| {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    parts.len() >= 3
+                        && parts[0] == id
+                        && parts[2].split(',').any(|f| f == "master")
+                        && !parts[2].contains("handshake")
+                }),
+                "{label} did not see {id} as primary before CLUSTER REPLICATE:\n{nodes}"
+            );
+        }
+    }
+
+    // Now issue CLUSTER REPLICATE on node_d against the already-meshed cluster.
+    wait_replicate(&mut cd, &primary_a_id, Duration::from_secs(15)).await;
+
+    // Every voting primary and node_d itself must converge on node_d's replica role.
+    let primary_ids = [
+        primary_a_id.as_str(),
+        primary_b_id.as_str(),
+        primary_c_id.as_str(),
+    ];
+    for (label, client) in [
+        ("primary_a", &mut ca),
+        ("primary_b", &mut cb),
+        ("primary_c", &mut cc),
+        ("node_d", &mut cd),
+    ] {
+        wait_topology_roles_converged(
+            client,
+            label,
+            &primary_ids,
+            &node_d_id,
+            &primary_a_id,
+            Duration::from_secs(30),
+        )
+        .await;
+    }
+
+    // Write keys to primary_a and ensure they replicate to node_d before SIGKILL.
+    let shard_a_keys = keys_in_slot_range("meshed:rep", 0, 5460, 16);
+    for (i, key) in shard_a_keys.iter().enumerate() {
+        ca.ok(&["SET", key, &format!("meshed-val-{i}")]).await;
+    }
+    let key_b = &keys_in_slot_range("meshed:b", 5461, 10922, 1)[0];
+    let key_c = &keys_in_slot_range("meshed:c", 10923, 16383, 1)[0];
+    cb.ok(&["SET", key_b, "b-ok"]).await;
+    cc.ok(&["SET", key_c, "c-ok"]).await;
+    assert_eq!(ca.get_int(&["WAIT", "1", "10000"]).await, 1);
+
+    // Abruptly SIGKILL primary_a and verify automatic quorum failover succeeds.
+    drop(ca);
+    primary_a.kill();
+
+    let promote_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let master = is_master(&mut cd).await;
+        let info = cd.cmd(&["CLUSTER", "INFO"]).await;
+        let state_ok = matches!(
+            info,
+            Frame::Bulk(ref data)
+                if parse_info_field(&String::from_utf8_lossy(data), "cluster_state") == Some("ok")
+        );
+        if master && state_ok {
+            break;
+        }
+        assert!(
+            Instant::now() <= promote_deadline,
+            "node_d did not promote after primary_a SIGKILL; last CLUSTER INFO: {info:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Both surviving primaries must see node_d as primary and redirect shard A keys to it.
+    let probe_key = &shard_a_keys[0];
+    let probe_slot = key_slot(probe_key.as_bytes());
+    let expected_moved = format!("MOVED {probe_slot} 127.0.0.1:{}", node_d.port);
+
+    for (label, peer) in [("primary_b", &mut cb), ("primary_c", &mut cc)] {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let nodes = match peer.cmd(&["CLUSTER", "NODES"]).await {
+                Frame::Bulk(data) => String::from_utf8_lossy(&data).into_owned(),
+                other => panic!("unexpected CLUSTER NODES from {label}: {other:?}"),
+            };
+            let sees_master = nodes
+                .lines()
+                .any(|line| line.starts_with(&node_d_id) && line.contains("master"));
+            let redirect = peer.cmd(&["GET", probe_key]).await;
+            let moved_ok = matches!(&redirect, Frame::Error(msg) if msg == &expected_moved);
+            if sees_master && moved_ok {
+                break;
+            }
+            assert!(
+                Instant::now() <= deadline,
+                "{label} did not converge MOVED to promoted node_d ({expected_moved}); \
+                 last redirect={redirect:?}, CLUSTER NODES:\n{nodes}"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    // All committed writes survived failover, promoted node accepts writes,
+    // and unaffected shards remain intact.
+    for (i, key) in shard_a_keys.iter().enumerate() {
+        assert_eq!(
+            cd.get_bulk(&["GET", key]).await,
+            Some(format!("meshed-val-{i}")),
+            "key {key} lost during meshed-cluster failover"
+        );
+    }
+    cd.ok(&["SET", probe_key, "after-meshed-failover"]).await;
+    assert_eq!(
+        cd.get_bulk(&["GET", probe_key]).await,
+        Some("after-meshed-failover".into())
+    );
+    assert_eq!(cb.get_bulk(&["GET", key_b]).await, Some("b-ok".into()));
+    assert_eq!(cc.get_bulk(&["GET", key_c]).await, Some("c-ok".into()));
+}
