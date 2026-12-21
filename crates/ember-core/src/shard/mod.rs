@@ -744,7 +744,10 @@ impl ShardState {
             | ShardRequest::HIncrByFloat { key, .. }
             | ShardRequest::SAdd { key, .. }
             | ShardRequest::SRem { key, .. }
-            | ShardRequest::SPop { key, .. } => {
+            | ShardRequest::SPop { key, .. }
+            | ShardRequest::PfAdd { key, .. }
+            | ShardRequest::PfMergeRegisters { key, .. }
+            | ShardRequest::PfSetRegisters { key, .. } => {
                 bg.capture_key(key, &self.keyspace);
             }
             ShardRequest::LInsert(req) => {
@@ -758,7 +761,8 @@ impl ShardState {
             | ShardRequest::ZUnionStore { dest, .. }
             | ShardRequest::SUnionStore { dest, .. }
             | ShardRequest::SInterStore { dest, .. }
-            | ShardRequest::SDiffStore { dest, .. } => {
+            | ShardRequest::SDiffStore { dest, .. }
+            | ShardRequest::PfMerge { dest, .. } => {
                 bg.capture_key(dest, &self.keyspace);
             }
             ShardRequest::Copy { destination, .. } => {
@@ -875,6 +879,9 @@ impl ShardState {
             | ShardRequest::SRandMember { .. }
             | ShardRequest::SMisMember { .. }
             | ShardRequest::SInterCard { .. }
+            | ShardRequest::PfCount { .. }
+            | ShardRequest::PfCountMulti { .. }
+            | ShardRequest::PfMergeRead { .. }
             | ShardRequest::DbSize
             | ShardRequest::Stats
             | ShardRequest::KeyVersion { .. }
@@ -1408,6 +1415,26 @@ mod tests {
             members: vec![],
         }
         .is_write());
+        assert!(ShardRequest::PfAdd {
+            key: "k".into(),
+            elements: vec![],
+        }
+        .is_write());
+        assert!(ShardRequest::PfMerge {
+            dest: "d".into(),
+            sources: vec![],
+        }
+        .is_write());
+        assert!(ShardRequest::PfMergeRegisters {
+            key: "d".into(),
+            registers: Bytes::new(),
+        }
+        .is_write());
+        assert!(ShardRequest::PfSetRegisters {
+            key: "d".into(),
+            registers: Bytes::new(),
+        }
+        .is_write());
         assert!(ShardRequest::FlushDb.is_write());
         assert!(ShardRequest::FlushDbAsync.is_write());
 
@@ -1436,6 +1463,9 @@ mod tests {
         }
         .is_write());
         assert!(!ShardRequest::SMembers { key: "k".into() }.is_write());
+        assert!(!ShardRequest::PfCount { key: "k".into() }.is_write());
+        assert!(!ShardRequest::PfCountMulti { keys: vec![] }.is_write());
+        assert!(!ShardRequest::PfMergeRead { keys: vec![] }.is_write());
     }
 
     #[test]

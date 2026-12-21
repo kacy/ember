@@ -216,6 +216,10 @@ pub fn from_aof_record(record: AofRecord) -> Option<ShardRequest> {
         AofRecord::ProtoRegister { name, descriptor } => {
             Some(ShardRequest::ProtoRegisterAof { name, descriptor })
         }
+        AofRecord::PfAdd { key, elements } => Some(ShardRequest::PfAdd { key, elements }),
+        AofRecord::PfSetRegisters { key, registers } => {
+            Some(ShardRequest::PfSetRegisters { key, registers })
+        }
     }
 }
 

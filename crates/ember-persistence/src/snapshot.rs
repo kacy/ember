@@ -26,7 +26,7 @@
 //! ```
 //!
 //! Type tags: 0=string, 1=list, 2=sorted set, 3=hash, 4=set, 5=protobuf,
-//! 6=vector. `expires_at_ms` is the unix time in milliseconds at which the
+//! 6=vector, 7=hyperloglog. `expires_at_ms` is the unix time in milliseconds at which the
 //! key expires, or 0 for no expiry, so a snapshot restored later doesn't
 //! bring back keys that expired since.
 //!
@@ -58,6 +58,7 @@ const TYPE_SET: u8 = 4;
 const TYPE_PROTO: u8 = 5;
 #[cfg(feature = "vector")]
 const TYPE_VECTOR: u8 = 6;
+const TYPE_HYPERLOGLOG: u8 = 7;
 
 /// Parses a type-tagged `SnapValue` (`[type_tag][payload]`) as written by
 /// [`write_snap_value`].
@@ -157,6 +158,10 @@ fn parse_snap_value(r: &mut impl io::Read) -> Result<SnapValue, FormatError> {
                 data: Bytes::from(data),
             })
         }
+        TYPE_HYPERLOGLOG => {
+            let registers = format::read_hll_registers(r)?;
+            Ok(SnapValue::HyperLogLog(Bytes::from(registers)))
+        }
         _ => Err(FormatError::UnknownTag(type_tag)),
     }
 }
@@ -187,6 +192,9 @@ pub enum SnapValue {
     /// A protobuf message: type name + serialized bytes.
     #[cfg(feature = "protobuf")]
     Proto { type_name: String, data: Bytes },
+    /// A HyperLogLog stored as exact packed 6-bit dense register bytes
+    /// ([`crate::HLL_DENSE_SIZE`] bytes).
+    HyperLogLog(Bytes),
 }
 
 impl SnapValue {
@@ -228,6 +236,7 @@ impl SnapValue {
             SnapValue::Proto { type_name, data } => {
                 1 + LEN_PREFIX + type_name.len() + LEN_PREFIX + data.len()
             }
+            SnapValue::HyperLogLog(data) => 1 + LEN_PREFIX + data.len(),
         }
     }
 }
@@ -326,6 +335,10 @@ fn write_snap_value(buf: &mut Vec<u8>, value: &SnapValue) -> Result<(), FormatEr
             format::write_u8(buf, TYPE_PROTO)?;
             format::write_bytes(buf, type_name.as_bytes())?;
             format::write_bytes(buf, data)?;
+        }
+        SnapValue::HyperLogLog(data) => {
+            format::write_u8(buf, TYPE_HYPERLOGLOG)?;
+            format::write_hll_registers(buf, data)?;
         }
     }
     Ok(())
@@ -1632,5 +1645,65 @@ mod tests {
             deserialize_snap_value(&data),
             Err(FormatError::InvalidData(_))
         ));
+    }
+
+    #[test]
+    fn snap_value_roundtrip_hyperloglog_and_rejects_invalid_length() -> Result {
+        let regs = Bytes::from(vec![0x5Au8; format::HLL_DENSE_SIZE]);
+        let original = SnapValue::HyperLogLog(regs.clone());
+        let data = serialize_snap_value(&original)?;
+        let decoded = deserialize_snap_value(&data)?;
+        assert_eq!(original, decoded);
+
+        // Snapshot file round-trip
+        let dir = temp_dir();
+        let path = dir.path().join("hll.snap");
+        let entry = SnapEntry {
+            key: "hll:1".into(),
+            value: original,
+            expires_at_ms: 0,
+        };
+        let mut writer = SnapshotWriter::create(&path, 0)?;
+        writer.write_entry(&entry)?;
+        writer.finish()?;
+
+        let mut reader = SnapshotReader::open(&path)?;
+        assert_eq!(reader.read_entry()?, Some(entry.clone()));
+        assert_eq!(reader.read_entry()?, None);
+        reader.verify_footer()?;
+
+        // Encrypted snapshot round-trip
+        #[cfg(feature = "encryption")]
+        {
+            let enc_path = dir.path().join("hll_enc.snap");
+            let key = crate::encryption::EncryptionKey::from_bytes([0x42; 32]);
+            let mut writer = SnapshotWriter::create_encrypted(&enc_path, 0, &key)?;
+            writer.write_entry(&entry)?;
+            writer.finish()?;
+
+            let mut reader = SnapshotReader::open_encrypted(&enc_path, &key)?;
+            assert_eq!(reader.read_entry()?, Some(entry));
+            assert_eq!(reader.read_entry()?, None);
+            reader.verify_footer()?;
+        }
+
+        // Wrong length on serialize and deserialize
+        assert!(matches!(
+            serialize_snap_value(&SnapValue::HyperLogLog(Bytes::from_static(b"short"))),
+            Err(FormatError::InvalidData(_))
+        ));
+        let mut bad_tag = vec![TYPE_HYPERLOGLOG];
+        bad_tag.extend_from_slice(&100u32.to_le_bytes());
+        assert!(matches!(
+            deserialize_snap_value(&bad_tag),
+            Err(FormatError::InvalidData(_))
+        ));
+        let mut oom_tag = vec![TYPE_HYPERLOGLOG];
+        oom_tag.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            deserialize_snap_value(&oom_tag),
+            Err(FormatError::InvalidData(_))
+        ));
+        Ok(())
     }
 }

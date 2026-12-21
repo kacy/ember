@@ -90,7 +90,8 @@ const ALL_CATEGORIES: u64 = cat::READ
     | cat::SLOW
     | cat::ADMIN
     | cat::DANGEROUS
-    | cat::CLUSTER;
+    | cat::CLUSTER
+    | cat::HYPERLOGLOG;
 
 /// All known category names, sorted alphabetically.
 const CATEGORY_NAMES: &[(&str, u64)] = &[
@@ -100,6 +101,7 @@ const CATEGORY_NAMES: &[(&str, u64)] = &[
     ("dangerous", cat::DANGEROUS),
     ("fast", cat::FAST),
     ("hash", cat::HASH),
+    ("hyperloglog", cat::HYPERLOGLOG),
     ("keyspace", cat::KEYSPACE),
     ("list", cat::LIST),
     ("pubsub", cat::PUBSUB),
@@ -1760,6 +1762,8 @@ mod tests {
             "restore",
             "vadd",
             "proto.set",
+            "pfadd",
+            "pfmerge",
         ] {
             assert!(writes.contains(&name), "write is missing {name}");
         }
@@ -1948,7 +1952,8 @@ mod tests {
         assert!(names.contains(&"write"));
         assert!(names.contains(&"admin"));
         assert!(names.contains(&"cluster"));
-        assert_eq!(names.len(), 17);
+        assert!(names.contains(&"hyperloglog"));
+        assert_eq!(names.len(), 18);
     }
 
     #[test]

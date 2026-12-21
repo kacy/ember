@@ -14,10 +14,11 @@ use crate::error::ProtocolError;
 use crate::types::Frame;
 
 use super::{
-    cluster, extract_string, extract_strings, hashes, keys, lists, parse_key_and_bytes,
-    parse_key_and_i64, parse_key_and_strings, parse_key_and_u64, parse_key_only, parse_key_range,
-    parse_key_scan, parse_keys_nonempty, parse_no_args, parse_rand_member_args, parse_scan,
-    parse_two_strings, proto, pubsub, server, sets, sorted_sets, strings, vector,
+    cluster, extract_string, extract_strings, hashes, hyperloglog, keys, lists,
+    parse_key_and_bytes, parse_key_and_i64, parse_key_and_strings, parse_key_and_u64,
+    parse_key_only, parse_key_range, parse_key_scan, parse_keys_nonempty, parse_no_args,
+    parse_rand_member_args, parse_scan, parse_two_strings, proto, pubsub, server, sets,
+    sorted_sets, strings, vector,
 };
 
 /// Returns `s` as an uppercase ASCII `Cow`, borrowing without allocation when
@@ -311,6 +312,12 @@ command_table! {
         3, ["write", "fast"], 1, 1, 1, ["PEXPIREAT k 1"]),
     ("PEXPIRETIME", |a| parse_key_only("PEXPIRETIME", a, |key| Command::Pexpiretime { key }), 2,
         ["readonly", "fast"], 1, 1, 1, ["PEXPIRETIME k"]),
+    ("PFADD", hyperloglog::parse_pfadd, -2, ["write", "denyoom", "fast"], 1, 1, 1,
+        ["PFADD hll a b", "PFADD hll"]),
+    ("PFCOUNT", |a| parse_keys_nonempty("PFCOUNT", a, |keys| Command::PfCount { keys }), -2,
+        ["readonly"], 1, -1, 1, ["PFCOUNT hll", "PFCOUNT a b"]),
+    ("PFMERGE", hyperloglog::parse_pfmerge, -2, ["write", "denyoom"], 1, -1, 1,
+        ["PFMERGE d a b", "PFMERGE d"]),
     ("PING", server::parse_ping, -1, ["fast", "loading"], 0, 0, 0, ["PING"]),
     ("PROTO.DELFIELD", |a| parse_two_strings("PROTO.DELFIELD", a, |key, field_path| Command::ProtoDelField { key, field_path }),
         3, ["write"], 1, 1, 1, ["PROTO.DELFIELD k f"]),

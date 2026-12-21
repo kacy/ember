@@ -242,6 +242,14 @@ fn full_aof_record_corpus() -> Vec<AofRecord> {
             ttl_ms: 30_000,
             data: Bytes::from_static(b"\x00\x02\x00\x00\x00hi"),
         },
+        AofRecord::PfAdd {
+            key: "hll".into(),
+            elements: vec![Bytes::from_static(b"a"), Bytes::from_static(b"\x00b")],
+        },
+        AofRecord::PfSetRegisters {
+            key: "hll:merged".into(),
+            registers: Bytes::from(vec![0x15u8; ember_persistence::HLL_DENSE_SIZE]),
+        },
     ];
 
     #[cfg(feature = "vector")]
@@ -332,6 +340,14 @@ fn full_snap_entries() -> Vec<SnapEntry> {
         SnapEntry {
             key: "set".into(),
             value: SnapValue::Set(HashSet::from(["x".into(), "y".into()])),
+            expires_at_ms: 0,
+        },
+        SnapEntry {
+            key: "hll".into(),
+            value: SnapValue::HyperLogLog(Bytes::from(vec![
+                0x2Au8;
+                ember_persistence::HLL_DENSE_SIZE
+            ])),
             expires_at_ms: 0,
         },
     ];
@@ -472,6 +488,14 @@ fn fuzz_aof_record_decode_truncation_and_mutations() {
         vec![34, 9, 1, 0, 0, 0, b'd', 0, 0, 0, 0],
         // Invalid UTF-8 key
         vec![2, 2, 0, 0, 0, 0xff, 0xfe],
+        // TAG_PFSETREGISTERS with wrong lengths (0, 10, huge)
+        vec![42, 1, 0, 0, 0, b'h', 0, 0, 0, 0],
+        vec![
+            42, 1, 0, 0, 0, b'h', 10, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        ],
+        vec![42, 1, 0, 0, 0, b'h', 0xff, 0xff, 0xff, 0xff],
+        // TAG_PFADD with huge element count
+        vec![41, 1, 0, 0, 0, b'h', 0xff, 0xff, 0xff, 0xff],
     ];
     for payload in &adversarial {
         assert!(
@@ -717,6 +741,10 @@ fn fuzz_snapshot_value_and_bytes_plaintext() {
             &[1, 0, 0, 0, b'a'],
         ]
         .concat(),
+        // TYPE_HYPERLOGLOG with invalid register lengths (0, 4, huge OOM attempt)
+        vec![7, 0, 0, 0, 0],
+        vec![7, 4, 0, 0, 0, 1, 2, 3, 4],
+        vec![7, 0xff, 0xff, 0xff, 0xff],
     ];
     for payload in &bad_values {
         assert!(deserialize_snap_value(payload).is_err());

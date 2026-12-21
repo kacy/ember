@@ -20,6 +20,7 @@ use crate::types::Value;
 
 mod bitmap;
 mod hash;
+mod hyperloglog;
 mod keys;
 mod list;
 #[cfg(feature = "protobuf")]
@@ -33,6 +34,7 @@ mod vector;
 mod zset;
 
 pub use crate::types::list::{InsertPosition, ListSide};
+pub use hyperloglog::PfRegistersError;
 pub(crate) use list::PopIfOutcome;
 #[cfg(feature = "protobuf")]
 pub use proto::ProtoFindOpts;

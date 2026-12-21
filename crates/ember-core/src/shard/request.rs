@@ -216,6 +216,13 @@ shard_request! {
         /// SINTERCARD — returns cardinality of set intersection, capped at `limit` (0 = no limit).
         SInterCard { keys: Vec<String>, limit: usize },
 
+        /// PFCOUNT single-key fast path.
+        PfCount { key: String },
+        /// PFCOUNT over multiple keys residing on this shard.
+        PfCountMulti { keys: Vec<String> },
+        /// Reads and merges one or more HyperLogLogs on this shard (for cross-shard PFCOUNT/PFMERGE).
+        PfMergeRead { keys: Vec<String> },
+
         /// Returns the key count for this shard.
         DbSize,
         /// Returns keyspace stats for this shard.
@@ -393,6 +400,15 @@ shard_request! {
         SDiffStore { dest: String, keys: Vec<String> },
         /// SMOVE — atomically moves `member` between two sets on the same shard.
         SMove { source: String, destination: String, member: String },
+
+        /// PFADD key [element ...].
+        PfAdd { key: String, elements: Vec<Bytes> },
+        /// Same-shard PFMERGE destkey [sourcekey ...].
+        PfMerge { dest: String, sources: Vec<String> },
+        /// Merges packed dense HLL registers into `key` on `key`'s shard (cross-shard PFMERGE write step).
+        PfMergeRegisters { key: String, registers: Bytes },
+        /// Replaces `key`'s HLL registers with packed dense bytes (AOF replay / replication of PFMERGE).
+        PfSetRegisters { key: String, registers: Bytes },
 
         /// Adds a vector to a vector set.
         #[cfg(feature = "vector")]

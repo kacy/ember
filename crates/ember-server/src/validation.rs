@@ -198,6 +198,18 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
                 return Some(err);
             }
         }
+        Command::PfAdd { elements, .. } => {
+            let mut total = 0usize;
+            for elem in elements {
+                if let Some(err) = check_val(elem.len()) {
+                    return Some(err);
+                }
+                total = total.saturating_add(elem.len());
+            }
+            if let Some(err) = check_total(total) {
+                return Some(err);
+            }
+        }
         Command::ZAdd { members, .. } => {
             let mut total = 0usize;
             for (_, m) in members {
@@ -412,6 +424,10 @@ mod tests {
             Command::SAdd {
                 key: "k".into(),
                 members: vec![big_str.clone()],
+            },
+            Command::PfAdd {
+                key: "k".into(),
+                elements: vec![big.clone()],
             },
             Command::ZAdd {
                 key: "k".into(),

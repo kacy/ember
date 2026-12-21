@@ -29,6 +29,7 @@ pub mod category {
     pub const ADMIN: u64 = 1 << 14;
     pub const DANGEROUS: u64 = 1 << 15;
     pub const CLUSTER: u64 = 1 << 16;
+    pub const HYPERLOGLOG: u64 = 1 << 17;
 }
 
 impl Command {
@@ -211,6 +212,11 @@ impl Command {
             Command::SMisMember { .. } => "smismember",
             Command::SMove { .. } => "smove",
             Command::SInterCard { .. } => "sintercard",
+
+            // hyperloglog
+            Command::PfAdd { .. } => "pfadd",
+            Command::PfCount { .. } => "pfcount",
+            Command::PfMerge { .. } => "pfmerge",
 
             // cluster
             Command::ClusterInfo => "cluster_info",
@@ -398,8 +404,8 @@ impl Command {
     /// every admin command is also dangerous.
     pub fn acl_categories(&self) -> u64 {
         use category::{
-            ADMIN, CLUSTER, CONNECTION, DANGEROUS, FAST, HASH, KEYSPACE, LIST, PUBSUB, READ,
-            SERVER, SET, SLOW, SORTEDSET, STRING, TRANSACTION, WRITE,
+            ADMIN, CLUSTER, CONNECTION, DANGEROUS, FAST, HASH, HYPERLOGLOG, KEYSPACE, LIST, PUBSUB,
+            READ, SERVER, SET, SLOW, SORTEDSET, STRING, TRANSACTION, WRITE,
         };
 
         let categories = match self {
@@ -562,6 +568,11 @@ impl Command {
             Command::SUnionStore { .. }
             | Command::SInterStore { .. }
             | Command::SDiffStore { .. } => WRITE | SET | SLOW,
+
+            // hyperloglog
+            Command::PfAdd { .. } => WRITE | HYPERLOGLOG | FAST,
+            Command::PfCount { .. } => READ | HYPERLOGLOG | SLOW,
+            Command::PfMerge { .. } => WRITE | HYPERLOGLOG | SLOW,
 
             // server & ACL
             Command::DbSize => SERVER | KEYSPACE | READ | FAST,
@@ -770,7 +781,8 @@ impl Command {
             | Command::ProtoDelField { key, .. }
             | Command::ObjectEncoding { key, .. }
             | Command::ObjectRefcount { key, .. }
-            | Command::HIncrByFloat { key, .. } => CommandKeys::one(key),
+            | Command::HIncrByFloat { key, .. }
+            | Command::PfAdd { key, .. } => CommandKeys::one(key),
             Command::Del { keys, .. }
             | Command::Unlink { keys, .. }
             | Command::Exists { keys, .. }
@@ -789,7 +801,8 @@ impl Command {
             | Command::SDiff { keys, .. }
             | Command::SInterCard { keys, .. }
             | Command::Watch { keys, .. }
-            | Command::Touch { keys, .. } => CommandKeys::list(keys),
+            | Command::Touch { keys, .. }
+            | Command::PfCount { keys, .. } => CommandKeys::list(keys),
             Command::BitOp { dest, keys, .. }
             | Command::ZDiffStore { dest, keys, .. }
             | Command::ZInterStore { dest, keys, .. }
@@ -797,6 +810,7 @@ impl Command {
             | Command::SUnionStore { dest, keys, .. }
             | Command::SInterStore { dest, keys, .. }
             | Command::SDiffStore { dest, keys, .. } => CommandKeys::dest_and(dest, keys),
+            Command::PfMerge { dest, sources } => CommandKeys::dest_and(dest, sources),
             Command::MSet { pairs } | Command::MSetNx { pairs } => CommandKeys::pairs(pairs),
             Command::Rename { key, newkey } | Command::RenameNx { key, newkey } => {
                 CommandKeys::two(key, newkey)

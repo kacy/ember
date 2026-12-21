@@ -9,8 +9,8 @@ use ember_persistence::snapshot::{self, SnapValue};
 
 use crate::keyspace::{
     AppendError, CopyError, ExpiryUpdate, IncrError, IncrFloatError, InsertPosition, Keyspace,
-    ListSide, LsetError, RandomSampleError, RenameError, SetCondition, SetResult, SortError,
-    WriteError, WrongType, ZAddError, MAX_STRING_LEN,
+    ListSide, LsetError, PfRegistersError, RandomSampleError, RenameError, SetCondition, SetResult,
+    SortError, WriteError, WrongType, ZAddError, MAX_STRING_LEN,
 };
 #[cfg(feature = "vector")]
 use crate::keyspace::{VectorSearchError, VectorWriteError};
@@ -129,6 +129,16 @@ impl From<SortError> for ShardResponse {
     fn from(err: SortError) -> Self {
         match err {
             SortError::WrongType => Self::WrongType,
+            other => Self::Err(other.to_string()),
+        }
+    }
+}
+
+impl From<PfRegistersError> for ShardResponse {
+    fn from(err: PfRegistersError) -> Self {
+        match err {
+            PfRegistersError::WrongType => Self::WrongType,
+            PfRegistersError::OutOfMemory => Self::OutOfMemory,
             other => Self::Err(other.to_string()),
         }
     }
@@ -838,6 +848,59 @@ pub(super) fn dispatch(
             },
         ),
 
+        // HyperLogLog operations
+        ShardRequest::PfAdd { key, elements } => respond(ks.pfadd(&key, &elements), |modified| {
+            if modified {
+                record_aof(aof, || AofRecord::PfAdd { key, elements });
+            }
+            ShardResponse::Bool(modified)
+        }),
+        ShardRequest::PfCount { key } => respond(ks.pfcount(&key), |n| {
+            ShardResponse::Integer(n.min(i64::MAX as u64) as i64)
+        }),
+        ShardRequest::PfCountMulti { keys } => respond(ks.pfcount_multi(&keys), |n| {
+            ShardResponse::Integer(n.min(i64::MAX as u64) as i64)
+        }),
+        ShardRequest::PfMergeRead { keys } => respond(ks.pfmerge_read(&keys), |opt| {
+            ShardResponse::Value(opt.map(|hll| Value::HyperLogLog(Box::new(hll))))
+        }),
+        ShardRequest::PfMerge { dest, sources } => {
+            respond(ks.pfmerge(&dest, &sources), |modified| {
+                if modified {
+                    if let Some(records) = aof {
+                        if let Some(registers) = ks.hll_dense_bytes(&dest) {
+                            records.push(AofRecord::PfSetRegisters {
+                                key: dest,
+                                registers,
+                            });
+                        }
+                    }
+                }
+                ShardResponse::Ok
+            })
+        }
+        ShardRequest::PfMergeRegisters { key, registers } => {
+            respond(ks.pfmerge_registers(&key, &registers), |modified| {
+                if modified {
+                    if let Some(records) = aof {
+                        if let Some(merged) = ks.hll_dense_bytes(&key) {
+                            records.push(AofRecord::PfSetRegisters {
+                                key,
+                                registers: merged,
+                            });
+                        }
+                    }
+                }
+                ShardResponse::Ok
+            })
+        }
+        ShardRequest::PfSetRegisters { key, registers } => {
+            respond(ks.pfset_registers(&key, &registers), |()| {
+                record_aof(aof, || AofRecord::PfSetRegisters { key, registers });
+                ShardResponse::Ok
+            })
+        }
+
         // Vector operations
         #[cfg(feature = "vector")]
         ShardRequest::VAdd(req) => dispatch_vadd(ks, *req, aof),
@@ -1088,6 +1151,7 @@ fn estimate_snap_value_size(snap: &SnapValue) -> usize {
             .len()
             .saturating_add(data.len())
             .saturating_add(48),
+        SnapValue::HyperLogLog(_) => crate::types::hyperloglog::HyperLogLog::MAX_MEMORY_USAGE,
     }
 }
 
@@ -1130,6 +1194,12 @@ fn validate_snap_for_restore(
                     crate::schema::MAX_PROTO_VALUE_BYTES
                 ));
             }
+        }
+        SnapValue::HyperLogLog(data) if data.len() != crate::types::hyperloglog::HLL_DENSE_SIZE => {
+            return Err(format!(
+                "ERR DUMP payload corrupted: invalid hyperloglog register length {}",
+                data.len()
+            ));
         }
         _ => {}
     }

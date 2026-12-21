@@ -23,8 +23,9 @@ pub use error::{BroadcastError, ShardError};
 pub use glob::{glob_match, glob_match_nocase};
 pub use keyspace::{
     AppendError, CopyError, EvictionPolicy, ExpiryUpdate, IncrError, IncrFloatError,
-    InsertPosition, Keyspace, KeyspaceStats, ListSide, LsetError, RandomSampleError, RenameError,
-    SetCondition, ShardConfig, SortError, TtlResult, WriteError, WrongType, ZAddError, ZAddResult,
+    InsertPosition, Keyspace, KeyspaceStats, ListSide, LsetError, PfRegistersError,
+    RandomSampleError, RenameError, SetCondition, ShardConfig, SortError, TtlResult, WriteError,
+    WrongType, ZAddError, ZAddResult,
 };
 #[cfg(feature = "vector")]
 pub use keyspace::{VAddResult, VectorSearchError, VectorWriteError};
@@ -37,5 +38,6 @@ pub use shard::{
 pub use shard::{ProtoFindRequest, ProtoSetRequest};
 #[cfg(feature = "vector")]
 pub use shard::{VAddBatchRequest, VAddRequest};
+pub use types::hyperloglog::{HllError, HyperLogLog, HLL_DENSE_SIZE};
 pub use types::sorted_set::ZAddFlags;
 pub use types::{Value, ValueCloneError};

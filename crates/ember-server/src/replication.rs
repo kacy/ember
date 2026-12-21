@@ -1951,4 +1951,110 @@ mod tests {
         let err = sync_once(&replica, addr).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[tokio::test]
+    async fn hyperloglog_replicates_via_full_sync_and_incremental_stream() {
+        let (primary, primary_engine, _shutdown) = start_primary(None).await;
+
+        // Pre-populate a HyperLogLog before the replica connects (replicated via snapshot).
+        let snap_elems: Vec<Bytes> = (0..1_500)
+            .map(|i| Bytes::from(format!("snap-{i}")))
+            .collect();
+        primary_engine
+            .send_to_shard(
+                0,
+                ShardRequest::PfAdd {
+                    key: "hll:snap".into(),
+                    elements: snap_elems,
+                },
+            )
+            .await
+            .unwrap();
+
+        let replica = Arc::new(client(None));
+        let session = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move {
+                let stream = TcpStream::connect(primary).await?;
+                let mut backoff = INITIAL_BACKOFF;
+                replica.sync(stream, &mut backoff).await
+            }
+        });
+
+        async fn pfcount(engine: &Engine, key: &str) -> i64 {
+            match engine
+                .send_to_shard(0, ShardRequest::PfCount { key: key.into() })
+                .await
+                .unwrap()
+            {
+                ShardResponse::Integer(n) => n,
+                other => panic!("unexpected pfcount response: {other:?}"),
+            }
+        }
+
+        let expected_snap = pfcount(&primary_engine, "hll:snap").await;
+        assert!(expected_snap > 1_400);
+
+        // Wait for full sync to apply `hll:snap`.
+        let mut synced = false;
+        for _ in 0..200 {
+            if pfcount(&replica.engine, "hll:snap").await == expected_snap {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(synced, "full sync did not replicate hll:snap");
+
+        // Stream incremental PfAdd.
+        primary_engine
+            .send_to_shard(
+                0,
+                ShardRequest::PfAdd {
+                    key: "hll:live".into(),
+                    elements: vec![Bytes::from("x"), Bytes::from("y"), Bytes::from("z")],
+                },
+            )
+            .await
+            .unwrap();
+
+        // Stream incremental PfMergeRegisters (simulating a cross-shard PFMERGE whose
+        // source keys do not live on shard 0; logs AofRecord::PfSetRegisters).
+        let mut external_src = ember_core::HyperLogLog::new();
+        for i in 0..50 {
+            external_src.add(format!("ext-{i}").as_bytes());
+        }
+        primary_engine
+            .send_to_shard(
+                0,
+                ShardRequest::PfMergeRegisters {
+                    key: "hll:merged".into(),
+                    registers: external_src.to_dense_bytes(),
+                },
+            )
+            .await
+            .unwrap();
+        let expected_merged = pfcount(&primary_engine, "hll:merged").await;
+        assert_eq!(expected_merged, external_src.count() as i64);
+
+        // Wait for both incremental records to reach the replica.
+        let mut converged = false;
+        for _ in 0..200 {
+            if pfcount(&replica.engine, "hll:live").await == 3
+                && pfcount(&replica.engine, "hll:merged").await == expected_merged
+            {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            converged,
+            "incremental HLL writes did not replicate: live={}, merged={}",
+            pfcount(&replica.engine, "hll:live").await,
+            pfcount(&replica.engine, "hll:merged").await,
+        );
+
+        session.abort();
+    }
 }

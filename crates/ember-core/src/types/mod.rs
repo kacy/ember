@@ -1,10 +1,12 @@
 //! Data type representations for stored values.
 //!
 //! Each variant maps to a Redis-like data type. Strings, lists, sorted
-//! sets, hashes, sets, vector sets, and protobuf messages are supported.
+//! sets, hashes, sets, HyperLogLogs, vector sets, and protobuf messages
+//! are supported.
 
 mod block_list;
 pub mod hash;
+pub mod hyperloglog;
 pub mod list;
 pub mod set;
 pub mod sorted_set;
@@ -14,6 +16,7 @@ pub mod vector;
 use bytes::Bytes;
 
 use hash::HashValue;
+pub use hyperloglog::HyperLogLog;
 pub use list::{InsertPosition, ListSide, ListValue};
 pub use set::SetValue;
 use sorted_set::SortedSet;
@@ -55,6 +58,10 @@ pub enum Value {
     /// size.
     Set(Box<SetValue>),
 
+    /// Probabilistic HyperLogLog cardinality estimator (p = 14, m = 16,384).
+    /// Boxed to keep `std::mem::size_of::<Value>()` unchanged.
+    HyperLogLog(Box<HyperLogLog>),
+
     /// HNSW-backed vector set for similarity search. Each element is a
     /// named string mapped to a dense float vector. Boxed: inline, it made
     /// every `Value` (and every keyspace entry) three times larger.
@@ -81,6 +88,7 @@ impl PartialEq for Value {
             }
             (Value::Hash(a), Value::Hash(b)) => a == b,
             (Value::Set(a), Value::Set(b)) => a == b,
+            (Value::HyperLogLog(a), Value::HyperLogLog(b)) => a == b,
             #[cfg(feature = "vector")]
             (Value::Vector(a), Value::Vector(b)) => a == b,
             #[cfg(feature = "protobuf")]
@@ -112,6 +120,7 @@ impl Value {
             Value::SortedSet(ss) => Value::SortedSet(ss.clone()),
             Value::Hash(h) => Value::Hash(h.clone()),
             Value::Set(s) => Value::Set(s.clone()),
+            Value::HyperLogLog(hll) => Value::HyperLogLog(hll.clone()),
             #[cfg(feature = "vector")]
             Value::Vector(vs) => Value::Vector(Box::new(
                 vs.try_clone().map_err(|e| ValueCloneError(e.to_string()))?,
@@ -187,6 +196,20 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_hll(&self) -> Option<&HyperLogLog> {
+        match self {
+            Value::HyperLogLog(hll) => Some(hll),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_hll_mut(&mut self) -> Option<&mut HyperLogLog> {
+        match self {
+            Value::HyperLogLog(hll) => Some(hll),
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "vector")]
     pub(crate) fn as_vector(&self) -> Option<&vector::VectorSet> {
         match self {
@@ -226,6 +249,7 @@ pub fn type_name(value: &Value) -> &'static str {
         Value::SortedSet(_) => "zset",
         Value::Hash(_) => "hash",
         Value::Set(_) => "set",
+        Value::HyperLogLog(_) => "hyperloglog",
         #[cfg(feature = "vector")]
         Value::Vector(_) => "vectorset",
         #[cfg(feature = "protobuf")]
@@ -252,6 +276,7 @@ pub fn encoding_name(value: &Value) -> &'static str {
         Value::Hash(h) => h.encoding_name(),
         Value::Set(_) => "hashtable",
         Value::SortedSet(_) => "skiplist",
+        Value::HyperLogLog(hll) => hll.encoding_name(),
         #[cfg(feature = "vector")]
         Value::Vector(_) => "hnsw",
         #[cfg(feature = "protobuf")]

@@ -150,6 +150,13 @@ pub(super) const TAG_CHECKPOINT_LEGACY: u8 = 39;
 const TAG_CHECKPOINT_LEGACY: u8 = 39;
 const TAG_CHECKPOINT: u8 = 40;
 
+// hyperloglog
+const TAG_PFADD: u8 = 41;
+#[cfg(test)]
+pub(super) const TAG_PFSETREGISTERS: u8 = 42;
+#[cfg(not(test))]
+const TAG_PFSETREGISTERS: u8 = 42;
+
 // vector
 #[cfg(feature = "vector")]
 const TAG_VADD: u8 = 25;
@@ -322,6 +329,12 @@ pub enum AofRecord {
     /// PROTO.REGISTER name descriptor_bytes (for schema persistence).
     #[cfg(feature = "protobuf")]
     ProtoRegister { name: String, descriptor: Bytes },
+    /// PFADD key [element [element ...]].
+    PfAdd { key: String, elements: Vec<Bytes> },
+    /// Replaces a HyperLogLog key's registers with packed dense register bytes
+    /// ([`crate::HLL_DENSE_SIZE`] bytes). Used to persist `PFMERGE` results on
+    /// `destkey`'s shard so cross-shard merges replay faithfully.
+    PfSetRegisters { key: String, registers: Bytes },
 }
 
 impl AofRecord {
@@ -556,6 +569,16 @@ impl AofRecord {
                 format::write_u8(buf, TAG_PROTO_REGISTER)?;
                 format::write_bytes(buf, name.as_bytes())?;
                 format::write_bytes(buf, descriptor)?;
+            }
+
+            AofRecord::PfAdd { key, elements } => {
+                write_key_bytes_list(buf, TAG_PFADD, key, elements)?;
+            }
+
+            AofRecord::PfSetRegisters { key, registers } => {
+                format::write_u8(buf, TAG_PFSETREGISTERS)?;
+                format::write_bytes(buf, key.as_bytes())?;
+                format::write_hll_registers(buf, registers)?;
             }
         }
         Ok(())
@@ -867,6 +890,16 @@ impl AofRecord {
                 let name = format::read_string(cursor, "name")?;
                 let descriptor = Bytes::from(format::read_bytes(cursor)?);
                 Ok(AofRecord::ProtoRegister { name, descriptor })
+            }
+            TAG_PFADD => {
+                let key = format::read_string(cursor, "key")?;
+                let elements = read_bytes_list(cursor, "hyperloglog")?;
+                Ok(AofRecord::PfAdd { key, elements })
+            }
+            TAG_PFSETREGISTERS => {
+                let key = format::read_string(cursor, "key")?;
+                let registers = Bytes::from(format::read_hll_registers(cursor)?);
+                Ok(AofRecord::PfSetRegisters { key, registers })
             }
             _ => Err(FormatError::UnknownTag(tag)),
         }

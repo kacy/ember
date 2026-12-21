@@ -14,6 +14,7 @@ use super::{Command, LexBound, ScoreBound};
 
 mod cluster;
 mod hashes;
+mod hyperloglog;
 mod keys;
 mod lists;
 mod proto;

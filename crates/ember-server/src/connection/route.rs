@@ -656,6 +656,13 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             )
         }
 
+        // -- hyperloglog --
+        Command::PfAdd { key, elements } => shard!(key, ShardRequest::PfAdd { key, elements }),
+        Command::PfCount { mut keys } if keys.len() == 1 => {
+            let key = keys.pop().unwrap_or_default();
+            shard!(key, ShardRequest::PfCount { key })
+        }
+
         // -- vectors --
         #[cfg(feature = "vector")]
         Command::VAdd {

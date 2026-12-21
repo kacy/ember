@@ -167,6 +167,8 @@ pub fn is_large_value(value: &Value) -> bool {
         Value::SortedSet(ss) => ss.len() > LAZY_FREE_THRESHOLD,
         Value::Hash(m) => m.len() > LAZY_FREE_THRESHOLD,
         Value::Set(s) => s.len() > LAZY_FREE_THRESHOLD,
+        // HyperLogLog holds at most two contiguous allocations (O(1) drop).
+        Value::HyperLogLog(_) => false,
         // Vector sets contain usearch Index (C++ object) + hashmaps.
         // Large sets should be deferred.
         #[cfg(feature = "vector")]
@@ -239,6 +241,7 @@ pub fn value_size(value: &Value) -> usize {
         Value::SortedSet(ss) => ss.memory_usage(),
         Value::Hash(hash) => hash.memory_usage(),
         Value::Set(set) => set.memory_usage(),
+        Value::HyperLogLog(hll) => hll.memory_usage(),
         #[cfg(feature = "vector")]
         Value::Vector(vs) => vs.memory_usage(),
         // type_name: String struct = 24 bytes (ptr+len+cap) on 64-bit.

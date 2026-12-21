@@ -10,6 +10,7 @@ use crate::session::Session;
 use crate::slowlog::SlowLog;
 
 pub(super) mod cluster;
+pub(super) mod hyperloglog;
 pub(super) mod keyspace;
 pub(super) mod lists;
 #[cfg(feature = "protobuf")]
@@ -242,7 +243,7 @@ impl SetOp {
 
 /// Splits `keys` by shard. Groups follow the order in which their shards
 /// first appear, so the first group holds `keys[0]`.
-fn group_by_shard(engine: &Engine, keys: Vec<String>) -> Vec<(usize, Vec<String>)> {
+pub(super) fn group_by_shard(engine: &Engine, keys: Vec<String>) -> Vec<(usize, Vec<String>)> {
     let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
     for key in keys {
         let idx = engine.shard_for_key(&key);

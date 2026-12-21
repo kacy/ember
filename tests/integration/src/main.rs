@@ -9,6 +9,7 @@ mod cluster;
 mod cluster_chaos;
 mod data_types;
 mod grpc;
+mod hyperloglog;
 mod persistence;
 #[cfg(feature = "protobuf")]
 mod proto;

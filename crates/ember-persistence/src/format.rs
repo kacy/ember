@@ -197,6 +197,37 @@ pub(crate) fn read_f64(r: &mut impl Read) -> Result<f64, FormatError> {
     Ok(f64::from_le_bytes(buf))
 }
 
+/// Packed dense byte length for a 14-bit precision HyperLogLog
+/// (16,384 registers × 6 bits / 8 bits per byte).
+pub const HLL_DENSE_SIZE: usize = 12_288;
+
+/// Writes a length-prefixed packed HyperLogLog register payload after
+/// validating its exact expected byte length.
+pub(crate) fn write_hll_registers(w: &mut impl Write, data: &[u8]) -> Result<(), FormatError> {
+    if data.len() != HLL_DENSE_SIZE {
+        return Err(FormatError::InvalidData(format!(
+            "hyperloglog registers length {} does not equal expected {HLL_DENSE_SIZE}",
+            data.len()
+        )));
+    }
+    write_bytes(w, data)?;
+    Ok(())
+}
+
+/// Reads a length-prefixed packed HyperLogLog register payload (`[len: u32][data]`),
+/// validating that the declared length equals [`HLL_DENSE_SIZE`] before allocating.
+pub(crate) fn read_hll_registers(r: &mut impl Read) -> Result<Vec<u8>, FormatError> {
+    let len = read_u32(r)? as usize;
+    if len != HLL_DENSE_SIZE {
+        return Err(FormatError::InvalidData(format!(
+            "hyperloglog registers length {len} does not equal expected {HLL_DENSE_SIZE}"
+        )));
+    }
+    let mut buf = vec![0u8; HLL_DENSE_SIZE];
+    read_exact(r, &mut buf)?;
+    Ok(buf)
+}
+
 /// Maximum length allocated when reading a length-prefixed field (512 MB).
 /// Prevents corrupt or malicious length prefixes from causing unbounded allocations.
 pub(crate) const MAX_FIELD_LEN: usize = 512 * 1024 * 1024;
@@ -517,6 +548,45 @@ mod tests {
         let err = validate_vector_params(0, 0, 16, 64, 0).unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)));
         validate_vector_params(0, 0, 16, 64, 1).unwrap();
+    }
+
+    #[test]
+    fn hll_registers_round_trip_and_rejects_bad_lengths() {
+        let valid = vec![0x2Au8; HLL_DENSE_SIZE];
+        let mut buf = Vec::new();
+        write_hll_registers(&mut buf, &valid).unwrap();
+        assert_eq!(read_hll_registers(&mut Cursor::new(&buf)).unwrap(), valid);
+
+        // Wrong length on write
+        assert!(matches!(
+            write_hll_registers(&mut Vec::new(), &[0u8; 10]),
+            Err(FormatError::InvalidData(_))
+        ));
+
+        // Wrong declared length on read (both small and huge OOM attempt)
+        for bad_len in [
+            0u32,
+            1,
+            (HLL_DENSE_SIZE - 1) as u32,
+            (HLL_DENSE_SIZE + 1) as u32,
+            u32::MAX,
+        ] {
+            let mut raw = Vec::new();
+            write_u32(&mut raw, bad_len).unwrap();
+            assert!(matches!(
+                read_hll_registers(&mut Cursor::new(&raw)),
+                Err(FormatError::InvalidData(_))
+            ));
+        }
+
+        // Exact declared length but truncated body returns UnexpectedEof
+        let mut truncated = Vec::new();
+        write_u32(&mut truncated, HLL_DENSE_SIZE as u32).unwrap();
+        truncated.extend_from_slice(&[0u8; 100]);
+        assert!(matches!(
+            read_hll_registers(&mut Cursor::new(&truncated)),
+            Err(FormatError::UnexpectedEof)
+        ));
     }
 
     #[test]

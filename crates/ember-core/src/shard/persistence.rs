@@ -794,6 +794,7 @@ pub(super) fn value_to_snap(value: &Value) -> SnapValue {
             type_name: type_name.clone(),
             data: data.clone(),
         },
+        Value::HyperLogLog(hll) => SnapValue::HyperLogLog(hll.to_dense_bytes()),
     }
 }
 
@@ -858,6 +859,11 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
         }
         #[cfg(feature = "protobuf")]
         SnapValue::Proto { type_name, data } => Value::Proto { type_name, data },
+        SnapValue::HyperLogLog(data) => {
+            let hll = crate::types::hyperloglog::HyperLogLog::from_dense_bytes(&data)
+                .map_err(|e| FormatError::InvalidData(e.to_string()))?;
+            Value::HyperLogLog(Box::new(hll))
+        }
     })
 }
 
@@ -2469,6 +2475,155 @@ mod tests {
                     panic!("expected Len");
                 };
                 assert_eq!(card, 3);
+            }
+            shard.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_save_cow_preserves_hyperloglog_t0_across_concurrent_pfadd_and_pfmerge() {
+        for append_only in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let make_pcfg = || ShardPersistenceConfig {
+                data_dir: dir.path().to_owned(),
+                append_only,
+                fsync_policy: FsyncPolicy::Always,
+                #[cfg(feature = "encryption")]
+                encryption_key: None,
+            };
+
+            let shard = RunningShard::start(ShardConfig::default(), make_pcfg());
+
+            // Seed >1,000 filler keys so chunked draining spans multiple chunks,
+            // plus two HLL keys ("hll:add" and "hll:merge_dst") and a source ("hll:src").
+            for i in 0..1_024 {
+                shard
+                    .handle
+                    .send(ShardRequest::Set {
+                        key: format!("pad:{i}"),
+                        value: Bytes::from_static(b"x"),
+                        expire: None,
+                        condition: SetCondition::Always,
+                    })
+                    .await
+                    .unwrap();
+            }
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:add".into(),
+                    elements: vec![Bytes::from("t0_a"), Bytes::from("t0_b")],
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:merge_dst".into(),
+                    elements: vec![Bytes::from("d0")],
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:src".into(),
+                    elements: vec![Bytes::from("s1"), Bytes::from("s2"), Bytes::from("s3")],
+                })
+                .await
+                .unwrap();
+
+            let (done_tx, done_rx) = oneshot::channel();
+            assert!(matches!(
+                shard
+                    .handle
+                    .send(ShardRequest::StartBackgroundSnapshot {
+                        done: Some(done_tx),
+                    })
+                    .await
+                    .unwrap(),
+                ShardResponse::Ok
+            ));
+
+            // Mutate both HLL keys concurrently while BGSAVE is draining.
+            let more: Vec<Bytes> = (0..200).map(|i| Bytes::from(format!("t1:{i}"))).collect();
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:add".into(),
+                    elements: more,
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::PfMerge {
+                    dest: "hll:merge_dst".into(),
+                    sources: vec!["hll:src".into()],
+                })
+                .await
+                .unwrap();
+
+            done_rx.await.unwrap().unwrap();
+
+            // Snapshot must hold exact T_0 HLL registers.
+            let snap = read_snapshot_map(
+                dir.path(),
+                #[cfg(feature = "encryption")]
+                None,
+            );
+            let Some(SnapValue::HyperLogLog(add_snap_bytes)) = snap.get("hll:add") else {
+                panic!("expected SnapValue::HyperLogLog for hll:add");
+            };
+            let add_t0 =
+                crate::types::hyperloglog::HyperLogLog::from_dense_bytes(add_snap_bytes).unwrap();
+            assert_eq!(
+                add_t0.count(),
+                2,
+                "T_0 snapshot must only contain t0_a/t0_b"
+            );
+
+            let Some(SnapValue::HyperLogLog(dst_snap_bytes)) = snap.get("hll:merge_dst") else {
+                panic!("expected SnapValue::HyperLogLog for hll:merge_dst");
+            };
+            let dst_t0 =
+                crate::types::hyperloglog::HyperLogLog::from_dense_bytes(dst_snap_bytes).unwrap();
+            assert_eq!(dst_t0.count(), 1, "T_0 snapshot must only contain d0");
+
+            // Restart and verify recovery matches AOF+snapshot (or T_0 snapshot-only).
+            shard.shutdown().await;
+            let shard = RunningShard::start(ShardConfig::default(), make_pcfg());
+
+            let ShardResponse::Integer(add_cnt) = shard
+                .handle
+                .send(ShardRequest::PfCount {
+                    key: "hll:add".into(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected Integer");
+            };
+            let ShardResponse::Integer(dst_cnt) = shard
+                .handle
+                .send(ShardRequest::PfCount {
+                    key: "hll:merge_dst".into(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected Integer");
+            };
+
+            if append_only {
+                assert!(
+                    (195..=210).contains(&add_cnt),
+                    "expected ~202, got {add_cnt}"
+                );
+                assert_eq!(dst_cnt, 4, "d0 + s1..s3 should recover via PfSetRegisters");
+            } else {
+                assert_eq!(add_cnt, 2);
+                assert_eq!(dst_cnt, 1);
             }
             shard.shutdown().await;
         }

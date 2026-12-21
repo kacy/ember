@@ -184,6 +184,10 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
             exec::sets::set_op_store(SetOp::Diff, dest, keys, cx).await
         }
 
+        // -- multi-key hyperloglog commands --
+        Command::PfCount { keys } => exec::hyperloglog::pfcount(keys, cx).await,
+        Command::PfMerge { dest, sources } => exec::hyperloglog::pfmerge(dest, sources, cx).await,
+
         // -- cluster commands --
         Command::ClusterKeySlot { key } => exec::cluster::cluster_keyslot(key),
         Command::ClusterInfo => exec::cluster::cluster_info(cx),
