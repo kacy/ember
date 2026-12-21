@@ -6,8 +6,8 @@ use crate::types::Frame;
 
 use super::lists::parse_mpop_tail;
 use super::{
-    extract_string, parse_f64, parse_i64, parse_numkeys, parse_score_bound, parse_usize,
-    uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+    extract_string, parse_f64, parse_i64, parse_lex_bound, parse_numkeys, parse_score_bound,
+    parse_usize, uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
 };
 
 pub(super) fn parse_zadd(args: &[Frame]) -> Result<Command, ProtocolError> {
@@ -183,6 +183,69 @@ pub(super) fn parse_zrangebyscore(
             count,
         })
     }
+}
+
+/// Parses ZRANGEBYLEX: `key min max [LIMIT offset count]`.
+pub(super) fn parse_zrangebylex(args: &[Frame]) -> Result<Command, ProtocolError> {
+    if args.len() != 3 && args.len() != 6 {
+        return Err(wrong_arity("ZRANGEBYLEX"));
+    }
+    let key = extract_string(&args[0])?;
+    let min = parse_lex_bound(&args[1])?;
+    let max = parse_lex_bound(&args[2])?;
+
+    let (offset, count) = if args.len() == 6 {
+        let mut kw = [0u8; MAX_KEYWORD_LEN];
+        let opt = uppercase_arg(&args[3], &mut kw)?;
+        if opt != "LIMIT" {
+            return Err(ProtocolError::InvalidCommandFrame(format!(
+                "unsupported ZRANGEBYLEX option '{opt}'"
+            )));
+        }
+        let raw_offset = parse_i64(&args[4], "ZRANGEBYLEX")?;
+        let raw_count = parse_i64(&args[5], "ZRANGEBYLEX")?;
+        if raw_offset < 0 {
+            // Redis returns an empty array when LIMIT offset is negative.
+            (0, Some(0))
+        } else {
+            let offset = usize::try_from(raw_offset).map_err(|_| {
+                ProtocolError::InvalidCommandFrame(
+                    "offset is out of range for 'ZRANGEBYLEX'".into(),
+                )
+            })?;
+            let count = if raw_count < 0 {
+                None
+            } else {
+                Some(usize::try_from(raw_count).map_err(|_| {
+                    ProtocolError::InvalidCommandFrame(
+                        "count is out of range for 'ZRANGEBYLEX'".into(),
+                    )
+                })?)
+            };
+            (offset, count)
+        }
+    } else {
+        (0, None)
+    };
+
+    Ok(Command::ZRangeByLex {
+        key,
+        min,
+        max,
+        offset,
+        count,
+    })
+}
+
+/// Parses ZLEXCOUNT: `key min max`.
+pub(super) fn parse_zlexcount(args: &[Frame]) -> Result<Command, ProtocolError> {
+    if args.len() != 3 {
+        return Err(wrong_arity("ZLEXCOUNT"));
+    }
+    let key = extract_string(&args[0])?;
+    let min = parse_lex_bound(&args[1])?;
+    let max = parse_lex_bound(&args[2])?;
+    Ok(Command::ZLexCount { key, min, max })
 }
 
 /// ZPOPMIN / ZPOPMAX: `key [count]`.

@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ember_core::{Engine, ShardRequest, ShardResponse};
+use ember_protocol::command::ClientKillTarget;
 use ember_protocol::Frame;
 use tracing::warn;
 
@@ -117,6 +118,63 @@ pub(in crate::connection) async fn config_rewrite(cx: &ExecCtx<'_>) -> Frame {
         Ok(Ok(())) => Frame::Simple("OK".into()),
         Ok(Err(e)) => Frame::Error(e),
         Err(e) => Frame::Error(format!("ERR CONFIG REWRITE task failed: {e}")),
+    }
+}
+
+pub(in crate::connection) async fn acl_save(cx: &ExecCtx<'_>) -> Frame {
+    let Some(path) = cx.ctx.acl_path.clone() else {
+        return Frame::Error(
+            "ERR This Ember instance is not configured to use an ACL file. Please configure --aclfile."
+                .into(),
+        );
+    };
+    let acl = Arc::clone(&cx.ctx.acl);
+    match tokio::task::spawn_blocking(move || crate::acl::save_to_file(&acl, &path)).await {
+        Ok(Ok(())) => Frame::Simple("OK".into()),
+        Ok(Err(e)) => Frame::Error(e),
+        Err(e) => Frame::Error(format!("ERR ACL SAVE task failed: {e}")),
+    }
+}
+
+pub(in crate::connection) async fn acl_load(cx: &ExecCtx<'_>) -> Frame {
+    let Some(path) = cx.ctx.acl_path.clone() else {
+        return Frame::Error(
+            "ERR This Ember instance is not configured to use an ACL file. Please configure --aclfile."
+                .into(),
+        );
+    };
+    let acl = Arc::clone(&cx.ctx.acl);
+    match tokio::task::spawn_blocking(move || crate::acl::load_from_file(&acl, &path)).await {
+        Ok(Ok(())) => Frame::Simple("OK".into()),
+        Ok(Err(e)) => Frame::Error(e),
+        Err(e) => Frame::Error(format!("ERR ACL LOAD task failed: {e}")),
+    }
+}
+
+pub(in crate::connection) fn client_kill(
+    target: ClientKillTarget,
+    cx: &ExecCtx<'_>,
+    caller_id: u64,
+) -> Frame {
+    match target {
+        ClientKillTarget::Addr(addr) => {
+            if cx.ctx.kill_client_by_addr(&addr) {
+                Frame::Simple("OK".into())
+            } else {
+                Frame::Error("ERR No such client".into())
+            }
+        }
+        ClientKillTarget::Filter {
+            id,
+            addr,
+            client_type,
+            skip_me,
+        } => {
+            let killed =
+                cx.ctx
+                    .kill_clients_filtered(caller_id, id, addr.as_deref(), client_type, skip_me);
+            Frame::Integer(killed as i64)
+        }
     }
 }
 
@@ -461,15 +519,20 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
 
     if want("MEMORY") {
         if let Some(ref stats) = stats {
+            let peak = ctx.update_memory_peak(stats.used_bytes as u64) as usize;
             let _ = write!(
                 out,
                 "# Memory\r\n\
                  used_memory:{}\r\n\
-                 used_memory_human:{}\r\n",
+                 used_memory_human:{}\r\n\
+                 used_memory_peak:{peak}\r\n\
+                 used_memory_peak_human:{}\r\n",
                 stats.used_bytes,
                 human_bytes(stats.used_bytes),
+                human_bytes(peak),
             );
-            if let Some(rss) = get_rss_bytes() {
+            let rss = get_rss_bytes();
+            if let Some(rss) = rss {
                 let _ = write!(
                     out,
                     "used_memory_rss:{rss}\r\n\
@@ -477,6 +540,11 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
                     human_bytes(rss),
                 );
             }
+            let frag_ratio = match rss {
+                Some(rss) if stats.used_bytes > 0 => rss as f64 / stats.used_bytes as f64,
+                _ => 1.0,
+            };
+            let _ = write!(out, "mem_fragmentation_ratio:{frag_ratio:.2}\r\n");
             let max_bytes = ctx.max_memory_limit.load(Ordering::Relaxed) as usize;
             if max_bytes > 0 {
                 let effective = ember_core::memory::effective_limit(max_bytes);
@@ -531,11 +599,15 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
     if want("STATS") {
         let total_conns = ctx.connections_accepted.load(Ordering::Relaxed);
         let total_cmds = ctx.commands_processed.load(Ordering::Relaxed);
+        let ops_per_sec = ctx.ops_rate.ops_per_sec(total_cmds);
+        let rejected_conns = ctx.connections_rejected.load(Ordering::Relaxed);
         let _ = write!(
             out,
             "# Stats\r\n\
              total_connections_received:{total_conns}\r\n\
-             total_commands_processed:{total_cmds}\r\n",
+             total_commands_processed:{total_cmds}\r\n\
+             instantaneous_ops_per_sec:{ops_per_sec}\r\n\
+             rejected_connections:{rejected_conns}\r\n",
         );
         if let Some(ref stats) = stats {
             let _ = write!(

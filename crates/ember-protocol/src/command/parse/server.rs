@@ -1,6 +1,6 @@
 //! Parsers for server, connection, and ACL commands.
 
-use crate::command::Command;
+use crate::command::{ClientKillTarget, ClientType, Command};
 use crate::error::ProtocolError;
 use crate::types::Frame;
 
@@ -108,6 +108,29 @@ pub(super) fn parse_acl(args: &[Frame]) -> Result<Command, ProtocolError> {
             }),
             _ => Err(wrong_arity("ACL|CAT")),
         },
+        "LOG" => match rest {
+            [] => Ok(Command::AclLog {
+                count: None,
+                reset: false,
+            }),
+            [arg] => {
+                if extract_raw_bytes(arg)?.eq_ignore_ascii_case(b"RESET") {
+                    Ok(Command::AclLog {
+                        count: None,
+                        reset: true,
+                    })
+                } else {
+                    let count = parse_usize(arg, "ACL|LOG")?;
+                    Ok(Command::AclLog {
+                        count: Some(count),
+                        reset: false,
+                    })
+                }
+            }
+            _ => Err(wrong_arity("ACL|LOG")),
+        },
+        "SAVE" => parse_no_args("ACL|SAVE", rest, Command::AclSave),
+        "LOAD" => parse_no_args("ACL|LOAD", rest, Command::AclLoad),
         other => Err(ProtocolError::InvalidCommandFrame(format!(
             "unknown ACL subcommand '{other}'"
         ))),
@@ -173,6 +196,7 @@ pub(super) fn parse_client(args: &[Frame]) -> Result<Command, ProtocolError> {
         "ID" => Ok(Command::ClientId),
         "GETNAME" => Ok(Command::ClientGetName),
         "LIST" => Ok(Command::ClientList),
+        "KILL" => parse_client_kill(rest),
         "SETNAME" => {
             let Some(name_frame) = rest.first() else {
                 return Err(wrong_arity("CLIENT SETNAME"));
@@ -195,6 +219,84 @@ pub(super) fn parse_client(args: &[Frame]) -> Result<Command, ProtocolError> {
             "unknown CLIENT subcommand '{other}'"
         ))),
     }
+}
+
+fn parse_client_kill(args: &[Frame]) -> Result<Command, ProtocolError> {
+    if args.is_empty() {
+        return Err(wrong_arity("CLIENT KILL"));
+    }
+
+    if args.len() == 1 {
+        let mut kw = [0u8; MAX_KEYWORD_LEN];
+        if let Some(word) = super::try_uppercase_arg(&args[0], &mut kw)? {
+            if matches!(word, "ID" | "ADDR" | "TYPE" | "SKIPME") {
+                return Err(ProtocolError::InvalidCommandFrame("syntax error".into()));
+            }
+        }
+        return Ok(Command::ClientKill {
+            target: ClientKillTarget::Addr(extract_string(&args[0])?),
+        });
+    }
+
+    if !args.len().is_multiple_of(2) {
+        return Err(ProtocolError::InvalidCommandFrame("syntax error".into()));
+    }
+
+    let mut id = None;
+    let mut addr = None;
+    let mut client_type = None;
+    let mut skip_me = true;
+
+    for [key_frame, val_frame] in args.as_chunks::<2>().0 {
+        let mut kw = [0u8; MAX_KEYWORD_LEN];
+        let filter = uppercase_arg(key_frame, &mut kw)?;
+        match filter {
+            "ID" => {
+                id = Some(parse_u64(val_frame, "CLIENT KILL")?);
+            }
+            "ADDR" => {
+                addr = Some(extract_string(val_frame)?);
+            }
+            "TYPE" => {
+                let mut tkw = [0u8; MAX_KEYWORD_LEN];
+                let ty_upper = super::try_uppercase_arg(val_frame, &mut tkw)?;
+                client_type = Some(match ty_upper {
+                    Some("NORMAL") => ClientType::Normal,
+                    Some("PUBSUB") => ClientType::PubSub,
+                    Some("MASTER") => ClientType::Master,
+                    Some("REPLICA" | "SLAVE") => ClientType::Replica,
+                    _ => {
+                        let raw = extract_string(val_frame)?;
+                        return Err(ProtocolError::InvalidCommandFrame(format!(
+                            "Unknown client type '{raw}'"
+                        )));
+                    }
+                });
+            }
+            "SKIPME" => {
+                let raw = extract_raw_bytes(val_frame)?;
+                if raw.eq_ignore_ascii_case(b"YES") {
+                    skip_me = true;
+                } else if raw.eq_ignore_ascii_case(b"NO") {
+                    skip_me = false;
+                } else {
+                    return Err(ProtocolError::InvalidCommandFrame("syntax error".into()));
+                }
+            }
+            _ => {
+                return Err(ProtocolError::InvalidCommandFrame("syntax error".into()));
+            }
+        }
+    }
+
+    Ok(Command::ClientKill {
+        target: ClientKillTarget::Filter {
+            id,
+            addr,
+            client_type,
+            skip_me,
+        },
+    })
 }
 
 pub(super) fn parse_auth(args: &[Frame]) -> Result<Command, ProtocolError> {

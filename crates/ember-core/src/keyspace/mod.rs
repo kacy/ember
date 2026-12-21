@@ -37,6 +37,7 @@ pub(crate) use list::PopIfOutcome;
 #[cfg(feature = "protobuf")]
 pub use proto::ProtoFindOpts;
 pub use string::{ExpiryUpdate, SetCondition};
+pub(crate) use zset::ZPopIfOutcome;
 
 const WRONGTYPE_MSG: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 const OOM_MSG: &str = "OOM command not allowed when used memory > 'maxmemory'";

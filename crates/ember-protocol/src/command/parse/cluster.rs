@@ -31,6 +31,9 @@ pub(super) fn parse_cluster(args: &[Frame]) -> Result<Command, ProtocolError> {
         "REPLICATE" => parse_key_only("CLUSTER REPLICATE", rest, |node_id| {
             Command::ClusterReplicate { node_id }
         }),
+        "REPLICAS" => parse_key_only("CLUSTER REPLICAS", rest, |node_id| {
+            Command::ClusterReplicas { node_id }
+        }),
         "SETSLOT" => parse_cluster_setslot(rest),
         "MEET" => {
             if rest.len() != 2 {

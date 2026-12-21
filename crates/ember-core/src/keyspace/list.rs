@@ -49,9 +49,21 @@ impl Keyspace {
         self.list_push(key, values, ListSide::Left)
     }
 
+    /// Pushes one or more values to the head (left) of a list only if `key`
+    /// already exists as a list. Returns `0` when the key does not exist.
+    pub fn lpushx(&mut self, key: &str, values: &[Bytes]) -> Result<usize, WriteError> {
+        self.list_push_existing(key, values, ListSide::Left)
+    }
+
     /// Pushes one or more values to the tail (right) of a list.
     pub fn rpush(&mut self, key: &str, values: &[Bytes]) -> Result<usize, WriteError> {
         self.list_push(key, values, ListSide::Right)
+    }
+
+    /// Pushes one or more values to the tail (right) of a list only if `key`
+    /// already exists as a list. Returns `0` when the key does not exist.
+    pub fn rpushx(&mut self, key: &str, values: &[Bytes]) -> Result<usize, WriteError> {
+        self.list_push_existing(key, values, ListSide::Right)
     }
 
     /// Pops a value from the head (left) of a list.
@@ -417,6 +429,53 @@ impl Keyspace {
             }
             (list.len(), !values.is_empty())
         })
+    }
+
+    /// Internal push implementation shared by lpushx/rpushx.
+    fn list_push_existing(
+        &mut self,
+        key: &str,
+        values: &[Bytes],
+        side: ListSide,
+    ) -> Result<usize, WriteError> {
+        let Some(idx) = self.live_index(key) else {
+            return Ok(0);
+        };
+        if self.entries[idx].value.as_list().is_none() {
+            return Err(WriteError::WrongType);
+        }
+        if values.is_empty() {
+            return Ok(self.entries[idx].value.as_list().map_or(0, ListValue::len));
+        }
+        let increase: usize = values.iter().fold(0usize, |acc, v| {
+            acc.saturating_add(memory::VECDEQUE_ELEMENT_OVERHEAD)
+                .saturating_add(v.len())
+        });
+        let evicted_before = self.evicted_total;
+        if !self.enforce_memory_limit(key, increase) {
+            return Err(WriteError::OutOfMemory);
+        }
+        let idx = if self.evicted_total == evicted_before {
+            idx
+        } else {
+            let Some(i) = self.entries.get_index_of(key) else {
+                return Ok(0);
+            };
+            i
+        };
+        let track_access = self.track_access;
+        let entry = &mut self.entries[idx];
+        let old_size = entry.entry_size(key);
+        let list = entry.value.as_list_mut().ok_or(WriteError::WrongType)?;
+        for value in values {
+            list.push(side, value.clone());
+        }
+        let new_len = list.len();
+        entry.touch(track_access);
+        let new_size = entry.entry_size(key);
+        self.memory.adjust(old_size, new_size);
+        self.bump_version(key);
+        Ok(new_len)
     }
 
     /// Atomically pops a value from `source` and pushes it to `destination`.
@@ -1357,5 +1416,45 @@ mod tests {
         ks.set("s".into(), Bytes::from("hello"), None, SetCondition::Always);
         assert!(ks.lpop_count("s", 1).is_err());
         assert!(ks.lpop_count("s", 0).is_err());
+    }
+
+    #[test]
+    fn lpushx_and_rpushx_behavior() {
+        let mut ks = Keyspace::new();
+        assert_eq!(ks.lpushx("missing", &[Bytes::from("a")]).unwrap(), 0);
+        assert_eq!(ks.rpushx("missing", &[Bytes::from("a")]).unwrap(), 0);
+        assert!(!ks.exists("missing"));
+
+        ks.set("s".into(), Bytes::from("str"), None, SetCondition::Always);
+        assert_eq!(
+            ks.lpushx("s", &[Bytes::from("a")]),
+            Err(WriteError::WrongType)
+        );
+        assert_eq!(
+            ks.rpushx("s", &[Bytes::from("a")]),
+            Err(WriteError::WrongType)
+        );
+
+        ks.rpush("l", &[Bytes::from("m")]).unwrap();
+        assert_eq!(
+            ks.lpushx("l", &[Bytes::from("b"), Bytes::from("a")])
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            ks.rpushx("l", &[Bytes::from("c"), Bytes::from("d")])
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            ks.lrange("l", 0, -1).unwrap(),
+            vec![
+                Bytes::from("a"),
+                Bytes::from("b"),
+                Bytes::from("m"),
+                Bytes::from("c"),
+                Bytes::from("d")
+            ]
+        );
     }
 }

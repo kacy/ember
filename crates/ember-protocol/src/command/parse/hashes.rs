@@ -6,10 +6,12 @@ use crate::types::Frame;
 
 use super::{extract_bytes, extract_string, parse_f64, parse_i64, wrong_arity};
 
-pub(super) fn parse_hset(args: &[Frame]) -> Result<Command, ProtocolError> {
-    // HSET key field value [field value ...]
+fn parse_hash_set_fields(
+    args: &[Frame],
+    cmd: &'static str,
+) -> Result<(String, Vec<(String, bytes::Bytes)>), ProtocolError> {
     if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
-        return Err(wrong_arity("HSET"));
+        return Err(wrong_arity(cmd));
     }
 
     let key = extract_string(&args[0])?;
@@ -19,7 +21,19 @@ pub(super) fn parse_hset(args: &[Frame]) -> Result<Command, ProtocolError> {
         fields.push((extract_string(f)?, extract_bytes(v)?));
     }
 
+    Ok((key, fields))
+}
+
+pub(super) fn parse_hset(args: &[Frame]) -> Result<Command, ProtocolError> {
+    // HSET key field value [field value ...]
+    let (key, fields) = parse_hash_set_fields(args, "HSET")?;
     Ok(Command::HSet { key, fields })
+}
+
+pub(super) fn parse_hmset(args: &[Frame]) -> Result<Command, ProtocolError> {
+    // HMSET key field value [field value ...]
+    let (key, fields) = parse_hash_set_fields(args, "HMSET")?;
+    Ok(Command::HMSet { key, fields })
 }
 
 pub(super) fn parse_hincrby(args: &[Frame]) -> Result<Command, ProtocolError> {

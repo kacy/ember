@@ -877,3 +877,259 @@ async fn keys_with_the_same_hash_tag_can_be_renamed_and_copied() {
     assert_eq!(c.get_int(&["COPY", "{user:1}:b", "{user:1}:c"]).await, 1);
     assert_eq!(c.get_bulk(&["GET", "{user:1}:c"]).await, Some("v".into()));
 }
+
+/// Parses `CLIENT LIST` lines into `(id, addr, name)` tuples.
+fn parse_client_list(raw: &str) -> Vec<(u64, String, String)> {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let mut id = 0u64;
+            let mut addr = String::new();
+            let mut name = String::new();
+            for token in line.split_whitespace() {
+                if let Some((k, v)) = token.split_once('=') {
+                    match k {
+                        "id" => id = v.parse().unwrap(),
+                        "addr" => addr = v.to_owned(),
+                        "name" => name = v.to_owned(),
+                        _ => {}
+                    }
+                }
+            }
+            (id, addr, name)
+        })
+        .collect()
+}
+
+/// Parses `INFO` `key:value` lines into a map (ignoring `#` headers and blank lines).
+fn parse_info_map(raw: &str) -> std::collections::HashMap<String, String> {
+    raw.lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn client_kill_legacy_and_filter_forms() {
+    let server = TestServer::start();
+    let mut admin = server.connect().await;
+    let mut v1 = server.connect().await;
+    let mut v2 = server.connect().await;
+    let mut v3 = server.connect().await;
+
+    admin.ok(&["CLIENT", "SETNAME", "admin"]).await;
+    v1.ok(&["CLIENT", "SETNAME", "v1"]).await;
+    v2.ok(&["CLIENT", "SETNAME", "v2"]).await;
+    v3.ok(&["CLIENT", "SETNAME", "v3"]).await;
+
+    let list_raw = admin.get_bulk(&["CLIENT", "LIST"]).await.unwrap();
+    let entries = parse_client_list(&list_raw);
+    let find = |target: &str| {
+        entries
+            .iter()
+            .find(|(_, _, name)| name == target)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing client {target} in:\n{list_raw}"))
+    };
+    let (admin_id, _, _) = find("admin");
+    let (_, v1_addr, _) = find("v1");
+    let (v2_id, _, _) = find("v2");
+
+    // 1. Legacy form: CLIENT KILL ip:port -> +OK and closes victim immediately.
+    admin.ok(&["CLIENT", "KILL", &v1_addr]).await;
+    assert!(v1.closed().await, "v1 was not closed by legacy CLIENT KILL");
+
+    // Unknown addr returns error.
+    let err = admin.err(&["CLIENT", "KILL", "127.0.0.1:1"]).await;
+    assert!(err.contains("No such client"), "{err}");
+
+    // 2. Filter form by ID -> integer count = 1.
+    assert_eq!(
+        admin
+            .get_int(&["CLIENT", "KILL", "ID", &v2_id.to_string()])
+            .await,
+        1
+    );
+    assert!(v2.closed().await, "v2 was not closed by CLIENT KILL ID");
+
+    // 3. Filter form TYPE normal skips caller by default (SKIPME yes).
+    assert_eq!(
+        admin.get_int(&["CLIENT", "KILL", "TYPE", "normal"]).await,
+        1
+    );
+    assert!(v3.closed().await, "v3 was not closed by CLIENT KILL TYPE");
+    assert_eq!(admin.cmd(&["PING"]).await, Frame::Simple("PONG".into()));
+
+    // 4. Killing a client blocked in BLPOP or BZPOPMIN closes it cleanly without losing items.
+    let mut blocked_list = server.connect().await;
+    blocked_list
+        .write_raw(&resp(&["BLPOP", "list_killed", "30"]))
+        .await;
+    let mut blocked_zset = server.connect().await;
+    blocked_zset
+        .write_raw(&resp(&["BZPOPMIN", "z_killed", "30"]))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        admin.get_int(&["CLIENT", "KILL", "TYPE", "normal"]).await,
+        2
+    );
+    assert!(
+        blocked_list.closed().await,
+        "blocked BLPOP client was not closed by CLIENT KILL"
+    );
+    assert!(
+        blocked_zset.closed().await,
+        "blocked BZPOPMIN client was not closed by CLIENT KILL"
+    );
+    // Elements added afterwards must remain intact (not delivered to killed waiters).
+    assert_eq!(admin.get_int(&["RPUSH", "list_killed", "alive"]).await, 1);
+    assert_eq!(admin.get_int(&["LLEN", "list_killed"]).await, 1);
+    assert_eq!(admin.get_int(&["ZADD", "z_killed", "1", "alive"]).await, 1);
+    assert_eq!(admin.get_int(&["ZCARD", "z_killed"]).await, 1);
+
+    // 5. Explicit SKIPME YES skips self; SKIPME NO returns :1 and closes self.
+    assert_eq!(
+        admin
+            .get_int(&[
+                "CLIENT",
+                "KILL",
+                "ID",
+                &admin_id.to_string(),
+                "SKIPME",
+                "YES"
+            ])
+            .await,
+        0
+    );
+    assert_eq!(
+        admin
+            .get_int(&[
+                "CLIENT",
+                "KILL",
+                "ID",
+                &admin_id.to_string(),
+                "SKIPME",
+                "NO"
+            ])
+            .await,
+        1
+    );
+    assert!(
+        admin.closed().await,
+        "admin connection was not closed after SKIPME NO self-kill"
+    );
+}
+
+#[tokio::test]
+async fn info_stats_and_memory_observability_counters() {
+    use tokio::io::AsyncReadExt;
+
+    let server = TestServer::start_with(ServerOptions {
+        maxclients: Some(2),
+        ..Default::default()
+    });
+
+    let mut c1 = server.connect().await;
+    let mut c2 = server.connect().await;
+    // Confirm both connections are accepted and active.
+    assert_eq!(c1.cmd(&["PING"]).await, Frame::Simple("PONG".into()));
+    assert_eq!(c2.cmd(&["PING"]).await, Frame::Simple("PONG".into()));
+
+    // 3rd connection exceeds maxclients=2 -> rejected and counter increments.
+    let mut rejected = tokio::net::TcpStream::connect(("127.0.0.1", server.port))
+        .await
+        .unwrap();
+    let mut tmp = [0u8; 64];
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rejected.read(&mut tmp)).await;
+    drop(rejected);
+    drop(c2);
+
+    // Perform hits, misses, and allocate a large value so memory peak is observable.
+    let payload = "x".repeat(64 * 1024);
+    c1.ok(&["SET", "bigkey", &payload]).await;
+    assert!(c1.get_bulk(&["GET", "bigkey"]).await.is_some());
+    assert!(c1.get_bulk(&["GET", "missing_key"]).await.is_none());
+
+    // Wait just past one 1-second ops_rate sampler tick so instantaneous_ops_per_sec
+    // is sampled cleanly from the 16-sample ring.
+    tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+
+    let stats_raw = c1.get_bulk(&["INFO", "stats"]).await.unwrap();
+    let stats = parse_info_map(&stats_raw);
+    for required in [
+        "total_connections_received",
+        "total_commands_processed",
+        "instantaneous_ops_per_sec",
+        "rejected_connections",
+        "expired_keys",
+        "evicted_keys",
+        "keyspace_hits",
+        "keyspace_misses",
+    ] {
+        assert!(
+            stats.contains_key(required),
+            "INFO stats missing '{required}':\n{stats_raw}"
+        );
+    }
+    assert!(stats["total_connections_received"].parse::<u64>().unwrap() >= 2);
+    assert!(stats["total_commands_processed"].parse::<u64>().unwrap() >= 4);
+    assert!(stats["instantaneous_ops_per_sec"].parse::<u64>().unwrap() >= 1);
+    assert!(
+        stats["rejected_connections"].parse::<u64>().unwrap() >= 1,
+        "expected rejected_connections >= 1:\n{stats_raw}"
+    );
+    assert!(stats["keyspace_hits"].parse::<u64>().unwrap() >= 1);
+    assert!(stats["keyspace_misses"].parse::<u64>().unwrap() >= 1);
+
+    let mem_raw = c1.get_bulk(&["INFO", "memory"]).await.unwrap();
+    let mem = parse_info_map(&mem_raw);
+    let used_before: u64 = mem["used_memory"].parse().unwrap();
+    let peak_before: u64 = mem["used_memory_peak"].parse().unwrap();
+    assert!(used_before > 0);
+    assert!(peak_before >= used_before);
+    assert!(!mem["used_memory_peak_human"].is_empty());
+    let frag = &mem["mem_fragmentation_ratio"];
+    assert_eq!(
+        frag.split('.').nth(1).map(str::len),
+        Some(2),
+        "mem_fragmentation_ratio should have 2 decimal places, got '{frag}'"
+    );
+    assert!(frag.parse::<f64>().unwrap() > 0.0);
+
+    // Deleting the big key reduces used_memory, but used_memory_peak stays >= peak_before.
+    assert_eq!(c1.get_int(&["DEL", "bigkey"]).await, 1);
+    let mem_after = parse_info_map(&c1.get_bulk(&["INFO", "memory"]).await.unwrap());
+    let used_after: u64 = mem_after["used_memory"].parse().unwrap();
+    let peak_after: u64 = mem_after["used_memory_peak"].parse().unwrap();
+    assert!(used_after < used_before);
+    assert!(peak_after >= peak_before);
+}
+
+#[tokio::test]
+async fn renamenx_behavior_and_ttl_preservation() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    // Missing source -> ERR no such key
+    let err = c.err(&["RENAMENX", "{rn}:missing", "{rn}:dest"]).await;
+    assert!(err.contains("no such key"), "{err}");
+
+    // Rename onto missing target -> 1, preserves value and TTL
+    c.ok(&["SET", "{rn}:a", "val-a", "EX", "120"]).await;
+    assert_eq!(c.get_int(&["RENAMENX", "{rn}:a", "{rn}:b"]).await, 1);
+    assert_eq!(c.get_bulk(&["GET", "{rn}:a"]).await, None);
+    assert_eq!(c.get_bulk(&["GET", "{rn}:b"]).await, Some("val-a".into()));
+    assert!(c.get_int(&["TTL", "{rn}:b"]).await > 0);
+
+    // Rename onto existing target -> 0, leaves both untouched
+    c.ok(&["SET", "{rn}:c", "val-c"]).await;
+    assert_eq!(c.get_int(&["RENAMENX", "{rn}:b", "{rn}:c"]).await, 0);
+    assert_eq!(c.get_bulk(&["GET", "{rn}:b"]).await, Some("val-a".into()));
+    assert_eq!(c.get_bulk(&["GET", "{rn}:c"]).await, Some("val-c".into()));
+
+    // Renaming a key to itself -> 0, key remains intact
+    assert_eq!(c.get_int(&["RENAMENX", "{rn}:b", "{rn}:b"]).await, 0);
+    assert_eq!(c.get_bulk(&["GET", "{rn}:b"]).await, Some("val-a".into()));
+}

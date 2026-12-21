@@ -1171,3 +1171,108 @@ async fn a_replica_keeps_up_with_writes_during_its_full_sync() {
     assert!(info.contains("connected_replicas:1"), "{info}");
     assert!(info.contains("sync_full:1"), "the replica resynced: {info}");
 }
+
+#[tokio::test]
+async fn cluster_replicas_disabled_in_standalone_mode() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    let err = c
+        .err(&[
+            "CLUSTER",
+            "REPLICAS",
+            "00000000-0000-0000-0000-000000000000",
+        ])
+        .await;
+    assert!(err.contains("cluster support disabled"), "{err}");
+}
+
+#[tokio::test]
+async fn cluster_replicas_lists_attached_replicas_and_validates_target() {
+    use std::time::{Duration, Instant};
+
+    let primary = cluster_server();
+    let replica = cluster_server_empty();
+    let mut c0 = primary.connect().await;
+    let mut c1 = replica.connect().await;
+
+    let primary_id = c0.get_bulk(&["CLUSTER", "MYID"]).await.unwrap();
+    let replica_id = c1.get_bulk(&["CLUSTER", "MYID"]).await.unwrap();
+
+    // Primary with no replicas returns an empty array.
+    assert_eq!(
+        c0.cmd(&["CLUSTER", "REPLICAS", &primary_id]).await,
+        Frame::Array(vec![])
+    );
+
+    // Invalid and unknown node IDs return errors.
+    let err = c0.err(&["CLUSTER", "REPLICAS", "not-a-node-id"]).await;
+    assert!(err.contains("Invalid node ID"), "{err}");
+    let err = c0
+        .err(&[
+            "CLUSTER",
+            "REPLICAS",
+            "00000000-0000-0000-0000-000000000000",
+        ])
+        .await;
+    assert!(err.contains("Unknown node ID"), "{err}");
+
+    // Attach replica to primary.
+    c0.ok(&["CLUSTER", "MEET", "127.0.0.1", &replica.port.to_string()])
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !matches!(
+        c1.cmd(&["CLUSTER", "REPLICATE", &primary_id]).await,
+        Frame::Simple(_)
+    ) {
+        assert!(
+            Instant::now() <= deadline,
+            "replica never learned the primary"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Poll until gossip propagates the replica role back to the primary.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let replica_line = loop {
+        if let Frame::Array(entries) = c0.cmd(&["CLUSTER", "REPLICAS", &primary_id]).await {
+            if entries.len() == 1 {
+                if let Frame::Bulk(b) = &entries[0] {
+                    break String::from_utf8_lossy(b).into_owned();
+                }
+            }
+        }
+        assert!(
+            Instant::now() <= deadline,
+            "primary never reported replica in CLUSTER REPLICAS"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+
+    assert!(
+        replica_line.starts_with(&replica_id),
+        "expected replica id {replica_id}, got: {replica_line}"
+    );
+    assert!(
+        replica_line.contains(&format!("127.0.0.1:{}", replica.port)),
+        "expected replica addr in: {replica_line}"
+    );
+    assert!(
+        replica_line.contains(" slave "),
+        "expected slave flag in: {replica_line}"
+    );
+    assert!(
+        replica_line.contains(&primary_id),
+        "expected primary id {primary_id} in: {replica_line}"
+    );
+    assert!(
+        replica_line.contains(" connected"),
+        "expected connected link state in: {replica_line}"
+    );
+
+    // Asking for replicas of a replica returns an error.
+    let err = c0.err(&["CLUSTER", "REPLICAS", &replica_id]).await;
+    assert!(err.contains("not a master"), "{err}");
+    let err = c1.err(&["CLUSTER", "REPLICAS", &replica_id]).await;
+    assert!(err.contains("not a master"), "{err}");
+}

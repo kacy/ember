@@ -22,7 +22,9 @@ use crate::metrics::on_auth_failure;
 use crate::monitor::is_monitor_frame;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
-use crate::session::{is_allowed_before_auth, is_auth_frame, is_command_frame, Session};
+use crate::session::{
+    is_allowed_before_auth, is_auth_frame, is_command_frame, AclAuditContext, Session,
+};
 use crate::slowlog::SlowLog;
 use crate::validation::validate_command_sizes;
 use crate::write_timeout::WriteTimeout;
@@ -80,6 +82,7 @@ pub(crate) struct ConnectionArgs<'a> {
     pub slow_log: &'a SlowLog,
     pub pubsub: &'a Arc<PubSubManager>,
     pub client_id: u64,
+    pub kill_rx: watch::Receiver<bool>,
 }
 
 /// Shared per-connection dependencies bundled to avoid long parameter lists.
@@ -102,6 +105,16 @@ impl<'a> ConnDeps<'a> {
             pubsub: self.pubsub,
             slow_log: self.slow_log,
             session,
+        }
+    }
+
+    #[inline]
+    pub(super) fn audit(&self, context: &'static str) -> AclAuditContext<'a> {
+        AclAuditContext {
+            ctx: self.ctx,
+            context,
+            client_id: self.client_id,
+            peer_addr: self.peer_addr,
         }
     }
 }
@@ -139,6 +152,8 @@ pub(super) enum ResponseTag {
     StripScores,
     /// Return only the first element or `Null` when `COUNT` was omitted (`LPOS`, `HRANDFIELD`, `ZRANDMEMBER`).
     FirstOrNull,
+    /// Map `ShardResponse::Len(_)` to `Frame::Simple("OK")` (`HMSET`).
+    LenAsOk,
     /// Map `ShardResponse::Ok` to `Frame::Integer(1)` (`PROTO.DELFIELD`).
     #[cfg(feature = "protobuf")]
     OkAsOne,
@@ -196,7 +211,7 @@ where
         peer_addr: &peer_addr_str,
         client_id: args.client_id,
     };
-    let mut conn = ConnState::new(stream, deps);
+    let mut conn = ConnState::new(stream, deps, args.kill_rx);
     conn.run().await
 }
 
@@ -226,6 +241,8 @@ struct ConnState<'a, S> {
     reusable_tx: mpsc::Sender<ShardResponse>,
     reusable_rx: mpsc::Receiver<ShardResponse>,
     shutdown: watch::Receiver<bool>,
+    /// Signaled by `CLIENT KILL` to close this connection promptly.
+    kill_rx: watch::Receiver<bool>,
     /// Armed while `buf` contains an incomplete frame so trickling 1 byte per
     /// second cannot extend the read timeout indefinitely (Slowloris defense).
     partial_frame_deadline: Option<tokio::time::Instant>,
@@ -239,7 +256,7 @@ impl<'a, S> ConnState<'a, S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    fn new(stream: S, deps: ConnDeps<'a>) -> Self {
+    fn new(stream: S, deps: ConnDeps<'a>, kill_rx: watch::Receiver<bool>) -> Self {
         // `timeout 0` (`None`) keeps idle clients forever, but a client that stops
         // reading its replies still gets cut off so it cannot hold buffers forever.
         let write_timeout = deps
@@ -263,6 +280,7 @@ where
             reusable_tx,
             reusable_rx,
             shutdown: deps.ctx.shutdown.clone(),
+            kill_rx,
             partial_frame_deadline: None,
             skip_read: false,
             deps,
@@ -288,6 +306,9 @@ where
             // QUIT from the previous batch: every reply before it is written
             if self.quit_requested {
                 let _ = self.stream.write_all(b"+OK\r\n").await;
+                return Ok(());
+            }
+            if *self.kill_rx.borrow() {
                 return Ok(());
             }
 
@@ -340,37 +361,45 @@ where
 
             if !self.out.is_empty() {
                 self.stream.write_all(&self.out).await?;
+                if *self.kill_rx.borrow() {
+                    return Ok(());
+                }
                 self.skip_read |= try_nonblocking_read(&mut self.stream, &mut self.buf).await;
             }
         }
     }
 
     /// Reads more bytes into `self.buf` unless `skip_read` is set, enforcing
-    /// idle/partial-frame timeouts and the pre/post-auth buffer size cap.
+    /// idle/partial-frame timeouts, `CLIENT KILL`, and the pre/post-auth buffer size cap.
     ///
     /// Returns `Ok(false)` when the connection should close cleanly.
     async fn read_into_buf(&mut self) -> io::Result<bool> {
+        if *self.kill_rx.borrow() {
+            return Ok(false);
+        }
         if !self.skip_read {
-            // read some data — returns 0 on clean disconnect, times out
-            // after partial_frame_deadline (when a partial frame is in progress)
-            // or idle_timeout (when idle between commands)
-            let read_result = if let Some(deadline) = self.partial_frame_deadline {
-                match tokio::time::timeout_at(deadline, self.stream.read_buf(&mut self.buf)).await {
-                    Ok(res) => res,
-                    Err(_) => return Ok(false), // slow partial frame — close silently
-                }
-            } else {
-                match self.deps.ctx.limits.idle_timeout {
-                    Some(timeout) => {
-                        match tokio::time::timeout(timeout, self.stream.read_buf(&mut self.buf))
+            // read some data — returns 0 on clean disconnect, closes immediately
+            // if killed via CLIENT KILL, or times out after partial_frame_deadline /
+            // idle_timeout
+            let read_result = tokio::select! {
+                biased;
+                _ = crate::server::wait_killed(&mut self.kill_rx) => return Ok(false),
+                res = async {
+                    if let Some(deadline) = self.partial_frame_deadline {
+                        tokio::time::timeout_at(deadline, self.stream.read_buf(&mut self.buf))
                             .await
-                        {
-                            Ok(res) => res,
-                            Err(_) => return Ok(false), // idle timeout — close silently
-                        }
+                            .ok()
+                    } else if let Some(timeout) = self.deps.ctx.limits.idle_timeout {
+                        tokio::time::timeout(timeout, self.stream.read_buf(&mut self.buf))
+                            .await
+                            .ok()
+                    } else {
+                        Some(self.stream.read_buf(&mut self.buf).await)
                     }
-                    None => self.stream.read_buf(&mut self.buf).await,
-                }
+                } => match res {
+                    Some(res) => res,
+                    None => return Ok(false),
+                },
             };
             if read_result? == 0 {
                 return Ok(false);
@@ -478,7 +507,9 @@ where
             if is_auth_frame(&frame) {
                 // AUTH uses up ASKING like any other command
                 self.asking = false;
-                let (reply, ok) = self.session.auth(frame, ctx);
+                let (reply, ok) = self
+                    .session
+                    .auth_audited(frame, self.deps.audit("toplevel"));
                 serialize_reply(&reply, &mut self.out, max_reply_bytes);
                 if !ok {
                     self.auth_failures = self.auth_failures.saturating_add(1);
@@ -744,7 +775,10 @@ where
             return Ok(true);
         }
 
-        let cmd = match self.session.parse_and_check(frame) {
+        let cmd = match self
+            .session
+            .parse_and_check_audited(frame, self.deps.audit("toplevel"))
+        {
             Ok(cmd) => cmd,
             Err(err) => {
                 serialize_reply(&err, &mut self.out, max_reply_bytes);
@@ -767,6 +801,7 @@ where
                     &mut self.buf,
                     ctx,
                     &mut self.session,
+                    &mut self.kill_rx,
                 )
                 .await?;
                 Ok(false)
@@ -779,16 +814,31 @@ where
                     serialize_reply(&err, &mut self.out, max_reply_bytes);
                     return Ok(true);
                 }
+                struct PubSubFlagGuard<'b> {
+                    ctx: &'b ServerContext,
+                    client_id: u64,
+                }
+                impl Drop for PubSubFlagGuard<'_> {
+                    fn drop(&mut self) {
+                        self.ctx.set_client_pubsub(self.client_id, false);
+                    }
+                }
+                ctx.set_client_pubsub(self.deps.client_id, true);
+                let _pubsub_guard = PubSubFlagGuard {
+                    ctx,
+                    client_id: self.deps.client_id,
+                };
                 let exit = handler::handle_subscriber_mode(
                     &mut self.stream,
                     &mut self.buf,
                     &mut self.out,
-                    ctx,
-                    self.deps.pubsub,
+                    &self.deps,
                     &mut self.session,
+                    &mut self.kill_rx,
                     cmd,
                 )
                 .await?;
+                drop(_pubsub_guard);
                 if let handler::SubscriberExit::Close = exit {
                     return Ok(false);
                 }
@@ -804,6 +854,7 @@ where
                     &mut self.session,
                     &mut self.stream,
                     &mut self.buf,
+                    &mut self.kill_rx,
                 )
                 .await
                 {
@@ -978,9 +1029,9 @@ pub(super) fn is_transaction_frame(frame: &Frame) -> bool {
     )
 }
 
-/// Checks if a raw frame is a BLPOP or BRPOP command.
+/// Checks if a raw frame is a blocking pop command (`BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`).
 pub(super) fn is_blocking_pop_frame(frame: &Frame) -> bool {
-    is_command_frame(frame, &[b"BLPOP", b"BRPOP"])
+    is_command_frame(frame, &[b"BLPOP", b"BRPOP", b"BZPOPMIN", b"BZPOPMAX"])
 }
 
 /// Checks if a raw frame is MONITOR, a (P)(UN)SUBSCRIBE or a blocking pop:

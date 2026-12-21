@@ -1453,3 +1453,55 @@ async fn cluster_forget_bans_rejoin_until_expiry() {
         assert!(coord.lock_forgotten().is_empty());
     }
 }
+
+#[test]
+fn cluster_replicas_lists_replicas_and_validates_target() {
+    let coord = test_coordinator_bootstrapped();
+    let local_id = coord.local_id;
+
+    // Primary with no replicas returns an empty array.
+    assert_eq!(
+        coord.cluster_replicas(&local_id.to_string()),
+        Frame::Array(vec![])
+    );
+
+    // Invalid and unknown node IDs return errors.
+    assert!(matches!(
+        coord.cluster_replicas("not-a-uuid"),
+        Frame::Error(msg) if msg.contains("Invalid node ID")
+    ));
+    assert!(matches!(
+        coord.cluster_replicas(&NodeId::new().to_string()),
+        Frame::Error(msg) if msg.contains("Unknown node ID")
+    ));
+
+    let r1 = add_replica(&coord, local_id);
+    let r2 = add_replica(&coord, local_id);
+    let other_primary = add_primary(&coord, false);
+    let _other_replica = add_replica(&coord, other_primary);
+
+    // Asking for replicas of a replica returns an error.
+    assert!(matches!(
+        coord.cluster_replicas(&r1.to_string()),
+        Frame::Error(msg) if msg.contains("not a master")
+    ));
+
+    // Asking for replicas of the primary returns CLUSTER NODES lines for r1 and r2 only.
+    let Frame::Array(entries) = coord.cluster_replicas(&local_id.to_string()) else {
+        panic!("expected array frame");
+    };
+    assert_eq!(entries.len(), 2);
+    let lines: Vec<String> = entries
+        .into_iter()
+        .map(|f| match f {
+            Frame::Bulk(b) => String::from_utf8(b.to_vec()).unwrap(),
+            other => panic!("expected bulk frame, got {other:?}"),
+        })
+        .collect();
+    assert!(lines.iter().any(|l| l.starts_with(&r1.to_string())
+        && l.contains(" slave ")
+        && l.contains(&local_id.to_string())));
+    assert!(lines.iter().any(|l| l.starts_with(&r2.to_string())
+        && l.contains(" slave ")
+        && l.contains(&local_id.to_string())));
+}

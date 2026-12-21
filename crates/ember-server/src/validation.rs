@@ -159,7 +159,10 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
                 return Some(err);
             }
         }
-        Command::LPush { values, .. } | Command::RPush { values, .. } => {
+        Command::LPush { values, .. }
+        | Command::LPushX { values, .. }
+        | Command::RPush { values, .. }
+        | Command::RPushX { values, .. } => {
             let mut total = 0usize;
             for v in values {
                 if let Some(err) = check_val(v.len()) {
@@ -171,7 +174,7 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
                 return Some(err);
             }
         }
-        Command::HSet { fields, .. } => {
+        Command::HSet { fields, .. } | Command::HMSet { fields, .. } => {
             let mut total = 0usize;
             for (f, v) in fields {
                 if let Some(err) = check_val(v.len()) {
@@ -387,6 +390,18 @@ mod tests {
                 key: "k".into(),
                 index: 0,
                 value: big.clone(),
+            },
+            Command::LPushX {
+                key: "k".into(),
+                values: vec![big.clone()],
+            },
+            Command::RPushX {
+                key: "k".into(),
+                values: vec![big.clone()],
+            },
+            Command::HMSet {
+                key: "k".into(),
+                fields: vec![("f".into(), big.clone())],
             },
             Command::LInsert {
                 key: "k".into(),

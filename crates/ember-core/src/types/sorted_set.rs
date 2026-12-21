@@ -21,7 +21,7 @@ use ordered_float::OrderedFloat;
 
 use super::block_list::BlockList;
 
-pub use ember_protocol::command::ScoreBound;
+pub use ember_protocol::command::{LexBound, ScoreBound};
 
 /// Flags that control ZADD behavior.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -223,6 +223,58 @@ impl SortedSet {
     pub fn count_by_score(&self, min: ScoreBound, max: ScoreBound) -> usize {
         let (start, end) = self.score_range(&min, &max);
         end - start
+    }
+
+    /// Returns members whose names fall within the lexicographical range `[min, max]`.
+    ///
+    /// When all members share the same score (the standard Redis precondition for
+    /// lex queries), runs in O(log n + k) using binary search over the block list.
+    /// When scores differ, falls back to filtering in sorted order.
+    pub fn range_by_lex(
+        &self,
+        min: &LexBound,
+        max: &LexBound,
+        offset: usize,
+        count: Option<usize>,
+    ) -> Vec<&str> {
+        if self.is_empty() || lex_bounds_empty(min, max) {
+            return Vec::new();
+        }
+        if self.all_scores_equal() {
+            let (start, end) = self.lex_range(min, max);
+            collect_limited_members(
+                self.sorted.range(start, end).map(|(_, m)| &**m),
+                offset,
+                count,
+            )
+        } else {
+            collect_limited_members(
+                self.sorted
+                    .iter()
+                    .map(|(_, m)| &**m)
+                    .filter(|m| matches_lex(m, min, max)),
+                offset,
+                count,
+            )
+        }
+    }
+
+    /// Counts members whose names fall within the lexicographical range `[min, max]`.
+    ///
+    /// Runs in O(log n) when all members share the same score.
+    pub fn count_by_lex(&self, min: &LexBound, max: &LexBound) -> usize {
+        if self.is_empty() || lex_bounds_empty(min, max) {
+            return 0;
+        }
+        if self.all_scores_equal() {
+            let (start, end) = self.lex_range(min, max);
+            end - start
+        } else {
+            self.sorted
+                .iter()
+                .filter(|(_, m)| matches_lex(m, min, max))
+                .count()
+        }
     }
 
     /// Increments the score of a member by `delta`. If the member doesn't
@@ -430,6 +482,80 @@ impl SortedSet {
                 self.sorted.partition_point(|(s, _)| *s < target)
             }
         }
+    }
+
+    /// Returns `true` when every entry in `self.sorted` has the same score.
+    /// Because `self.sorted` is ordered by `(score, member)`, checking the
+    /// first and last elements is O(1).
+    fn all_scores_equal(&self) -> bool {
+        let len = self.sorted.len();
+        if len <= 1 {
+            return true;
+        }
+        self.sorted.get(0).map(|(s, _)| *s) == self.sorted.get(len - 1).map(|(s, _)| *s)
+    }
+
+    /// Returns the half-open rank range `start..end` matching `[min, max]`
+    /// under the precondition that all scores are equal.
+    fn lex_range(&self, min: &LexBound, max: &LexBound) -> (usize, usize) {
+        let start = match min {
+            LexBound::NegInf => 0,
+            LexBound::PosInf => self.sorted.len(),
+            LexBound::Inclusive(v) => self.sorted.partition_point(|(_, m)| &**m < v.as_str()),
+            LexBound::Exclusive(v) => self.sorted.partition_point(|(_, m)| &**m <= v.as_str()),
+        };
+        let end = match max {
+            LexBound::NegInf => 0,
+            LexBound::PosInf => self.sorted.len(),
+            LexBound::Inclusive(v) => self.sorted.partition_point(|(_, m)| &**m <= v.as_str()),
+            LexBound::Exclusive(v) => self.sorted.partition_point(|(_, m)| &**m < v.as_str()),
+        };
+        if start >= end {
+            (0, 0)
+        } else {
+            (start, end)
+        }
+    }
+}
+
+fn lex_bounds_empty(min: &LexBound, max: &LexBound) -> bool {
+    match (min, max) {
+        (LexBound::PosInf, _) | (_, LexBound::NegInf) => true,
+        (LexBound::Inclusive(a), LexBound::Inclusive(b)) => a > b,
+        (LexBound::Inclusive(a), LexBound::Exclusive(b))
+        | (LexBound::Exclusive(a), LexBound::Inclusive(b))
+        | (LexBound::Exclusive(a), LexBound::Exclusive(b)) => a >= b,
+        _ => false,
+    }
+}
+
+fn matches_lex(member: &str, min: &LexBound, max: &LexBound) -> bool {
+    let ge_min = match min {
+        LexBound::NegInf => true,
+        LexBound::PosInf => false,
+        LexBound::Inclusive(v) => member >= v.as_str(),
+        LexBound::Exclusive(v) => member > v.as_str(),
+    };
+    if !ge_min {
+        return false;
+    }
+    match max {
+        LexBound::NegInf => false,
+        LexBound::PosInf => true,
+        LexBound::Inclusive(v) => member <= v.as_str(),
+        LexBound::Exclusive(v) => member < v.as_str(),
+    }
+}
+
+fn collect_limited_members<'a>(
+    iter: impl Iterator<Item = &'a str>,
+    offset: usize,
+    count: Option<usize>,
+) -> Vec<&'a str> {
+    let iter = iter.skip(offset);
+    match count {
+        Some(n) => iter.take(n).collect(),
+        None => iter.collect(),
     }
 }
 
@@ -1111,6 +1237,81 @@ mod tests {
             ss.scores.capacity() < peak_cap / 2,
             "scores map should shrink: peak={peak_cap}, now={}",
             ss.scores.capacity()
+        );
+    }
+
+    #[test]
+    fn range_and_count_by_lex_equal_scores() {
+        let mut ss = SortedSet::new();
+        for m in ["a", "b", "c", "d", "e", "f", "g"] {
+            ss.add(m, 0.0);
+        }
+
+        assert_eq!(
+            ss.range_by_lex(&LexBound::NegInf, &LexBound::PosInf, 0, None),
+            vec!["a", "b", "c", "d", "e", "f", "g"]
+        );
+        assert_eq!(
+            ss.range_by_lex(
+                &LexBound::Inclusive("b".into()),
+                &LexBound::Exclusive("f".into()),
+                0,
+                None
+            ),
+            vec!["b", "c", "d", "e"]
+        );
+        assert_eq!(
+            ss.range_by_lex(
+                &LexBound::Exclusive("b".into()),
+                &LexBound::Inclusive("f".into()),
+                1,
+                Some(2)
+            ),
+            vec!["d", "e"]
+        );
+        assert_eq!(
+            ss.count_by_lex(
+                &LexBound::Inclusive("b".into()),
+                &LexBound::Inclusive("e".into())
+            ),
+            4
+        );
+        assert!(ss
+            .range_by_lex(&LexBound::NegInf, &LexBound::NegInf, 0, None)
+            .is_empty());
+        assert!(ss
+            .range_by_lex(&LexBound::PosInf, &LexBound::PosInf, 0, None)
+            .is_empty());
+        assert_eq!(
+            ss.count_by_lex(
+                &LexBound::Exclusive("c".into()),
+                &LexBound::Inclusive("c".into())
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn range_and_count_by_lex_mixed_scores() {
+        let mut ss = SortedSet::new();
+        ss.add("delta", 1.0);
+        ss.add("alpha", 2.0);
+        ss.add("charlie", 3.0);
+        ss.add("bravo", 4.0);
+
+        let res = ss.range_by_lex(
+            &LexBound::Inclusive("b".into()),
+            &LexBound::Inclusive("d".into()),
+            0,
+            None,
+        );
+        assert_eq!(res, vec!["charlie", "bravo"]);
+        assert_eq!(
+            ss.count_by_lex(
+                &LexBound::Inclusive("b".into()),
+                &LexBound::Inclusive("d".into())
+            ),
+            2
         );
     }
 }

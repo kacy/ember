@@ -1027,6 +1027,7 @@ async fn main() {
 
     let config_registry = cfg.to_registry();
     let acl = build_acl_state(&cfg);
+    let acl_path = (!cfg.aclfile.is_empty()).then(|| PathBuf::from(&cfg.aclfile));
     let protected_mode = parse_yes_no(&cfg.protected_mode, "protected-mode");
 
     let result = server::run(server::ServerArgs {
@@ -1043,6 +1044,7 @@ async fn main() {
         config_registry,
         limits,
         config_path: args.config,
+        acl_path,
         save_interval_secs: cfg.save_interval_secs,
         #[cfg(feature = "grpc")]
         grpc_addr,

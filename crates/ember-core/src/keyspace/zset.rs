@@ -1,16 +1,35 @@
 //! Sorted set operations on [`Keyspace`].
 
 use ahash::AHashMap;
+use compact_str::CompactString;
 use rand::Rng;
 use smallvec::SmallVec;
 
 use crate::glob::glob_match;
-use crate::types::sorted_set::{AddOutcome, ScoreBound, SortedSet, ZAddFlags};
+use crate::time;
+use crate::types::sorted_set::{AddOutcome, LexBound, ScoreBound, SortedSet, ZAddFlags};
 use crate::types::Value;
 
 use super::{
-    IncrFloatError, Keyspace, RandomSampleError, WriteError, WrongType, ZAddError, ZAddResult,
+    Entry, IncrFloatError, Keyspace, RandomSampleError, WriteError, WrongType, ZAddError,
+    ZAddResult,
 };
+
+/// Outcome of [`Keyspace::pop_zset_if`].
+pub(crate) enum ZPopIfOutcome {
+    /// Key is missing, expired, or holds an empty sorted set.
+    Empty,
+    /// Sorted set has elements, but the caller declined to pop.
+    Skipped,
+    /// One `(member, score)` pair was popped, alongside the key's prior
+    /// monotonic expiry deadline (so a rolled-back pop on a 1-member set can
+    /// restore the key's TTL too).
+    Popped {
+        member: String,
+        score: f64,
+        expires_at_ms: u64,
+    },
+}
 
 fn empty_zset() -> Value {
     Value::SortedSet(Box::default())
@@ -105,6 +124,22 @@ impl Keyspace {
         Ok(self
             .read_typed(key, Value::as_zset, |ss| ss.score(member))?
             .flatten())
+    }
+
+    /// Returns the scores for multiple members in a sorted set.
+    ///
+    /// Missing members (and missing keys) produce `None` in the corresponding
+    /// position. Returns `Err(WrongType)` if `key` holds another type.
+    pub fn zmscore(
+        &mut self,
+        key: &str,
+        members: &[String],
+    ) -> Result<Vec<Option<f64>>, WrongType> {
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| {
+                members.iter().map(|m| ss.score(m)).collect()
+            })?
+            .unwrap_or_else(|| vec![None; members.len()]))
     }
 
     /// Returns the 0-based rank of a member in a sorted set (lowest score = 0).
@@ -279,6 +314,127 @@ impl Keyspace {
                     .collect()
             })?
             .unwrap_or_default())
+    }
+
+    /// Returns members in the lexicographical range `[min, max]`, optionally sliced by `offset`/`count`.
+    pub fn zrangebylex(
+        &mut self,
+        key: &str,
+        min: &LexBound,
+        max: &LexBound,
+        offset: usize,
+        count: Option<usize>,
+    ) -> Result<Vec<String>, WrongType> {
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| {
+                ss.range_by_lex(min, max, offset, count)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            })?
+            .unwrap_or_default())
+    }
+
+    /// Counts members in the lexicographical range `[min, max]`.
+    pub fn zlexcount(
+        &mut self,
+        key: &str,
+        min: &LexBound,
+        max: &LexBound,
+    ) -> Result<usize, WrongType> {
+        Ok(self
+            .read_typed(key, Value::as_zset, |ss| ss.count_by_lex(min, max))?
+            .unwrap_or(0))
+    }
+
+    /// Pops one member from the min (`min == true`) or max (`min == false`) end
+    /// of the sorted set at `key` only if `can_pop` returns `true`.
+    ///
+    /// Mirrors [`Keyspace::pop_list_if`]: checks existence, expiry, type, and
+    /// non-emptiness once before calling `can_pop`, avoiding any TOCTOU window
+    /// between claiming a blocking waiter and popping.
+    pub(crate) fn pop_zset_if(
+        &mut self,
+        key: &str,
+        min: bool,
+        can_pop: impl FnOnce() -> bool,
+    ) -> Result<ZPopIfOutcome, WrongType> {
+        let Some(idx) = self.live_index(key) else {
+            return Ok(ZPopIfOutcome::Empty);
+        };
+        let Some(zset) = self.entries[idx].value.as_zset_mut() else {
+            return Err(WrongType);
+        };
+        if zset.is_empty() {
+            return Ok(ZPopIfOutcome::Empty);
+        }
+        if !can_pop() {
+            return Ok(ZPopIfOutcome::Skipped);
+        }
+        let track_access = self.track_access;
+        let entry = &mut self.entries[idx];
+        let old_size = entry.entry_size(key);
+        let expires_at_ms = entry.expires_at_ms;
+        let zset = entry.value.as_zset_mut().ok_or(WrongType)?;
+        let mut popped = if min {
+            zset.pop_min(1)
+        } else {
+            zset.pop_max(1)
+        };
+        let Some((member, score)) = popped.pop() else {
+            return Ok(ZPopIfOutcome::Empty);
+        };
+        entry.touch(track_access);
+        if entry.value.is_empty_collection() {
+            if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
+                self.untrack_expiry(key, &removed);
+            }
+            self.memory.remove_with_size(old_size);
+            self.remove_version(key);
+        } else {
+            let new_size = entry.entry_size(key);
+            self.memory.adjust(old_size, new_size);
+            self.bump_version(key);
+        }
+        Ok(ZPopIfOutcome::Popped {
+            member,
+            score,
+            expires_at_ms,
+        })
+    }
+
+    /// Restores a member popped by `BZPOPMIN`/`BZPOPMAX` after an AOF write/flush
+    /// failure, bypassing `max_memory` so rollback cannot fail with OOM.
+    /// Re-creates the key (with its original `expires_at_ms`) if popping had
+    /// auto-deleted a single-member sorted set.
+    pub(crate) fn rollback_zset_pop(
+        &mut self,
+        key: &str,
+        member: String,
+        score: f64,
+        expires_at_ms: u64,
+    ) {
+        if let Some(idx) = self.entries.get_index_of(key) {
+            let entry = &mut self.entries[idx];
+            let old_size = entry.entry_size(key);
+            if let Some(zset) = entry.value.as_zset_mut() {
+                zset.add(&member, score);
+                let new_size = entry.entry_size(key);
+                self.memory.adjust(old_size, new_size);
+                self.bump_version(key);
+            }
+            return;
+        }
+        let mut zset = SortedSet::new();
+        zset.add(&member, score);
+        let val = Value::SortedSet(Box::new(zset));
+        self.memory.add(key, &val);
+        self.track_expiry(key, false, expires_at_ms != time::NO_EXPIRY);
+        self.entries.insert(
+            CompactString::from(key),
+            Entry::new_tracked(val, expires_at_ms, self.track_access),
+        );
+        self.bump_version(key);
     }
 
     /// Removes and returns up to `count` members with the lowest scores.
@@ -1510,5 +1666,55 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn zmscore_and_lex_queries() {
+        let mut ks = Keyspace::new();
+        assert_eq!(
+            ks.zmscore("missing", &["a".into(), "b".into()]).unwrap(),
+            vec![None, None]
+        );
+        ks.zadd(
+            "z",
+            &[
+                (0.0, "alpha".into()),
+                (0.0, "bravo".into()),
+                (0.0, "charlie".into()),
+                (0.0, "delta".into()),
+            ],
+            &ZAddFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            ks.zmscore("z", &["alpha".into(), "missing".into(), "delta".into()])
+                .unwrap(),
+            vec![Some(0.0), None, Some(0.0)]
+        );
+        assert_eq!(
+            ks.zrangebylex(
+                "z",
+                &LexBound::Inclusive("bravo".into()),
+                &LexBound::Exclusive("delta".into()),
+                0,
+                None
+            )
+            .unwrap(),
+            vec!["bravo".to_owned(), "charlie".to_owned()]
+        );
+        assert_eq!(
+            ks.zlexcount("z", &LexBound::NegInf, &LexBound::Inclusive("c".into()))
+                .unwrap(),
+            2
+        );
+
+        ks.set("s".into(), Bytes::from("str"), None, SetCondition::Always);
+        assert!(ks.zmscore("s", &["a".into()]).is_err());
+        assert!(ks
+            .zrangebylex("s", &LexBound::NegInf, &LexBound::PosInf, 0, None)
+            .is_err());
+        assert!(ks
+            .zlexcount("s", &LexBound::NegInf, &LexBound::PosInf)
+            .is_err());
     }
 }

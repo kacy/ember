@@ -7,13 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use ember_core::{Engine, ListSide, PopDelivery, PopWaiter, ShardRequest, ShardResponse};
+use ember_core::{
+    Engine, ListSide, PopDelivery, PopWaiter, ScoreSide, ShardRequest, ShardResponse, ZAddFlags,
+    ZPopDelivery, ZPopWaiter,
+};
 use ember_protocol::{parse_request, Command, Frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::monitor::format_monitor_event;
-use crate::pubsub::{PubMessage, PubSubManager, Subscriber};
+use crate::pubsub::{PubMessage, Subscriber};
 use crate::server::ServerContext;
 use crate::session::Session;
 use crate::validation::{validate_command_sizes, MAX_CHANNEL_LEN};
@@ -85,9 +88,9 @@ pub(super) async fn handle_frame_with_tx(
     match tx_state {
         TransactionState::None => {
             let Some(name) = cmd_name else {
-                return super::dispatch::process(frame, deps, asking, session).await;
+                return super::dispatch::process(frame, deps, asking, session, "toplevel").await;
             };
-            let cmd = match session.parse_and_check(frame) {
+            let cmd = match session.parse_and_check_audited(frame, deps.audit("toplevel")) {
                 Ok(cmd) => cmd,
                 Err(err) => return err,
             };
@@ -156,7 +159,7 @@ pub(super) async fn handle_frame_with_tx(
         } => {
             if matches!(cmd_name, Some("MULTI" | "WATCH" | "EXEC" | "DISCARD")) {
                 session.refresh(deps.ctx);
-                let cmd = match session.parse_and_check(frame) {
+                let cmd = match session.parse_and_check_audited(frame, deps.audit("multi")) {
                     Ok(cmd) => cmd,
                     Err(err) => {
                         *error = true;
@@ -206,8 +209,14 @@ pub(super) async fn handle_frame_with_tx(
                         let mut results = Vec::with_capacity(q.len());
                         for queued_frame in q {
                             session.refresh(deps.ctx);
-                            let response =
-                                super::dispatch::process(queued_frame, deps, asking, session).await;
+                            let response = super::dispatch::process(
+                                queued_frame,
+                                deps,
+                                asking,
+                                session,
+                                "multi",
+                            )
+                            .await;
                             results.push(response);
                         }
                         Frame::Array(results)
@@ -227,14 +236,14 @@ pub(super) async fn handle_frame_with_tx(
                 Ok(cmd) => {
                     // UNWATCH is a transaction command: check ACL at queue time, as Redis does
                     if matches!(cmd, Command::Unwatch) {
-                        if let Some(err) = session.check(&cmd) {
+                        if let Some(err) = session.check_audited(&cmd, deps.audit("multi")) {
                             *error = true;
                             return err;
                         }
                     }
                     // AUTH and QUIT execute immediately, not queued
                     if matches!(cmd, Command::Auth { .. } | Command::Quit) {
-                        super::dispatch::process(frame, deps, asking, session).await
+                        super::dispatch::process(frame, deps, asking, session, "multi").await
                     } else {
                         *bytes = bytes.saturating_add(req_size);
                         queue.push(frame);
@@ -291,7 +300,7 @@ async fn check_watched_keys(watched: &[(String, u64)], engine: &Engine) -> bool 
 
 /// Pushes a popped element back onto the list end it was taken from.
 /// Used when a blocking pop received an element right as the client
-/// disconnected, the server began shutting down, or the session was revoked.
+/// disconnected, was killed, the server began shutting down, or the session was revoked.
 async fn push_back_popped(engine: &Engine, key: String, data: Bytes, side: ListSide) {
     let idx = engine.shard_for_key(&key);
     let req = match side {
@@ -307,10 +316,32 @@ async fn push_back_popped(engine: &Engine, key: String, data: Bytes, side: ListS
     let _ = engine.send_to_shard(idx, req).await;
 }
 
-/// Handles a parsed BLPOP or BRPOP command.
+/// Restores a popped sorted-set member when a blocking `BZPOPMIN`/`BZPOPMAX`
+/// delivery raced with client disconnect, `CLIENT KILL`, shutdown, or ACL revocation.
+async fn push_back_zpopped(engine: &Engine, key: String, member: String, score: f64) {
+    let idx = engine.shard_for_key(&key);
+    let req = ShardRequest::ZAdd {
+        key,
+        members: vec![(score, member)],
+        flags: ZAddFlags::default(),
+    };
+    let _ = engine.send_to_shard(idx, req).await;
+}
+
+fn blocking_timeout(timeout_secs: f64) -> Duration {
+    if timeout_secs == 0.0 {
+        MAX_BLOCKING_TIMEOUT
+    } else {
+        Duration::try_from_secs_f64(timeout_secs)
+            .unwrap_or(MAX_BLOCKING_TIMEOUT)
+            .min(MAX_BLOCKING_TIMEOUT)
+    }
+}
+
+/// Handles a parsed `BLPOP`, `BRPOP`, `BZPOPMIN`, or `BZPOPMAX` command.
 ///
-/// Blocking list pops break the pipeline model, since the connection may need
-/// to wait for data to arrive. Each key's shard gets the same [`PopWaiter`],
+/// Blocking pops break the pipeline model, since the connection may need
+/// to wait for data to arrive. Each key's shard gets the same waiter,
 /// and the client takes one element in total.
 pub(super) async fn handle_blocking_pop_cmd<S>(
     cmd: Command,
@@ -319,6 +350,7 @@ pub(super) async fn handle_blocking_pop_cmd<S>(
     session: &mut Session,
     stream: &mut S,
     buf: &mut BytesMut,
+    kill_rx: &mut watch::Receiver<bool>,
 ) -> BlockingPopExit
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -334,18 +366,38 @@ where
         return BlockingPopExit::Reply(redirect);
     }
 
+    match &cmd {
+        Command::BLPop { .. } | Command::BRPop { .. } => {
+            handle_blocking_list_pop(cmd, deps, session, stream, buf, kill_rx).await
+        }
+        Command::BZPopMin { .. } | Command::BZPopMax { .. } => {
+            handle_blocking_zset_pop(cmd, deps, session, stream, buf, kill_rx).await
+        }
+        _ => BlockingPopExit::Reply(Frame::Error(
+            "ERR expected BLPOP, BRPOP, BZPOPMIN, or BZPOPMAX".into(),
+        )),
+    }
+}
+
+async fn handle_blocking_list_pop<S>(
+    cmd: Command,
+    deps: &ConnDeps<'_>,
+    session: &mut Session,
+    stream: &mut S,
+    buf: &mut BytesMut,
+    kill_rx: &mut watch::Receiver<bool>,
+) -> BlockingPopExit
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (keys, timeout_secs, side) = match &cmd {
         Command::BLPop { keys, timeout_secs } => (keys.as_slice(), *timeout_secs, ListSide::Left),
         Command::BRPop { keys, timeout_secs } => (keys.as_slice(), *timeout_secs, ListSide::Right),
-        _ => return BlockingPopExit::Reply(Frame::Error("ERR expected BLPOP or BRPOP".into())),
+        _ => unreachable!(),
     };
 
     let start = super::dispatch::start_timer(deps.ctx, deps.slow_log);
 
-    // every shard gets the same waiter, and the first claim takes it. keys
-    // are tried in order and each shard replies before the next is asked,
-    // so the first key holding a list with elements, or another type,
-    // decides the reply, as in Redis
     let (waiter, mut rx) = PopWaiter::new();
     let mut stop_with = None;
     for key in keys {
@@ -360,7 +412,6 @@ where
                 waiter: waiter.clone(),
             },
         };
-        // the shard drops the reply when it registers the waiter
         match deps.engine.dispatch_to_shard(idx, req).await {
             Ok(reply) => match reply.await {
                 Ok(ShardResponse::WrongType) => {
@@ -387,14 +438,7 @@ where
         }
     }
 
-    // both timeout 0 and large finite timeouts are capped at 300 seconds
-    let timeout_dur = if timeout_secs == 0.0 {
-        MAX_BLOCKING_TIMEOUT
-    } else {
-        Duration::try_from_secs_f64(timeout_secs)
-            .unwrap_or(MAX_BLOCKING_TIMEOUT)
-            .min(MAX_BLOCKING_TIMEOUT)
-    };
+    let timeout_dur = blocking_timeout(timeout_secs);
 
     let mut received = false;
     let mut disconnected = false;
@@ -417,6 +461,10 @@ where
                     popped = res.flatten();
                     break;
                 }
+                _ = crate::server::wait_killed(kill_rx) => {
+                    disconnected = true;
+                    break;
+                }
                 _ = &mut shutdown => {
                     shutting_down = true;
                     break;
@@ -430,19 +478,13 @@ where
                             disconnected = true;
                             break;
                         }
-                        Ok(_) => {
-                            // Client pipelined bytes while blocked; retain them in
-                            // `buf` and keep waiting for an element or EOF.
-                        }
+                        Ok(_) => {}
                     }
                 }
             }
         }
     }
 
-    // stopping without an element claims the waiter so no shard pops one
-    // later. if a shard claimed it first (and we didn't already receive its
-    // rollback `None`), wait for its element or rollback signal.
     let popped = match popped {
         Some(item) => Some(item),
         None if received => None,
@@ -470,7 +512,7 @@ where
     // Re-check ACL after wakeup so a user revoked/modified while blocked
     // cannot receive popped data.
     session.refresh(deps.ctx);
-    if let Some(err) = session.check(&cmd) {
+    if let Some(err) = session.check_audited(&cmd, deps.audit("toplevel")) {
         if let Some((key, data)) = popped {
             push_back_popped(deps.engine, key, data, side).await;
         }
@@ -496,14 +538,177 @@ where
     BlockingPopExit::Reply(response)
 }
 
+async fn handle_blocking_zset_pop<S>(
+    cmd: Command,
+    deps: &ConnDeps<'_>,
+    session: &mut Session,
+    stream: &mut S,
+    buf: &mut BytesMut,
+    kill_rx: &mut watch::Receiver<bool>,
+) -> BlockingPopExit
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (keys, timeout_secs, side) = match &cmd {
+        Command::BZPopMin { keys, timeout_secs } => {
+            (keys.as_slice(), *timeout_secs, ScoreSide::Min)
+        }
+        Command::BZPopMax { keys, timeout_secs } => {
+            (keys.as_slice(), *timeout_secs, ScoreSide::Max)
+        }
+        _ => unreachable!(),
+    };
+
+    let start = super::dispatch::start_timer(deps.ctx, deps.slow_log);
+
+    let (waiter, mut rx) = ZPopWaiter::new();
+    let mut stop_with = None;
+    for key in keys {
+        let idx = deps.engine.shard_for_key(key);
+        let req = match side {
+            ScoreSide::Min => ShardRequest::BZPopMin {
+                key: key.clone(),
+                waiter: waiter.clone(),
+            },
+            ScoreSide::Max => ShardRequest::BZPopMax {
+                key: key.clone(),
+                waiter: waiter.clone(),
+            },
+        };
+        match deps.engine.dispatch_to_shard(idx, req).await {
+            Ok(reply) => match reply.await {
+                Ok(ShardResponse::WrongType) => {
+                    stop_with = Some(super::exec::wrongtype_error());
+                    break;
+                }
+                Ok(ShardResponse::Err(msg)) => {
+                    stop_with = Some(Frame::Error(msg));
+                    break;
+                }
+                Ok(ShardResponse::OutOfMemory) => {
+                    stop_with = Some(super::exec::oom_error());
+                    break;
+                }
+                _ => {}
+            },
+            Err(e) => {
+                stop_with = Some(Frame::Error(format!("ERR {e}")));
+                break;
+            }
+        }
+        if !rx.is_empty() {
+            break;
+        }
+    }
+
+    let timeout_dur = blocking_timeout(timeout_secs);
+
+    let mut received = false;
+    let mut disconnected = false;
+    let mut shutting_down = false;
+    let mut popped: Option<ZPopDelivery> = None;
+
+    if stop_with.is_none() {
+        let sleep = tokio::time::sleep(timeout_dur);
+        tokio::pin!(sleep);
+        let shutdown = deps.ctx.wait_shutdown();
+        tokio::pin!(shutdown);
+        let max_buf = deps.ctx.limits.max_buf_size;
+
+        loop {
+            let can_read = buf.len() < max_buf;
+            tokio::select! {
+                biased;
+                res = rx.recv() => {
+                    received = true;
+                    popped = res.flatten();
+                    break;
+                }
+                _ = crate::server::wait_killed(kill_rx) => {
+                    disconnected = true;
+                    break;
+                }
+                _ = &mut shutdown => {
+                    shutting_down = true;
+                    break;
+                }
+                _ = &mut sleep => {
+                    break;
+                }
+                res = stream.read_buf(buf), if can_read => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let popped = match popped {
+        Some(item) => Some(item),
+        None if received => None,
+        None if waiter.claim() => None,
+        None => tokio::select! {
+            res = rx.recv() => res.flatten(),
+            _ = deps.ctx.wait_shutdown() => None,
+        },
+    };
+
+    if disconnected {
+        if let Some((key, member, score)) = popped {
+            push_back_zpopped(deps.engine, key, member, score).await;
+        }
+        return BlockingPopExit::Disconnected;
+    }
+
+    if shutting_down {
+        if let Some((key, member, score)) = popped {
+            push_back_zpopped(deps.engine, key, member, score).await;
+        }
+        return BlockingPopExit::Reply(Frame::Error("ERR server shutting down".into()));
+    }
+
+    session.refresh(deps.ctx);
+    if let Some(err) = session.check_audited(&cmd, deps.audit("toplevel")) {
+        if let Some((key, member, score)) = popped {
+            push_back_zpopped(deps.engine, key, member, score).await;
+        }
+        return BlockingPopExit::Reply(err);
+    }
+
+    let cmd_name = match side {
+        ScoreSide::Min => "bzpopmin",
+        ScoreSide::Max => "bzpopmax",
+    };
+
+    let response = match popped {
+        Some((key, member, score)) => Frame::Array(vec![
+            Frame::Bulk(Bytes::from(key)),
+            Frame::Bulk(Bytes::from(member)),
+            Frame::Bulk(Bytes::from(score.to_string())),
+        ]),
+        None => stop_with.unwrap_or(Frame::Null),
+    };
+
+    super::dispatch::record_telemetry(deps.ctx, deps.slow_log, cmd_name, start, &response);
+    deps.ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
+
+    BlockingPopExit::Reply(response)
+}
+
 /// Monitor mode: streams every command processed by the server to this
-/// connection until the client disconnects, loses MONITOR permission, or the
-/// server shuts down.
+/// connection until the client disconnects, is killed, loses MONITOR permission,
+/// or the server shuts down.
 pub(super) async fn handle_monitor_mode<S>(
     stream: &mut S,
     buf: &mut BytesMut,
     ctx: &ServerContext,
     session: &mut Session,
+    kill_rx: &mut watch::Receiver<bool>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -516,6 +721,7 @@ where
     loop {
         tokio::select! {
             biased;
+            _ = crate::server::wait_killed(kill_rx) => return Ok(()),
             _ = &mut shutdown => return Ok(()),
             event = rx.recv() => {
                 // stop streaming to a user that was deleted, switched off,
@@ -590,14 +796,16 @@ pub(super) async fn handle_subscriber_mode<S>(
     stream: &mut S,
     buf: &mut BytesMut,
     out: &mut BytesMut,
-    ctx: &ServerContext,
-    pubsub: &Arc<PubSubManager>,
+    deps: &ConnDeps<'_>,
     session: &mut Session,
+    kill_rx: &mut watch::Receiver<bool>,
     first: Command,
 ) -> io::Result<SubscriberExit>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let ctx = deps.ctx;
+    let pubsub = deps.pubsub;
     // dropping the subscriber releases its subscriptions on every return path
     let mut subs = Subscriber::new(Arc::clone(pubsub));
     handle_sub_command(first, ctx, &mut subs, out);
@@ -611,7 +819,7 @@ where
     loop {
         // the client may have pipelined more commands behind the first one
         session.refresh(ctx);
-        let status = run_buffered_frames(stream, buf, out, ctx, session, &mut subs).await?;
+        let status = run_buffered_frames(stream, buf, out, deps, session, &mut subs).await?;
         if !out.is_empty() {
             stream.write_all(out).await?;
             out.clear();
@@ -637,6 +845,8 @@ where
         }
 
         tokio::select! {
+            biased;
+            _ = crate::server::wait_killed(kill_rx) => return Ok(SubscriberExit::Close),
             msg = subs.recv() => {
                 // Only recheck subscriptions when the ACL users actually changed.
                 if !session.check_subscriptions(ctx, &subs) {
@@ -675,13 +885,14 @@ async fn run_buffered_frames<S>(
     stream: &mut S,
     buf: &mut BytesMut,
     out: &mut BytesMut,
-    ctx: &ServerContext,
+    deps: &ConnDeps<'_>,
     session: &Session,
     subs: &mut Subscriber,
 ) -> io::Result<BufferedStatus>
 where
     S: AsyncWrite + Unpin,
 {
+    let ctx = deps.ctx;
     let max_batch = ctx.limits.max_pipeline_depth.max(1);
     let mut processed = 0usize;
 
@@ -697,7 +908,7 @@ where
             Ok(Some((frame, consumed))) => {
                 let _ = buf.split_to(consumed);
                 processed += 1;
-                handle_subscriber_frame(frame, ctx, session, subs, out);
+                handle_subscriber_frame(frame, deps, session, subs, out);
                 if out.len() >= super::OUTPUT_FLUSH_BYTES {
                     stream.write_all(out).await?;
                     out.clear();
@@ -716,11 +927,12 @@ where
 /// Runs one command in subscriber mode.
 fn handle_subscriber_frame(
     frame: Frame,
-    ctx: &ServerContext,
+    deps: &ConnDeps<'_>,
     session: &Session,
     subs: &mut Subscriber,
     out: &mut BytesMut,
 ) {
+    let ctx = deps.ctx;
     let max_reply_bytes = ctx.limits.max_command_memory;
     let cmd = match Command::from_frame(frame) {
         Ok(cmd) => cmd,
@@ -729,12 +941,13 @@ fn handle_subscriber_frame(
             return;
         }
     };
+    let audit = deps.audit("pubsub");
     match cmd {
         Command::Subscribe { .. }
         | Command::Unsubscribe { .. }
         | Command::PSubscribe { .. }
         | Command::PUnsubscribe { .. } => {
-            if let Some(err) = session.check(&cmd) {
+            if let Some(err) = session.check_audited(&cmd, audit) {
                 super::serialize_reply(&err, out, max_reply_bytes);
             } else if let Some(err) = validate_command_sizes(&cmd, &ctx.limits) {
                 super::serialize_reply(&err, out, max_reply_bytes);
@@ -743,7 +956,7 @@ fn handle_subscriber_frame(
             }
         }
         Command::Ping(_) => {
-            if let Some(err) = session.check(&cmd) {
+            if let Some(err) = session.check_audited(&cmd, audit) {
                 super::serialize_reply(&err, out, max_reply_bytes);
             } else {
                 let reply = match cmd {

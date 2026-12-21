@@ -261,6 +261,61 @@ impl Keyspace {
         Ok(())
     }
 
+    /// Renames `key` to `newkey` only if `newkey` does not already exist.
+    ///
+    /// Returns `Ok(true)` if the key was renamed, `Ok(false)` if `newkey`
+    /// already exists (including when `key == newkey` and `key` exists),
+    /// `Err(RenameError::NoSuchKey)` if `key` does not exist or is expired,
+    /// and `Err(RenameError::OutOfMemory)` if growing the key name exceeds `max_memory`.
+    pub fn renamenx(&mut self, key: &str, newkey: &str) -> Result<bool, RenameError> {
+        if key == newkey {
+            return if self.live_index(key).is_some() {
+                Ok(false)
+            } else {
+                Err(RenameError::NoSuchKey)
+            };
+        }
+
+        // Expire/resolve destination before source so expiring `newkey` via
+        // `swap_remove_index` cannot invalidate `src_idx`.
+        let dest_exists = self.live_index(newkey).is_some();
+        let Some(src_idx) = self.live_index(key) else {
+            return Err(RenameError::NoSuchKey);
+        };
+        if dest_exists {
+            return Ok(false);
+        }
+
+        let old_src_size = self.entries[src_idx].total_size(key);
+        let new_size = self.entries[src_idx].total_size(newkey);
+        let net_increase = new_size.saturating_sub(old_src_size);
+        let evicted_before = self.evicted_total;
+        if net_increase > 0 && !self.enforce_memory_limit_for(&[key, newkey], net_increase) {
+            return Err(RenameError::OutOfMemory);
+        }
+
+        let src_idx = if self.evicted_total == evicted_before {
+            src_idx
+        } else {
+            self.entries
+                .get_index_of(key)
+                .ok_or(RenameError::NoSuchKey)?
+        };
+
+        let Some((_, entry)) = self.entries.swap_remove_index(src_idx) else {
+            return Err(RenameError::NoSuchKey);
+        };
+        self.memory.remove(key, &entry.value);
+        self.untrack_expiry(key, &entry);
+        self.remove_version(key);
+
+        self.memory.add(newkey, &entry.value);
+        self.track_expiry(newkey, false, entry.expires_at_ms != time::NO_EXPIRY);
+        self.entries.insert(CompactString::from(newkey), entry);
+        self.bump_version(newkey);
+        Ok(true)
+    }
+
     /// Copies the value at `source` to `destination`. If `replace` is false and
     /// the destination already exists, returns `Ok(false)`. Returns `Ok(true)` on
     /// success.
@@ -410,5 +465,58 @@ impl Keyspace {
         self.bump_version(&key);
         let entry = Entry::new_tracked(value, expires_at_ms, self.track_access);
         self.entries.insert(CompactString::from(key), entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bytes::Bytes;
+
+    use crate::keyspace::{Keyspace, RenameError, SetCondition, TtlResult};
+
+    #[test]
+    fn renamenx_semantics_and_ttl_preservation() {
+        let mut ks = Keyspace::new();
+        assert_eq!(ks.renamenx("missing", "dst"), Err(RenameError::NoSuchKey));
+        assert_eq!(
+            ks.renamenx("missing", "missing"),
+            Err(RenameError::NoSuchKey)
+        );
+
+        ks.set(
+            "src".into(),
+            Bytes::from("val"),
+            Some(Duration::from_secs(60)),
+            SetCondition::Always,
+        );
+        ks.set(
+            "existing".into(),
+            Bytes::from("keep"),
+            None,
+            SetCondition::Always,
+        );
+
+        // Missing source still errors even when destination exists.
+        assert_eq!(
+            ks.renamenx("missing", "existing"),
+            Err(RenameError::NoSuchKey)
+        );
+        // Existing destination returns Ok(false) without overwriting.
+        assert_eq!(ks.renamenx("src", "existing"), Ok(false));
+        assert_eq!(ks.get_string("src").unwrap(), Some(Bytes::from("val")));
+        assert_eq!(
+            ks.get_string("existing").unwrap(),
+            Some(Bytes::from("keep"))
+        );
+        // Same key returns Ok(false) when key exists.
+        assert_eq!(ks.renamenx("src", "src"), Ok(false));
+
+        // Renaming to a non-existent key succeeds and preserves TTL.
+        assert_eq!(ks.renamenx("src", "dst"), Ok(true));
+        assert!(!ks.exists("src"));
+        assert_eq!(ks.get_string("dst").unwrap(), Some(Bytes::from("val")));
+        assert!(matches!(ks.ttl("dst"), TtlResult::Seconds(_)));
     }
 }

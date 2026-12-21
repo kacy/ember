@@ -289,3 +289,380 @@ async fn losing_a_channel_disconnects_its_subscriber() {
     admin.get_int(&["PUBLISH", "news", "hello"]).await;
     assert!(subscriber.closed().await, "subscriber still connected");
 }
+
+/// Converts a flat RESP field-value array (as returned by `ACL LOG`) into a map.
+fn acl_log_entry_map(frame: &ember_protocol::Frame) -> std::collections::HashMap<String, String> {
+    use ember_protocol::Frame;
+    let Frame::Array(fields) = frame else {
+        panic!("expected ACL LOG entry array, got {frame:?}");
+    };
+    assert_eq!(fields.len() % 2, 0, "odd field count in {fields:?}");
+    let mut map = std::collections::HashMap::new();
+    for pair in fields.as_chunks::<2>().0 {
+        let Frame::Bulk(k) = &pair[0] else {
+            panic!("expected bulk key, got {:?}", pair[0]);
+        };
+        let v = match &pair[1] {
+            Frame::Bulk(b) => String::from_utf8_lossy(b).into_owned(),
+            Frame::Integer(n) => n.to_string(),
+            other => panic!("unexpected value frame {other:?}"),
+        };
+        map.insert(String::from_utf8_lossy(k).into_owned(), v);
+    }
+    map
+}
+
+#[tokio::test]
+async fn acl_log_records_denials_coalesces_counts_and_resets() {
+    use ember_protocol::Frame;
+
+    let server = TestServer::start_with(ServerOptions {
+        requirepass: Some("admin-pass".into()),
+        ..Default::default()
+    });
+    let mut admin = server.connect().await;
+    admin.ok(&["AUTH", "admin-pass"]).await;
+    admin
+        .ok(&[
+            "ACL",
+            "SETUSER",
+            "restricted",
+            "on",
+            ">rpass",
+            "+get",
+            "+publish",
+            "~ok:*",
+            "&chan:*",
+        ])
+        .await;
+
+    // 1. Auth failures (repeated twice from the same connection -> coalesced count=2)
+    let mut bad_auth = server.connect().await;
+    assert!(bad_auth
+        .err(&["AUTH", "restricted", "wrong1"])
+        .await
+        .starts_with("WRONGPASS"));
+    assert!(bad_auth
+        .err(&["AUTH", "restricted", "wrong2"])
+        .await
+        .starts_with("WRONGPASS"));
+
+    // 2. Command, key, and channel denials
+    let mut client = server.connect().await;
+    client.ok(&["AUTH", "restricted", "rpass"]).await;
+    assert!(client
+        .err(&["SET", "ok:1", "v"])
+        .await
+        .starts_with("NOPERM"));
+    assert!(client.err(&["GET", "secret:1"]).await.starts_with("NOPERM"));
+    assert!(client
+        .err(&["PUBLISH", "blocked", "hi"])
+        .await
+        .starts_with("NOPERM"));
+
+    // Read full log: newest first -> channel, key, command, auth.
+    let Frame::Array(entries) = admin.cmd(&["ACL", "LOG"]).await else {
+        panic!("expected array from ACL LOG");
+    };
+    assert_eq!(entries.len(), 4, "entries: {entries:?}");
+
+    let e0 = acl_log_entry_map(&entries[0]);
+    assert_eq!(e0.get("reason").map(String::as_str), Some("channel"));
+    assert_eq!(e0.get("object").map(String::as_str), Some("blocked"));
+    assert_eq!(e0.get("username").map(String::as_str), Some("restricted"));
+    assert_eq!(e0.get("context").map(String::as_str), Some("toplevel"));
+    assert_eq!(e0.get("count").map(String::as_str), Some("1"));
+    assert!(
+        e0.get("age-seconds")
+            .and_then(|s| s.parse::<f64>().ok())
+            .is_some_and(|v| v >= 0.0),
+        "bad age-seconds: {e0:?}"
+    );
+    assert!(
+        e0.get("client-info")
+            .is_some_and(|info| info.contains("user=restricted")),
+        "bad client-info: {e0:?}"
+    );
+
+    let e1 = acl_log_entry_map(&entries[1]);
+    assert_eq!(e1.get("reason").map(String::as_str), Some("key"));
+    assert_eq!(e1.get("object").map(String::as_str), Some("secret:1"));
+    assert_eq!(e1.get("username").map(String::as_str), Some("restricted"));
+
+    let e2 = acl_log_entry_map(&entries[2]);
+    assert_eq!(e2.get("reason").map(String::as_str), Some("command"));
+    assert_eq!(e2.get("object").map(String::as_str), Some("set"));
+    assert_eq!(e2.get("username").map(String::as_str), Some("restricted"));
+
+    let e3 = acl_log_entry_map(&entries[3]);
+    assert_eq!(e3.get("reason").map(String::as_str), Some("auth"));
+    assert_eq!(e3.get("object").map(String::as_str), Some("AUTH"));
+    assert_eq!(e3.get("username").map(String::as_str), Some("restricted"));
+    assert_eq!(e3.get("count").map(String::as_str), Some("2"));
+
+    // Count limit
+    let Frame::Array(top2) = admin.cmd(&["ACL", "LOG", "2"]).await else {
+        panic!("expected array from ACL LOG 2");
+    };
+    assert_eq!(top2.len(), 2);
+    assert_eq!(
+        acl_log_entry_map(&top2[0])
+            .get("reason")
+            .map(String::as_str),
+        Some("channel")
+    );
+    assert_eq!(
+        acl_log_entry_map(&top2[1])
+            .get("reason")
+            .map(String::as_str),
+        Some("key")
+    );
+
+    assert_eq!(admin.cmd(&["ACL", "LOG", "0"]).await, Frame::Array(vec![]));
+
+    // Reset clears the log
+    admin.ok(&["ACL", "LOG", "RESET"]).await;
+    assert_eq!(admin.cmd(&["ACL", "LOG"]).await, Frame::Array(vec![]));
+}
+
+#[tokio::test]
+async fn acl_save_and_load_error_without_aclfile() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    let save_err = c.err(&["ACL", "SAVE"]).await;
+    assert!(
+        save_err.contains("aclfile") || save_err.contains("ACL file"),
+        "unexpected ACL SAVE error: {save_err}"
+    );
+    let load_err = c.err(&["ACL", "LOAD"]).await;
+    assert!(
+        load_err.contains("aclfile") || load_err.contains("ACL file"),
+        "unexpected ACL LOAD error: {load_err}"
+    );
+}
+
+/// Minimal subprocess wrapper for spawning `ember-server --aclfile <path>`
+/// without modifying shared test harness files.
+struct AclFileServer {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl AclFileServer {
+    fn start(acl_path: &std::path::Path) -> Self {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let binary = crate::helpers::server_binary();
+        // Pick a free port outside Linux's default ephemeral range (32768..=60999)
+        // and TestServer's cluster range (10000..30000) so parallel tests never collide.
+        let base = 61_000u16 + (std::process::id() as u16 % 3_000);
+        let port = (0..1_000u16)
+            .map(|offset| base + offset)
+            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+            .expect("failed to find free port for AclFileServer");
+
+        let help = Command::new(&binary).arg("--help").output().unwrap();
+        let has_grpc = String::from_utf8_lossy(&help.stdout).contains("--grpc-port");
+
+        let mut cmd = Command::new(&binary);
+        cmd.args([
+            "--port",
+            &port.to_string(),
+            "--host",
+            "127.0.0.1",
+            "--shards",
+            "2",
+        ]);
+        cmd.arg("--aclfile").arg(acl_path);
+        if has_grpc {
+            cmd.arg("--no-grpc");
+        }
+        cmd.env("RUST_LOG", "error")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let child = cmd.spawn().expect("failed to spawn ember-server --aclfile");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() <= deadline,
+                "ember-server --aclfile failed to become ready on port {port}"
+            );
+            if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf) {
+                        if n > 0 && buf[..n].starts_with(b"+PONG") {
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        Self { child, port }
+    }
+
+    async fn connect(&self) -> RawRespClient {
+        RawRespClient::connect(self.port).await
+    }
+}
+
+impl Drop for AclFileServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Minimal RESP3 client mirroring `TestClient` for `AclFileServer`.
+struct RawRespClient {
+    stream: tokio::net::TcpStream,
+    buf: bytes::BytesMut,
+}
+
+impl RawRespClient {
+    async fn connect(port: u16) -> Self {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        Self {
+            stream,
+            buf: bytes::BytesMut::with_capacity(4096),
+        }
+    }
+
+    async fn cmd(&mut self, args: &[&str]) -> ember_protocol::Frame {
+        use bytes::{Bytes, BytesMut};
+        use ember_protocol::{parse_frame, Frame};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let frame = Frame::Array(
+            args.iter()
+                .map(|a| Frame::Bulk(Bytes::copy_from_slice(a.as_bytes())))
+                .collect(),
+        );
+        let mut out = BytesMut::new();
+        frame.serialize(&mut out);
+        self.stream.write_all(&out).await.unwrap();
+
+        loop {
+            match parse_frame(&self.buf) {
+                Ok(Some((f, consumed))) => {
+                    let _ = self.buf.split_to(consumed);
+                    return f;
+                }
+                Ok(None) => {
+                    let n = self.stream.read_buf(&mut self.buf).await.unwrap();
+                    assert!(n > 0, "server closed connection");
+                }
+                Err(e) => panic!("protocol error: {e}"),
+            }
+        }
+    }
+
+    async fn ok(&mut self, args: &[&str]) {
+        match self.cmd(args).await {
+            ember_protocol::Frame::Simple(s) if s == "OK" => {}
+            other => panic!("expected OK for {args:?}, got {other:?}"),
+        }
+    }
+
+    async fn err(&mut self, args: &[&str]) -> String {
+        match self.cmd(args).await {
+            ember_protocol::Frame::Error(msg) => msg,
+            other => panic!("expected Error for {args:?}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn acl_save_and_load_roundtrip_and_revalidate_active_sessions() {
+    use ember_protocol::Frame;
+
+    let dir = tempfile::tempdir().unwrap();
+    let acl_path = dir.path().join("users.acl");
+    std::fs::write(
+        &acl_path,
+        "user default on >admin-pass ~* &* +@all\n\
+         user reader on >rpass ~pub:* -@all +get +acl|whoami\n",
+    )
+    .unwrap();
+
+    let server = AclFileServer::start(&acl_path);
+    let mut admin = server.connect().await;
+    admin.ok(&["AUTH", "admin-pass"]).await;
+
+    let mut reader = server.connect().await;
+    reader.ok(&["AUTH", "reader", "rpass"]).await;
+    assert_eq!(reader.cmd(&["GET", "pub:1"]).await, Frame::Null);
+    assert!(reader.err(&["GET", "priv:1"]).await.starts_with("NOPERM"));
+
+    // Create a new user at runtime and save to disk via ACL SAVE.
+    admin
+        .ok(&[
+            "ACL", "SETUSER", "writer", "on", ">wpass", "~work:*", "+@write", "+@read",
+        ])
+        .await;
+    admin.ok(&["ACL", "SAVE"]).await;
+
+    let saved = std::fs::read_to_string(&acl_path).unwrap();
+    assert!(saved.contains("user default "), "{saved}");
+    assert!(saved.contains("user reader "), "{saved}");
+    assert!(saved.contains("user writer "), "{saved}");
+    assert!(
+        !dir.path().join("users.acl.tmp").exists(),
+        "atomic save must not leave temp file behind"
+    );
+
+    // Malformed ACL file fails ACL LOAD atomically without discarding live users.
+    std::fs::write(&acl_path, "user broken unknown_rule_token\n").unwrap();
+    let err = admin.err(&["ACL", "LOAD"]).await;
+    assert!(err.starts_with("ERR "), "{err}");
+
+    let mut writer = server.connect().await;
+    writer.ok(&["AUTH", "writer", "wpass"]).await;
+    writer.ok(&["SET", "work:1", "hello"]).await;
+
+    // Replace the ACL file with updated credentials and permissions, then ACL LOAD.
+    std::fs::write(
+        &acl_path,
+        "user default on >admin-pass ~* &* +@all\n\
+         user reader on >rpass2 ~* -@all +get +acl|whoami\n",
+    )
+    .unwrap();
+    admin.ok(&["ACL", "LOAD"]).await;
+
+    // Active sessions must revalidate immediately because credential_epoch was bumped.
+    assert!(
+        reader.err(&["GET", "pub:1"]).await.starts_with("NOAUTH"),
+        "existing reader session must revalidate after ACL LOAD"
+    );
+    assert!(reader
+        .err(&["AUTH", "reader", "rpass"])
+        .await
+        .starts_with("WRONGPASS"));
+    reader.ok(&["AUTH", "reader", "rpass2"]).await;
+    assert_eq!(reader.cmd(&["GET", "priv:1"]).await, Frame::Null);
+
+    // Removed writer session is immediately invalidated and cannot re-auth.
+    assert!(writer.err(&["GET", "work:1"]).await.starts_with("NOAUTH"));
+    assert!(writer
+        .err(&["AUTH", "writer", "wpass"])
+        .await
+        .starts_with("WRONGPASS"));
+
+    // Existing admin connection also revalidates on its next command and can re-auth.
+    assert!(admin.err(&["GET", "work:1"]).await.starts_with("NOAUTH"));
+    admin.ok(&["AUTH", "admin-pass"]).await;
+    assert_eq!(
+        admin.cmd(&["GET", "work:1"]).await,
+        Frame::Bulk(bytes::Bytes::from_static(b"hello"))
+    );
+}

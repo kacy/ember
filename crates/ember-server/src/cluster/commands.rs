@@ -38,6 +38,36 @@ impl ClusterCoordinator {
         Frame::Bulk(Bytes::from(self.local_id.to_string()))
     }
 
+    /// CLUSTER REPLICAS node-id
+    ///
+    /// Returns a RESP array of `CLUSTER NODES`-formatted bulk strings for every
+    /// replica replicating `node_id_str`. Rejects invalid IDs, unknown nodes,
+    /// and nodes that are themselves replicas.
+    pub fn cluster_replicas(&self, node_id_str: &str) -> Frame {
+        let node_id = match NodeId::parse(node_id_str) {
+            Ok(id) => id,
+            Err(_) => return Frame::Error("ERR Invalid node ID".into()),
+        };
+
+        let state = self.read_state();
+        match state.nodes.get(&node_id) {
+            None => return Frame::Error("ERR Unknown node ID".into()),
+            Some(node) if node.role != NodeRole::Primary => {
+                return Frame::Error("ERR The specified node is not a master".into());
+            }
+            Some(_) => {}
+        }
+
+        let mut replicas: Vec<&ClusterNode> = state.replicas_of(node_id).collect();
+        replicas.sort_by_key(|n| n.id.0);
+        Frame::Array(
+            replicas
+                .into_iter()
+                .map(|n| Frame::Bulk(Bytes::from(format_replica_node_line(n))))
+                .collect(),
+        )
+    }
+
     /// CLUSTER SLOTS — returns slot ranges in the Redis array format.
     pub fn cluster_slots(&self) -> Frame {
         let state = self.read_state();
@@ -590,4 +620,39 @@ fn slot_check<'a>(
 fn primary_for_slot(state: &ClusterState, slot: u16) -> Option<SocketAddr> {
     let node = state.nodes.get(&state.slot_map.owner(slot)?)?;
     (node.role == NodeRole::Primary).then_some(node.addr)
+}
+
+/// Formats a replica node as a single `CLUSTER NODES` wire-format line
+/// (without trailing newline), matching `ember-cluster`'s `CLUSTER NODES` format.
+fn format_replica_node_line(node: &ClusterNode) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(96);
+    let _ = write!(
+        out,
+        "{} {}@{} ",
+        node.id,
+        node.addr,
+        node.cluster_bus_addr.port(),
+    );
+    if node.flags.myself {
+        out.push_str("myself,");
+    }
+    out.push_str("slave");
+    if node.flags.fail {
+        out.push_str(",fail");
+    } else if node.flags.pfail {
+        out.push_str(",fail?");
+    }
+    if node.flags.handshake {
+        out.push_str(",handshake");
+    }
+    out.push(' ');
+    match node.replicates {
+        Some(primary_id) => {
+            let _ = write!(out, "{primary_id}");
+        }
+        None => out.push('-'),
+    }
+    let _ = write!(out, " 0 0 {} connected", node.config_epoch);
+    out
 }

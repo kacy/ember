@@ -66,6 +66,7 @@ pub(super) fn resolve_shard_response(resp: ShardResponse, tag: ResponseTag) -> F
         ShardResponse::Value(None) => Frame::Null,
         ShardResponse::Integer(n) => Frame::Integer(n),
         ShardResponse::Bool(b) => Frame::Integer(i64::from(b)),
+        ShardResponse::Len(_) if matches!(tag, ResponseTag::LenAsOk) => Frame::Simple("OK".into()),
         ShardResponse::Len(n) => Frame::Integer(n as i64),
         ShardResponse::Ttl(ttl) => match ttl {
             TtlResult::Seconds(v) | TtlResult::Milliseconds(v) => Frame::Integer(clamp_ttl(v)),
@@ -98,6 +99,12 @@ pub(super) fn resolve_shard_response(resp: ShardResponse, tag: ResponseTag) -> F
         ShardResponse::OptionalArray(vals) => Frame::Array(
             vals.into_iter()
                 .map(|v| v.map_or(Frame::Null, Frame::Bulk))
+                .collect(),
+        ),
+        ShardResponse::OptionalScores(scores) => Frame::Array(
+            scores
+                .into_iter()
+                .map(|s| s.map_or(Frame::Null, |v| Frame::Bulk(Bytes::from(v.to_string()))))
                 .collect(),
         ),
         ShardResponse::HashFields(fields) => {

@@ -153,12 +153,93 @@ impl Drop for BgOpGuard {
     }
 }
 
+/// Lightweight 16-sample ring buffer tracking `instantaneous_ops_per_sec`
+/// without any hot-path locking or extra atomics on command execution.
+///
+/// A background task samples `commands_processed` once per second. Before the
+/// first background sample arrives, `ops_per_sec` falls back to
+/// `(total_commands / elapsed_secs)` so freshly started servers report a
+/// meaningful rate immediately.
+#[derive(Debug)]
+pub(crate) struct OpsRateTracker {
+    inner: Mutex<OpsRateState>,
+}
+
+#[derive(Debug)]
+struct OpsRateState {
+    samples: [u64; 16],
+    idx: usize,
+    count: usize,
+    last_commands: u64,
+    last_sampled_at: Instant,
+}
+
+impl OpsRateTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(OpsRateState {
+                samples: [0; 16],
+                idx: 0,
+                count: 0,
+                last_commands: 0,
+                last_sampled_at: Instant::now(),
+            }),
+        }
+    }
+
+    /// Records one 1-second rate sample from the cumulative command counter.
+    pub(crate) fn sample(&self, total_commands: u64) {
+        let now = Instant::now();
+        if let Ok(mut state) = self.inner.lock() {
+            let elapsed_ms = now.duration_since(state.last_sampled_at).as_millis() as u64;
+            if elapsed_ms == 0 {
+                return;
+            }
+            let delta = total_commands.saturating_sub(state.last_commands);
+            let rate = delta.saturating_mul(1000) / elapsed_ms;
+            let slot = state.idx;
+            state.samples[slot] = rate;
+            state.idx = (slot + 1) % state.samples.len();
+            if state.count < state.samples.len() {
+                state.count += 1;
+            }
+            state.last_commands = total_commands;
+            state.last_sampled_at = now;
+        }
+    }
+
+    /// Returns the averaged ops/sec across the active samples, or
+    /// `(delta_cmds / delta_secs)` before the first tick fires.
+    pub(crate) fn ops_per_sec(&self, total_commands: u64) -> u64 {
+        let Ok(state) = self.inner.lock() else {
+            return 0;
+        };
+        if state.count > 0 {
+            let sum: u128 = state.samples[..state.count]
+                .iter()
+                .map(|&v| u128::from(v))
+                .sum();
+            return (sum / state.count as u128) as u64;
+        }
+        let elapsed = state.last_sampled_at.elapsed().as_secs_f64();
+        if elapsed <= 0.0 {
+            return 0;
+        }
+        let delta = total_commands.saturating_sub(state.last_commands);
+        (delta as f64 / elapsed).round() as u64
+    }
+}
+
 /// Metadata for a connected client. Stored in the client registry.
 #[derive(Debug)]
 pub(crate) struct ClientInfo {
     pub(crate) addr: SocketAddr,
     pub(crate) name: Option<String>,
     pub(crate) connected_at: Instant,
+    /// True while this connection is actively in pub/sub subscriber mode.
+    pub(crate) is_pubsub: bool,
+    /// Signal sent by `CLIENT KILL` to close this connection promptly.
+    pub(crate) kill_tx: watch::Sender<bool>,
 }
 
 /// Shared server state for INFO and observability.
@@ -176,7 +257,12 @@ pub(crate) struct ServerContext {
     pub(crate) metrics_enabled: bool,
     pub(crate) connections_accepted: AtomicU64,
     pub(crate) connections_active: AtomicU64,
+    pub(crate) connections_rejected: AtomicU64,
     pub(crate) commands_processed: AtomicU64,
+    /// Monotonic high-water mark of `used_memory` in bytes.
+    pub(crate) used_memory_peak: AtomicU64,
+    /// 16-sample background ring tracker for `instantaneous_ops_per_sec`.
+    pub(crate) ops_rate: OpsRateTracker,
     /// The address the server is bound to (for protected mode checks).
     pub(crate) bind_addr: SocketAddr,
     /// Whether protected mode applies. See [`is_protected_mode_violation`].
@@ -185,6 +271,8 @@ pub(crate) struct ServerContext {
     pub(crate) config: ConfigRegistry,
     /// Path to the config file loaded at startup (for CONFIG REWRITE).
     pub(crate) config_path: Option<PathBuf>,
+    /// Path to the ACL file configured at startup (for ACL SAVE / ACL LOAD).
+    pub(crate) acl_path: Option<PathBuf>,
     /// Cluster coordinator, present when --cluster-enabled is set.
     pub(crate) cluster: Option<Arc<ClusterCoordinator>>,
     /// Runtime limits derived from EmberConfig.
@@ -239,6 +327,116 @@ impl ServerContext {
         let mut rx = self.shutdown.clone();
         wait_shutdown(&mut rx).await;
     }
+
+    /// Updates `used_memory_peak` monotonically and returns the peak value.
+    pub(crate) fn update_memory_peak(&self, used_bytes: u64) -> u64 {
+        self.used_memory_peak
+            .fetch_max(used_bytes, Ordering::Relaxed)
+            .max(used_bytes)
+    }
+
+    /// Formats a `client-info` string for `ACL LOG` entries. Only called on
+    /// the cold denial path.
+    pub(crate) fn format_client_info(
+        &self,
+        client_id: u64,
+        peer_addr: &str,
+        username: &str,
+    ) -> String {
+        let name = if client_id != 0 {
+            self.clients
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&client_id).and_then(|c| c.name.clone()))
+        } else {
+            None
+        };
+        let name = name.as_deref().unwrap_or("");
+        let user = if username.is_empty() {
+            "default"
+        } else {
+            username
+        };
+        if client_id != 0 {
+            format!("id={client_id} addr={peer_addr} name={name} user={user}")
+        } else if !peer_addr.is_empty() {
+            format!("addr={peer_addr} user={user}")
+        } else {
+            format!("user={user}")
+        }
+    }
+
+    /// Marks `client_id` as in/out of pub/sub subscriber mode for `CLIENT KILL TYPE`.
+    pub(crate) fn set_client_pubsub(&self, client_id: u64, is_pubsub: bool) {
+        if let Ok(mut clients) = self.clients.lock() {
+            if let Some(info) = clients.get_mut(&client_id) {
+                info.is_pubsub = is_pubsub;
+            }
+        }
+    }
+
+    /// Signals the connection matching `addr` to close (legacy `CLIENT KILL ip:port`).
+    /// Returns `true` if a live matching connection was found and signaled.
+    pub(crate) fn kill_client_by_addr(&self, addr: &str) -> bool {
+        let Ok(clients) = self.clients.lock() else {
+            return false;
+        };
+        for info in clients.values() {
+            if info.addr.to_string() == addr && !*info.kill_tx.borrow() {
+                let _ = info.kill_tx.send(true);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Signals all connections matching the `CLIENT KILL` filter predicates.
+    /// Returns the number of connections signaled to close.
+    pub(crate) fn kill_clients_filtered(
+        &self,
+        caller_id: u64,
+        id: Option<u64>,
+        addr: Option<&str>,
+        client_type: Option<ember_protocol::command::ClientType>,
+        skip_me: bool,
+    ) -> usize {
+        use ember_protocol::command::ClientType;
+        let Ok(clients) = self.clients.lock() else {
+            return 0;
+        };
+        let mut killed = 0usize;
+        for (&cid, info) in clients.iter() {
+            if skip_me && cid == caller_id {
+                continue;
+            }
+            if *info.kill_tx.borrow() {
+                continue;
+            }
+            if let Some(target_id) = id {
+                if cid != target_id {
+                    continue;
+                }
+            }
+            if let Some(target_addr) = addr {
+                if info.addr.to_string() != target_addr {
+                    continue;
+                }
+            }
+            if let Some(ty) = client_type {
+                let matches_type = match ty {
+                    ClientType::Normal => !info.is_pubsub,
+                    ClientType::PubSub => info.is_pubsub,
+                    ClientType::Master | ClientType::Replica => false,
+                };
+                if !matches_type {
+                    continue;
+                }
+            }
+            let _ = info.kill_tx.send(true);
+            killed += 1;
+        }
+        killed
+    }
 }
 
 /// Arguments for [`run`].
@@ -256,6 +454,7 @@ pub struct ServerArgs {
     pub config_registry: ConfigRegistry,
     pub limits: ConnectionLimits,
     pub config_path: Option<PathBuf>,
+    pub acl_path: Option<PathBuf>,
     pub save_interval_secs: u64,
     #[cfg(feature = "grpc")]
     pub grpc_addr: Option<SocketAddr>,
@@ -331,7 +530,7 @@ fn accept_connection(
     peer: SocketAddr,
     ctx: &ServerContext,
     semaphore: &Arc<Semaphore>,
-) -> Option<(OwnedSemaphorePermit, u64)> {
+) -> Option<(OwnedSemaphorePermit, u64, watch::Receiver<bool>)> {
     if let Err(e) = stream.set_nodelay(true) {
         warn!("failed to set TCP_NODELAY: {e}");
     }
@@ -340,6 +539,7 @@ fn accept_connection(
         Ok(permit) => permit,
         Err(_) => {
             warn!("connection limit reached, dropping connection from {peer}");
+            ctx.connections_rejected.fetch_add(1, Ordering::Relaxed);
             if ctx.metrics_enabled {
                 crate::metrics::on_connection_rejected();
             }
@@ -348,6 +548,7 @@ fn accept_connection(
     };
 
     let client_id = ctx.next_client_id.fetch_add(1, Ordering::Relaxed);
+    let (kill_tx, kill_rx) = watch::channel(false);
     if let Ok(mut clients) = ctx.clients.lock() {
         clients.insert(
             client_id,
@@ -355,6 +556,8 @@ fn accept_connection(
                 addr: peer,
                 name: None,
                 connected_at: Instant::now(),
+                is_pubsub: false,
+                kill_tx,
             },
         );
     }
@@ -365,7 +568,7 @@ fn accept_connection(
     ctx.connections_accepted.fetch_add(1, Ordering::Relaxed);
     ctx.connections_active.fetch_add(1, Ordering::Relaxed);
 
-    Some((permit, client_id))
+    Some((permit, client_id, kill_rx))
 }
 
 /// Performs TLS handshake with a 10-second timeout to prevent slowloris attacks.
@@ -573,6 +776,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         config_registry,
         limits,
         config_path,
+        acl_path,
         save_interval_secs,
         #[cfg(feature = "grpc")]
         grpc_addr,
@@ -633,6 +837,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         protected_mode,
         config_registry,
         config_path,
+        acl_path,
         cluster,
         limits,
         acl,
@@ -670,6 +875,8 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         Arc::clone(&ctx),
         shutdown_tx.subscribe(),
     );
+
+    spawn_ops_rate_sampler(Arc::clone(&ctx), shutdown_tx.subscribe());
 
     if save_interval_secs > 0 {
         spawn_auto_snapshot_task(
@@ -776,6 +983,7 @@ struct ServerContextInit {
     protected_mode: bool,
     config_registry: ConfigRegistry,
     config_path: Option<PathBuf>,
+    acl_path: Option<PathBuf>,
     cluster: Option<Arc<ClusterCoordinator>>,
     limits: ConnectionLimits,
     acl: SharedAclState,
@@ -803,11 +1011,15 @@ fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
         metrics_enabled: init.metrics_enabled,
         connections_accepted: AtomicU64::new(0),
         connections_active: AtomicU64::new(0),
+        connections_rejected: AtomicU64::new(0),
         commands_processed: AtomicU64::new(0),
+        used_memory_peak: AtomicU64::new(0),
+        ops_rate: OpsRateTracker::new(),
         bind_addr: init.addr,
         protected_mode: init.protected_mode,
         config: init.config_registry,
         config_path: init.config_path,
+        acl_path: init.acl_path,
         cluster: init.cluster,
         limits: init.limits,
         memory_used_bytes: MemoryUsedBytes::new(),
@@ -824,6 +1036,30 @@ fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
         shard_exit: Arc::new(tokio::sync::Notify::new()),
         reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
     })
+}
+
+/// Spawns a lightweight 1-second background sampler for
+/// `INFO stats` `instantaneous_ops_per_sec` (16-sample ring, zero hot-path overhead).
+fn spawn_ops_rate_sampler(ctx: Arc<ServerContext>, mut shutdown: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so the first sample covers a full second.
+        interval.tick().await;
+        let stop = wait_shutdown(&mut shutdown);
+        tokio::pin!(stop);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop => break,
+                _ = interval.tick() => {
+                    let total = ctx.commands_processed.load(Ordering::Relaxed);
+                    ctx.ops_rate.sample(total);
+                }
+            }
+        }
+    });
 }
 
 /// Spawns the background task that forwards expired-key broadcasts to pub/sub
@@ -1253,7 +1489,8 @@ fn dispatch_accepted(
         return;
     }
 
-    let Some((permit, client_id)) = accept_connection(&stream, peer, ctx, semaphore) else {
+    let Some((permit, client_id, kill_rx)) = accept_connection(&stream, peer, ctx, semaphore)
+    else {
         return;
     };
 
@@ -1272,6 +1509,7 @@ fn dispatch_accepted(
             slow_log: &h.slow_log,
             pubsub: &h.pubsub,
             client_id,
+            kill_rx,
         };
         let mut conn_shutdown = h.ctx.shutdown.clone();
         let serve = async {
@@ -1330,6 +1568,11 @@ pub(crate) const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// `watch::Ref`, keeping `tokio::select!` futures `Send`.
 pub(crate) async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|&stop| stop).await;
+}
+
+/// Waits until `kill_rx` transitions to `true` (signaled by `CLIENT KILL`).
+pub(crate) async fn wait_killed(kill_rx: &mut watch::Receiver<bool>) {
+    let _ = kill_rx.wait_for(|&killed| killed).await;
 }
 
 /// Returns true if the connection should be rejected by protected mode.

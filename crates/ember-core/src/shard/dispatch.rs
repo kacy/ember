@@ -327,6 +327,9 @@ pub(super) fn dispatch(
             record_aof(aof, || AofRecord::Rename { key, newkey });
             ShardResponse::Ok
         }),
+        ShardRequest::RenameNx { key, newkey } => respond(ks.renamenx(&key, &newkey), |renamed| {
+            respond_bool(renamed, aof, || AofRecord::Rename { key, newkey })
+        }),
         ShardRequest::Copy {
             source,
             destination,
@@ -432,8 +435,20 @@ pub(super) fn dispatch(
             record_aof(aof, || AofRecord::LPush { key, values });
             ShardResponse::Len(len)
         }),
+        ShardRequest::LPushX { key, values } => respond(ks.lpushx(&key, &values), |len| {
+            if len > 0 {
+                record_aof(aof, || AofRecord::LPush { key, values });
+            }
+            ShardResponse::Len(len)
+        }),
         ShardRequest::RPush { key, values } => respond(ks.rpush(&key, &values), |len| {
             record_aof(aof, || AofRecord::RPush { key, values });
+            ShardResponse::Len(len)
+        }),
+        ShardRequest::RPushX { key, values } => respond(ks.rpushx(&key, &values), |len| {
+            if len > 0 {
+                record_aof(aof, || AofRecord::RPush { key, values });
+            }
             ShardResponse::Len(len)
         }),
         ShardRequest::LPop { key } => respond(ks.lpop(&key), |val| {
@@ -532,6 +547,9 @@ pub(super) fn dispatch(
         ShardRequest::ZScore { key, member } => {
             respond(ks.zscore(&key, &member), ShardResponse::Score)
         }
+        ShardRequest::ZMScore { key, members } => {
+            respond(ks.zmscore(&key, &members), ShardResponse::OptionalScores)
+        }
         ShardRequest::ZRank { key, member } => {
             respond(ks.zrank(&key, &member), ShardResponse::Rank)
         }
@@ -579,6 +597,14 @@ pub(super) fn dispatch(
         } => respond(
             ks.zrevrangebyscore(&key, min, max, offset, count),
             ShardResponse::ScoredArray,
+        ),
+        ShardRequest::ZRangeByLex(req) => respond(
+            ks.zrangebylex(&req.key, &req.min, &req.max, req.offset, req.count),
+            ShardResponse::StringArray,
+        ),
+        ShardRequest::ZLexCount(req) => respond(
+            ks.zlexcount(&req.key, &req.min, &req.max),
+            ShardResponse::Len,
         ),
         ShardRequest::ZPopMin { key, count } => {
             dispatch_zpop(ks, key, ScoreSide::Min, count, false, aof)
@@ -899,7 +925,9 @@ pub(super) fn dispatch(
         | ShardRequest::UpdateMemoryConfig { .. }
         | ShardRequest::DropBlockedWaiters
         | ShardRequest::BLPop { .. }
-        | ShardRequest::BRPop { .. } => {
+        | ShardRequest::BRPop { .. }
+        | ShardRequest::BZPopMin { .. }
+        | ShardRequest::BZPopMax { .. } => {
             unreachable!("admin and blocking requests are handled before dispatch")
         }
     }

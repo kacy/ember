@@ -3463,7 +3463,7 @@ fn parse_client_list() {
 
 #[test]
 fn parse_client_unknown_subcommand() {
-    let err = Command::from_frame(cmd(&["CLIENT", "KILL"])).unwrap_err();
+    let err = Command::from_frame(cmd(&["CLIENT", "BOGUS"])).unwrap_err();
     assert!(matches!(err, ProtocolError::InvalidCommandFrame(_)));
 }
 
@@ -4280,6 +4280,7 @@ fn normalize_acl_command_name_handles_aliases_containers_legacy_and_unknown() {
         ("cluster_delslots", "cluster|delslots"),
         ("cluster_forget", "cluster|forget"),
         ("cluster_replicate", "cluster|replicate"),
+        ("cluster_replicas", "cluster|replicas"),
         ("cluster_failover", "cluster|failover"),
         ("cluster_countkeysinslot", "cluster|countkeysinslot"),
         ("cluster_getkeysinslot", "cluster|getkeysinslot"),
@@ -4317,4 +4318,331 @@ fn normalize_acl_command_name_handles_aliases_containers_legacy_and_unknown() {
     }
     let long = "a".repeat(128);
     assert_eq!(normalize_acl_command_name(&long), None);
+}
+
+// --- ACL LOG / SAVE / LOAD ---
+
+#[test]
+fn acl_log_variants() {
+    assert_eq!(
+        Command::from_frame(cmd(&["ACL", "LOG"])).unwrap(),
+        Command::AclLog {
+            count: None,
+            reset: false,
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["ACL", "LOG", "10"])).unwrap(),
+        Command::AclLog {
+            count: Some(10),
+            reset: false,
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["ACL", "LOG", "reset"])).unwrap(),
+        Command::AclLog {
+            count: None,
+            reset: true,
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["ACL", "LOG", "-1"])).unwrap_err(),
+        ProtocolError::InvalidCommandFrame(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["ACL", "LOG", "1", "2"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+#[test]
+fn acl_save_and_load() {
+    assert_eq!(
+        Command::from_frame(cmd(&["ACL", "SAVE"])).unwrap(),
+        Command::AclSave
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["ACL", "LOAD"])).unwrap(),
+        Command::AclLoad
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["ACL", "SAVE", "extra"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["ACL", "LOAD", "extra"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+// --- CLIENT KILL ---
+
+#[test]
+fn client_kill_legacy_and_filters() {
+    use super::{ClientKillTarget, ClientType};
+
+    assert_eq!(
+        Command::from_frame(cmd(&["CLIENT", "KILL", "127.0.0.1:6379"])).unwrap(),
+        Command::ClientKill {
+            target: ClientKillTarget::Addr("127.0.0.1:6379".into()),
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["CLIENT", "KILL", "ID", "42"])).unwrap(),
+        Command::ClientKill {
+            target: ClientKillTarget::Filter {
+                id: Some(42),
+                addr: None,
+                client_type: None,
+                skip_me: true,
+            },
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&[
+            "CLIENT",
+            "KILL",
+            "ADDR",
+            "127.0.0.1:5000",
+            "TYPE",
+            "normal",
+            "SKIPME",
+            "no"
+        ]))
+        .unwrap(),
+        Command::ClientKill {
+            target: ClientKillTarget::Filter {
+                id: None,
+                addr: Some("127.0.0.1:5000".into()),
+                client_type: Some(ClientType::Normal),
+                skip_me: false,
+            },
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["CLIENT", "KILL", "TYPE", "pubsub"])).unwrap(),
+        Command::ClientKill {
+            target: ClientKillTarget::Filter {
+                id: None,
+                addr: None,
+                client_type: Some(ClientType::PubSub),
+                skip_me: true,
+            },
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["CLIENT", "KILL"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["CLIENT", "KILL", "ID"])).unwrap_err(),
+        ProtocolError::InvalidCommandFrame(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["CLIENT", "KILL", "TYPE", "bogus"])).unwrap_err(),
+        ProtocolError::InvalidCommandFrame(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["CLIENT", "KILL", "SKIPME", "maybe"])).unwrap_err(),
+        ProtocolError::InvalidCommandFrame(_)
+    ));
+}
+
+// --- CLUSTER REPLICAS ---
+
+#[test]
+fn cluster_replicas_basic_and_arity() {
+    assert_eq!(
+        Command::from_frame(cmd(&["CLUSTER", "REPLICAS", "node-abc"])).unwrap(),
+        Command::ClusterReplicas {
+            node_id: "node-abc".into(),
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["CLUSTER", "REPLICAS"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["CLUSTER", "REPLICAS", "a", "b"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+// --- HMSET / RENAMENX / LPUSHX / RPUSHX ---
+
+#[test]
+fn hmset_parsing() {
+    assert_eq!(
+        Command::from_frame(cmd(&["HMSET", "h", "f1", "v1", "f2", "v2"])).unwrap(),
+        Command::HMSet {
+            key: "h".into(),
+            fields: vec![
+                ("f1".into(), Bytes::from("v1")),
+                ("f2".into(), Bytes::from("v2")),
+            ],
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["HMSET", "h", "f1"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+#[test]
+fn renamenx_parsing() {
+    assert_eq!(
+        Command::from_frame(cmd(&["RENAMENX", "old", "new"])).unwrap(),
+        Command::RenameNx {
+            key: "old".into(),
+            newkey: "new".into(),
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["RENAMENX", "only"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+#[test]
+fn lpushx_and_rpushx_parsing() {
+    assert_eq!(
+        Command::from_frame(cmd(&["LPUSHX", "l", "a", "b"])).unwrap(),
+        Command::LPushX {
+            key: "l".into(),
+            values: vec![Bytes::from("a"), Bytes::from("b")],
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["RPUSHX", "l", "a"])).unwrap(),
+        Command::RPushX {
+            key: "l".into(),
+            values: vec![Bytes::from("a")],
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["LPUSHX", "l"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["RPUSHX"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+// --- ZMSCORE / ZRANGEBYLEX / ZLEXCOUNT / BZPOPMIN / BZPOPMAX ---
+
+#[test]
+fn zmscore_parsing() {
+    assert_eq!(
+        Command::from_frame(cmd(&["ZMSCORE", "z", "a", "b"])).unwrap(),
+        Command::ZMScore {
+            key: "z".into(),
+            members: vec!["a".into(), "b".into()],
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["ZMSCORE", "z"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+#[test]
+fn zrangebylex_and_zlexcount_parsing() {
+    use super::LexBound;
+
+    assert_eq!(
+        Command::from_frame(cmd(&["ZRANGEBYLEX", "z", "-", "+"])).unwrap(),
+        Command::ZRangeByLex {
+            key: "z".into(),
+            min: LexBound::NegInf,
+            max: LexBound::PosInf,
+            offset: 0,
+            count: None,
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&[
+            "ZRANGEBYLEX",
+            "z",
+            "[alpha",
+            "(omega",
+            "LIMIT",
+            "2",
+            "5"
+        ]))
+        .unwrap(),
+        Command::ZRangeByLex {
+            key: "z".into(),
+            min: LexBound::Inclusive("alpha".into()),
+            max: LexBound::Exclusive("omega".into()),
+            offset: 2,
+            count: Some(5),
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["ZRANGEBYLEX", "z", "[", "(", "LIMIT", "1", "-1"])).unwrap(),
+        Command::ZRangeByLex {
+            key: "z".into(),
+            min: LexBound::Inclusive(String::new()),
+            max: LexBound::Exclusive(String::new()),
+            offset: 1,
+            count: None,
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["ZLEXCOUNT", "z", "[a", "(z"])).unwrap(),
+        Command::ZLexCount {
+            key: "z".into(),
+            min: LexBound::Inclusive("a".into()),
+            max: LexBound::Exclusive("z".into()),
+        }
+    );
+    for bad in ["a", "0", ""] {
+        let err = Command::from_frame(cmd(&["ZRANGEBYLEX", "z", bad, "+"])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("min or max not valid string range item"),
+            "unexpected error for {bad:?}: {err}"
+        );
+        let err = Command::from_frame(cmd(&["ZLEXCOUNT", "z", "-", bad])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("min or max not valid string range item"),
+            "unexpected error for {bad:?}: {err}"
+        );
+    }
+    assert!(matches!(
+        Command::from_frame(cmd(&["ZRANGEBYLEX", "z", "-"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["ZLEXCOUNT", "z", "-", "+", "extra"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}
+
+#[test]
+fn bzpopmin_and_bzpopmax_parsing() {
+    assert_eq!(
+        Command::from_frame(cmd(&["BZPOPMIN", "z1", "z2", "1.5"])).unwrap(),
+        Command::BZPopMin {
+            keys: vec!["z1".into(), "z2".into()],
+            timeout_secs: 1.5,
+        }
+    );
+    assert_eq!(
+        Command::from_frame(cmd(&["BZPOPMAX", "z1", "0"])).unwrap(),
+        Command::BZPopMax {
+            keys: vec!["z1".into()],
+            timeout_secs: 0.0,
+        }
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["BZPOPMIN", "z1"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+    assert!(matches!(
+        Command::from_frame(cmd(&["BZPOPMAX", "z1", "-1"])).unwrap_err(),
+        ProtocolError::InvalidCommandFrame(_)
+    ));
 }

@@ -5,9 +5,40 @@ use std::sync::Arc;
 use ember_protocol::types::Frame;
 use ember_protocol::Command;
 
-use crate::acl::AclUser;
+use crate::acl::{AclDenialReason, AclUser};
 use crate::metrics::on_auth_failure;
 use crate::server::ServerContext;
+
+/// Lightweight stack-only metadata passed to audited ACL checks.
+/// Zero allocations on the allowed fast path; client info is only formatted
+/// when an auth failure or permission denial actually occurs.
+#[derive(Clone, Copy)]
+pub(crate) struct AclAuditContext<'a> {
+    pub ctx: &'a ServerContext,
+    pub context: &'static str,
+    pub client_id: u64,
+    pub peer_addr: &'a str,
+}
+
+#[cold]
+#[inline(never)]
+fn record_acl_denial(
+    audit: AclAuditContext<'_>,
+    reason: AclDenialReason,
+    object: String,
+    username: &str,
+) {
+    let client_info = audit
+        .ctx
+        .format_client_info(audit.client_id, audit.peer_addr, username);
+    audit.ctx.acl.record_log(
+        reason,
+        audit.context,
+        object,
+        username.to_owned(),
+        client_info,
+    );
+}
 
 /// Checks whether a raw frame is one of the named commands, compared
 /// without case. Lets the connection loop route special commands before
@@ -90,10 +121,14 @@ impl Session {
     }
 
     /// Starts a session as `username`, checking the password the way AUTH
-    /// does. gRPC calls this for each request.
-    pub fn login(ctx: &ServerContext, username: &str, password: &str) -> Result<Self, String> {
-        let generation = ctx.acl.generation();
-        match crate::acl::authenticate(&ctx.acl, username, password) {
+    /// does. Records `WRONGPASS` failures in `ACL LOG` using `audit`.
+    pub fn login_audited(
+        username: &str,
+        password: &str,
+        audit: AclAuditContext<'_>,
+    ) -> Result<Self, String> {
+        let generation = audit.ctx.acl.generation();
+        match crate::acl::authenticate(&audit.ctx.acl, username, password) {
             Ok(user) => {
                 let credential_epoch = user.credential_epoch;
                 Ok(Self {
@@ -107,6 +142,7 @@ impl Session {
             Err(msg) => {
                 if msg.starts_with("WRONGPASS") {
                     on_auth_failure("wrongpass");
+                    record_acl_denial(audit, AclDenialReason::Auth, "AUTH".into(), username);
                 }
                 Err(msg)
             }
@@ -121,10 +157,12 @@ impl Session {
         &self.username
     }
 
-    /// Handles an AUTH frame. On success the session switches to the user
-    /// that authenticated, so AUTH on an authenticated connection changes
-    /// its permissions. Returns the reply and whether AUTH succeeded.
-    pub fn auth(&mut self, frame: Frame, ctx: &ServerContext) -> (Frame, bool) {
+    /// Handles an AUTH frame with `ACL LOG` auditing on auth failure.
+    ///
+    /// On success the session switches to the user that authenticated, so AUTH
+    /// on an authenticated connection changes its permissions. Returns the
+    /// reply and whether AUTH succeeded.
+    pub fn auth_audited(&mut self, frame: Frame, audit: AclAuditContext<'_>) -> (Frame, bool) {
         let cmd = match Command::from_frame(frame) {
             Ok(cmd) => cmd,
             Err(e) => return (Frame::Error(format!("ERR {e}")), false),
@@ -135,7 +173,7 @@ impl Session {
             }
             _ => return (Frame::Error("ERR expected AUTH command".into()), false),
         };
-        match Self::login(ctx, &username, &password) {
+        match Self::login_audited(&username, &password, audit) {
             Ok(session) => {
                 *self = session;
                 (Frame::Simple("OK".into()), true)
@@ -146,7 +184,13 @@ impl Session {
 
     /// Reloads the user if the ACL users changed since it was loaded. A
     /// user that was deleted, switched off, or had its credentials rotated
-    /// leaves the session unauthenticated, so its next command gets NOAUTH.
+    /// (including by `ACL LOAD`) leaves the session unauthenticated so its
+    /// next command gets `NOAUTH`.
+    ///
+    /// Exception: if `default` remains `enabled && nopass` across a reload,
+    /// existing `default` sessions adopt the refreshed `default` user and its
+    /// new rules instead of getting trapped in `NOAUTH` (where `AUTH` rejects
+    /// passwordless default logins).
     pub fn refresh(&mut self, ctx: &ServerContext) {
         let generation = ctx.acl.generation();
         if generation == self.generation {
@@ -155,13 +199,27 @@ impl Session {
         self.generation = generation;
         self.users_changed = true;
         if self.user.is_some() {
-            self.user = ctx.acl.read().ok().and_then(|state| {
-                state
-                    .get_user(&self.username)
-                    .filter(|user| user.enabled && user.credential_epoch == self.credential_epoch)
-                    .cloned()
-                    .map(Arc::new)
+            let refreshed = ctx.acl.read().ok().and_then(|state| {
+                state.get_user(&self.username).and_then(|user| {
+                    if user.enabled
+                        && (user.credential_epoch == self.credential_epoch
+                            || (self.username == "default" && user.nopass))
+                    {
+                        Some((user.credential_epoch, Arc::new(user.clone())))
+                    } else {
+                        None
+                    }
+                })
             });
+            match refreshed {
+                Some((epoch, user)) => {
+                    self.credential_epoch = epoch;
+                    self.user = Some(user);
+                }
+                None => {
+                    self.user = None;
+                }
+            }
         }
     }
 
@@ -185,7 +243,30 @@ impl Session {
         std::mem::take(&mut self.users_changed)
     }
 
-    /// Returns the error to send if this session's user may not run `cmd`.
+    /// Returns the error to send if this session's user may not run `cmd`,
+    /// recording command/key/channel denials in `ACL LOG`.
+    ///
+    /// Fast path: unrestricted users return `None` with zero allocations.
+    pub fn check_audited(&self, cmd: &Command, audit: AclAuditContext<'_>) -> Option<Frame> {
+        let Some(user) = self.user.as_ref() else {
+            // without a user, only what is allowed before AUTH may run
+            return match cmd {
+                Command::Ping(_) | Command::Echo(_) | Command::Quit | Command::Auth { .. } => None,
+                _ => Some(Frame::Error("NOAUTH Authentication required.".into())),
+            };
+        };
+        if user.allcommands && user.allkeys && user.allchannels {
+            return None;
+        }
+        let denial =
+            crate::acl::check_permission_detail(user, cmd, cmd.acl_name(), cmd.acl_categories())?;
+        on_auth_failure("acl_deny");
+        record_acl_denial(audit, denial.reason, denial.object, &self.username);
+        Some(denial.frame)
+    }
+
+    /// Returns the error to send if this session's user may not run `cmd`
+    /// without recording to `ACL LOG` (used for background subscription/monitor rechecks).
     pub fn check(&self, cmd: &Command) -> Option<Frame> {
         let Some(user) = self.user.as_ref() else {
             // without a user, only what is allowed before AUTH may run
@@ -209,11 +290,16 @@ impl Session {
         self.check(cmd).is_none()
     }
 
-    /// Parses `frame` and checks it with [`check`](Self::check), returning the
-    /// parsed [`Command`] on success or an error [`Frame`] on parse/ACL failure.
-    pub fn parse_and_check(&self, frame: Frame) -> Result<Command, Frame> {
+    /// Parses `frame` and checks it with [`check_audited`](Self::check_audited),
+    /// returning the parsed [`Command`] on success or an error [`Frame`] on
+    /// parse/ACL failure.
+    pub fn parse_and_check_audited(
+        &self,
+        frame: Frame,
+        audit: AclAuditContext<'_>,
+    ) -> Result<Command, Frame> {
         let cmd = Command::from_frame(frame).map_err(|e| Frame::Error(format!("ERR {e}")))?;
-        if let Some(err) = self.check(&cmd) {
+        if let Some(err) = self.check_audited(&cmd, audit) {
             return Err(err);
         }
         Ok(cmd)

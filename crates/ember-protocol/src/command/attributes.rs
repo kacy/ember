@@ -52,6 +52,7 @@ impl Command {
             Command::ClientSetName { .. } => "client",
             Command::ClientGetName => "client",
             Command::ClientList => "client",
+            Command::ClientKill { .. } => "client",
 
             // strings
             Command::Get { .. } => "get",
@@ -84,6 +85,7 @@ impl Command {
             Command::Unlink { .. } => "unlink",
             Command::Exists { .. } => "exists",
             Command::Rename { .. } => "rename",
+            Command::RenameNx { .. } => "renamenx",
             Command::Copy { .. } => "copy",
             Command::ObjectEncoding { .. } => "object",
             Command::ObjectRefcount { .. } => "object",
@@ -130,7 +132,9 @@ impl Command {
 
             // list
             Command::LPush { .. } => "lpush",
+            Command::LPushX { .. } => "lpushx",
             Command::RPush { .. } => "rpush",
+            Command::RPushX { .. } => "rpushx",
             Command::LPop { .. } => "lpop",
             Command::RPop { .. } => "rpop",
             Command::LRange { .. } => "lrange",
@@ -150,6 +154,7 @@ impl Command {
             Command::ZAdd { .. } => "zadd",
             Command::ZRem { .. } => "zrem",
             Command::ZScore { .. } => "zscore",
+            Command::ZMScore { .. } => "zmscore",
             Command::ZRank { .. } => "zrank",
             Command::ZRevRank { .. } => "zrevrank",
             Command::ZCard { .. } => "zcard",
@@ -159,8 +164,12 @@ impl Command {
             Command::ZIncrBy { .. } => "zincrby",
             Command::ZRangeByScore { .. } => "zrangebyscore",
             Command::ZRevRangeByScore { .. } => "zrevrangebyscore",
+            Command::ZRangeByLex { .. } => "zrangebylex",
+            Command::ZLexCount { .. } => "zlexcount",
             Command::ZPopMin { .. } => "zpopmin",
             Command::ZPopMax { .. } => "zpopmax",
+            Command::BZPopMin { .. } => "bzpopmin",
+            Command::BZPopMax { .. } => "bzpopmax",
             Command::Zmpop { .. } => "zmpop",
             Command::ZDiff { .. } => "zdiff",
             Command::ZInter { .. } => "zinter",
@@ -172,6 +181,7 @@ impl Command {
 
             // hash
             Command::HSet { .. } => "hset",
+            Command::HMSet { .. } => "hmset",
             Command::HGet { .. } => "hget",
             Command::HGetAll { .. } => "hgetall",
             Command::HDel { .. } => "hdel",
@@ -218,6 +228,7 @@ impl Command {
             Command::ClusterDelSlots { .. } => "cluster_delslots",
             Command::ClusterForget { .. } => "cluster_forget",
             Command::ClusterReplicate { .. } => "cluster_replicate",
+            Command::ClusterReplicas { .. } => "cluster_replicas",
             Command::ClusterFailover { .. } => "cluster_failover",
             Command::ClusterCountKeysInSlot { .. } => "cluster_countkeysinslot",
             Command::ClusterGetKeysInSlot { .. } => "cluster_getkeysinslot",
@@ -270,7 +281,10 @@ impl Command {
             | Command::AclGetUser { .. }
             | Command::AclDelUser { .. }
             | Command::AclSetUser { .. }
-            | Command::AclCat { .. } => "acl",
+            | Command::AclCat { .. }
+            | Command::AclLog { .. }
+            | Command::AclSave
+            | Command::AclLoad => "acl",
 
             Command::Unknown(_) => "unknown",
         }
@@ -293,6 +307,9 @@ impl Command {
             Command::AclSetUser { .. } => "acl|setuser",
             Command::AclDelUser { .. } => "acl|deluser",
             Command::AclCat { .. } => "acl|cat",
+            Command::AclLog { .. } => "acl|log",
+            Command::AclSave => "acl|save",
+            Command::AclLoad => "acl|load",
 
             // config
             Command::ConfigGet { .. } => "config|get",
@@ -304,6 +321,7 @@ impl Command {
             Command::ClientGetName => "client|getname",
             Command::ClientSetName { .. } => "client|setname",
             Command::ClientList => "client|list",
+            Command::ClientKill { .. } => "client|kill",
 
             // slowlog
             Command::SlowLogGet { .. } => "slowlog|get",
@@ -326,6 +344,7 @@ impl Command {
             | Command::ClusterSetSlotNode { .. }
             | Command::ClusterSetSlotStable { .. } => "cluster|setslot",
             Command::ClusterReplicate { .. } => "cluster|replicate",
+            Command::ClusterReplicas { .. } => "cluster|replicas",
             Command::ClusterFailover { .. } => "cluster|failover",
             Command::ClusterCountKeysInSlot { .. } => "cluster|countkeysinslot",
             Command::ClusterGetKeysInSlot { .. } => "cluster|getkeysinslot",
@@ -393,7 +412,9 @@ impl Command {
             Command::ClientId | Command::ClientGetName | Command::ClientSetName { .. } => {
                 CONNECTION | SLOW
             }
-            Command::ClientList | Command::Monitor => CONNECTION | ADMIN | SLOW,
+            Command::ClientList | Command::ClientKill { .. } | Command::Monitor => {
+                CONNECTION | ADMIN | SLOW
+            }
 
             // string — reads
             Command::Get { .. }
@@ -448,7 +469,9 @@ impl Command {
             | Command::Pexpire { .. }
             | Command::Pexpireat { .. }
             | Command::Persist { .. } => WRITE | KEYSPACE | FAST,
-            Command::Rename { .. } | Command::Copy { .. } => WRITE | KEYSPACE | SLOW,
+            Command::Rename { .. } | Command::RenameNx { .. } | Command::Copy { .. } => {
+                WRITE | KEYSPACE | SLOW
+            }
 
             // list — reads
             Command::LRange { .. } | Command::LLen { .. } | Command::LPos { .. } => {
@@ -458,7 +481,9 @@ impl Command {
 
             // list — writes
             Command::LPush { .. }
+            | Command::LPushX { .. }
             | Command::RPush { .. }
+            | Command::RPushX { .. }
             | Command::LPop { .. }
             | Command::RPop { .. }
             | Command::LSet { .. }
@@ -472,14 +497,17 @@ impl Command {
 
             // sorted set — reads
             Command::ZScore { .. }
+            | Command::ZMScore { .. }
             | Command::ZRank { .. }
             | Command::ZRevRank { .. }
             | Command::ZCard { .. }
-            | Command::ZCount { .. } => READ | SORTEDSET | FAST,
+            | Command::ZCount { .. }
+            | Command::ZLexCount { .. } => READ | SORTEDSET | FAST,
             Command::ZRange { .. }
             | Command::ZRevRange { .. }
             | Command::ZRangeByScore { .. }
             | Command::ZRevRangeByScore { .. }
+            | Command::ZRangeByLex { .. }
             | Command::ZDiff { .. }
             | Command::ZInter { .. }
             | Command::ZUnion { .. }
@@ -491,6 +519,8 @@ impl Command {
             | Command::ZIncrBy { .. }
             | Command::ZPopMin { .. }
             | Command::ZPopMax { .. }
+            | Command::BZPopMin { .. }
+            | Command::BZPopMax { .. }
             | Command::Zmpop { .. }
             | Command::ZDiffStore { .. }
             | Command::ZInterStore { .. }
@@ -508,6 +538,7 @@ impl Command {
 
             // hash — writes
             Command::HSet { .. }
+            | Command::HMSet { .. }
             | Command::HDel { .. }
             | Command::HIncrBy { .. }
             | Command::HIncrByFloat { .. } => WRITE | HASH | FAST,
@@ -552,7 +583,10 @@ impl Command {
             | Command::AclUsers
             | Command::AclGetUser { .. }
             | Command::AclSetUser { .. }
-            | Command::AclDelUser { .. } => SERVER | ADMIN | SLOW,
+            | Command::AclDelUser { .. }
+            | Command::AclLog { .. }
+            | Command::AclSave
+            | Command::AclLoad => SERVER | ADMIN | SLOW,
             Command::FlushDb { .. } | Command::FlushAll { .. } => KEYSPACE | WRITE | ADMIN | SLOW,
 
             // transactions
@@ -567,7 +601,8 @@ impl Command {
             | Command::ClusterNodes
             | Command::ClusterSlots
             | Command::ClusterKeySlot { .. }
-            | Command::ClusterMyId => CLUSTER | SLOW,
+            | Command::ClusterMyId
+            | Command::ClusterReplicas { .. } => CLUSTER | SLOW,
             Command::ClusterSetSlotImporting { .. }
             | Command::ClusterSetSlotMigrating { .. }
             | Command::ClusterSetSlotNode { .. }
@@ -661,7 +696,9 @@ impl Command {
             | Command::HScan { key, .. }
             | Command::ZScan { key, .. }
             | Command::LPush { key, .. }
+            | Command::LPushX { key, .. }
             | Command::RPush { key, .. }
+            | Command::RPushX { key, .. }
             | Command::LPop { key, .. }
             | Command::RPop { key, .. }
             | Command::LRange { key, .. }
@@ -678,6 +715,7 @@ impl Command {
             | Command::ZAdd { key, .. }
             | Command::ZRem { key, .. }
             | Command::ZScore { key, .. }
+            | Command::ZMScore { key, .. }
             | Command::ZRank { key, .. }
             | Command::ZCard { key, .. }
             | Command::ZRange { key, .. }
@@ -687,9 +725,12 @@ impl Command {
             | Command::ZIncrBy { key, .. }
             | Command::ZRangeByScore { key, .. }
             | Command::ZRevRangeByScore { key, .. }
+            | Command::ZRangeByLex { key, .. }
+            | Command::ZLexCount { key, .. }
             | Command::ZPopMin { key, .. }
             | Command::ZPopMax { key, .. }
             | Command::HSet { key, .. }
+            | Command::HMSet { key, .. }
             | Command::HGet { key, .. }
             | Command::HGetAll { key, .. }
             | Command::HDel { key, .. }
@@ -736,6 +777,8 @@ impl Command {
             | Command::MGet { keys, .. }
             | Command::BLPop { keys, .. }
             | Command::BRPop { keys, .. }
+            | Command::BZPopMin { keys, .. }
+            | Command::BZPopMax { keys, .. }
             | Command::ZDiff { keys, .. }
             | Command::ZInter { keys, .. }
             | Command::ZUnion { keys, .. }
@@ -755,7 +798,9 @@ impl Command {
             | Command::SInterStore { dest, keys, .. }
             | Command::SDiffStore { dest, keys, .. } => CommandKeys::dest_and(dest, keys),
             Command::MSet { pairs } | Command::MSetNx { pairs } => CommandKeys::pairs(pairs),
-            Command::Rename { key, newkey } => CommandKeys::two(key, newkey),
+            Command::Rename { key, newkey } | Command::RenameNx { key, newkey } => {
+                CommandKeys::two(key, newkey)
+            }
             Command::LMove {
                 source,
                 destination,
@@ -807,6 +852,7 @@ impl Command {
             | Command::ClusterDelSlots { .. }
             | Command::ClusterForget { .. }
             | Command::ClusterReplicate { .. }
+            | Command::ClusterReplicas { .. }
             | Command::ClusterFailover { .. }
             | Command::ClusterCountKeysInSlot { .. }
             | Command::ClusterGetKeysInSlot { .. }
@@ -831,6 +877,7 @@ impl Command {
             | Command::ClientSetName { .. }
             | Command::ClientGetName
             | Command::ClientList
+            | Command::ClientKill { .. }
             | Command::Auth { .. }
             | Command::AclWhoAmI
             | Command::AclList
@@ -839,6 +886,9 @@ impl Command {
             | Command::AclDelUser { .. }
             | Command::AclSetUser { .. }
             | Command::AclCat { .. }
+            | Command::AclLog { .. }
+            | Command::AclSave
+            | Command::AclLoad
             | Command::Unwatch
             | Command::Time
             | Command::LastSave
@@ -985,6 +1035,7 @@ pub fn normalize_acl_command_name(name: &str) -> Option<&'static str> {
         "cluster_delslots" => return Some("cluster|delslots"),
         "cluster_forget" => return Some("cluster|forget"),
         "cluster_replicate" => return Some("cluster|replicate"),
+        "cluster_replicas" => return Some("cluster|replicas"),
         "cluster_failover" => return Some("cluster|failover"),
         "cluster_countkeysinslot" => return Some("cluster|countkeysinslot"),
         "cluster_getkeysinslot" => return Some("cluster|getkeysinslot"),
