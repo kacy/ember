@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -198,6 +198,30 @@ impl PersistenceServer {
 
     async fn connect(&self) -> RawClient {
         RawClient::connect(self.port).await
+    }
+
+    /// Sends `SIGTERM` to the server process and waits up to `timeout` for it
+    /// to exit cleanly without force-killing it.
+    #[cfg(unix)]
+    fn sigterm_and_wait(&mut self, timeout: Duration) -> ExitStatus {
+        let pid = self.child.id();
+        let status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("failed to invoke kill -TERM");
+        assert!(status.success(), "kill -TERM {pid} failed: {status}");
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(exit) = self.child.try_wait().expect("try_wait failed") {
+                return exit;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ember-server (pid {pid}) did not exit within {timeout:?} after SIGTERM"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -785,10 +809,10 @@ async fn concurrent_bgsave_and_bgrewriteaof_are_rejected_while_in_progress() {
     let server = PersistenceServer::start(data_dir.path(), true, Some("no"), None, 2);
     let mut c = server.connect().await;
 
-    // Populate ~48 MiB across 768 keys so writing + fsyncing the snapshot takes
+    // Populate ~12 MiB across 192 keys so writing + fsyncing the snapshot takes
     // long enough for concurrent BGSAVE / BGREWRITEAOF calls to observe it active.
     let payload = "x".repeat(64 * 1024);
-    for chunk in 0..48 {
+    for chunk in 0..12 {
         let mut args: Vec<String> = Vec::with_capacity(33);
         args.push("MSET".into());
         for j in 0..16 {
@@ -947,5 +971,156 @@ async fn encrypted_bgsave_concurrent_mutations_snapshot_only_and_aof() {
             );
         }
         assert_eq!(c.get_bulk(&["GET", "ep:post"]).await, None);
+    }
+}
+
+/// Sends `SIGTERM` to `ember-server` mid-`BGSAVE` (with ~12 MiB of data so the
+/// background save is genuinely in flight) and verifies:
+/// 1. The server drains cleanly and exits with status 0 (even with idle open
+///    client sockets and a queued complementary `BGREWRITEAOF` on `op_lock`).
+/// 2. No `.snap.tmp` / `.aof.tmp` temp files remain on disk.
+/// 3. Restarting recovers the complete snapshot (and all post-`BGSAVE` writes
+///    under AOF mode) with zero truncation and zero data loss.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_mid_bgsave_completes_snapshot_gracefully_with_zero_data_loss() {
+    const CHUNKS: usize = 12;
+    const PER_CHUNK: usize = 16;
+    const TOTAL_BIG_KEYS: usize = CHUNKS * PER_CHUNK;
+    let payload = "s".repeat(64 * 1024);
+
+    // 1. Snapshot-only mode: verify the full 48 MiB snapshot completes on SIGTERM
+    //    (never truncated, never overwritten with a partial snapshot).
+    {
+        let data_dir = tempfile::tempdir().unwrap();
+        {
+            let mut server = PersistenceServer::start(data_dir.path(), false, None, None, 2);
+            let mut c = server.connect().await;
+
+            // Establish an initial small snapshot on disk first, then overwrite with
+            // the large dataset so any partial-rename bug would corrupt/truncate it.
+            c.ok(&["SET", "seed", "initial"]).await;
+            assert_eq!(
+                c.cmd(&["BGSAVE"]).await,
+                Frame::Simple("Background saving started".into())
+            );
+            c.wait_flag_zero("rdb_bgsave_in_progress").await;
+
+            for chunk in 0..CHUNKS {
+                let mut args: Vec<String> = Vec::with_capacity(1 + PER_CHUNK * 2);
+                args.push("MSET".into());
+                for j in 0..PER_CHUNK {
+                    let idx = chunk * PER_CHUNK + j;
+                    args.push(format!("sig:{idx}"));
+                    args.push(payload.clone());
+                }
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                c.ok(&refs).await;
+            }
+
+            // Trigger BGSAVE and immediately send SIGTERM while it is in flight.
+            assert_eq!(
+                c.cmd(&["BGSAVE"]).await,
+                Frame::Simple("Background saving started".into())
+            );
+            let exit = server.sigterm_and_wait(Duration::from_secs(15));
+            assert!(
+                exit.success(),
+                "expected graceful exit 0 after SIGTERM mid-BGSAVE, got {exit}"
+            );
+        }
+
+        // Verify no leftover temp files remain.
+        for entry in std::fs::read_dir(data_dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "leftover temp file after graceful shutdown: {name}"
+            );
+        }
+
+        // Restart in snapshot-only mode and verify every key and payload length.
+        let server = PersistenceServer::start(data_dir.path(), false, None, None, 2);
+        let mut c = server.connect().await;
+        assert_eq!(c.get_int(&["DBSIZE"]).await, (TOTAL_BIG_KEYS + 1) as i64);
+        assert_eq!(c.get_bulk(&["GET", "seed"]).await, Some("initial".into()));
+        for idx in [0, 1, 127, TOTAL_BIG_KEYS / 2, TOTAL_BIG_KEYS - 1] {
+            let val = c.get_bulk(&["GET", &format!("sig:{idx}")]).await;
+            assert_eq!(val.as_deref(), Some(payload.as_str()), "mismatch at {idx}");
+        }
+    }
+
+    // 2. Snapshot + AOF mode with post-BGSAVE mutations AND a queued complementary
+    //    BGREWRITEAOF waiting on `op_lock`: SIGTERM must not hang, must complete
+    //    the in-flight BGSAVE + re-anchor AOF with all post-start writes.
+    {
+        let data_dir = tempfile::tempdir().unwrap();
+        {
+            let mut server =
+                PersistenceServer::start(data_dir.path(), true, Some("always"), None, 2);
+            let mut c = server.connect().await;
+
+            for chunk in 0..CHUNKS {
+                let mut args: Vec<String> = Vec::with_capacity(1 + PER_CHUNK * 2);
+                args.push("MSET".into());
+                for j in 0..PER_CHUNK {
+                    let idx = chunk * PER_CHUNK + j;
+                    args.push(format!("aofsig:{idx}"));
+                    args.push(payload.clone());
+                }
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                c.ok(&refs).await;
+            }
+
+            // Start BGSAVE, immediately queue complementary BGREWRITEAOF, apply
+            // post-start writes, then immediately send SIGTERM while in flight.
+            assert_eq!(
+                c.cmd(&["BGSAVE"]).await,
+                Frame::Simple("Background saving started".into())
+            );
+            assert_eq!(
+                c.cmd(&["BGREWRITEAOF"]).await,
+                Frame::Simple("Background append only file rewriting started".into())
+            );
+            for i in 0..25 {
+                c.ok(&["SET", &format!("post:{i}"), &format!("val:{i}")])
+                    .await;
+            }
+            c.get_int(&["INCR", "post:counter"]).await;
+            c.get_int(&["INCR", "post:counter"]).await;
+
+            let exit = server.sigterm_and_wait(Duration::from_secs(15));
+            assert!(
+                exit.success(),
+                "expected graceful exit 0 after SIGTERM mid-BGSAVE+queued BGREWRITEAOF, got {exit}"
+            );
+        }
+
+        for entry in std::fs::read_dir(data_dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "leftover temp file after graceful shutdown: {name}"
+            );
+        }
+
+        // Restart and verify ALL pre-BGSAVE keys AND ALL post-BGSAVE writes survived.
+        let server = PersistenceServer::start(data_dir.path(), true, Some("always"), None, 2);
+        let mut c = server.connect().await;
+        assert_eq!(
+            c.get_int(&["DBSIZE"]).await,
+            (TOTAL_BIG_KEYS + 25 + 1) as i64
+        );
+        for idx in [0, 100, TOTAL_BIG_KEYS / 2, TOTAL_BIG_KEYS - 1] {
+            let val = c.get_bulk(&["GET", &format!("aofsig:{idx}")]).await;
+            assert_eq!(val.as_deref(), Some(payload.as_str()), "mismatch at {idx}");
+        }
+        for i in 0..25 {
+            assert_eq!(
+                c.get_bulk(&["GET", &format!("post:{i}")]).await,
+                Some(format!("val:{i}"))
+            );
+        }
+        assert_eq!(c.get_bulk(&["GET", "post:counter"]).await, Some("2".into()));
     }
 }

@@ -239,6 +239,16 @@ pub(super) fn handle_snapshot(
     }
 }
 
+/// Messages sent from a shard task to its `spawn_blocking` snapshot writer.
+///
+/// An explicit [`Finish`](Self::Finish) sentinel ensures that an aborted or
+/// panicked shard dropping `writer_tx` mid-save never causes the writer to
+/// rename a truncated `.snap.tmp` over the live snapshot file.
+enum SnapshotMsg {
+    Batch(Vec<SnapEntry>),
+    Finish,
+}
+
 /// Per-shard state for an in-flight forkless point-in-time background snapshot.
 ///
 /// At snapshot start ($T_0$), every currently live key is inserted into
@@ -265,8 +275,11 @@ pub(super) struct BgSaveState {
     /// `FLUSHDB`) when the bounded channel was temporarily full.
     ready_batches: VecDeque<Vec<SnapEntry>>,
     /// Bounded channel to the `spawn_blocking` writer task. Dropped (`None`)
-    /// once all entries have been sent so the writer calls `finish()`.
-    writer_tx: Option<mpsc::Sender<Vec<SnapEntry>>>,
+    /// only after [`SnapshotMsg::Finish`] has been enqueued (or on error).
+    writer_tx: Option<mpsc::Sender<SnapshotMsg>>,
+    /// True once all entries have been sent but [`SnapshotMsg::Finish`] hit a
+    /// full channel and must be sent on the next `ReadyToFeed`.
+    finish_pending: bool,
     /// Receives the final `(entry_count, snapshot_id)` or I/O error from the
     /// `spawn_blocking` writer task.
     writer_done: oneshot::Receiver<Result<(u32, u64), FormatError>>,
@@ -325,7 +338,7 @@ pub(super) fn start_bg_save(
     #[cfg(feature = "encryption")]
     let encryption_key = pcfg.encryption_key.clone();
 
-    let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<SnapEntry>>(BG_SAVE_CHANNEL_CAPACITY);
+    let (writer_tx, mut writer_rx) = mpsc::channel::<SnapshotMsg>(BG_SAVE_CHANNEL_CAPACITY);
     let (done_tx, done_rx) = oneshot::channel();
 
     tokio::task::spawn_blocking(move || {
@@ -344,27 +357,28 @@ pub(super) fn start_bg_save(
         batch: Vec::new(),
         ready_batches: VecDeque::new(),
         writer_tx: Some(writer_tx),
+        finish_pending: false,
         writer_done: done_rx,
         schema_records,
         post_snapshot_aof: Vec::new(),
         done,
         writer_failed: false,
     };
-    // Empty keyspace: close the channel immediately so the writer finalizes.
+    // Empty keyspace: enqueue Finish immediately so the writer finalizes.
     state.finish_feeding_if_done();
     Ok(state)
 }
 
 /// Runs on Tokio's blocking thread pool: receives entry batches over `rx`,
-/// encodes/encrypts them into a temp snapshot file, fsyncs, and atomically
-/// renames into `path`.
+/// encodes/encrypts them into a temp snapshot file, and only fsyncs and
+/// atomically renames into `path` after receiving [`SnapshotMsg::Finish`].
 fn run_snapshot_writer(
     path: &Path,
     shard_id: u16,
     #[cfg(feature = "encryption")] encryption_key: Option<
         &ember_persistence::encryption::EncryptionKey,
     >,
-    rx: &mut mpsc::Receiver<Vec<SnapEntry>>,
+    rx: &mut mpsc::Receiver<SnapshotMsg>,
 ) -> Result<(u32, u64), FormatError> {
     #[cfg(feature = "encryption")]
     let mut writer = if let Some(key) = encryption_key {
@@ -376,13 +390,32 @@ fn run_snapshot_writer(
     let mut writer = SnapshotWriter::create(path, shard_id)?;
 
     let mut count = 0u32;
-    while let Some(batch) = rx.blocking_recv() {
-        for entry in &batch {
-            writer.write_entry(entry)?;
-            count = count.checked_add(1).ok_or_else(|| {
-                FormatError::InvalidData("snapshot has more than u32::MAX entries".into())
-            })?;
+    let mut finished = false;
+    while let Some(msg) = rx.blocking_recv() {
+        match msg {
+            SnapshotMsg::Batch(batch) => {
+                for entry in &batch {
+                    writer.write_entry(entry)?;
+                    count = count.checked_add(1).ok_or_else(|| {
+                        FormatError::InvalidData("snapshot has more than u32::MAX entries".into())
+                    })?;
+                }
+            }
+            SnapshotMsg::Finish => {
+                finished = true;
+                break;
+            }
         }
+    }
+
+    if !finished {
+        // Channel closed without an explicit Finish (shard cancelled or panicked).
+        // Dropping `writer` invokes `TempGuard` to remove `.snap.tmp` while
+        // preserving any existing live `.snap` file intact.
+        return Err(FormatError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "background snapshot aborted before completion",
+        )));
     }
 
     let snapshot_id = writer.finish()?;
@@ -442,6 +475,10 @@ impl BgSaveState {
         if self.writer_failed {
             return;
         }
+        if self.finish_pending {
+            self.try_send_finish();
+            return;
+        }
         if let Some(batch) = self.ready_batches.pop_front() {
             self.try_send_or_requeue_front(batch);
             self.finish_feeding_if_done();
@@ -469,6 +506,7 @@ impl BgSaveState {
     /// Called when the writer channel closed early (writer exited with an error).
     pub(super) fn on_writer_channel_closed(&mut self) {
         self.writer_failed = true;
+        self.finish_pending = false;
         self.writer_tx = None;
         self.unemitted.clear();
         self.batch.clear();
@@ -497,7 +535,7 @@ impl BgSaveState {
     }
 
     /// Finishes feeding all remaining entries asynchronously during graceful
-    /// shard shutdown, then closes the channel and awaits the writer task.
+    /// shard shutdown, sends [`SnapshotMsg::Finish`], and awaits the writer task.
     pub(super) async fn finish_on_shutdown(
         mut self,
         keyspace: &Keyspace,
@@ -507,7 +545,7 @@ impl BgSaveState {
         if !self.writer_failed {
             if let Some(tx) = self.writer_tx.take() {
                 while let Some(batch) = self.ready_batches.pop_front() {
-                    if tx.send(batch).await.is_err() {
+                    if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
                         self.on_writer_channel_closed();
                         break;
                     }
@@ -527,7 +565,7 @@ impl BgSaveState {
                     }
                     if !self.batch.is_empty() {
                         let batch = std::mem::take(&mut self.batch);
-                        if tx.send(batch).await.is_err() {
+                        if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
                             self.on_writer_channel_closed();
                             break;
                         }
@@ -535,9 +573,12 @@ impl BgSaveState {
                 }
                 if !self.writer_failed && !self.batch.is_empty() {
                     let batch = std::mem::take(&mut self.batch);
-                    if tx.send(batch).await.is_err() {
+                    if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
                         self.on_writer_channel_closed();
                     }
+                }
+                if !self.writer_failed && tx.send(SnapshotMsg::Finish).await.is_err() {
+                    self.on_writer_channel_closed();
                 }
                 drop(tx);
             }
@@ -560,11 +601,12 @@ impl BgSaveState {
         let batch = std::mem::take(&mut self.batch);
         if self.ready_batches.is_empty() {
             if let Some(ref tx) = self.writer_tx {
-                match tx.try_send(batch) {
+                match tx.try_send(SnapshotMsg::Batch(batch)) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(batch)) => {
+                    Err(mpsc::error::TrySendError::Full(SnapshotMsg::Batch(batch))) => {
                         self.ready_batches.push_back(batch);
                     }
+                    Err(mpsc::error::TrySendError::Full(SnapshotMsg::Finish)) => {}
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         self.on_writer_channel_closed();
                     }
@@ -579,11 +621,12 @@ impl BgSaveState {
         let Some(ref tx) = self.writer_tx else {
             return;
         };
-        match tx.try_send(batch) {
+        match tx.try_send(SnapshotMsg::Batch(batch)) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(batch)) => {
+            Err(mpsc::error::TrySendError::Full(SnapshotMsg::Batch(batch))) => {
                 self.ready_batches.push_front(batch);
             }
+            Err(mpsc::error::TrySendError::Full(SnapshotMsg::Finish)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.on_writer_channel_closed();
             }
@@ -591,8 +634,31 @@ impl BgSaveState {
     }
 
     fn finish_feeding_if_done(&mut self) {
+        if self.writer_failed {
+            return;
+        }
         if self.unemitted.is_empty() && self.batch.is_empty() && self.ready_batches.is_empty() {
-            self.writer_tx = None;
+            self.try_send_finish();
+        }
+    }
+
+    fn try_send_finish(&mut self) {
+        let Some(ref tx) = self.writer_tx else {
+            return;
+        };
+        match tx.try_send(SnapshotMsg::Finish) {
+            Ok(()) => {
+                self.finish_pending = false;
+                self.writer_tx = None;
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Bounded channel is full; `feed_chunk` will send Finish as soon
+                // as `tx.reserve()` wakes with a free slot.
+                self.finish_pending = true;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.on_writer_channel_closed();
+            }
         }
     }
 }
@@ -2142,5 +2208,74 @@ mod tests {
         assert_eq!(get(&shard.handle, "k1").await, Some(Bytes::from("v1")));
         assert_eq!(get(&shard.handle, "k2").await, Some(Bytes::from("v2")));
         shard.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bg_save_aborted_without_finish_preserves_existing_snapshot_and_cleans_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = snapshot::snapshot_path(dir.path(), 0);
+        let tmp_path = path.with_extension("snap.tmp");
+
+        // Write a complete, valid initial snapshot with 2 entries.
+        let mut ks = Keyspace::new();
+        ks.set(
+            "keep:1".into(),
+            Bytes::from("v1"),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "keep:2".into(),
+            Bytes::from("v2"),
+            None,
+            SetCondition::Always,
+        );
+        write_snapshot(
+            &ks,
+            &path,
+            0,
+            #[cfg(feature = "encryption")]
+            None,
+        )
+        .unwrap();
+        let snap_before = std::fs::read(&path).unwrap();
+
+        // Start a background snapshot writer directly, send a partial batch,
+        // then drop the sender WITHOUT sending SnapshotMsg::Finish (simulating
+        // an aborted or panicked shard task mid-save).
+        let (tx, mut rx) = mpsc::channel::<SnapshotMsg>(4);
+        let writer_path = path.clone();
+        let writer_task = tokio::task::spawn_blocking(move || {
+            run_snapshot_writer(
+                &writer_path,
+                0,
+                #[cfg(feature = "encryption")]
+                None,
+                &mut rx,
+            )
+        });
+        tx.send(SnapshotMsg::Batch(vec![SnapEntry {
+            key: "partial".into(),
+            value: SnapValue::String(Bytes::from("truncated")),
+            expires_at_ms: 0,
+        }]))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let err = writer_task.await.unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("aborted before completion"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !tmp_path.exists(),
+            "temp snapshot file should be cleaned up on abort"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            snap_before,
+            "aborted background snapshot must NEVER overwrite existing live snapshot"
+        );
     }
 }

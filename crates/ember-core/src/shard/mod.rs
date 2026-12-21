@@ -43,6 +43,7 @@ pub use request::{ProtoFindRequest, ProtoSetRequest};
 #[cfg(feature = "vector")]
 pub use request::{VAddBatchRequest, VAddRequest};
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -50,7 +51,7 @@ use std::time::Duration;
 
 use ember_persistence::aof::{AofRecord, AofWriter, FsyncPolicy};
 use smallvec::SmallVec;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{debug, error, info};
 
 use crate::dropper::DropHandle;
@@ -267,6 +268,24 @@ pub(crate) fn spawn_shard(init: ShardInit) -> ShardHandle {
 /// commands, active expiration ticks, and periodic AOF fsyncs until all
 /// [`ShardHandle`] senders are dropped.
 pub async fn run_prepared(prepared: PreparedShard) {
+    run_prepared_inner(prepared, std::future::pending()).await;
+}
+
+/// Runs the shard's main event loop until either all [`ShardHandle`] senders
+/// are dropped or `shutdown` transitions to `true`.
+///
+/// When `shutdown` fires, drains any already-queued requests in `rx`, finishes
+/// any in-flight background snapshot cleanly (feeding all remaining entries,
+/// awaiting the writer, and re-anchoring the AOF), and drops `AofWriter`
+/// (which flushes and fsyncs remaining records) before returning.
+pub async fn run_prepared_until(prepared: PreparedShard, mut shutdown: watch::Receiver<bool>) {
+    let stop = async move {
+        let _ = shutdown.wait_for(|&s| s).await;
+    };
+    run_prepared_inner(prepared, stop).await;
+}
+
+async fn run_prepared_inner(prepared: PreparedShard, stop: impl Future<Output = ()>) {
     let Some((mut state, mut rx, expiry_interval, fsync_interval)) = ShardState::init(prepared)
     else {
         return;
@@ -278,8 +297,14 @@ pub async fn run_prepared(prepared: PreparedShard) {
     let mut fsync_tick = tokio::time::interval(fsync_interval);
     fsync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    tokio::pin!(stop);
+
     loop {
         tokio::select! {
+            _ = &mut stop => {
+                state.drain_all_queued(&mut rx);
+                break;
+            }
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 state.handle_burst(msg, &mut rx);
@@ -494,6 +519,12 @@ impl ShardState {
             });
         } else {
             reply.send(response);
+        }
+    }
+
+    fn drain_all_queued(&mut self, rx: &mut mpsc::Receiver<ShardMessage>) {
+        while let Ok(msg) = rx.try_recv() {
+            self.handle_burst(msg, rx);
         }
     }
 

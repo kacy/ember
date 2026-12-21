@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -223,6 +223,9 @@ pub(crate) struct ServerContext {
     pub(crate) keyspace_event_flags: AtomicU32,
     /// Level-triggered shutdown signal shared across connections and blocking commands.
     pub(crate) shutdown: watch::Receiver<bool>,
+    /// Notified whenever `connections_active` drops to 0 so graceful shutdown
+    /// can drain connections promptly before stopping shard tasks.
+    pub(crate) connections_drained: Arc<tokio::sync::Notify>,
     /// Notified whenever a shard task exits (cleanly or via panic) so connections
     /// waiting on reusable shard channels wake immediately instead of deadlocking.
     pub(crate) shard_exit: Arc<tokio::sync::Notify>,
@@ -258,6 +261,38 @@ pub struct ServerArgs {
     pub grpc_addr: Option<SocketAddr>,
 }
 
+/// Tracks how many worker accept loops have stopped during shutdown.
+struct AcceptorShutdownTracker {
+    stopped: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl AcceptorShutdownTracker {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn mark_stopped(&self) {
+        self.stopped.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait_all(&self, expected: usize) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.stopped.load(Ordering::Acquire) >= expected {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Arguments passed to each worker thread's [`worker_main`].
 struct WorkerArgs {
     id: usize,
@@ -270,6 +305,8 @@ struct WorkerArgs {
     semaphore: Arc<Semaphore>,
     tls: Option<(SocketAddr, TlsAcceptor)>,
     shutdown: watch::Receiver<bool>,
+    shard_shutdown: watch::Receiver<bool>,
+    acceptors_stopped: Arc<AcceptorShutdownTracker>,
     bound: std::sync::mpsc::Sender<Result<(), String>>,
 }
 
@@ -376,7 +413,9 @@ fn on_connection_done(ctx: &ServerContext, client_id: u64) {
     if let Ok(mut clients) = ctx.clients.lock() {
         clients.remove(&client_id);
     }
-    ctx.connections_active.fetch_sub(1, Ordering::Relaxed);
+    if ctx.connections_active.fetch_sub(1, Ordering::AcqRel) == 1 {
+        ctx.connections_drained.notify_waiters();
+    }
     if ctx.metrics_enabled {
         crate::metrics::on_connection_closed();
     }
@@ -560,8 +599,13 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
 
     let (engine, prepared_shards) = Engine::prepare(shard_count, config);
 
-    // level-triggered shutdown channel shared by workers and management tasks
+    // level-triggered shutdown channel shared by workers, connections, and management tasks
     let (shutdown_tx, shutdown) = watch::channel(false);
+    // second-phase shutdown signal sent to shard tasks only after listeners and
+    // in-flight connections have drained, allowing shards to finish in-flight
+    // background snapshots cleanly before exiting
+    let (shard_shutdown_tx, _shard_shutdown_rx) = watch::channel(false);
+    let acceptors_stopped = Arc::new(AcceptorShutdownTracker::new());
 
     let replica_tracker = Arc::new(ReplicaTracker::new());
 
@@ -637,7 +681,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
     }
 
     #[cfg(feature = "grpc")]
-    let _grpc_handle = match grpc_addr {
+    let grpc_handle = match grpc_addr {
         Some(grpc_addr) => Some(spawn_grpc_server(
             grpc_addr,
             &handles,
@@ -665,6 +709,8 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         &semaphore,
         tls_acceptor,
         &shutdown_tx,
+        &shard_shutdown_tx,
+        &acceptors_stopped,
     )
     .await?;
 
@@ -682,10 +728,41 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
     info!("shutdown signal received, stopping workers...");
     let _ = shutdown_tx.send(true);
 
+    // Wait for listeners and active client connections to drain before stopping
+    // shard tasks so in-flight requests and background snapshots finish cleanly.
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+    #[cfg(feature = "grpc")]
+    if let Some(grpc_handle) = grpc_handle {
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, grpc_handle).await;
+    }
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, acceptors_stopped.wait_all(shard_count)).await;
+    wait_connections_drained(&ctx, DRAIN_TIMEOUT).await;
+
+    // Now signal every shard task to drain queued requests, complete any
+    // in-flight background snapshot (client BGSAVE/BGREWRITEAOF or auto-rekey),
+    // and flush/fsync its AOF before worker runtimes exit.
+    let _ = shard_shutdown_tx.send(true);
+
     join_workers(workers).await;
 
     info!("all workers stopped");
     Ok(())
+}
+
+/// Waits until all active client connections have exited or `timeout` elapses.
+async fn wait_connections_drained(ctx: &ServerContext, timeout: Duration) {
+    let drain = async {
+        loop {
+            let notified = ctx.connections_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ctx.connections_active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    };
+    let _ = tokio::time::timeout(timeout, drain).await;
 }
 
 /// Initialization parameters for [`build_server_context`].
@@ -743,6 +820,7 @@ fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
         clients: Mutex::new(HashMap::new()),
         keyspace_event_flags: AtomicU32::new(initial_kn_flags),
         shutdown: init.shutdown,
+        connections_drained: Arc::new(tokio::sync::Notify::new()),
         shard_exit: Arc::new(tokio::sync::Notify::new()),
         reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
     })
@@ -946,6 +1024,7 @@ fn spawn_worker_thread(worker_args: WorkerArgs) -> std::io::Result<std::thread::
 /// Spawns all worker threads, waits for every listener to bind, and waits for
 /// every shard to finish persistence recovery. Stops and joins already-spawned
 /// workers on any startup failure.
+#[allow(clippy::too_many_arguments)]
 async fn start_workers(
     prepared_shards: Vec<PreparedShard>,
     plain_addr: Option<SocketAddr>,
@@ -953,6 +1032,8 @@ async fn start_workers(
     semaphore: &Arc<Semaphore>,
     tls_acceptor: Option<(SocketAddr, TlsAcceptor)>,
     shutdown_tx: &watch::Sender<bool>,
+    shard_shutdown_tx: &watch::Sender<bool>,
+    acceptors_stopped: &Arc<AcceptorShutdownTracker>,
 ) -> Result<Vec<std::thread::JoinHandle<()>>, Box<dyn std::error::Error + Send + Sync>> {
     let shard_count = prepared_shards.len();
     // each worker reports whether its listeners bound
@@ -971,6 +1052,8 @@ async fn start_workers(
             semaphore: Arc::clone(semaphore),
             tls: tls_acceptor.as_ref().map(|(a, b)| (*a, b.clone())),
             shutdown: shutdown_tx.subscribe(),
+            shard_shutdown: shard_shutdown_tx.subscribe(),
+            acceptors_stopped: Arc::clone(acceptors_stopped),
             bound: bound_tx.clone(),
         };
 
@@ -979,6 +1062,7 @@ async fn start_workers(
             Err(e) => {
                 drop(bound_tx);
                 let _ = shutdown_tx.send(true);
+                let _ = shard_shutdown_tx.send(true);
                 join_workers(workers).await;
                 return Err(std::io::Error::other(format!(
                     "failed to spawn worker thread {id}: {e}"
@@ -1000,6 +1084,7 @@ async fn start_workers(
         .or_else(|| (reported != shard_count).then(|| "a worker stopped before binding".into()));
     if let Some(e) = bind_error {
         let _ = shutdown_tx.send(true);
+        let _ = shard_shutdown_tx.send(true);
         join_workers(workers).await;
         return Err(e.into());
     }
@@ -1007,6 +1092,7 @@ async fn start_workers(
     // the shards recover on the worker threads started above
     if let Err(e) = wait_for_shards(&handles.engine).await {
         let _ = shutdown_tx.send(true);
+        let _ = shard_shutdown_tx.send(true);
         join_workers(workers).await;
         return Err(e.into());
     }
@@ -1028,6 +1114,8 @@ async fn worker_main(args: WorkerArgs) {
         semaphore,
         tls,
         mut shutdown,
+        shard_shutdown,
+        acceptors_stopped,
         bound,
     } = args;
 
@@ -1038,6 +1126,7 @@ async fn worker_main(args: WorkerArgs) {
         None => None,
         Some((_, Ok(l))) => Some(l),
         Some((addr, Err(e))) => {
+            acceptors_stopped.mark_stopped();
             let _ = bound.send(Err(format!("worker {id}: failed to bind {addr}: {e}")));
             return;
         }
@@ -1047,6 +1136,7 @@ async fn worker_main(args: WorkerArgs) {
         Some((tls_addr, acceptor)) => match bind_reuse_port(tls_addr) {
             Ok(l) => Some((l, acceptor)),
             Err(e) => {
+                acceptors_stopped.mark_stopped();
                 let _ = bound.send(Err(format!(
                     "worker {id}: failed to bind TLS {tls_addr}: {e}"
                 )));
@@ -1061,9 +1151,9 @@ async fn worker_main(args: WorkerArgs) {
     // run the shard task on this worker's runtime, now that its
     // connections have somewhere to arrive
     let shard_exit = Arc::clone(&ctx.shard_exit);
-    tokio::spawn(async move {
+    let shard_handle = tokio::spawn(async move {
         let _exit_guard = ShardExitGuard { notify: shard_exit };
-        ember_core::run_prepared(prepared).await;
+        ember_core::shard::run_prepared_until(prepared, shard_shutdown).await;
     });
 
     let shutdown_fut = wait_shutdown(&mut shutdown);
@@ -1111,6 +1201,17 @@ async fn worker_main(args: WorkerArgs) {
         };
 
         dispatch_accepted(accepted, &engine, &ctx, &slow_log, &pubsub, &semaphore);
+    }
+
+    // Stop accepting immediately and notify the coordinator before awaiting
+    // the shard task's graceful shutdown (which finishes any in-flight
+    // background snapshot and performs a final AOF flush/fsync).
+    drop(listener);
+    drop(tls_listener);
+    acceptors_stopped.mark_stopped();
+
+    if let Err(e) = shard_handle.await {
+        error!("worker {id}: shard task panicked during shutdown: {e}");
     }
 }
 
@@ -1172,19 +1273,31 @@ fn dispatch_accepted(
             pubsub: &h.pubsub,
             client_id,
         };
-        match tls_acceptor {
-            None => {
-                if let Err(e) = connection::handle(stream, conn_args).await {
-                    error!("connection error from {peer}: {e}");
+        let mut conn_shutdown = h.ctx.shutdown.clone();
+        let serve = async {
+            match tls_acceptor {
+                None => {
+                    if let Err(e) = connection::handle(stream, conn_args).await {
+                        error!("connection error from {peer}: {e}");
+                    }
                 }
-            }
-            Some(acceptor) => {
-                if let Some(tls_stream) = tls_handshake(acceptor, stream, peer).await {
-                    if let Err(e) = connection::handle(tls_stream, conn_args).await {
-                        error!("TLS connection error from {peer}: {e}");
+                Some(acceptor) => {
+                    if let Some(tls_stream) = tls_handshake(acceptor, stream, peer).await {
+                        if let Err(e) = connection::handle(tls_stream, conn_args).await {
+                            error!("TLS connection error from {peer}: {e}");
+                        }
                     }
                 }
             }
+        };
+        tokio::select! {
+            _ = serve => {}
+            _ = async {
+                wait_shutdown(&mut conn_shutdown).await;
+                // Give active requests a brief window to finish writing replies
+                // before dropping idle sockets during graceful shutdown.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            } => {}
         }
     });
 }

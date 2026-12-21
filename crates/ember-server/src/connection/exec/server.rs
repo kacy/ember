@@ -196,9 +196,24 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
             // The complementary background operation (e.g. BGSAVE while BGREWRITEAOF
             // was requested) currently holds `op_lock`. Serialize cleanly behind it
             // so shards never collide on temp files, while returning immediately.
+            // If server shutdown begins before `op_lock` is acquired, exit cleanly
+            // without launching a brand-new save on shutting-down shards.
             let engine = cx.engine.clone();
+            let mut shutdown = cx.ctx.shutdown.clone();
             tokio::spawn(async move {
-                let permit = Arc::clone(&guard.bg.op_lock).lock_owned().await;
+                let permit = tokio::select! {
+                    biased;
+                    _ = crate::server::wait_shutdown(&mut shutdown) => {
+                        guard.finish();
+                        return;
+                    }
+                    permit = Arc::clone(&guard.bg.op_lock).lock_owned() => permit,
+                };
+                if *shutdown.borrow() {
+                    drop(permit);
+                    guard.finish();
+                    return;
+                }
                 let res = match engine.start_background_snapshot().await {
                     Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
                     Err((err, started_rxs)) => {
