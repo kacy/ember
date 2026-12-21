@@ -126,20 +126,53 @@ impl GossipEngine {
     }
 
     /// Collects updates for an outgoing message to `node`: queued updates,
-    /// the local slot claim (if non-empty), and a `Dead` reminder when this
-    /// node currently believes `node` is dead so it can refute after healing.
+    /// the local slot claim (if non-empty), the local role (so peers converge
+    /// even if an earlier `RoleChanged` burst was lost), and a `Dead` reminder
+    /// when this node currently believes `node` is dead so it can refute after
+    /// healing.
     pub(super) fn updates_for(&mut self, node: NodeId) -> Vec<NodeUpdate> {
         let local_slots_len = if self.local_slots.is_empty() {
             0
         } else {
             slots_changed_encoded_len(&self.local_slots)
         };
-        let budget = MAX_PIGGYBACK_BYTES.saturating_sub(local_slots_len);
+        let local_role_update = NodeUpdate::RoleChanged {
+            node: self.local_id,
+            incarnation: self.incarnation,
+            role: self.local_role,
+        };
+        let dead_reminder = self
+            .members
+            .get(&node)
+            .filter(|m| m.state == MemberStatus::Dead)
+            .map(|m| NodeUpdate::Dead {
+                node,
+                incarnation: m.incarnation,
+            });
+        let reserved = local_slots_len
+            + local_role_update.encoded_len()
+            + dead_reminder.as_ref().map_or(0, NodeUpdate::encoded_len);
+        let budget = MAX_PIGGYBACK_BYTES.saturating_sub(reserved);
         let mut updates = self
             .dissemination
             .collect_within(budget, self.config.max_piggyback);
 
-        if !self.local_slots.is_empty() {
+        if !self.local_slots.is_empty()
+            && !updates.iter().any(|u| {
+                matches!(
+                    u,
+                    NodeUpdate::SlotsChanged {
+                        node,
+                        incarnation,
+                        config_epoch,
+                        slots,
+                    } if *node == self.local_id
+                        && *incarnation == self.incarnation
+                        && *config_epoch == self.local_config_epoch
+                        && *slots == self.local_slots
+                )
+            })
+        {
             updates.push(NodeUpdate::SlotsChanged {
                 node: self.local_id,
                 incarnation: self.incarnation,
@@ -148,12 +181,13 @@ impl GossipEngine {
             });
         }
 
-        if let Some(member) = self.members.get(&node) {
-            if member.state == MemberStatus::Dead {
-                updates.push(NodeUpdate::Dead {
-                    node,
-                    incarnation: member.incarnation,
-                });
+        if !updates.contains(&local_role_update) {
+            updates.push(local_role_update);
+        }
+
+        if let Some(dead) = dead_reminder {
+            if !updates.contains(&dead) {
+                updates.push(dead);
             }
         }
 

@@ -201,6 +201,13 @@ pub struct GossipEngine {
     incarnation: u64,
     config: GossipConfig,
     members: HashMap<NodeId, MemberState>,
+    /// Highest incarnation at which an authoritative role observation
+    /// (`RoleChanged`, `SlotsChanged`, or `Welcome`) was recorded for a member.
+    /// Kept separate from `MemberState::incarnation` so liveness updates like
+    /// `Alive` cannot mask a pending `RoleChanged` anti-entropy update at the
+    /// same incarnation, while preventing duplicate or conflicting role updates
+    /// at the same incarnation from oscillating or re-triggering dissemination.
+    role_incarnations: HashMap<NodeId, u64>,
     dissemination: DisseminationQueue,
     next_seq: u64,
     pending_probes: HashMap<u64, PendingProbe>,
@@ -225,6 +232,7 @@ impl GossipEngine {
             incarnation: 1,
             config,
             members: HashMap::new(),
+            role_incarnations: HashMap::new(),
             dissemination: DisseminationQueue::default(),
             next_seq: 1,
             pending_probes: HashMap::new(),
@@ -272,7 +280,8 @@ impl GossipEngine {
         self.incarnation = n.min(MAX_INCARNATION);
     }
 
-    /// Sets the local node's role advertised in `Welcome` replies.
+    /// Sets the local node's role advertised in `Welcome` replies and
+    /// piggybacked on `Ping`/`Ack` messages.
     pub fn set_local_role(&mut self, role: PeerRole) {
         self.local_role = role;
     }
@@ -329,8 +338,10 @@ impl GossipEngine {
 
     /// Queues a role change update for epidemic gossip propagation.
     pub fn queue_role_update(&mut self, node: NodeId, incarnation: u64, role: PeerRole) {
+        let incarnation = incarnation.min(MAX_INCARNATION);
         if node == self.local_id {
             self.local_role = role;
+            self.incarnation = self.incarnation.max(incarnation);
         }
         self.queue_update(NodeUpdate::RoleChanged {
             node,
@@ -395,6 +406,7 @@ impl GossipEngine {
     /// node removed via `CLUSTER FORGET`).
     pub fn remove_member(&mut self, id: NodeId) {
         self.members.remove(&id);
+        self.role_incarnations.remove(&id);
     }
 
     /// Adds a seed node to bootstrap cluster discovery and marks its address
@@ -662,7 +674,15 @@ impl GossipEngine {
                 continue;
             }
             if let Some(existing) = self.members.get_mut(&member.id) {
-                update_known_member(existing, member, &mut self.pending_events);
+                let role_inc = self.role_incarnations.entry(member.id).or_insert(0);
+                let (relay_role, relay_slots) =
+                    update_known_member(existing, role_inc, member, &mut self.pending_events);
+                if let Some(role_update) = relay_role {
+                    self.queue_update(role_update);
+                }
+                if let Some(slots_update) = relay_slots {
+                    self.queue_update(slots_update);
+                }
                 continue;
             }
             if self.members.len() >= MAX_CLUSTER_NODES {
@@ -696,6 +716,9 @@ impl GossipEngine {
                     repl_offset: 0,
                 },
             );
+            if incarnation > 0 {
+                self.role_incarnations.insert(id, incarnation);
+            }
             self.emit(GossipEvent::MemberJoined {
                 node: id,
                 addr,
@@ -713,6 +736,13 @@ impl GossipEngine {
             // about replicas so they are not counted as voting primaries.
             if !role.is_primary() {
                 self.emit(GossipEvent::RoleChanged { node: id, role });
+                if incarnation > 0 {
+                    self.queue_update(NodeUpdate::RoleChanged {
+                        node: id,
+                        incarnation,
+                        role,
+                    });
+                }
             }
         }
 
@@ -918,11 +948,17 @@ impl GossipEngine {
                     // address would redirect its election messages.
                     if incarnation > member.incarnation {
                         member.incarnation = incarnation;
+                        let trusted_addr = member.addr;
                         if member.state != MemberStatus::Alive {
                             member.state = MemberStatus::Alive;
                             member.state_change = now;
                             self.emit(GossipEvent::MemberAlive { node });
                         }
+                        self.queue_update(NodeUpdate::Alive {
+                            node,
+                            addr: trusted_addr,
+                            incarnation,
+                        });
                     }
                 } else if self.members.len() < MAX_CLUSTER_NODES {
                     self.members
@@ -932,6 +968,11 @@ impl GossipEngine {
                         addr,
                         slots: Vec::new(),
                         config_epoch: 0,
+                    });
+                    self.queue_update(NodeUpdate::Alive {
+                        node,
+                        addr,
+                        incarnation,
                     });
                 } else {
                     warn!(
@@ -950,8 +991,10 @@ impl GossipEngine {
                 }
                 if let Some(member) = self.members.get_mut(&node) {
                     if incarnation >= member.incarnation && member.state == MemberStatus::Alive {
+                        member.incarnation = incarnation;
                         member.state = MemberStatus::Suspect;
                         member.state_change = now;
+                        self.queue_update(NodeUpdate::Suspect { node, incarnation });
                         self.emit(GossipEvent::MemberSuspected { node });
                     }
                 }
@@ -966,8 +1009,10 @@ impl GossipEngine {
                 }
                 if let Some(member) = self.members.get_mut(&node) {
                     if incarnation >= member.incarnation && member.state != MemberStatus::Dead {
+                        member.incarnation = incarnation;
                         member.state = MemberStatus::Dead;
                         member.state_change = now;
+                        self.queue_update(NodeUpdate::Dead { node, incarnation });
                         self.emit(GossipEvent::MemberFailed { node });
                     }
                 }
@@ -984,24 +1029,46 @@ impl GossipEngine {
                 }
                 let incarnation = incarnation.min(MAX_INCARNATION);
                 let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
-                let accepted = match self.members.get_mut(&node) {
-                    Some(member)
-                        if incarnation >= member.incarnation
-                            && config_epoch >= member.config_epoch =>
-                    {
-                        member.incarnation = member.incarnation.max(incarnation);
-                        member.role = PeerRole::Primary;
-                        member.slots = slots.clone();
-                        member.config_epoch = config_epoch;
-                        true
-                    }
-                    _ => false,
+                let Some(member) = self.members.get_mut(&node) else {
+                    return;
                 };
-                if accepted {
-                    self.emit(GossipEvent::SlotsChanged {
+                if incarnation < member.incarnation || config_epoch < member.config_epoch {
+                    return;
+                }
+
+                let strictly_newer = config_epoch > member.config_epoch
+                    || incarnation > member.incarnation
+                    || member.role != PeerRole::Primary
+                    || (member.slots.is_empty() && !slots.is_empty());
+                let content_changed = config_epoch > member.config_epoch
+                    || member.role != PeerRole::Primary
+                    || member.slots != slots;
+
+                member.incarnation = member.incarnation.max(incarnation);
+                let role_inc = self.role_incarnations.entry(node).or_insert(0);
+                *role_inc = (*role_inc).max(incarnation);
+
+                if !content_changed {
+                    return;
+                }
+
+                member.role = PeerRole::Primary;
+                member.slots = slots.clone();
+                member.config_epoch = config_epoch;
+                let relay_incarnation = member.incarnation;
+                self.emit(GossipEvent::SlotsChanged {
+                    node,
+                    slots: slots.clone(),
+                    config_epoch,
+                });
+                // Re-queue only on strictly advancing claims so conflicting slot
+                // lists at the same (incarnation, config_epoch) cannot oscillate.
+                if strictly_newer {
+                    self.queue_update(NodeUpdate::SlotsChanged {
                         node,
-                        slots,
+                        incarnation: relay_incarnation,
                         config_epoch,
+                        slots,
                     });
                 }
             }
@@ -1015,10 +1082,22 @@ impl GossipEngine {
                     return;
                 }
                 if let Some(member) = self.members.get_mut(&node) {
-                    if incarnation > member.incarnation {
-                        member.incarnation = incarnation;
-                        member.role = role;
-                        self.emit(GossipEvent::RoleChanged { node, role });
+                    let role_inc = self.role_incarnations.entry(node).or_insert(0);
+                    if incarnation >= member.incarnation && incarnation > *role_inc {
+                        member.incarnation = member.incarnation.max(incarnation);
+                        *role_inc = incarnation;
+                        let changed = member.role != role;
+                        if changed {
+                            member.role = role;
+                            self.emit(GossipEvent::RoleChanged { node, role });
+                        }
+                        if changed || incarnation > 1 {
+                            self.queue_update(NodeUpdate::RoleChanged {
+                                node,
+                                incarnation,
+                                role,
+                            });
+                        }
                     }
                 }
             }
@@ -1042,17 +1121,33 @@ impl GossipEngine {
 }
 
 /// Applies newer role or slot information from a `Welcome` entry for an
-/// already-known member, appending any resulting events to `events`.
-fn update_known_member(member: &mut MemberState, info: MemberInfo, events: &mut Vec<GossipEvent>) {
+/// already-known member, appending any resulting events to `events` and
+/// returning any role/slot updates that should be epidemically relayed.
+fn update_known_member(
+    member: &mut MemberState,
+    role_incarnation: &mut u64,
+    info: MemberInfo,
+    events: &mut Vec<GossipEvent>,
+) -> (Option<NodeUpdate>, Option<NodeUpdate>) {
+    let mut relay_role = None;
+    let mut relay_slots = None;
+
     if info.incarnation <= MAX_INCARNATION
-        && info.incarnation > member.incarnation
+        && info.incarnation >= member.incarnation
+        && info.incarnation > *role_incarnation
         && info.incarnation <= member.incarnation.saturating_add(MAX_INCARNATION_JUMP)
     {
-        member.incarnation = info.incarnation;
+        member.incarnation = member.incarnation.max(info.incarnation);
+        *role_incarnation = info.incarnation;
         if member.role != info.role {
             member.role = info.role;
             events.push(GossipEvent::RoleChanged {
                 node: info.id,
+                role: info.role,
+            });
+            relay_role = Some(NodeUpdate::RoleChanged {
+                node: info.id,
+                incarnation: info.incarnation,
                 role: info.role,
             });
         }
@@ -1064,8 +1159,16 @@ fn update_known_member(member: &mut MemberState, info: MemberInfo, events: &mut 
         member.slots = info.slots.clone();
         events.push(GossipEvent::SlotsChanged {
             node: info.id,
-            slots: info.slots,
+            slots: info.slots.clone(),
             config_epoch,
         });
+        relay_slots = Some(NodeUpdate::SlotsChanged {
+            node: info.id,
+            incarnation: member.incarnation,
+            config_epoch,
+            slots: info.slots,
+        });
     }
+
+    (relay_role, relay_slots)
 }
