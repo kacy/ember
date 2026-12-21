@@ -12,7 +12,7 @@ readme = "README.md"
 
 [dependencies]
 bytes = { workspace = true }
-tokio = { workspace = true, features = ["net", "io-util", "time"] }
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 ember-protocol = { workspace = true }

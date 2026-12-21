@@ -904,4 +904,23 @@ mod tests {
         let displays: Vec<&str> = pairs.iter().map(|p| p.display.as_str()).collect();
         assert_eq!(displays, vec!["ADDSLOTS", "ADDSLOTSRANGE"]);
     }
+
+    #[test]
+    fn complete_and_highlight_protocol_derived_proto_and_vector_commands() {
+        let h = EmberHelper::with_color(true);
+        let history = DefaultHistory::new();
+
+        let (start, pairs) = h.complete("proto.g", 7, &Context::new(&history)).unwrap();
+        assert_eq!(start, 0);
+        let displays: Vec<&str> = pairs.iter().map(|p| p.display.as_str()).collect();
+        assert_eq!(displays, vec!["PROTO.GET", "PROTO.GETFIELD"]);
+
+        let (start, vpairs) = h.complete("vsi", 3, &Context::new(&history)).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(vpairs.len(), 1);
+        assert_eq!(vpairs[0].display, "VSIM");
+
+        assert!(h.highlight("PROTO.SET k T d", 0).contains(BOLD_CYAN));
+        assert!(h.highlight("VADD vec e 1 2", 0).contains(BOLD_CYAN));
+    }
 }

@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 
+use crate::commands::{key_scan_frame, HashScanPage};
 use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
@@ -135,5 +136,38 @@ impl Client {
             .static_arg(b"WITHVALUES")
             .build();
         decode::pairs(self.send_frame(cmd).await?)
+    }
+
+    /// Increments the float stored at `field` in the hash at `key` by `delta`.
+    /// Returns the new value.
+    pub async fn hincrbyfloat(
+        &mut self,
+        key: &str,
+        field: &str,
+        delta: f64,
+    ) -> Result<f64, ClientError> {
+        let cmd = Cmd::with_capacity(b"HINCRBYFLOAT", 3)
+            .arg(key)
+            .arg(field)
+            .display_arg(delta)
+            .build();
+        decode::float_f64(self.send_frame(cmd).await?)
+    }
+
+    /// Incrementally iterates field-value pairs in the hash at `key`.
+    ///
+    /// Pass `cursor: 0` to start a new iteration and continue until the
+    /// returned cursor is `0`.
+    pub async fn hscan(
+        &mut self,
+        key: &str,
+        cursor: u64,
+        count: Option<u32>,
+        pattern: Option<&str>,
+    ) -> Result<HashScanPage, ClientError> {
+        let frame = self
+            .send_frame(key_scan_frame(b"HSCAN", key, cursor, count, pattern))
+            .await?;
+        decode::hash_scan_page(frame)
     }
 }

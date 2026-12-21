@@ -138,6 +138,58 @@ impl Client {
         decode::ok(frame)
     }
 
+    /// Copies the value at `source` to `destination`. When `replace` is `true`,
+    /// overwrites an existing `destination` key. Returns `true` if copied.
+    pub async fn copy(
+        &mut self,
+        source: &str,
+        destination: &str,
+        replace: bool,
+    ) -> Result<bool, ClientError> {
+        let mut cmd = Cmd::with_capacity(b"COPY", 2 + usize::from(replace))
+            .arg(source)
+            .arg(destination);
+        if replace {
+            cmd = cmd.static_arg(b"REPLACE");
+        }
+        decode::bool_flag(self.send_frame(cmd.build()).await?)
+    }
+
+    /// Alters the last-access timestamp of `keys`. Returns the number of
+    /// supplied keys that exist.
+    pub async fn touch(&mut self, keys: &[&str]) -> Result<i64, ClientError> {
+        let frame = self
+            .send_frame(frame_builder::cmd_args(b"TOUCH", keys))
+            .await?;
+        decode::integer(frame)
+    }
+
+    /// Returns a random key from the current database, or `None` if empty.
+    pub async fn randomkey(&mut self) -> Result<Option<Bytes>, ClientError> {
+        let frame = self.send_frame(frame_builder::cmd1(b"RANDOMKEY")).await?;
+        decode::optional_bytes(frame)
+    }
+
+    /// Returns the estimated memory usage in bytes for `key`, or `None` if
+    /// the key does not exist (`MEMORY USAGE`).
+    pub async fn memory_usage(&mut self, key: &str) -> Result<Option<i64>, ClientError> {
+        let cmd = Cmd::with_capacity(b"MEMORY", 2)
+            .static_arg(b"USAGE")
+            .arg(key)
+            .build();
+        decode::optional_integer(self.send_frame(cmd).await?)
+    }
+
+    /// Returns the internal encoding name for `key`, or `None` if the key does
+    /// not exist (`OBJECT ENCODING`).
+    pub async fn object_encoding(&mut self, key: &str) -> Result<Option<String>, ClientError> {
+        let cmd = Cmd::with_capacity(b"OBJECT", 2)
+            .static_arg(b"ENCODING")
+            .arg(key)
+            .build();
+        decode::optional_string(self.send_frame(cmd).await?)
+    }
+
     /// Incrementally iterates keys in the keyspace.
     ///
     /// Pass `cursor: 0` to start a new iteration. Continue calling with the

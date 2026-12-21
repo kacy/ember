@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 
+use crate::commands::GetExOption;
 use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
@@ -36,11 +37,125 @@ impl Client {
         decode::ok(self.send_frame(cmd).await?)
     }
 
+    /// Sets `key` to `value` with an expiry of `millis` milliseconds (`PSETEX`).
+    pub async fn set_px(
+        &mut self,
+        key: &str,
+        value: impl AsRef<[u8]>,
+        millis: u64,
+    ) -> Result<(), ClientError> {
+        let cmd = Cmd::with_capacity(b"PSETEX", 3)
+            .arg(key)
+            .display_arg(millis)
+            .arg(value)
+            .build();
+        decode::ok(self.send_frame(cmd).await?)
+    }
+
+    /// Sets `key` to `value` only if `key` does not already exist (`SET ... NX`).
+    /// Returns `true` if the key was set, `false` if it already existed.
+    pub async fn set_nx(
+        &mut self,
+        key: &str,
+        value: impl AsRef<[u8]>,
+    ) -> Result<bool, ClientError> {
+        let cmd = Cmd::with_capacity(b"SET", 3)
+            .arg(key)
+            .arg(value)
+            .static_arg(b"NX")
+            .build();
+        decode::ok_or_null(self.send_frame(cmd).await?)
+    }
+
+    /// Sets `key` to `value` only if `key` already exists (`SET ... XX`).
+    /// Returns `true` if the key was updated, `false` if it did not exist.
+    pub async fn set_xx(
+        &mut self,
+        key: &str,
+        value: impl AsRef<[u8]>,
+    ) -> Result<bool, ClientError> {
+        let cmd = Cmd::with_capacity(b"SET", 3)
+            .arg(key)
+            .arg(value)
+            .static_arg(b"XX")
+            .build();
+        decode::ok_or_null(self.send_frame(cmd).await?)
+    }
+
     /// Returns the value of `key` and deletes it atomically. Returns `None`
     /// if the key does not exist.
     pub async fn getdel(&mut self, key: &str) -> Result<Option<Bytes>, ClientError> {
         let frame = self.send_frame(frame_builder::cmd2(b"GETDEL", key)).await?;
         decode::optional_bytes(frame)
+    }
+
+    /// Returns the value of `key` and optionally updates or clears its
+    /// expiration (`GETEX`). Returns `None` if the key does not exist.
+    pub async fn getex(
+        &mut self,
+        key: &str,
+        option: Option<GetExOption>,
+    ) -> Result<Option<Bytes>, ClientError> {
+        let cmd = match option {
+            None => frame_builder::cmd2(b"GETEX", key),
+            Some(GetExOption::Ex(secs)) => Cmd::with_capacity(b"GETEX", 3)
+                .arg(key)
+                .static_arg(b"EX")
+                .display_arg(secs)
+                .build(),
+            Some(GetExOption::Px(ms)) => Cmd::with_capacity(b"GETEX", 3)
+                .arg(key)
+                .static_arg(b"PX")
+                .display_arg(ms)
+                .build(),
+            Some(GetExOption::ExAt(ts)) => Cmd::with_capacity(b"GETEX", 3)
+                .arg(key)
+                .static_arg(b"EXAT")
+                .display_arg(ts)
+                .build(),
+            Some(GetExOption::PxAt(ts_ms)) => Cmd::with_capacity(b"GETEX", 3)
+                .arg(key)
+                .static_arg(b"PXAT")
+                .display_arg(ts_ms)
+                .build(),
+            Some(GetExOption::Persist) => Cmd::with_capacity(b"GETEX", 2)
+                .arg(key)
+                .static_arg(b"PERSIST")
+                .build(),
+        };
+        decode::optional_bytes(self.send_frame(cmd).await?)
+    }
+
+    /// Returns the substring of the string at `key` between `start` and `end`
+    /// (inclusive, negative offsets count from the end).
+    pub async fn getrange(
+        &mut self,
+        key: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<Bytes, ClientError> {
+        let cmd = Cmd::with_capacity(b"GETRANGE", 3)
+            .arg(key)
+            .display_arg(start)
+            .display_arg(end)
+            .build();
+        decode::bulk_bytes(self.send_frame(cmd).await?, "GETRANGE")
+    }
+
+    /// Overwrites part of the string at `key` starting at byte `offset`.
+    /// Returns the length of the modified string.
+    pub async fn setrange(
+        &mut self,
+        key: &str,
+        offset: usize,
+        value: impl AsRef<[u8]>,
+    ) -> Result<i64, ClientError> {
+        let cmd = Cmd::with_capacity(b"SETRANGE", 3)
+            .arg(key)
+            .display_arg(offset)
+            .arg(value)
+            .build();
+        decode::integer(self.send_frame(cmd).await?)
     }
 
     /// Sets `key` to `value`, returning the old value (`None` if missing).

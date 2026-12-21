@@ -9,7 +9,7 @@ use std::str::FromStr;
 use bytes::Bytes;
 use ember_protocol::types::Frame;
 
-use crate::commands::{ScanPage, SlowlogEntry};
+use crate::commands::{HashScanPage, ScanPage, SetScanPage, SlowlogEntry, ZScanPage};
 use crate::connection::ClientError;
 
 /// Decodes a `+OK` simple string response.
@@ -19,6 +19,18 @@ pub(crate) fn ok(frame: Frame) -> Result<(), ClientError> {
         Frame::Error(e) => Err(ClientError::Server(e)),
         other => Err(ClientError::Protocol(format!(
             "expected +OK, got {other:?}"
+        ))),
+    }
+}
+
+/// Decodes a `+OK` (true) or `Null` (false) response (e.g. `SET ... NX|XX`).
+pub(crate) fn ok_or_null(frame: Frame) -> Result<bool, ClientError> {
+    match frame {
+        Frame::Simple(s) if s == "OK" => Ok(true),
+        Frame::Null => Ok(false),
+        Frame::Error(e) => Err(ClientError::Server(e)),
+        other => Err(ClientError::Protocol(format!(
+            "expected +OK or null, got {other:?}"
         ))),
     }
 }
@@ -94,7 +106,7 @@ pub(crate) fn optional_bytes(frame: Frame) -> Result<Option<Bytes>, ClientError>
 
 /// Decodes a simple string or bulk string response into a UTF-8 `String`.
 ///
-/// Used by `TYPE`, `INFO`, `BGSAVE`, and `BGREWRITEAOF`.
+/// Used by `TYPE`, `INFO`, `BGSAVE`, `BGREWRITEAOF`, and `ACL WHOAMI`.
 pub(crate) fn string_value(frame: Frame) -> Result<String, ClientError> {
     match frame {
         Frame::Simple(s) => Ok(s),
@@ -105,6 +117,68 @@ pub(crate) fn string_value(frame: Frame) -> Result<String, ClientError> {
             "expected simple or bulk string, got {other:?}"
         ))),
     }
+}
+
+/// Decodes a simple or bulk string response into `Option<String>`, returning
+/// `None` for null (`CLIENT GETNAME`, `OBJECT ENCODING`).
+pub(crate) fn optional_string(frame: Frame) -> Result<Option<String>, ClientError> {
+    match frame {
+        Frame::Null => Ok(None),
+        other => string_value(other).map(Some),
+    }
+}
+
+/// Decodes an array of UTF-8 strings (`ACL LIST`, `ACL USERS`).
+pub(crate) fn string_vec(frame: Frame) -> Result<Vec<String>, ClientError> {
+    match frame {
+        Frame::Array(elems) => elems.into_iter().map(string_value).collect(),
+        Frame::Null => Ok(Vec::new()),
+        Frame::Error(e) => Err(ClientError::Server(e)),
+        other => Err(ClientError::Protocol(format!(
+            "expected array, got {other:?}"
+        ))),
+    }
+}
+
+/// Decodes an array of alternating UTF-8 `(key, value)` string pairs (`CONFIG GET`).
+pub(crate) fn string_pairs(frame: Frame) -> Result<Vec<(String, String)>, ClientError> {
+    decode_pairs(frame, "string pairs", string_value, string_value)
+}
+
+/// Decodes an array of `0`/`1` integer flags (`SMISMEMBER`).
+pub(crate) fn bool_vec(frame: Frame) -> Result<Vec<bool>, ClientError> {
+    match frame {
+        Frame::Array(elems) => elems.into_iter().map(bool_flag).collect(),
+        Frame::Null => Ok(Vec::new()),
+        Frame::Error(e) => Err(ClientError::Server(e)),
+        other => Err(ClientError::Protocol(format!(
+            "expected array, got {other:?}"
+        ))),
+    }
+}
+
+/// Decodes a `TIME` response (`Array([Bulk(unix_secs), Bulk(micros)])`).
+pub(crate) fn server_time(frame: Frame) -> Result<(u64, u64), ClientError> {
+    let elems = match frame {
+        Frame::Array(e) => e,
+        Frame::Error(e) => return Err(ClientError::Server(e)),
+        other => {
+            return Err(ClientError::Protocol(format!(
+                "expected array for TIME, got {other:?}"
+            )));
+        }
+    };
+    let [secs_f, micros_f] = <[Frame; 2]>::try_from(elems).map_err(|v| {
+        ClientError::Protocol(format!(
+            "TIME response must have 2 elements, got {}",
+            v.len()
+        ))
+    })?;
+    let secs_b = bulk_bytes(secs_f, "TIME seconds")?;
+    let micros_b = bulk_bytes(micros_f, "TIME microseconds")?;
+    let secs = parse_bulk_number::<u64>(&secs_b, "TIME seconds")?;
+    let micros = parse_bulk_number::<u64>(&micros_b, "TIME microseconds")?;
+    Ok((secs, micros))
 }
 
 /// Parses a UTF-8 bulk string payload as a numeric value (`f64`, `f32`, `u64`, ...).
@@ -268,29 +342,57 @@ pub(crate) fn mpop<T>(
     }
 }
 
-/// Decodes a `SCAN` response: `Array([Bulk(cursor), Array([Bulk(key), ...])])`.
-pub(crate) fn scan_page(frame: Frame) -> Result<ScanPage, ClientError> {
+/// Decodes a generic `[cursor, payload]` scan reply (`SCAN`, `HSCAN`, `SSCAN`, `ZSCAN`).
+fn scan_cursor_and_items<T>(
+    frame: Frame,
+    ctx: &str,
+    decode_items: impl FnOnce(Frame) -> Result<T, ClientError>,
+) -> Result<(u64, T), ClientError> {
     let elems = match frame {
         Frame::Array(e) => e,
         Frame::Error(e) => return Err(ClientError::Server(e)),
         other => {
             return Err(ClientError::Protocol(format!(
-                "expected array for SCAN, got {other:?}"
+                "expected array for {ctx}, got {other:?}"
             )));
         }
     };
 
-    let [cursor_frame, keys_frame] = <[Frame; 2]>::try_from(elems).map_err(|v| {
+    let [cursor_frame, items_frame] = <[Frame; 2]>::try_from(elems).map_err(|v| {
         ClientError::Protocol(format!(
-            "SCAN response must have 2 elements, got {}",
+            "{ctx} response must have 2 elements, got {}",
             v.len()
         ))
     })?;
 
-    let cursor_bytes = bulk_bytes(cursor_frame, "SCAN cursor")?;
-    let cursor = parse_bulk_number::<u64>(&cursor_bytes, "SCAN cursor")?;
-    let keys = bytes_vec(keys_frame)?;
+    let cursor_bytes = bulk_bytes(cursor_frame, ctx)?;
+    let cursor = parse_bulk_number::<u64>(&cursor_bytes, ctx)?;
+    let items = decode_items(items_frame)?;
+    Ok((cursor, items))
+}
+
+/// Decodes a `SCAN` response: `Array([Bulk(cursor), Array([Bulk(key), ...])])`.
+pub(crate) fn scan_page(frame: Frame) -> Result<ScanPage, ClientError> {
+    let (cursor, keys) = scan_cursor_and_items(frame, "SCAN", bytes_vec)?;
     Ok(ScanPage { cursor, keys })
+}
+
+/// Decodes an `HSCAN` response: `Array([Bulk(cursor), Array([field, value, ...])])`.
+pub(crate) fn hash_scan_page(frame: Frame) -> Result<HashScanPage, ClientError> {
+    let (cursor, fields) = scan_cursor_and_items(frame, "HSCAN", pairs)?;
+    Ok(HashScanPage { cursor, fields })
+}
+
+/// Decodes an `SSCAN` response: `Array([Bulk(cursor), Array([member, ...])])`.
+pub(crate) fn set_scan_page(frame: Frame) -> Result<SetScanPage, ClientError> {
+    let (cursor, members) = scan_cursor_and_items(frame, "SSCAN", bytes_vec)?;
+    Ok(SetScanPage { cursor, members })
+}
+
+/// Decodes a `ZSCAN` response: `Array([Bulk(cursor), Array([member, score, ...])])`.
+pub(crate) fn zscan_page(frame: Frame) -> Result<ZScanPage, ClientError> {
+    let (cursor, members) = scan_cursor_and_items(frame, "ZSCAN", scored_members)?;
+    Ok(ZScanPage { cursor, members })
 }
 
 /// Decodes a `SLOWLOG GET` response into typed entries.
@@ -362,8 +464,9 @@ mod tests {
     use ember_protocol::types::Frame;
 
     use super::{
-        bool_flag, mpop, numsub_pairs, optional_bytes, optional_bytes_vec, optional_f64, pairs,
-        scan_page, scored_members, slowlog_entries,
+        bool_flag, bool_vec, hash_scan_page, mpop, numsub_pairs, ok_or_null, optional_bytes,
+        optional_bytes_vec, optional_f64, optional_string, pairs, scan_page, scored_members,
+        server_time, set_scan_page, slowlog_entries, string_pairs, string_vec, zscan_page,
     };
     use crate::connection::ClientError;
 
@@ -499,5 +602,71 @@ mod tests {
 
         let ns = numsub_pairs(Frame::Array(vec![bulk(b"ch"), Frame::Integer(3)])).unwrap();
         assert_eq!(ns, vec![(Bytes::from_static(b"ch"), 3)]);
+    }
+
+    #[test]
+    fn ok_or_null_and_string_helpers() {
+        assert!(ok_or_null(Frame::Simple("OK".into())).unwrap());
+        assert!(!ok_or_null(Frame::Null).unwrap());
+        assert!(matches!(
+            ok_or_null(Frame::Integer(1)),
+            Err(ClientError::Protocol(_))
+        ));
+
+        assert_eq!(
+            optional_string(bulk(b"worker-1")).unwrap(),
+            Some("worker-1".into())
+        );
+        assert_eq!(optional_string(Frame::Null).unwrap(), None);
+
+        assert_eq!(
+            string_vec(Frame::Array(vec![bulk(b"default"), bulk(b"alice")])).unwrap(),
+            vec!["default".to_string(), "alice".to_string()]
+        );
+        assert_eq!(
+            string_pairs(Frame::Array(vec![bulk(b"maxmemory"), bulk(b"0")])).unwrap(),
+            vec![("maxmemory".to_string(), "0".to_string())]
+        );
+        assert_eq!(
+            bool_vec(Frame::Array(vec![Frame::Integer(1), Frame::Integer(0)])).unwrap(),
+            vec![true, false]
+        );
+        assert_eq!(
+            server_time(Frame::Array(vec![bulk(b"1700000000"), bulk(b"123456")])).unwrap(),
+            (1_700_000_000, 123_456)
+        );
+    }
+
+    #[test]
+    fn collection_scan_page_decoders() {
+        let hp = hash_scan_page(Frame::Array(vec![
+            bulk(b"7"),
+            Frame::Array(vec![bulk(b"f1"), bulk(b"v1")]),
+        ]))
+        .unwrap();
+        assert_eq!(hp.cursor, 7);
+        assert_eq!(
+            hp.fields,
+            vec![(Bytes::from_static(b"f1"), Bytes::from_static(b"v1"))]
+        );
+
+        let sp = set_scan_page(Frame::Array(vec![
+            bulk(b"0"),
+            Frame::Array(vec![bulk(b"m1"), bulk(b"m2")]),
+        ]))
+        .unwrap();
+        assert_eq!(sp.cursor, 0);
+        assert_eq!(
+            sp.members,
+            vec![Bytes::from_static(b"m1"), Bytes::from_static(b"m2")]
+        );
+
+        let zp = zscan_page(Frame::Array(vec![
+            bulk(b"3"),
+            Frame::Array(vec![bulk(b"alice"), bulk(b"42.5")]),
+        ]))
+        .unwrap();
+        assert_eq!(zp.cursor, 3);
+        assert_eq!(zp.members, vec![(Bytes::from_static(b"alice"), 42.5)]);
     }
 }
