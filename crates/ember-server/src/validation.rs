@@ -8,6 +8,23 @@ use crate::config::ConnectionLimits;
 /// Maximum byte length allowed for a pub/sub channel name.
 pub(crate) const MAX_CHANNEL_LEN: usize = 4096;
 
+/// Checks each `(value_len, total_contribution)` pair against `check_val` and
+/// their saturating sum against `check_total`.
+fn check_bulk_items(
+    items: impl IntoIterator<Item = (usize, usize)>,
+    check_val: impl Fn(usize) -> Option<Frame>,
+    check_total: impl Fn(usize) -> Option<Frame>,
+) -> Option<Frame> {
+    let mut total = 0usize;
+    for (val_len, item_bytes) in items {
+        if let Some(err) = check_val(val_len) {
+            return Some(err);
+        }
+        total = total.saturating_add(item_bytes);
+    }
+    check_total(total)
+}
+
 /// Validates key, pattern, channel, and value sizes for a parsed command.
 ///
 /// Returns an error frame if any key exceeds `limits.max_key_len`, any glob
@@ -62,13 +79,8 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
         })
     };
 
-    // check glob patterns, channels, offsets, and payload sizes
     match cmd {
-        Command::Keys { pattern } | Command::ConfigGet { pattern } => {
-            if let Some(err) = check_pattern(pattern) {
-                return Some(err);
-            }
-        }
+        Command::Keys { pattern } | Command::ConfigGet { pattern } => check_pattern(pattern),
         Command::Scan {
             pattern: Some(pat), ..
         }
@@ -87,151 +99,74 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
         }
         | Command::ProtoFind {
             pattern: Some(pat), ..
-        } => {
-            if let Some(err) = check_pattern(pat) {
-                return Some(err);
-            }
-        }
+        } => check_pattern(pat),
         Command::Publish { channel, message } => {
-            if let Some(err) = check_channel(channel).or_else(|| check_val(message.len())) {
-                return Some(err);
-            }
+            check_channel(channel).or_else(|| check_val(message.len()))
         }
         Command::Subscribe { channels }
         | Command::Unsubscribe { channels }
-        | Command::PubSubNumSub { channels } => {
-            for ch in channels {
-                if let Some(err) = check_channel(ch) {
-                    return Some(err);
-                }
-            }
-        }
-        Command::PSubscribe { patterns } => {
-            for pat in patterns {
-                if let Some(err) = check_pattern(pat) {
-                    return Some(err);
-                }
-            }
-        }
-        Command::PUnsubscribe { patterns } => {
-            for pat in patterns {
-                if let Some(err) = check_channel(pat) {
-                    return Some(err);
-                }
-            }
-        }
+        | Command::PubSubNumSub { channels } => channels.iter().find_map(|ch| check_channel(ch)),
+        Command::PSubscribe { patterns } => patterns.iter().find_map(|pat| check_pattern(pat)),
+        Command::PUnsubscribe { patterns } => patterns.iter().find_map(|pat| check_channel(pat)),
         Command::Set { value, .. }
         | Command::Append { value, .. }
         | Command::GetSet { value, .. }
         | Command::LSet { value, .. }
         | Command::Restore { data: value, .. }
-        | Command::ProtoSet { data: value, .. } => {
-            if let Some(err) = check_val(value.len()) {
-                return Some(err);
-            }
-        }
-        Command::SetRange { offset, value, .. } => {
-            if let Some(err) = check_val(offset.saturating_add(value.len())) {
-                return Some(err);
-            }
-        }
-        Command::SetBit { offset, .. } => {
-            if (*offset / 8) >= max_value_len as u64 {
-                return Some(Frame::Error(format!(
-                    "ERR bit offset {offset} exceeds value length limit of {max_value_len} bytes"
-                )));
-            }
-        }
+        | Command::ProtoSet { data: value, .. } => check_val(value.len()),
+        Command::SetRange { offset, value, .. } => check_val(offset.saturating_add(value.len())),
+        Command::SetBit { offset, .. } => ((*offset / 8) >= max_value_len as u64).then(|| {
+            Frame::Error(format!(
+                "ERR bit offset {offset} exceeds value length limit of {max_value_len} bytes"
+            ))
+        }),
         Command::LInsert { pivot, value, .. } => {
-            if let Some(err) = check_val(pivot.len()).or_else(|| check_val(value.len())) {
-                return Some(err);
-            }
+            check_val(pivot.len()).or_else(|| check_val(value.len()))
         }
-        Command::MSet { pairs } | Command::MSetNx { pairs } => {
-            let mut total = 0usize;
-            for (k, v) in pairs {
-                if let Some(err) = check_val(v.len()) {
-                    return Some(err);
-                }
-                total = total.saturating_add(k.len()).saturating_add(v.len());
-            }
-            if let Some(err) = check_total(total) {
-                return Some(err);
-            }
-        }
+        Command::MSet { pairs } | Command::MSetNx { pairs } => check_bulk_items(
+            pairs
+                .iter()
+                .map(|(k, v)| (v.len(), k.len().saturating_add(v.len()))),
+            check_val,
+            check_total,
+        ),
         Command::LPush { values, .. }
         | Command::LPushX { values, .. }
         | Command::RPush { values, .. }
-        | Command::RPushX { values, .. } => {
-            let mut total = 0usize;
-            for v in values {
-                if let Some(err) = check_val(v.len()) {
-                    return Some(err);
-                }
-                total = total.saturating_add(v.len());
-            }
-            if let Some(err) = check_total(total) {
-                return Some(err);
-            }
-        }
-        Command::HSet { fields, .. } | Command::HMSet { fields, .. } => {
-            let mut total = 0usize;
-            for (f, v) in fields {
-                if let Some(err) = check_val(v.len()) {
-                    return Some(err);
-                }
-                total = total.saturating_add(f.len()).saturating_add(v.len());
-            }
-            if let Some(err) = check_total(total) {
-                return Some(err);
-            }
-        }
-        Command::SAdd { members, .. } => {
-            let mut total = 0usize;
-            for m in members {
-                if let Some(err) = check_val(m.len()) {
-                    return Some(err);
-                }
-                total = total.saturating_add(m.len());
-            }
-            if let Some(err) = check_total(total) {
-                return Some(err);
-            }
-        }
-        Command::PfAdd { elements, .. } => {
-            let mut total = 0usize;
-            for elem in elements {
-                if let Some(err) = check_val(elem.len()) {
-                    return Some(err);
-                }
-                total = total.saturating_add(elem.len());
-            }
-            if let Some(err) = check_total(total) {
-                return Some(err);
-            }
-        }
-        Command::ZAdd { members, .. } => {
-            let mut total = 0usize;
-            for (_, m) in members {
-                if let Some(err) = check_val(m.len()) {
-                    return Some(err);
-                }
-                total = total.saturating_add(m.len());
-            }
-            if let Some(err) = check_total(total) {
-                return Some(err);
-            }
-        }
+        | Command::RPushX { values, .. } => check_bulk_items(
+            values.iter().map(|v| (v.len(), v.len())),
+            check_val,
+            check_total,
+        ),
+        Command::HSet { fields, .. } | Command::HMSet { fields, .. } => check_bulk_items(
+            fields
+                .iter()
+                .map(|(f, v)| (v.len(), f.len().saturating_add(v.len()))),
+            check_val,
+            check_total,
+        ),
+        Command::SAdd { members, .. } => check_bulk_items(
+            members.iter().map(|m| (m.len(), m.len())),
+            check_val,
+            check_total,
+        ),
+        Command::PfAdd { elements, .. } => check_bulk_items(
+            elements.iter().map(|e| (e.len(), e.len())),
+            check_val,
+            check_total,
+        ),
+        Command::ZAdd { members, .. } => check_bulk_items(
+            members.iter().map(|(_, m)| (m.len(), m.len())),
+            check_val,
+            check_total,
+        ),
         Command::VAdd {
             element, vector, ..
         } => {
             let vec_bytes = vector.len().saturating_mul(std::mem::size_of::<f32>());
-            if let Some(err) = check_val(element.len())
+            check_val(element.len())
                 .or_else(|| check_val(vec_bytes))
                 .or_else(|| check_total(element.len().saturating_add(vec_bytes)))
-            {
-                return Some(err);
-            }
         }
         Command::VAddBatch { entries, .. } => {
             let mut total = 0usize;
@@ -244,32 +179,21 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
                     .saturating_add(element.len())
                     .saturating_add(vec_bytes);
             }
-            if let Some(err) = check_total(total) {
-                return Some(err);
-            }
+            check_total(total)
         }
         Command::ProtoSetField {
             field_path, value, ..
-        } => {
-            if let Some(err) = check_val(field_path.len()).or_else(|| check_val(value.len())) {
-                return Some(err);
-            }
-        }
-        Command::ProtoRegister { name, descriptor } => {
-            if name.len() > max_key_len {
-                return Some(Frame::Error(format!(
+        } => check_val(field_path.len()).or_else(|| check_val(value.len())),
+        Command::ProtoRegister { name, descriptor } => (name.len() > max_key_len)
+            .then(|| {
+                Frame::Error(format!(
                     "ERR key length {} exceeds limit of {max_key_len} bytes",
                     name.len()
-                )));
-            }
-            if let Some(err) = check_val(descriptor.len()) {
-                return Some(err);
-            }
-        }
-        _ => {}
+                ))
+            })
+            .or_else(|| check_val(descriptor.len())),
+        _ => None,
     }
-
-    None
 }
 
 #[cfg(test)]

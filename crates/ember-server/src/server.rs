@@ -21,7 +21,6 @@ use crate::acl::SharedAclState;
 use crate::cluster::ClusterCoordinator;
 use crate::config::{ConfigRegistry, ConnectionLimits};
 use crate::connection;
-use crate::metrics::MemoryUsedBytes;
 use crate::monitor::MonitorEvent;
 use crate::pubsub::PubSubManager;
 use crate::replication::ReplicaTracker;
@@ -127,30 +126,47 @@ impl BgPersistenceState {
 pub(crate) struct BgOpGuard {
     pub(crate) bg: Arc<BgPersistenceState>,
     kind: BgOpKind,
-    disarmed: bool,
 }
 
 impl BgOpGuard {
     pub(crate) fn new(bg: Arc<BgPersistenceState>, kind: BgOpKind) -> Self {
-        Self {
-            bg,
-            kind,
-            disarmed: false,
-        }
-    }
-
-    pub(crate) fn finish(mut self) {
-        self.bg.clear_in_progress(self.kind);
-        self.disarmed = true;
+        Self { bg, kind }
     }
 }
 
 impl Drop for BgOpGuard {
     fn drop(&mut self) {
-        if !self.disarmed {
-            self.bg.clear_in_progress(self.kind);
+        self.bg.clear_in_progress(self.kind);
+    }
+}
+
+/// Triggers a background snapshot across all shards and waits for every
+/// started shard snapshot to finish, even when some shards fail to start.
+pub(crate) async fn run_bg_snapshot(engine: &Engine) -> Result<(), String> {
+    match engine.start_background_snapshot().await {
+        Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
+        Err((err, started_rxs)) => {
+            if !started_rxs.is_empty() {
+                let _ = Engine::wait_background_snapshots(started_rxs).await;
+            }
+            Err(err.to_string())
         }
     }
+}
+
+/// Records the outcome of a background persistence operation, then releases
+/// `permit` strictly before `guard` clears the `in_progress` flag so queued
+/// operations never collide on `.snap.tmp` and a new claim cannot observe a
+/// stale lock.
+pub(crate) fn complete_bg_op(
+    guard: BgOpGuard,
+    permit: tokio::sync::OwnedMutexGuard<()>,
+    kind: BgOpKind,
+    ok: bool,
+) {
+    guard.bg.record_completion(kind, ok);
+    drop(permit);
+    drop(guard);
 }
 
 /// Lightweight 16-sample ring buffer tracking `instantaneous_ops_per_sec`
@@ -280,11 +296,11 @@ pub(crate) struct ServerContext {
     /// Memory used bytes, updated by the stats poller.
     ///
     /// Read by the /health endpoint to avoid querying shards per HTTP request.
-    pub(crate) memory_used_bytes: MemoryUsedBytes,
+    pub(crate) memory_used_bytes: AtomicU64,
     /// Broadcast channel for MONITOR subscribers.
     ///
     /// When `sender.receiver_count() == 0`, the per-command check is a
-    /// single atomic load — true zero overhead when nobody is monitoring.
+    /// single atomic load, so there is zero overhead when nobody is monitoring.
     pub(crate) monitor_tx: tokio::sync::broadcast::Sender<MonitorEvent>,
     /// Shared ACL state (always active; `default` starts unrestricted unless
     /// `requirepass` or `--aclfile` restricts it).
@@ -296,17 +312,17 @@ pub(crate) struct ServerContext {
     /// to replicas, and each replica's current acknowledged offset.
     ///
     /// Always present (even without cluster mode) but only meaningful when
-    /// there are active replica connections. The write_offset advances inside
-    /// the replication background task — zero overhead on the GET/SET path.
+    /// there are active replica connections. `write_offset` advances inside
+    /// the replication background task with zero overhead on the GET/SET path.
     pub(crate) replica_tracker: Arc<ReplicaTracker>,
     /// Shared background snapshot / AOF rewrite status, timestamps, and serialization lock.
     pub(crate) bg_persistence: Arc<BgPersistenceState>,
     /// Monotonically increasing client ID generator.
     pub(crate) next_client_id: AtomicU64,
     /// Connected client metadata. Only locked on accept, disconnect, and
-    /// CLIENT commands — never on the command hot path.
+    /// CLIENT commands; never on the command hot path.
     pub(crate) clients: Mutex<HashMap<u64, ClientInfo>>,
-    /// Keyspace notification event flags. 0 = disabled (common case — zero overhead).
+    /// Keyspace notification event flags. 0 = disabled (zero overhead on the hot path).
     /// Updated atomically when CONFIG SET notify-keyspace-events is called.
     pub(crate) keyspace_event_flags: AtomicU32,
     /// Level-triggered shutdown signal shared across connections and blocking commands.
@@ -326,6 +342,47 @@ impl ServerContext {
     pub(crate) async fn wait_shutdown(&self) {
         let mut rx = self.shutdown.clone();
         wait_shutdown(&mut rx).await;
+    }
+
+    /// Acquires a `maxclients` semaphore permit, logging and counting a
+    /// rejection when the limit is reached.
+    pub(crate) fn try_acquire_connection(
+        &self,
+        semaphore: &Arc<Semaphore>,
+        peer: SocketAddr,
+        label: &str,
+    ) -> Option<OwnedSemaphorePermit> {
+        match Arc::clone(semaphore).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                warn!("connection limit reached, dropping {label} from {peer}");
+                self.connections_rejected.fetch_add(1, Ordering::Relaxed);
+                if self.metrics_enabled {
+                    crate::metrics::on_connection_rejected();
+                }
+                None
+            }
+        }
+    }
+
+    /// Records a newly accepted connection in atomic counters and metrics.
+    pub(crate) fn record_connection_accepted(&self) {
+        self.connections_accepted.fetch_add(1, Ordering::Relaxed);
+        self.connections_active.fetch_add(1, Ordering::Relaxed);
+        if self.metrics_enabled {
+            crate::metrics::on_connection_accepted();
+        }
+    }
+
+    /// Records a closed connection and wakes graceful shutdown waiters when
+    /// the last active connection exits.
+    pub(crate) fn record_connection_closed(&self) {
+        if self.connections_active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.connections_drained.notify_waiters();
+        }
+        if self.metrics_enabled {
+            crate::metrics::on_connection_closed();
+        }
     }
 
     /// Updates `used_memory_peak` monotonically and returns the peak value.
@@ -437,10 +494,53 @@ impl ServerContext {
         }
         killed
     }
+
+    /// Builds a minimal [`ServerContext`] for unit tests.
+    #[cfg(test)]
+    pub(crate) fn test_default(acl: SharedAclState) -> Arc<Self> {
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        let cfg = crate::config::EmberConfig::default();
+        let limits = cfg.connection_limits().unwrap();
+        Arc::new(Self {
+            start_time: Instant::now(),
+            version: env!("CARGO_PKG_VERSION"),
+            shard_count: 1,
+            max_connections: 16,
+            persistence_enabled: false,
+            aof_enabled: false,
+            metrics_enabled: false,
+            connections_accepted: AtomicU64::new(0),
+            connections_active: AtomicU64::new(0),
+            connections_rejected: AtomicU64::new(0),
+            commands_processed: AtomicU64::new(0),
+            used_memory_peak: AtomicU64::new(0),
+            ops_rate: OpsRateTracker::new(),
+            bind_addr: "127.0.0.1:6379".parse().unwrap(),
+            protected_mode: false,
+            config: cfg.to_registry(),
+            config_path: None,
+            acl_path: None,
+            cluster: None,
+            limits,
+            memory_used_bytes: AtomicU64::new(0),
+            acl,
+            monitor_tx: tokio::sync::broadcast::channel(16).0,
+            max_memory_limit: AtomicU64::new(0),
+            replica_tracker: Arc::new(ReplicaTracker::new()),
+            bg_persistence: Arc::new(BgPersistenceState::new()),
+            next_client_id: AtomicU64::new(1),
+            clients: Mutex::new(HashMap::new()),
+            keyspace_event_flags: AtomicU32::new(0),
+            shutdown,
+            connections_drained: Arc::new(tokio::sync::Notify::new()),
+            shard_exit: Arc::new(tokio::sync::Notify::new()),
+            reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
+        })
+    }
 }
 
 /// Arguments for [`run`].
-pub struct ServerArgs {
+pub(crate) struct ServerArgs {
     pub addr: SocketAddr,
     pub shard_count: usize,
     pub config: EngineConfig,
@@ -524,7 +624,7 @@ enum AcceptedConn {
 
 /// Sets nodelay, acquires a semaphore permit, registers the client, and
 /// updates connection metrics. Returns `None` if the connection limit was
-/// reached — the caller should `continue`.
+/// reached (the caller should `continue`).
 fn accept_connection(
     stream: &TcpStream,
     peer: SocketAddr,
@@ -535,17 +635,7 @@ fn accept_connection(
         warn!("failed to set TCP_NODELAY: {e}");
     }
 
-    let permit = match Arc::clone(semaphore).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            warn!("connection limit reached, dropping connection from {peer}");
-            ctx.connections_rejected.fetch_add(1, Ordering::Relaxed);
-            if ctx.metrics_enabled {
-                crate::metrics::on_connection_rejected();
-            }
-            return None;
-        }
-    };
+    let permit = ctx.try_acquire_connection(semaphore, peer, "connection")?;
 
     let client_id = ctx.next_client_id.fetch_add(1, Ordering::Relaxed);
     let (kill_tx, kill_rx) = watch::channel(false);
@@ -562,11 +652,7 @@ fn accept_connection(
         );
     }
 
-    if ctx.metrics_enabled {
-        crate::metrics::on_connection_accepted();
-    }
-    ctx.connections_accepted.fetch_add(1, Ordering::Relaxed);
-    ctx.connections_active.fetch_add(1, Ordering::Relaxed);
+    ctx.record_connection_accepted();
 
     Some((permit, client_id, kill_rx))
 }
@@ -616,12 +702,7 @@ fn on_connection_done(ctx: &ServerContext, client_id: u64) {
     if let Ok(mut clients) = ctx.clients.lock() {
         clients.remove(&client_id);
     }
-    if ctx.connections_active.fetch_sub(1, Ordering::AcqRel) == 1 {
-        ctx.connections_drained.notify_waiters();
-    }
-    if ctx.metrics_enabled {
-        crate::metrics::on_connection_closed();
-    }
+    ctx.record_connection_closed();
 }
 
 /// RAII guard ensuring connection accounting and semaphore permits are always
@@ -713,8 +794,8 @@ async fn join_workers(workers: Vec<std::thread::JoinHandle<()>>) {
 ///
 /// On Linux, uses `sched_setaffinity` to bind the thread to a single core,
 /// reducing L1/L2 cache misses from OS thread migration. On other platforms
-/// (macOS, Windows) this is a no-op — macOS doesn't support thread affinity
-/// and the performance impact is negligible on smaller core counts.
+/// (macOS, Windows) this is a no-op because macOS lacks thread affinity APIs
+/// and the impact is negligible on smaller core counts.
 ///
 /// If `worker_id` exceeds the number of configurable CPUs (typically 1024),
 /// pinning is skipped with a warning.
@@ -761,7 +842,7 @@ fn pin_to_core(worker_id: usize) {
 /// automatic snapshots) run on the caller's runtime and exit cleanly on
 /// shutdown. Worker threads are joined after shutdown is signaled or on
 /// startup failure.
-pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ServerArgs {
         addr,
         shard_count,
@@ -827,23 +908,46 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
     let semaphore = Arc::new(Semaphore::new(max_conn));
     let stats_poll_interval = limits.stats_poll_interval;
 
-    let ctx = build_server_context(ServerContextInit {
-        addr,
+    let initial_kn_flags = config_registry
+        .get_matching("notify-keyspace-events")
+        .first()
+        .map(|(_, v)| crate::keyspace_notifications::parse_keyspace_event_flags(v))
+        .unwrap_or(0);
+
+    let ctx = Arc::new(ServerContext {
+        start_time: Instant::now(),
+        version: env!("CARGO_PKG_VERSION"),
         shard_count,
         max_connections: max_conn,
         persistence_enabled,
         aof_enabled,
         metrics_enabled: metrics.is_some(),
+        connections_accepted: AtomicU64::new(0),
+        connections_active: AtomicU64::new(0),
+        connections_rejected: AtomicU64::new(0),
+        commands_processed: AtomicU64::new(0),
+        used_memory_peak: AtomicU64::new(0),
+        ops_rate: OpsRateTracker::new(),
+        bind_addr: addr,
         protected_mode,
-        config_registry,
+        config: config_registry,
         config_path,
         acl_path,
         cluster,
         limits,
+        memory_used_bytes: AtomicU64::new(0),
         acl,
-        max_memory,
+        monitor_tx: tokio::sync::broadcast::channel(256).0,
+        max_memory_limit: AtomicU64::new(max_memory.unwrap_or(0) as u64),
         replica_tracker,
+        bg_persistence: Arc::new(BgPersistenceState::new()),
+        next_client_id: AtomicU64::new(1),
+        clients: Mutex::new(HashMap::new()),
+        keyspace_event_flags: AtomicU32::new(initial_kn_flags),
         shutdown: shutdown.clone(),
+        connections_drained: Arc::new(tokio::sync::Notify::new()),
+        shard_exit: Arc::new(tokio::sync::Notify::new()),
+        reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
     });
 
     // management tasks run on the caller's runtime (not the hot path)
@@ -899,7 +1003,7 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
         None => None,
     };
 
-    // build shared TLS acceptor (if configured) — each worker clones it
+    // Build the shared TLS acceptor (if configured); each worker clones it.
     let tls_acceptor: Option<(SocketAddr, TlsAcceptor)> = match tls {
         Some((tls_addr, tls_config)) => {
             let acceptor = crate::tls::load_tls_acceptor(&tls_config)?;
@@ -911,13 +1015,15 @@ pub async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Error + Sen
 
     let workers = start_workers(
         prepared_shards,
-        plain_addr,
-        &handles,
-        &semaphore,
-        tls_acceptor,
-        &shutdown_tx,
-        &shard_shutdown_tx,
-        &acceptors_stopped,
+        WorkerPoolConfig {
+            plain_addr,
+            handles: &handles,
+            semaphore: &semaphore,
+            tls_acceptor,
+            shutdown_tx: &shutdown_tx,
+            shard_shutdown_tx: &shard_shutdown_tx,
+            acceptors_stopped: &acceptors_stopped,
+        },
     )
     .await?;
 
@@ -970,72 +1076,6 @@ async fn wait_connections_drained(ctx: &ServerContext, timeout: Duration) {
         }
     };
     let _ = tokio::time::timeout(timeout, drain).await;
-}
-
-/// Initialization parameters for [`build_server_context`].
-struct ServerContextInit {
-    addr: SocketAddr,
-    shard_count: usize,
-    max_connections: usize,
-    persistence_enabled: bool,
-    aof_enabled: bool,
-    metrics_enabled: bool,
-    protected_mode: bool,
-    config_registry: ConfigRegistry,
-    config_path: Option<PathBuf>,
-    acl_path: Option<PathBuf>,
-    cluster: Option<Arc<ClusterCoordinator>>,
-    limits: ConnectionLimits,
-    acl: SharedAclState,
-    max_memory: Option<usize>,
-    replica_tracker: Arc<ReplicaTracker>,
-    shutdown: watch::Receiver<bool>,
-}
-
-/// Constructs the shared [`ServerContext`] from startup configuration.
-fn build_server_context(init: ServerContextInit) -> Arc<ServerContext> {
-    let initial_kn_flags = init
-        .config_registry
-        .get_matching("notify-keyspace-events")
-        .first()
-        .map(|(_, v)| crate::keyspace_notifications::parse_keyspace_event_flags(v))
-        .unwrap_or(0);
-
-    Arc::new(ServerContext {
-        start_time: Instant::now(),
-        version: env!("CARGO_PKG_VERSION"),
-        shard_count: init.shard_count,
-        max_connections: init.max_connections,
-        persistence_enabled: init.persistence_enabled,
-        aof_enabled: init.aof_enabled,
-        metrics_enabled: init.metrics_enabled,
-        connections_accepted: AtomicU64::new(0),
-        connections_active: AtomicU64::new(0),
-        connections_rejected: AtomicU64::new(0),
-        commands_processed: AtomicU64::new(0),
-        used_memory_peak: AtomicU64::new(0),
-        ops_rate: OpsRateTracker::new(),
-        bind_addr: init.addr,
-        protected_mode: init.protected_mode,
-        config: init.config_registry,
-        config_path: init.config_path,
-        acl_path: init.acl_path,
-        cluster: init.cluster,
-        limits: init.limits,
-        memory_used_bytes: MemoryUsedBytes::new(),
-        acl: init.acl,
-        monitor_tx: tokio::sync::broadcast::channel(256).0,
-        max_memory_limit: AtomicU64::new(init.max_memory.unwrap_or(0) as u64),
-        replica_tracker: init.replica_tracker,
-        bg_persistence: Arc::new(BgPersistenceState::new()),
-        next_client_id: AtomicU64::new(1),
-        clients: Mutex::new(HashMap::new()),
-        keyspace_event_flags: AtomicU32::new(initial_kn_flags),
-        shutdown: init.shutdown,
-        connections_drained: Arc::new(tokio::sync::Notify::new()),
-        shard_exit: Arc::new(tokio::sync::Notify::new()),
-        reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
-    })
 }
 
 /// Spawns a lightweight 1-second background sampler for
@@ -1138,17 +1178,7 @@ fn spawn_auto_snapshot_task(
             }
             let guard = BgOpGuard::new(Arc::clone(bg), BgOpKind::BgSave);
 
-            let result = match engine.start_background_snapshot().await {
-                Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
-                Err((err, started_rxs)) => {
-                    if !started_rxs.is_empty() {
-                        let _ = Engine::wait_background_snapshots(started_rxs).await;
-                    }
-                    Err(err.to_string())
-                }
-            };
-
-            let ok = match &result {
+            let ok = match run_bg_snapshot(&engine).await {
                 Ok(()) => {
                     info!(
                         interval = save_interval_secs,
@@ -1162,9 +1192,7 @@ fn spawn_auto_snapshot_task(
                 }
             };
 
-            guard.bg.record_completion(BgOpKind::BgSave, ok);
-            drop(permit);
-            guard.finish();
+            complete_bg_op(guard, permit, BgOpKind::BgSave, ok);
         }
     });
 }
@@ -1257,22 +1285,37 @@ fn spawn_worker_thread(worker_args: WorkerArgs) -> std::io::Result<std::thread::
         })
 }
 
+/// Shared configuration for [`start_workers`].
+struct WorkerPoolConfig<'a> {
+    plain_addr: Option<SocketAddr>,
+    handles: &'a ConnectionHandles,
+    semaphore: &'a Arc<Semaphore>,
+    tls_acceptor: Option<(SocketAddr, TlsAcceptor)>,
+    shutdown_tx: &'a watch::Sender<bool>,
+    shard_shutdown_tx: &'a watch::Sender<bool>,
+    acceptors_stopped: &'a Arc<AcceptorShutdownTracker>,
+}
+
+/// Signals both shutdown phases and waits for already-spawned workers to exit.
+async fn abort_workers(
+    workers: Vec<std::thread::JoinHandle<()>>,
+    shutdown_tx: &watch::Sender<bool>,
+    shard_shutdown_tx: &watch::Sender<bool>,
+) {
+    let _ = shutdown_tx.send(true);
+    let _ = shard_shutdown_tx.send(true);
+    join_workers(workers).await;
+}
+
 /// Spawns all worker threads, waits for every listener to bind, and waits for
 /// every shard to finish persistence recovery. Stops and joins already-spawned
 /// workers on any startup failure.
-#[allow(clippy::too_many_arguments)]
 async fn start_workers(
     prepared_shards: Vec<PreparedShard>,
-    plain_addr: Option<SocketAddr>,
-    handles: &ConnectionHandles,
-    semaphore: &Arc<Semaphore>,
-    tls_acceptor: Option<(SocketAddr, TlsAcceptor)>,
-    shutdown_tx: &watch::Sender<bool>,
-    shard_shutdown_tx: &watch::Sender<bool>,
-    acceptors_stopped: &Arc<AcceptorShutdownTracker>,
+    cfg: WorkerPoolConfig<'_>,
 ) -> Result<Vec<std::thread::JoinHandle<()>>, Box<dyn std::error::Error + Send + Sync>> {
     let shard_count = prepared_shards.len();
-    // each worker reports whether its listeners bound
+    // Each worker reports whether its listeners bound.
     let (bound_tx, bound_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let mut workers = Vec::with_capacity(shard_count);
 
@@ -1280,16 +1323,16 @@ async fn start_workers(
         let worker_args = WorkerArgs {
             id,
             prepared,
-            addr: plain_addr,
-            engine: handles.engine.clone(),
-            ctx: Arc::clone(&handles.ctx),
-            slow_log: Arc::clone(&handles.slow_log),
-            pubsub: Arc::clone(&handles.pubsub),
-            semaphore: Arc::clone(semaphore),
-            tls: tls_acceptor.as_ref().map(|(a, b)| (*a, b.clone())),
-            shutdown: shutdown_tx.subscribe(),
-            shard_shutdown: shard_shutdown_tx.subscribe(),
-            acceptors_stopped: Arc::clone(acceptors_stopped),
+            addr: cfg.plain_addr,
+            engine: cfg.handles.engine.clone(),
+            ctx: Arc::clone(&cfg.handles.ctx),
+            slow_log: Arc::clone(&cfg.handles.slow_log),
+            pubsub: Arc::clone(&cfg.handles.pubsub),
+            semaphore: Arc::clone(cfg.semaphore),
+            tls: cfg.tls_acceptor.as_ref().map(|(a, b)| (*a, b.clone())),
+            shutdown: cfg.shutdown_tx.subscribe(),
+            shard_shutdown: cfg.shard_shutdown_tx.subscribe(),
+            acceptors_stopped: Arc::clone(cfg.acceptors_stopped),
             bound: bound_tx.clone(),
         };
 
@@ -1297,9 +1340,7 @@ async fn start_workers(
             Ok(handle) => workers.push(handle),
             Err(e) => {
                 drop(bound_tx);
-                let _ = shutdown_tx.send(true);
-                let _ = shard_shutdown_tx.send(true);
-                join_workers(workers).await;
+                abort_workers(workers, cfg.shutdown_tx, cfg.shard_shutdown_tx).await;
                 return Err(std::io::Error::other(format!(
                     "failed to spawn worker thread {id}: {e}"
                 ))
@@ -1309,8 +1350,8 @@ async fn start_workers(
     }
     drop(bound_tx);
 
-    // every worker must have bound its listeners: one that didn't would
-    // leave its shard unserved while the server reported it was listening
+    // Every worker must bind its listeners; otherwise its shard would be
+    // unserved while the server reported it was listening.
     let bind_results =
         tokio::task::spawn_blocking(move || bound_rx.iter().collect::<Vec<_>>()).await?;
     let reported = bind_results.len();
@@ -1319,17 +1360,13 @@ async fn start_workers(
         .find_map(Result::err)
         .or_else(|| (reported != shard_count).then(|| "a worker stopped before binding".into()));
     if let Some(e) = bind_error {
-        let _ = shutdown_tx.send(true);
-        let _ = shard_shutdown_tx.send(true);
-        join_workers(workers).await;
+        abort_workers(workers, cfg.shutdown_tx, cfg.shard_shutdown_tx).await;
         return Err(e.into());
     }
 
-    // the shards recover on the worker threads started above
-    if let Err(e) = wait_for_shards(&handles.engine).await {
-        let _ = shutdown_tx.send(true);
-        let _ = shard_shutdown_tx.send(true);
-        join_workers(workers).await;
+    // The shards recover on the worker threads started above.
+    if let Err(e) = wait_for_shards(&cfg.handles.engine).await {
+        abort_workers(workers, cfg.shutdown_tx, cfg.shard_shutdown_tx).await;
         return Err(e.into());
     }
 
@@ -1355,9 +1392,9 @@ async fn worker_main(args: WorkerArgs) {
         bound,
     } = args;
 
-    // bind SO_REUSEPORT listener — the kernel distributes connections
+    // Bind SO_REUSEPORT listener so the kernel distributes connections
     // across all workers listening on the same port. `port = 0` turns the
-    // plaintext listener off, leaving TLS only
+    // plaintext listener off, leaving TLS only.
     let listener = match addr.map(|addr| (addr, bind_reuse_port(addr))) {
         None => None,
         Some((_, Ok(l))) => Some(l),
@@ -1485,7 +1522,7 @@ fn dispatch_accepted(
             }
             // If too many rejections are already in flight, drop the socket immediately.
         }
-        // On TLS, simply drop the socket — never write plaintext RESP on the TLS port.
+        // On TLS, simply drop the socket; never write plaintext RESP on the TLS port.
         return;
     }
 
@@ -1575,18 +1612,6 @@ pub(crate) async fn wait_killed(kill_rx: &mut watch::Receiver<bool>) {
     let _ = kill_rx.wait_for(|&killed| killed).await;
 }
 
-/// Returns true if the connection should be rejected by protected mode.
-///
-/// Protected mode is on unless `protected-mode no` is set, and activates
-/// when all three conditions hold:
-/// 1. The `default` user needs no password: it is on and `nopass`, from
-///    `requirepass` being unset or from an ACL file or ACL SETUSER
-/// 2. The server is bound to a non-loopback address (e.g. 0.0.0.0)
-/// 3. The connecting client is from a non-loopback address
-///
-/// Both the RESP listeners and the gRPC service call this. A `None` peer
-/// (address unknown) is treated as remote. Addresses are canonicalized
-/// first, so an IPv4-mapped `::ffff:127.0.0.1` counts as loopback.
 /// Returns whether the `default` user can connect without a password.
 /// Fails closed (`true`) if the ACL lock is poisoned.
 fn default_user_is_open(acl: &SharedAclState) -> bool {
@@ -1599,6 +1624,18 @@ fn default_user_is_open(acl: &SharedAclState) -> bool {
     }
 }
 
+/// Returns true if the connection should be rejected by protected mode.
+///
+/// Protected mode is on unless `protected-mode no` is set, and activates
+/// when all three conditions hold:
+/// 1. The `default` user needs no password: it is on and `nopass`, from
+///    `requirepass` being unset or from an ACL file or ACL SETUSER
+/// 2. The server is bound to a non-loopback address (e.g. 0.0.0.0)
+/// 3. The connecting client is from a non-loopback address
+///
+/// Both the RESP listeners and the gRPC service call this. A `None` peer
+/// (address unknown) is treated as remote. Addresses are canonicalized
+/// first, so an IPv4-mapped `::ffff:127.0.0.1` counts as loopback.
 pub(crate) fn is_protected_mode_violation(ctx: &ServerContext, peer: Option<IpAddr>) -> bool {
     if !ctx.protected_mode || !is_remote_on_public_bind(ctx.bind_addr.ip(), peer) {
         return false;
@@ -1699,5 +1736,32 @@ mod tests {
             super::default_user_is_open(&acl),
             "poisoned ACL lock must fail closed"
         );
+    }
+
+    #[tokio::test]
+    async fn record_connection_closed_wakes_drain_on_last_connection() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let acl: super::SharedAclState =
+            std::sync::Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let ctx = super::ServerContext::test_default(acl);
+
+        ctx.record_connection_accepted();
+        ctx.record_connection_accepted();
+        assert_eq!(ctx.connections_active.load(Ordering::Acquire), 2);
+
+        let notified = ctx.connections_drained.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        ctx.record_connection_closed();
+        assert_eq!(ctx.connections_active.load(Ordering::Acquire), 1);
+
+        ctx.record_connection_closed();
+        assert_eq!(ctx.connections_active.load(Ordering::Acquire), 0);
+        tokio::time::timeout(Duration::from_millis(100), notified)
+            .await
+            .expect("closing last connection must wake connections_drained");
     }
 }

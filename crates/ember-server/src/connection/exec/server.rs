@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use ember_core::{Engine, ShardRequest, ShardResponse};
+use ember_core::{Engine, KeyspaceStats, ShardRequest};
 use ember_protocol::command::ClientKillTarget;
 use ember_protocol::Frame;
 use tracing::warn;
 
 use crate::process_stats::{get_rss_bytes, human_bytes};
-use crate::server::{BgOpGuard, BgOpKind, ServerContext};
+use crate::server::{complete_bg_op, run_bg_snapshot, BgOpGuard, BgOpKind, ServerContext};
 
 use super::{broadcast_error, ExecCtx};
 
@@ -21,19 +21,7 @@ use super::{broadcast_error, ExecCtx};
 const MAX_WAIT_TIMEOUT_MS: u64 = 300_000;
 
 pub(in crate::connection) async fn dbsize(cx: &ExecCtx<'_>) -> Frame {
-    match cx.engine.broadcast(|| ShardRequest::DbSize).await {
-        Ok(responses) => {
-            let total: usize = responses
-                .iter()
-                .map(|r| match r {
-                    ShardResponse::Len(n) => *n,
-                    _ => 0,
-                })
-                .sum();
-            Frame::Integer(total as i64)
-        }
-        Err(e) => Frame::Error(format!("ERR {e}")),
-    }
+    super::broadcast_sum_len(cx, || ShardRequest::DbSize).await
 }
 
 pub(in crate::connection) async fn info(cx: &ExecCtx<'_>, section: Option<&str>) -> Frame {
@@ -106,49 +94,54 @@ pub(in crate::connection) async fn config_set(param: &str, value: &str, cx: &Exe
     Frame::Simple("OK".into())
 }
 
+/// Offloads synchronous admin file I/O + fsync to tokio's blocking pool so it
+/// never stalls a worker's shard.
+async fn run_blocking_file_op(
+    op_name: &'static str,
+    f: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Frame {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(())) => Frame::Simple("OK".into()),
+        Ok(Err(e)) => Frame::Error(e),
+        Err(e) => Frame::Error(format!("ERR {op_name} task failed: {e}")),
+    }
+}
+
+fn require_acl_path(cx: &ExecCtx<'_>) -> Result<std::path::PathBuf, Frame> {
+    cx.ctx.acl_path.clone().ok_or_else(|| {
+        Frame::Error(
+            "ERR This Ember instance is not configured to use an ACL file. Please configure --aclfile."
+                .into(),
+        )
+    })
+}
+
 pub(in crate::connection) async fn config_rewrite(cx: &ExecCtx<'_>) -> Frame {
     let Some(path) = cx.ctx.config_path.clone() else {
         return Frame::Error("ERR The server is running without a config file".into());
     };
     let registry = cx.ctx.config.clone();
-    // Offload synchronous file I/O + fsync so it never stalls the worker's shard.
-    // `rewrite` reads live params after acquiring the rewrite mutex so concurrent
+    // `rewrite` reads live params after acquiring its mutex so concurrent
     // CONFIG SET + CONFIG REWRITE cannot overwrite newer config with stale values.
-    match tokio::task::spawn_blocking(move || registry.rewrite(&path)).await {
-        Ok(Ok(())) => Frame::Simple("OK".into()),
-        Ok(Err(e)) => Frame::Error(e),
-        Err(e) => Frame::Error(format!("ERR CONFIG REWRITE task failed: {e}")),
-    }
+    run_blocking_file_op("CONFIG REWRITE", move || registry.rewrite(&path)).await
 }
 
 pub(in crate::connection) async fn acl_save(cx: &ExecCtx<'_>) -> Frame {
-    let Some(path) = cx.ctx.acl_path.clone() else {
-        return Frame::Error(
-            "ERR This Ember instance is not configured to use an ACL file. Please configure --aclfile."
-                .into(),
-        );
+    let path = match require_acl_path(cx) {
+        Ok(p) => p,
+        Err(err) => return err,
     };
     let acl = Arc::clone(&cx.ctx.acl);
-    match tokio::task::spawn_blocking(move || crate::acl::save_to_file(&acl, &path)).await {
-        Ok(Ok(())) => Frame::Simple("OK".into()),
-        Ok(Err(e)) => Frame::Error(e),
-        Err(e) => Frame::Error(format!("ERR ACL SAVE task failed: {e}")),
-    }
+    run_blocking_file_op("ACL SAVE", move || crate::acl::save_to_file(&acl, &path)).await
 }
 
 pub(in crate::connection) async fn acl_load(cx: &ExecCtx<'_>) -> Frame {
-    let Some(path) = cx.ctx.acl_path.clone() else {
-        return Frame::Error(
-            "ERR This Ember instance is not configured to use an ACL file. Please configure --aclfile."
-                .into(),
-        );
+    let path = match require_acl_path(cx) {
+        Ok(p) => p,
+        Err(err) => return err,
     };
     let acl = Arc::clone(&cx.ctx.acl);
-    match tokio::task::spawn_blocking(move || crate::acl::load_from_file(&acl, &path)).await {
-        Ok(Ok(())) => Frame::Simple("OK".into()),
-        Ok(Err(e)) => Frame::Error(e),
-        Err(e) => Frame::Error(format!("ERR ACL LOAD task failed: {e}")),
-    }
+    run_blocking_file_op("ACL LOAD", move || crate::acl::load_from_file(&acl, &path)).await
 }
 
 pub(in crate::connection) fn client_kill(
@@ -221,30 +214,25 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
         Ok(permit) => match cx.engine.start_background_snapshot().await {
             Ok(done_rxs) => {
                 tokio::spawn(async move {
-                    let res = Engine::wait_background_snapshots(done_rxs).await;
-                    let ok = match &res {
+                    let ok = match Engine::wait_background_snapshots(done_rxs).await {
                         Ok(()) => true,
                         Err(e) => {
                             warn!(?kind, "background persistence failed: {e}");
                             false
                         }
                     };
-                    guard.bg.record_completion(kind, ok);
-                    drop(permit);
-                    guard.finish();
+                    complete_bg_op(guard, permit, kind, ok);
                 });
                 ok_reply
             }
             Err((err, started_rxs)) => {
                 if started_rxs.is_empty() {
                     drop(permit);
-                    guard.finish();
+                    drop(guard);
                 } else {
                     tokio::spawn(async move {
                         let _ = Engine::wait_background_snapshots(started_rxs).await;
-                        guard.bg.record_completion(kind, false);
-                        drop(permit);
-                        guard.finish();
+                        complete_bg_op(guard, permit, kind, false);
                     });
                 }
                 broadcast_error(err)
@@ -261,36 +249,21 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
             tokio::spawn(async move {
                 let permit = tokio::select! {
                     biased;
-                    _ = crate::server::wait_shutdown(&mut shutdown) => {
-                        guard.finish();
-                        return;
-                    }
+                    _ = crate::server::wait_shutdown(&mut shutdown) => return,
                     permit = Arc::clone(&guard.bg.op_lock).lock_owned() => permit,
                 };
                 if *shutdown.borrow() {
                     drop(permit);
-                    guard.finish();
                     return;
                 }
-                let res = match engine.start_background_snapshot().await {
-                    Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
-                    Err((err, started_rxs)) => {
-                        if !started_rxs.is_empty() {
-                            let _ = Engine::wait_background_snapshots(started_rxs).await;
-                        }
-                        Err(err.to_string())
-                    }
-                };
-                let ok = match &res {
+                let ok = match run_bg_snapshot(&engine).await {
                     Ok(()) => true,
                     Err(e) => {
                         warn!(?kind, "queued background persistence failed: {e}");
                         false
                     }
                 };
-                guard.bg.record_completion(kind, ok);
-                drop(permit);
-                guard.finish();
+                complete_bg_op(guard, permit, kind, ok);
             });
             ok_reply
         }
@@ -313,35 +286,26 @@ pub(in crate::connection) fn lastsave(cx: &ExecCtx<'_>) -> Frame {
 
 pub(in crate::connection) fn role(cx: &ExecCtx<'_>) -> Frame {
     if let Some(ref cluster) = cx.ctx.cluster {
-        use ember_cluster::NodeRole;
         let info = cluster.replication_info();
-        match info.role {
-            NodeRole::Primary => Frame::Array(vec![
-                Frame::Bulk(Bytes::from_static(b"master")),
+        if info.role == ember_cluster::NodeRole::Replica {
+            let (host, port) = match info.primary_addr {
+                Some(addr) => (addr.ip().to_string(), i64::from(addr.port())),
+                None => (String::new(), 0),
+            };
+            return Frame::Array(vec![
+                Frame::Bulk(Bytes::from_static(b"slave")),
+                Frame::Bulk(Bytes::from(host)),
+                Frame::Integer(port),
+                Frame::Bulk(Bytes::from_static(b"connected")),
                 Frame::Integer(0),
-                Frame::Array(vec![]),
-            ]),
-            NodeRole::Replica => {
-                let (host, port) = match info.primary_addr {
-                    Some(addr) => (addr.ip().to_string(), i64::from(addr.port())),
-                    None => (String::new(), 0),
-                };
-                Frame::Array(vec![
-                    Frame::Bulk(Bytes::from_static(b"slave")),
-                    Frame::Bulk(Bytes::from(host)),
-                    Frame::Integer(port),
-                    Frame::Bulk(Bytes::from_static(b"connected")),
-                    Frame::Integer(0),
-                ])
-            }
+            ]);
         }
-    } else {
-        Frame::Array(vec![
-            Frame::Bulk(Bytes::from_static(b"master")),
-            Frame::Integer(0),
-            Frame::Array(vec![]),
-        ])
     }
+    Frame::Array(vec![
+        Frame::Bulk(Bytes::from_static(b"master")),
+        Frame::Integer(0),
+        Frame::Array(vec![]),
+    ])
 }
 
 pub(in crate::connection) async fn flushdb(async_mode: bool, cx: &ExecCtx<'_>) -> Frame {
@@ -469,7 +433,7 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
     let want_all = section_upper.is_none();
     let want = |name: &str| want_all || section_upper.as_deref() == Some(name);
 
-    // only broadcast to shards if we need keyspace/memory/stats sections
+    // Only broadcast to shards if we need keyspace/memory/stats sections.
     let stats = if want("KEYSPACE") || want("MEMORY") || want("STATS") {
         match engine.broadcast(|| ShardRequest::Stats).await {
             Ok(responses) => Some(crate::metrics::aggregate_keyspace_stats(&responses)),
@@ -482,209 +446,230 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
     let mut out = String::with_capacity(512);
 
     if want("SERVER") {
-        let uptime = ctx.start_time.elapsed().as_secs();
-        let _ = write!(
-            out,
-            "# Server\r\n\
-             ember_version:{}\r\n\
-             process_id:{}\r\n\
-             uptime_in_seconds:{uptime}\r\n\
-             shard_count:{}\r\n\
-             tcp_port:{}\r\n\
-             hz:10\r\n",
-            ctx.version,
-            std::process::id(),
-            ctx.shard_count,
-            ctx.bind_addr.port(),
-        );
-        match &ctx.config_path {
-            Some(path) => {
-                let _ = write!(out, "config_file:{}\r\n", path.display());
-            }
-            None => out.push_str("config_file:\r\n"),
-        }
-        out.push_str("\r\n");
+        write_server_section(&mut out, ctx);
     }
-
     if want("CLIENTS") {
-        let connected = ctx.connections_active.load(Ordering::Relaxed);
-        let _ = write!(
-            out,
-            "# Clients\r\n\
-             connected_clients:{connected}\r\n\
-             max_clients:{}\r\n\r\n",
-            ctx.max_connections,
-        );
+        write_clients_section(&mut out, ctx);
     }
-
     if want("MEMORY") {
         if let Some(ref stats) = stats {
-            let peak = ctx.update_memory_peak(stats.used_bytes as u64) as usize;
-            let _ = write!(
-                out,
-                "# Memory\r\n\
-                 used_memory:{}\r\n\
-                 used_memory_human:{}\r\n\
-                 used_memory_peak:{peak}\r\n\
-                 used_memory_peak_human:{}\r\n",
-                stats.used_bytes,
-                human_bytes(stats.used_bytes),
-                human_bytes(peak),
-            );
-            let rss = get_rss_bytes();
-            if let Some(rss) = rss {
-                let _ = write!(
-                    out,
-                    "used_memory_rss:{rss}\r\n\
-                     used_memory_rss_human:{}\r\n",
-                    human_bytes(rss),
-                );
-            }
-            let frag_ratio = match rss {
-                Some(rss) if stats.used_bytes > 0 => rss as f64 / stats.used_bytes as f64,
-                _ => 1.0,
-            };
-            let _ = write!(out, "mem_fragmentation_ratio:{frag_ratio:.2}\r\n");
-            let max_bytes = ctx.max_memory_limit.load(Ordering::Relaxed) as usize;
-            if max_bytes > 0 {
-                let effective = ember_core::memory::effective_limit(max_bytes);
-                let _ = write!(
-                    out,
-                    "max_memory:{max_bytes}\r\n\
-                     max_memory_human:{}\r\n\
-                     max_memory_effective:{effective}\r\n\
-                     max_memory_effective_human:{}\r\n",
-                    human_bytes(max_bytes),
-                    human_bytes(effective),
-                );
-            } else {
-                out.push_str("max_memory:0\r\nmax_memory_human:unlimited\r\n");
-            }
-            out.push_str("\r\n");
+            write_memory_section(&mut out, ctx, stats);
         }
     }
-
     if want("PERSISTENCE") {
-        let bg = &ctx.bg_persistence;
-        let rdb_in_progress = bg.in_progress(BgOpKind::BgSave);
-        let aof_in_progress = bg.in_progress(BgOpKind::BgRewriteAof);
-        let last_save = bg.last_save_timestamp();
-        let rdb_status = if bg.last_ok(BgOpKind::BgSave) {
-            "ok"
-        } else {
-            "err"
-        };
-        let aof_status = if bg.last_ok(BgOpKind::BgRewriteAof) {
-            "ok"
-        } else {
-            "err"
-        };
-        let _ = write!(
-            out,
-            "# Persistence\r\n\
-             persistence_enabled:{}\r\n\
-             aof_enabled:{}\r\n\
-             aof_rewrite_in_progress:{}\r\n\
-             aof_last_bgrewrite_status:{aof_status}\r\n\
-             rdb_bgsave_in_progress:{}\r\n\
-             rdb_last_save_time:{last_save}\r\n\
-             rdb_last_bgsave_status:{rdb_status}\r\n\r\n",
-            u8::from(ctx.persistence_enabled),
-            u8::from(ctx.aof_enabled),
-            u8::from(aof_in_progress),
-            u8::from(rdb_in_progress),
-        );
+        write_persistence_section(&mut out, ctx);
     }
-
     if want("STATS") {
-        let total_conns = ctx.connections_accepted.load(Ordering::Relaxed);
-        let total_cmds = ctx.commands_processed.load(Ordering::Relaxed);
-        let ops_per_sec = ctx.ops_rate.ops_per_sec(total_cmds);
-        let rejected_conns = ctx.connections_rejected.load(Ordering::Relaxed);
-        let _ = write!(
-            out,
-            "# Stats\r\n\
-             total_connections_received:{total_conns}\r\n\
-             total_commands_processed:{total_cmds}\r\n\
-             instantaneous_ops_per_sec:{ops_per_sec}\r\n\
-             rejected_connections:{rejected_conns}\r\n",
-        );
-        if let Some(ref stats) = stats {
-            let _ = write!(
-                out,
-                "expired_keys:{}\r\n\
-                 evicted_keys:{}\r\n\
-                 oom_rejections:{}\r\n\
-                 keyspace_hits:{}\r\n\
-                 keyspace_misses:{}\r\n",
-                stats.keys_expired,
-                stats.keys_evicted,
-                stats.oom_rejections,
-                stats.keyspace_hits,
-                stats.keyspace_misses,
-            );
-        }
-        out.push_str("\r\n");
+        write_stats_section(&mut out, ctx, stats.as_ref());
     }
-
     if want("KEYSPACE") {
         if let Some(ref stats) = stats {
-            out.push_str("# Keyspace\r\n");
-            if stats.key_count > 0 {
-                let _ = write!(
-                    out,
-                    "db0:keys={},expires={},used_bytes={}\r\n",
-                    stats.key_count, stats.keys_with_expiry, stats.used_bytes,
-                );
-            }
-            out.push_str("\r\n");
+            write_keyspace_section(&mut out, stats);
         }
     }
-
     if want("REPLICATION") {
-        out.push_str("# Replication\r\n");
-        if let Some(ref cluster) = ctx.cluster {
-            let info = cluster.replication_info();
-            use ember_cluster::NodeRole;
-            match info.role {
-                NodeRole::Primary => {
-                    let _ = write!(
-                        out,
-                        "role:primary\r\n\
-                         connected_replicas:{}\r\n\
-                         sync_full:{}\r\n",
-                        ctx.replica_tracker.connected_count(),
-                        ctx.replica_tracker.full_syncs(),
-                    );
-                }
-                NodeRole::Replica => {
-                    out.push_str("role:replica\r\n");
-                    if let Some(addr) = info.primary_addr {
-                        let _ = write!(
-                            out,
-                            "master_host:{}\r\n\
-                             master_port:{}\r\n\
-                             master_link_status:up\r\n",
-                            addr.ip(),
-                            addr.port(),
-                        );
-                    } else {
-                        out.push_str("master_link_status:down\r\n");
-                    }
-                }
-            }
-        } else {
-            out.push_str("role:primary\r\nconnected_replicas:0\r\n");
-        }
-        out.push_str("\r\n");
+        write_replication_section(&mut out, ctx);
     }
 
-    // trim trailing blank line
+    // Trim trailing blank line.
     if out.ends_with("\r\n\r\n") {
         out.truncate(out.len() - 2);
     }
 
     Frame::Bulk(Bytes::from(out))
+}
+
+fn write_server_section(out: &mut String, ctx: &ServerContext) {
+    let uptime = ctx.start_time.elapsed().as_secs();
+    let _ = write!(
+        out,
+        "# Server\r\n\
+         ember_version:{}\r\n\
+         process_id:{}\r\n\
+         uptime_in_seconds:{uptime}\r\n\
+         shard_count:{}\r\n\
+         tcp_port:{}\r\n\
+         hz:10\r\n",
+        ctx.version,
+        std::process::id(),
+        ctx.shard_count,
+        ctx.bind_addr.port(),
+    );
+    match &ctx.config_path {
+        Some(path) => {
+            let _ = write!(out, "config_file:{}\r\n", path.display());
+        }
+        None => out.push_str("config_file:\r\n"),
+    }
+    out.push_str("\r\n");
+}
+
+fn write_clients_section(out: &mut String, ctx: &ServerContext) {
+    let connected = ctx.connections_active.load(Ordering::Relaxed);
+    let _ = write!(
+        out,
+        "# Clients\r\n\
+         connected_clients:{connected}\r\n\
+         max_clients:{}\r\n\r\n",
+        ctx.max_connections,
+    );
+}
+
+fn write_memory_section(out: &mut String, ctx: &ServerContext, stats: &KeyspaceStats) {
+    let peak = ctx.update_memory_peak(stats.used_bytes as u64) as usize;
+    let _ = write!(
+        out,
+        "# Memory\r\n\
+         used_memory:{}\r\n\
+         used_memory_human:{}\r\n\
+         used_memory_peak:{peak}\r\n\
+         used_memory_peak_human:{}\r\n",
+        stats.used_bytes,
+        human_bytes(stats.used_bytes),
+        human_bytes(peak),
+    );
+    let rss = get_rss_bytes();
+    if let Some(rss) = rss {
+        let _ = write!(
+            out,
+            "used_memory_rss:{rss}\r\n\
+             used_memory_rss_human:{}\r\n",
+            human_bytes(rss),
+        );
+    }
+    let frag_ratio = match rss {
+        Some(rss) if stats.used_bytes > 0 => rss as f64 / stats.used_bytes as f64,
+        _ => 1.0,
+    };
+    let _ = write!(out, "mem_fragmentation_ratio:{frag_ratio:.2}\r\n");
+    let max_bytes = ctx.max_memory_limit.load(Ordering::Relaxed) as usize;
+    if max_bytes > 0 {
+        let effective = ember_core::memory::effective_limit(max_bytes);
+        let _ = write!(
+            out,
+            "max_memory:{max_bytes}\r\n\
+             max_memory_human:{}\r\n\
+             max_memory_effective:{effective}\r\n\
+             max_memory_effective_human:{}\r\n",
+            human_bytes(max_bytes),
+            human_bytes(effective),
+        );
+    } else {
+        out.push_str("max_memory:0\r\nmax_memory_human:unlimited\r\n");
+    }
+    out.push_str("\r\n");
+}
+
+fn write_persistence_section(out: &mut String, ctx: &ServerContext) {
+    let bg = &ctx.bg_persistence;
+    let rdb_in_progress = bg.in_progress(BgOpKind::BgSave);
+    let aof_in_progress = bg.in_progress(BgOpKind::BgRewriteAof);
+    let last_save = bg.last_save_timestamp();
+    let rdb_status = if bg.last_ok(BgOpKind::BgSave) {
+        "ok"
+    } else {
+        "err"
+    };
+    let aof_status = if bg.last_ok(BgOpKind::BgRewriteAof) {
+        "ok"
+    } else {
+        "err"
+    };
+    let _ = write!(
+        out,
+        "# Persistence\r\n\
+         persistence_enabled:{}\r\n\
+         aof_enabled:{}\r\n\
+         aof_rewrite_in_progress:{}\r\n\
+         aof_last_bgrewrite_status:{aof_status}\r\n\
+         rdb_bgsave_in_progress:{}\r\n\
+         rdb_last_save_time:{last_save}\r\n\
+         rdb_last_bgsave_status:{rdb_status}\r\n\r\n",
+        u8::from(ctx.persistence_enabled),
+        u8::from(ctx.aof_enabled),
+        u8::from(aof_in_progress),
+        u8::from(rdb_in_progress),
+    );
+}
+
+fn write_stats_section(out: &mut String, ctx: &ServerContext, stats: Option<&KeyspaceStats>) {
+    let total_conns = ctx.connections_accepted.load(Ordering::Relaxed);
+    let total_cmds = ctx.commands_processed.load(Ordering::Relaxed);
+    let ops_per_sec = ctx.ops_rate.ops_per_sec(total_cmds);
+    let rejected_conns = ctx.connections_rejected.load(Ordering::Relaxed);
+    let _ = write!(
+        out,
+        "# Stats\r\n\
+         total_connections_received:{total_conns}\r\n\
+         total_commands_processed:{total_cmds}\r\n\
+         instantaneous_ops_per_sec:{ops_per_sec}\r\n\
+         rejected_connections:{rejected_conns}\r\n",
+    );
+    if let Some(stats) = stats {
+        let _ = write!(
+            out,
+            "expired_keys:{}\r\n\
+             evicted_keys:{}\r\n\
+             oom_rejections:{}\r\n\
+             keyspace_hits:{}\r\n\
+             keyspace_misses:{}\r\n",
+            stats.keys_expired,
+            stats.keys_evicted,
+            stats.oom_rejections,
+            stats.keyspace_hits,
+            stats.keyspace_misses,
+        );
+    }
+    out.push_str("\r\n");
+}
+
+fn write_keyspace_section(out: &mut String, stats: &KeyspaceStats) {
+    out.push_str("# Keyspace\r\n");
+    if stats.key_count > 0 {
+        let _ = write!(
+            out,
+            "db0:keys={},expires={},used_bytes={}\r\n",
+            stats.key_count, stats.keys_with_expiry, stats.used_bytes,
+        );
+    }
+    out.push_str("\r\n");
+}
+
+fn write_replication_section(out: &mut String, ctx: &ServerContext) {
+    out.push_str("# Replication\r\n");
+    if let Some(ref cluster) = ctx.cluster {
+        let info = cluster.replication_info();
+        match info.role {
+            ember_cluster::NodeRole::Primary => {
+                let _ = write!(
+                    out,
+                    "role:primary\r\n\
+                     connected_replicas:{}\r\n\
+                     sync_full:{}\r\n",
+                    ctx.replica_tracker.connected_count(),
+                    ctx.replica_tracker.full_syncs(),
+                );
+            }
+            ember_cluster::NodeRole::Replica => {
+                out.push_str("role:replica\r\n");
+                if let Some(addr) = info.primary_addr {
+                    let _ = write!(
+                        out,
+                        "master_host:{}\r\n\
+                         master_port:{}\r\n\
+                         master_link_status:up\r\n",
+                        addr.ip(),
+                        addr.port(),
+                    );
+                } else {
+                    out.push_str("master_link_status:down\r\n");
+                }
+            }
+        }
+    } else {
+        out.push_str("role:primary\r\nconnected_replicas:0\r\n");
+    }
+    out.push_str("\r\n");
 }
 
 #[cfg(test)]

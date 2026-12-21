@@ -1,5 +1,7 @@
 //! Per-connection authentication and ACL session state.
 
+#[cfg(feature = "grpc")]
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ember_protocol::types::Frame;
@@ -9,6 +11,17 @@ use crate::acl::{AclDenialReason, AclUser};
 use crate::metrics::on_auth_failure;
 use crate::server::ServerContext;
 
+/// Peer address carried on [`AclAuditContext`] without heap allocation on the
+/// allowed fast path.
+#[derive(Clone, Copy)]
+pub(crate) enum PeerAddr<'a> {
+    /// Pre-formatted peer address string cached per RESP connection.
+    Str(&'a str),
+    /// Optional socket address from a gRPC request, formatted only on denial.
+    #[cfg(feature = "grpc")]
+    Socket(Option<SocketAddr>),
+}
+
 /// Lightweight stack-only metadata passed to audited ACL checks.
 /// Zero allocations on the allowed fast path; client info is only formatted
 /// when an auth failure or permission denial actually occurs.
@@ -17,7 +30,7 @@ pub(crate) struct AclAuditContext<'a> {
     pub ctx: &'a ServerContext,
     pub context: &'static str,
     pub client_id: u64,
-    pub peer_addr: &'a str,
+    pub peer_addr: PeerAddr<'a>,
 }
 
 #[cold]
@@ -28,9 +41,22 @@ fn record_acl_denial(
     object: String,
     username: &str,
 ) {
+    #[cfg(feature = "grpc")]
+    let peer_owned: String;
+    #[cfg(feature = "grpc")]
+    let peer_addr = match audit.peer_addr {
+        PeerAddr::Str(s) => s,
+        PeerAddr::Socket(Some(addr)) => {
+            peer_owned = addr.to_string();
+            &peer_owned
+        }
+        PeerAddr::Socket(None) => "",
+    };
+    #[cfg(not(feature = "grpc"))]
+    let PeerAddr::Str(peer_addr) = audit.peer_addr;
     let client_info = audit
         .ctx
-        .format_client_info(audit.client_id, audit.peer_addr, username);
+        .format_client_info(audit.client_id, peer_addr, username);
     audit.ctx.acl.record_log(
         reason,
         audit.context,
@@ -243,21 +269,36 @@ impl Session {
         std::mem::take(&mut self.users_changed)
     }
 
+    /// Resolves the active restricted user for `cmd`, returning `Ok(None)` on
+    /// the zero-allocation fast path (unauthenticated allowlist or unrestricted
+    /// user), `Ok(Some(user))` when detailed ACL checks are required, or
+    /// `Err(NOAUTH)` when unauthenticated and not allowlisted.
+    fn resolve_restricted_user(&self, cmd: &Command) -> Result<Option<&AclUser>, Frame> {
+        let Some(user) = self.user.as_ref() else {
+            // Without a user, only commands allowed before AUTH may run.
+            return match cmd {
+                Command::Ping(_) | Command::Echo(_) | Command::Quit | Command::Auth { .. } => {
+                    Ok(None)
+                }
+                _ => Err(Frame::Error("NOAUTH Authentication required.".into())),
+            };
+        };
+        if user.allcommands && user.allkeys && user.allchannels {
+            return Ok(None);
+        }
+        Ok(Some(user))
+    }
+
     /// Returns the error to send if this session's user may not run `cmd`,
     /// recording command/key/channel denials in `ACL LOG`.
     ///
     /// Fast path: unrestricted users return `None` with zero allocations.
-    pub fn check_audited(&self, cmd: &Command, audit: AclAuditContext<'_>) -> Option<Frame> {
-        let Some(user) = self.user.as_ref() else {
-            // without a user, only what is allowed before AUTH may run
-            return match cmd {
-                Command::Ping(_) | Command::Echo(_) | Command::Quit | Command::Auth { .. } => None,
-                _ => Some(Frame::Error("NOAUTH Authentication required.".into())),
-            };
+    pub(crate) fn check_audited(&self, cmd: &Command, audit: AclAuditContext<'_>) -> Option<Frame> {
+        let user = match self.resolve_restricted_user(cmd) {
+            Ok(Some(user)) => user,
+            Ok(None) => return None,
+            Err(err) => return Some(err),
         };
-        if user.allcommands && user.allkeys && user.allchannels {
-            return None;
-        }
         let denial =
             crate::acl::check_permission_detail(user, cmd, cmd.acl_name(), cmd.acl_categories())?;
         on_auth_failure("acl_deny");
@@ -267,17 +308,12 @@ impl Session {
 
     /// Returns the error to send if this session's user may not run `cmd`
     /// without recording to `ACL LOG` (used for background subscription/monitor rechecks).
-    pub fn check(&self, cmd: &Command) -> Option<Frame> {
-        let Some(user) = self.user.as_ref() else {
-            // without a user, only what is allowed before AUTH may run
-            return match cmd {
-                Command::Ping(_) | Command::Echo(_) | Command::Quit | Command::Auth { .. } => None,
-                _ => Some(Frame::Error("NOAUTH Authentication required.".into())),
-            };
+    pub(crate) fn check(&self, cmd: &Command) -> Option<Frame> {
+        let user = match self.resolve_restricted_user(cmd) {
+            Ok(Some(user)) => user,
+            Ok(None) => return None,
+            Err(err) => return Some(err),
         };
-        if user.allcommands && user.allkeys && user.allchannels {
-            return None;
-        }
         crate::acl::check_permission(user, cmd, cmd.acl_name(), cmd.acl_categories())
     }
 

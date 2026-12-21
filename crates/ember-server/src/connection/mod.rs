@@ -23,7 +23,7 @@ use crate::monitor::is_monitor_frame;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
 use crate::session::{
-    is_allowed_before_auth, is_auth_frame, is_command_frame, AclAuditContext, Session,
+    is_allowed_before_auth, is_auth_frame, is_command_frame, AclAuditContext, PeerAddr, Session,
 };
 use crate::slowlog::SlowLog;
 use crate::validation::validate_command_sizes;
@@ -114,7 +114,7 @@ impl<'a> ConnDeps<'a> {
             ctx: self.ctx,
             context,
             client_id: self.client_id,
-            peer_addr: self.peer_addr,
+            peer_addr: PeerAddr::Str(self.peer_addr),
         }
     }
 }
@@ -166,7 +166,7 @@ pub(super) enum ResponseTag {
 /// caller can group them by shard for batch dispatch. `Execute` commands
 /// (multi-key, broadcast, server) run through `execute::execute_other`.
 pub(super) enum PreparedDispatch {
-    /// Already resolved — no shard send needed.
+    /// Already resolved; no shard send needed.
     Immediate(PendingResponse),
     /// Needs to be dispatched to the route's shard.
     Routed {
@@ -196,7 +196,7 @@ pub(super) type ShardBucketEntry = (usize, route::Route, Option<Instant>, &'stat
 ///
 /// Generic over the stream type to support both plain TCP and TLS connections.
 /// Callers should set TCP_NODELAY on the underlying socket before calling.
-pub async fn handle<S>(stream: S, args: ConnectionArgs<'_>) -> io::Result<()>
+pub(crate) async fn handle<S>(stream: S, args: ConnectionArgs<'_>) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -378,9 +378,9 @@ where
             return Ok(false);
         }
         if !self.skip_read {
-            // read some data — returns 0 on clean disconnect, closes immediately
+            // Read some data; returns 0 on clean disconnect, closes immediately
             // if killed via CLIENT KILL, or times out after partial_frame_deadline /
-            // idle_timeout
+            // idle_timeout.
             let read_result = tokio::select! {
                 biased;
                 _ = crate::server::wait_killed(&mut self.kill_rx) => return Ok(false),
@@ -433,7 +433,7 @@ where
     ///
     /// Returns `Ok(false)` on protocol error after sending the error reply.
     async fn parse_batch(&mut self) -> io::Result<bool> {
-        // uses split_to(consumed) which is O(1) pointer adjustment —
+        // Uses split_to(consumed), which is an O(1) pointer adjustment:
         // unconsumed bytes stay in the buffer without copying.
         self.out.clear();
         self.frames.clear();
@@ -478,7 +478,7 @@ where
             // completed at least one frame; start a fresh deadline for the trailing partial frame
             self.partial_frame_deadline = Some(tokio::time::Instant::now() + partial_timeout);
         } else {
-            // still accumulating the same partial frame — keep existing deadline if already armed
+            // Still accumulating the same partial frame: keep existing deadline if already armed.
             self.partial_frame_deadline
                 .get_or_insert_with(|| tokio::time::Instant::now() + partial_timeout);
         }
@@ -578,11 +578,9 @@ where
 
         let prepared =
             dispatch::prepare_command(frame, &self.deps, &mut self.asking, &self.session).await;
-        match prepared {
+        let response = match prepared {
             PreparedDispatch::Immediate(pr) => {
-                let response = response::resolve_response(pr, ctx, slow_log, pubsub).await;
-                ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-                serialize_reply(&response, &mut self.out, max_reply_bytes);
+                response::resolve_response(pr, ctx, slow_log, pubsub).await
             }
             PreparedDispatch::Execute {
                 cmd,
@@ -596,8 +594,7 @@ where
                 )
                 .await;
                 dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &response);
-                ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-                serialize_reply(&response, &mut self.out, max_reply_bytes);
+                response
             }
             PreparedDispatch::Routed {
                 route,
@@ -611,10 +608,11 @@ where
                     notify.send(&frame, ctx, pubsub);
                 }
                 dispatch::record_telemetry(ctx, slow_log, cmd_name, start, &frame);
-                ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-                serialize_reply(&frame, &mut self.out, max_reply_bytes);
+                frame
             }
-        }
+        };
+        ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
+        serialize_reply(&response, &mut self.out, max_reply_bytes);
     }
 
     /// Dispatches a single routed request over the per-connection reusable
@@ -703,7 +701,7 @@ where
                     start,
                     cmd_name,
                 } => {
-                    // placeholder — will be replaced in phase 2
+                    // Placeholder replaced in phase 2.
                     result.push(PendingResponse::Immediate(Frame::Null));
                     shard_buckets[route.shard_idx].push((idx, route, start, cmd_name));
                 }
@@ -731,7 +729,7 @@ where
             }
         }
 
-        // phase 2: batch dispatch — one channel send per shard
+        // Phase 2: batch dispatch (one channel send per shard).
         send_batches(engine, &mut shard_buckets, &mut result).await;
 
         // phase 3: collect in original order. write replies out as
@@ -814,15 +812,6 @@ where
                     serialize_reply(&err, &mut self.out, max_reply_bytes);
                     return Ok(true);
                 }
-                struct PubSubFlagGuard<'b> {
-                    ctx: &'b ServerContext,
-                    client_id: u64,
-                }
-                impl Drop for PubSubFlagGuard<'_> {
-                    fn drop(&mut self) {
-                        self.ctx.set_client_pubsub(self.client_id, false);
-                    }
-                }
                 ctx.set_client_pubsub(self.deps.client_id, true);
                 let _pubsub_guard = PubSubFlagGuard {
                     ctx,
@@ -867,6 +856,19 @@ where
                 }
             }
         }
+    }
+}
+
+/// Clears a connection's pub/sub mode flag on drop so `CLIENT KILL TYPE pubsub`
+/// never observes stale state after early returns or task cancellation.
+struct PubSubFlagGuard<'a> {
+    ctx: &'a ServerContext,
+    client_id: u64,
+}
+
+impl Drop for PubSubFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.set_client_pubsub(self.client_id, false);
     }
 }
 
@@ -927,8 +929,8 @@ where
                 std::task::Poll::Ready(Ok(())) => rb.filled().len(),
                 std::task::Poll::Pending => 0,
                 std::task::Poll::Ready(Err(_)) => {
-                    // I/O error — the next blocking read will surface
-                    // it properly and tear down the connection.
+                    // Leave I/O errors for the next blocking read, which will
+                    // surface them properly and tear down the connection.
                     0
                 }
             }
@@ -1023,10 +1025,7 @@ pub(super) fn peek_command_name(frame: &Frame) -> Option<&'static str> {
 /// Checks if a raw frame is a transaction-related command that requires
 /// serial execution (MULTI, EXEC, DISCARD, WATCH, UNWATCH).
 pub(super) fn is_transaction_frame(frame: &Frame) -> bool {
-    is_command_frame(
-        frame,
-        &[b"MULTI", b"EXEC", b"DISCARD", b"WATCH", b"UNWATCH"],
-    )
+    peek_command_name(frame).is_some()
 }
 
 /// Checks if a raw frame is a blocking pop command (`BLPOP`, `BRPOP`, `BZPOPMIN`, `BZPOPMAX`).

@@ -1,4 +1,4 @@
-//! Command execution — routes parsed commands to engine shards.
+//! Command execution: routes parsed commands to engine shards.
 
 use std::sync::atomic::Ordering;
 
@@ -275,27 +275,19 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
         }
 
         // -- ACL / AUTH commands --
-        Command::Auth { username, password } => {
-            let username = username.unwrap_or_else(|| "default".into());
-            match crate::acl::authenticate(&cx.ctx.acl, &username, &password) {
-                Ok(_) => Frame::Simple("OK".into()),
-                Err(msg) => {
-                    if msg.starts_with("WRONGPASS") {
-                        crate::metrics::on_auth_failure("wrongpass");
-                        let client_info = cx.ctx.format_client_info(client_id, "", &username);
-                        cx.ctx.acl.record_log(
-                            crate::acl::AclDenialReason::Auth,
-                            "multi",
-                            "AUTH".into(),
-                            username,
-                            client_info,
-                        );
-                    }
-                    Frame::Error(msg)
-                }
-            }
+        // AUTH is intercepted by `execute_auth_batch`, QUIT by `parse_batch`,
+        // and ACL WHOAMI by `dispatch::pre_check`.
+        Command::Auth { .. } | Command::AclWhoAmI | Command::Quit => {
+            debug_assert!(
+                false,
+                "connection-scoped command '{}' reached execute_other",
+                cmd.command_name()
+            );
+            Frame::Error(format!(
+                "ERR internal error: '{}' should not reach execute",
+                cmd.command_name()
+            ))
         }
-        Command::AclWhoAmI => Frame::Bulk(Bytes::from_static(b"default")),
         cmd @ (Command::AclList
         | Command::AclUsers
         | Command::AclGetUser { .. }
@@ -375,11 +367,9 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
         }
 
         // -- connection / transaction control --
-        Command::Quit
-        | Command::Asking
-        | Command::Monitor
-        | Command::Watch { .. }
-        | Command::Unwatch => Frame::Simple("OK".into()),
+        Command::Asking | Command::Monitor | Command::Watch { .. } | Command::Unwatch => {
+            Frame::Simple("OK".into())
+        }
         Command::Multi => Frame::Error("ERR MULTI calls can not be nested".into()),
         Command::Exec => Frame::Error("ERR EXEC without MULTI".into()),
         Command::Discard => Frame::Error("ERR DISCARD without MULTI".into()),

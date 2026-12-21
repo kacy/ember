@@ -126,17 +126,25 @@ impl Deadline {
 
 /// A stream wrapper that fails writes with `TimedOut` when the peer stops
 /// reading replies.
-pub struct WriteTimeout<S> {
+pub(crate) struct WriteTimeout<S> {
     inner: S,
     write: Deadline,
 }
 
 impl<S> WriteTimeout<S> {
-    pub fn new(inner: S, timeout: Duration) -> Self {
+    pub(crate) fn new(inner: S, timeout: Duration) -> Self {
+        Self::with_message(inner, timeout, "client stopped reading replies")
+    }
+
+    fn with_message(inner: S, timeout: Duration, message: &'static str) -> Self {
         Self {
             inner,
-            write: Deadline::new(timeout, "client stopped reading replies"),
+            write: Deadline::new(timeout, message),
         }
+    }
+
+    fn into_inner(self) -> S {
+        self.inner
     }
 }
 
@@ -191,25 +199,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<S> {
 
 /// A stream wrapper whose reads and writes independently fail with `TimedOut`
 /// after waiting longer than the configured timeout without progress.
-pub struct IdleTimeout<S> {
-    inner: S,
+pub(crate) struct IdleTimeout<S> {
+    inner: WriteTimeout<S>,
     read: Deadline,
-    write: Deadline,
 }
 
 impl<S> IdleTimeout<S> {
-    pub fn new(inner: S, timeout: Duration) -> Self {
+    pub(crate) fn new(inner: S, timeout: Duration) -> Self {
         const MSG: &str = "replication peer stopped responding";
         Self {
-            inner,
+            inner: WriteTimeout::with_message(inner, timeout, MSG),
             read: Deadline::new(timeout, MSG),
-            write: Deadline::new(timeout, MSG),
         }
     }
 
     /// Consumes the wrapper and returns the underlying stream.
-    pub fn into_inner(self) -> S {
-        self.inner
+    pub(crate) fn into_inner(self) -> S {
+        self.inner.into_inner()
     }
 }
 
@@ -231,9 +237,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
-        this.write.check_write(cx, poll, buf.len())
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -241,10 +245,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let requested: usize = bufs.iter().map(|b| b.len()).sum();
-        let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
-        this.write.check_write(cx, poll, requested)
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -252,15 +253,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTimeout<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let poll = Pin::new(&mut this.inner).poll_flush(cx);
-        this.write.check(cx, poll)
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let poll = Pin::new(&mut this.inner).poll_shutdown(cx);
-        this.write.check(cx, poll)
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 
@@ -324,7 +321,7 @@ mod tests {
         let (client, mut peer) = tokio::io::duplex(64);
         let mut stream = WriteTimeout::new(client, Duration::from_secs(5));
 
-        // Peer reads 1 byte every second — never enough to disarm the deadline.
+        // Peer reads 1 byte every second, never enough to disarm the deadline.
         let reader = tokio::spawn(async move {
             let mut byte = [0u8; 1];
             loop {

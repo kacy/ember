@@ -64,7 +64,7 @@ use ember_core::{Engine, ShardRequest, ShardResponse};
 use ember_persistence::aof::AofRecord;
 use ember_persistence::snapshot;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::tcp::OwnedWriteHalf;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch, Notify, Semaphore};
 use tracing::{debug, error, info, warn};
@@ -501,60 +501,6 @@ impl ReplicationServer {
         // exits early (e.g. REPLICA_QUEUE_LIMIT exceeded or broadcast lagged),
         // so up to 256 MiB is never pinned for the remainder of full sync.
         self.tracker.full_sync_started();
-        let full_sync = async {
-            // the schemas go first: the snapshots hold PROTO values of their
-            // types, and later PROTO commands need them on the replica too
-            for (name, descriptor) in self.schemas() {
-                let name_len = u32::try_from(name.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "schema name too large")
-                })?;
-                let desc_len = u32::try_from(descriptor.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "schema descriptor too large")
-                })?;
-                stream.write_u8(MSG_SCHEMA).await?;
-                stream.write_u32_le(name_len).await?;
-                stream.write_all(name.as_bytes()).await?;
-                stream.write_u32_le(desc_len).await?;
-                stream.write_all(&descriptor).await?;
-            }
-            for shard_idx in 0..self.engine.shard_count() {
-                let resp = self
-                    .engine
-                    .send_to_shard(shard_idx, ShardRequest::SerializeSnapshot)
-                    .await
-                    .map_err(|e| {
-                        io::Error::other(format!("shard {shard_idx} serialize failed: {e:?}"))
-                    })?;
-
-                let (shard_id, offset, data) = match resp {
-                    ShardResponse::SnapshotData {
-                        shard_id,
-                        offset,
-                        data,
-                    } => (shard_id, offset, data),
-                    other => {
-                        return Err(io::Error::other(format!(
-                            "unexpected shard response: {other:?}"
-                        )));
-                    }
-                };
-
-                let data_len = u32::try_from(data.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "snapshot too large")
-                })?;
-
-                stream.write_u8(MSG_SHARD_SYNC).await?;
-                stream.write_u16_le(shard_id).await?;
-                stream.write_u32_le(data_len).await?;
-                stream.write_all(&data).await?;
-
-                stream.write_u8(MSG_SHARD_OFFSET).await?;
-                stream.write_u16_le(shard_id).await?;
-                stream.write_u64_le(offset).await?;
-            }
-
-            stream.flush().await
-        };
         let full_sync_res = tokio::select! {
             biased;
             _ = &mut forwarder.0 => {
@@ -565,7 +511,7 @@ impl ReplicationServer {
                     "replication queue overflowed during full sync; triggering resync",
                 ));
             }
-            res = full_sync => res,
+            res = self.send_full_sync(&mut stream) => res,
         };
         full_sync_res?;
         info!("full sync complete, starting incremental stream");
@@ -575,44 +521,22 @@ impl ReplicationServer {
         // of tokio::io::split's BiLock, wrapping each half with REPL_TIMEOUT.
         let tcp = stream.into_inner().into_inner();
         let (read_half, write_half) = tcp.into_split();
-        let mut ack_reader = IdleTimeout::new(read_half, REPL_TIMEOUT);
+        let ack_reader = IdleTimeout::new(read_half, REPL_TIMEOUT);
         let mut writer =
             BufWriter::with_capacity(65536, IdleTimeout::new(write_half, REPL_TIMEOUT));
 
         // Register this replica and spawn an ACK reader task.
-        // WAIT counts the replica once it acknowledges having loaded these
+        // WAIT counts the replica once it acknowledges having loaded these.
         let replica_id = self.tracker.register(self.engine.shard_count());
-        let tracker = Arc::clone(&self.tracker);
-
-        let mut ack_task = AbortOnDrop(tokio::spawn(async move {
-            loop {
-                match ack_reader.read_u8().await {
-                    Ok(MSG_ACK) => {
-                        let ack = async {
-                            let shard = ack_reader.read_u16_le().await?;
-                            let offset = ack_reader.read_u64_le().await?;
-                            io::Result::Ok((shard, offset))
-                        };
-                        match ack.await {
-                            Ok((shard, offset)) => tracker.update(replica_id, shard.into(), offset),
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    Ok(MSG_PING) => {}
-                    Ok(other) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("unexpected message type from replica: {other}"),
-                        ));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }));
+        let mut ack_task = AbortOnDrop(tokio::spawn(run_ack_reader(
+            ack_reader,
+            Arc::clone(&self.tracker),
+            replica_id,
+        )));
 
         // --- incremental stream ---
-        // the ACK reader ends when the replica goes quiet for REPL_TIMEOUT,
-        // sends an invalid tag, or disconnects. stop streaming then too:
+        // The ACK reader ends when the replica goes quiet for REPL_TIMEOUT,
+        // sends an invalid tag, or disconnects. Stop streaming then too:
         // heartbeats alone would keep a dead replica's connection open.
         let result = tokio::select! {
             result = stream_records(&mut writer, &mut queue, &queued) => result,
@@ -629,6 +553,61 @@ impl ReplicationServer {
         self.tracker.remove(replica_id);
 
         result
+    }
+
+    /// Streams registered protobuf schemas followed by every shard's snapshot
+    /// and starting replication offset, then flushes the write buffer.
+    async fn send_full_sync(&self, stream: &mut BufWriter<Conn>) -> io::Result<()> {
+        // Send schemas first: snapshots may hold PROTO values of their types,
+        // and later PROTO commands need them on the replica too.
+        for (name, descriptor) in self.schemas() {
+            let name_len = u32::try_from(name.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "schema name too large"))?;
+            let desc_len = u32::try_from(descriptor.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "schema descriptor too large")
+            })?;
+            stream.write_u8(MSG_SCHEMA).await?;
+            stream.write_u32_le(name_len).await?;
+            stream.write_all(name.as_bytes()).await?;
+            stream.write_u32_le(desc_len).await?;
+            stream.write_all(&descriptor).await?;
+        }
+        for shard_idx in 0..self.engine.shard_count() {
+            let resp = self
+                .engine
+                .send_to_shard(shard_idx, ShardRequest::SerializeSnapshot)
+                .await
+                .map_err(|e| {
+                    io::Error::other(format!("shard {shard_idx} serialize failed: {e:?}"))
+                })?;
+
+            let (shard_id, offset, data) = match resp {
+                ShardResponse::SnapshotData {
+                    shard_id,
+                    offset,
+                    data,
+                } => (shard_id, offset, data),
+                other => {
+                    return Err(io::Error::other(format!(
+                        "unexpected shard response: {other:?}"
+                    )));
+                }
+            };
+
+            let data_len = u32::try_from(data.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot too large"))?;
+
+            stream.write_u8(MSG_SHARD_SYNC).await?;
+            stream.write_u16_le(shard_id).await?;
+            stream.write_u32_le(data_len).await?;
+            stream.write_all(&data).await?;
+
+            stream.write_u8(MSG_SHARD_OFFSET).await?;
+            stream.write_u16_le(shard_id).await?;
+            stream.write_u64_le(offset).await?;
+        }
+
+        stream.flush().await
     }
 
     /// The protobuf schemas registered on this primary.
@@ -700,6 +679,31 @@ impl ReplicationServer {
             ));
         }
         stream.write_u8(STATUS_OK).await
+    }
+}
+
+/// Reads `MSG_ACK` and `MSG_PING` frames from a connected replica until it
+/// disconnects, times out, or sends an unexpected message tag.
+async fn run_ack_reader(
+    mut ack_reader: IdleTimeout<OwnedReadHalf>,
+    tracker: Arc<ReplicaTracker>,
+    replica_id: u64,
+) -> io::Result<()> {
+    loop {
+        match ack_reader.read_u8().await? {
+            MSG_ACK => {
+                let shard = ack_reader.read_u16_le().await?;
+                let offset = ack_reader.read_u64_le().await?;
+                tracker.update(replica_id, shard.into(), offset);
+            }
+            MSG_PING => {}
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected message type from replica: {other}"),
+                ));
+            }
+        }
     }
 }
 

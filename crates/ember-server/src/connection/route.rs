@@ -119,6 +119,14 @@ fn count_tag<T>(count: Option<T>) -> ResponseTag {
     }
 }
 
+fn same_shard_or_err(engine: &Engine, src: &str, dst: &str) -> Option<Routing> {
+    (!engine.same_shard(src, dst)).then(|| {
+        Routing::Reply(Frame::Error(
+            "ERR source and destination keys must hash to the same shard".into(),
+        ))
+    })
+}
+
 /// Routes `cmd`. `notify` says whether keyspace events are on, so the key
 /// is only copied for an event when one could be sent.
 pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
@@ -126,7 +134,24 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
         ($key:expr, $req:expr) => {
             shard!($key, $req, ResponseTag::Default)
         };
-        ($key:expr, $req:expr, notify($flag:expr, $event:expr, $if_changed:expr)) => {{
+        ($key:expr, $req:expr, notify($flag:expr, $event:expr, $if_changed:expr)) => {
+            shard!(
+                $key,
+                $req,
+                ResponseTag::Default,
+                notify($flag, $event, $if_changed)
+            )
+        };
+        ($key:expr, $req:expr, $tag:expr) => {{
+            let shard_idx = engine.shard_for_key(&$key);
+            Routing::Shard(Route {
+                shard_idx,
+                request: $req,
+                tag: $tag,
+                notify: None,
+            })
+        }};
+        ($key:expr, $req:expr, $tag:expr, notify($flag:expr, $event:expr, $if_changed:expr)) => {{
             let shard_idx = engine.shard_for_key(&$key);
             let notify = notify.then(|| Notify {
                 flag: $flag,
@@ -137,17 +162,8 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             Routing::Shard(Route {
                 shard_idx,
                 request: $req,
-                tag: ResponseTag::Default,
-                notify,
-            })
-        }};
-        ($key:expr, $req:expr, $tag:expr) => {{
-            let shard_idx = engine.shard_for_key(&$key);
-            Routing::Shard(Route {
-                shard_idx,
-                request: $req,
                 tag: $tag,
-                notify: None,
+                notify,
             })
         }};
     }
@@ -268,44 +284,24 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
                 limit,
             }
         ),
-        Command::Rename { key, newkey } => {
-            if !engine.same_shard(&key, &newkey) {
-                Routing::Reply(Frame::Error(
-                    "ERR source and destination keys must hash to the same shard".into(),
-                ))
-            } else {
-                shard!(key, ShardRequest::Rename { key, newkey })
-            }
-        }
-        Command::RenameNx { key, newkey } => {
-            if !engine.same_shard(&key, &newkey) {
-                Routing::Reply(Frame::Error(
-                    "ERR source and destination keys must hash to the same shard".into(),
-                ))
-            } else {
-                shard!(key, ShardRequest::RenameNx { key, newkey })
-            }
-        }
+        Command::Rename { key, newkey } => same_shard_or_err(engine, &key, &newkey)
+            .unwrap_or_else(|| shard!(key, ShardRequest::Rename { key, newkey })),
+        Command::RenameNx { key, newkey } => same_shard_or_err(engine, &key, &newkey)
+            .unwrap_or_else(|| shard!(key, ShardRequest::RenameNx { key, newkey })),
         Command::Copy {
             source,
             destination,
             replace,
-        } => {
-            if !engine.same_shard(&source, &destination) {
-                Routing::Reply(Frame::Error(
-                    "ERR source and destination keys must hash to the same shard".into(),
-                ))
-            } else {
-                shard!(
+        } => same_shard_or_err(engine, &source, &destination).unwrap_or_else(|| {
+            shard!(
+                source,
+                ShardRequest::Copy {
                     source,
-                    ShardRequest::Copy {
-                        source,
-                        destination,
-                        replace,
-                    }
-                )
-            }
-        }
+                    destination,
+                    replace,
+                }
+            )
+        }),
 
         // -- lists --
         Command::LPush { key, values } => shard!(
@@ -557,21 +553,12 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             ShardRequest::HSet { key, fields },
             notify(FLAG_H, "hset", false)
         ),
-        Command::HMSet { key, fields } => {
-            let shard_idx = engine.shard_for_key(&key);
-            let notify = notify.then(|| Notify {
-                flag: FLAG_H,
-                event: "hset",
-                key: key.clone(),
-                if_changed: false,
-            });
-            Routing::Shard(Route {
-                shard_idx,
-                request: ShardRequest::HSet { key, fields },
-                tag: ResponseTag::LenAsOk,
-                notify,
-            })
-        }
+        Command::HMSet { key, fields } => shard!(
+            key,
+            ShardRequest::HSet { key, fields },
+            ResponseTag::LenAsOk,
+            notify(FLAG_H, "hset", false)
+        ),
         Command::HGet { key, field } => shard!(key, ShardRequest::HGet { key, field }),
         Command::HGetAll { key } => shard!(key, ShardRequest::HGetAll { key }),
         Command::HDel { key, fields } => shard!(key, ShardRequest::HDel { key, fields }),
@@ -743,17 +730,14 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             nx,
             xx,
         } => {
-            let Some(registry) = engine.schema_registry() else {
-                return Routing::Reply(Frame::Error("ERR protobuf support is not enabled".into()));
+            let registry = match super::exec::protobuf::require_schema_registry(engine) {
+                Ok(r) => r,
+                Err(err) => return Routing::Reply(err),
             };
             {
-                let reg = match registry.read() {
+                let reg = match super::exec::protobuf::read_schema_registry(registry) {
                     Ok(r) => r,
-                    Err(_) => {
-                        return Routing::Reply(Frame::Error(
-                            "ERR schema registry lock poisoned".into(),
-                        ));
-                    }
+                    Err(err) => return Routing::Reply(err),
                 };
                 if let Err(e) = reg.validate(&type_name, &data) {
                     return Routing::Reply(Frame::Error(format!("ERR {e}")));
@@ -773,47 +757,43 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             )
         }
         #[cfg(feature = "protobuf")]
-        Command::ProtoGet { key } => {
-            if engine.schema_registry().is_none() {
-                return Routing::Reply(Frame::Error("ERR protobuf support is not enabled".into()));
-            }
-            shard!(key, ShardRequest::ProtoGet { key })
-        }
+        Command::ProtoGet { key } => match super::exec::protobuf::require_schema_registry(engine) {
+            Err(err) => Routing::Reply(err),
+            Ok(_) => shard!(key, ShardRequest::ProtoGet { key }),
+        },
         #[cfg(feature = "protobuf")]
         Command::ProtoType { key } => {
-            if engine.schema_registry().is_none() {
-                return Routing::Reply(Frame::Error("ERR protobuf support is not enabled".into()));
+            match super::exec::protobuf::require_schema_registry(engine) {
+                Err(err) => Routing::Reply(err),
+                Ok(_) => shard!(key, ShardRequest::ProtoType { key }),
             }
-            shard!(key, ShardRequest::ProtoType { key })
         }
         #[cfg(feature = "protobuf")]
         Command::ProtoSetField {
             key,
             field_path,
             value,
-        } => {
-            if engine.schema_registry().is_none() {
-                return Routing::Reply(Frame::Error("ERR protobuf support is not enabled".into()));
-            }
-            shard!(
+        } => match super::exec::protobuf::require_schema_registry(engine) {
+            Err(err) => Routing::Reply(err),
+            Ok(_) => shard!(
                 key,
                 ShardRequest::ProtoSetField {
                     key,
                     field_path,
                     value,
                 }
-            )
-        }
+            ),
+        },
         #[cfg(feature = "protobuf")]
         Command::ProtoDelField { key, field_path } => {
-            if engine.schema_registry().is_none() {
-                return Routing::Reply(Frame::Error("ERR protobuf support is not enabled".into()));
+            match super::exec::protobuf::require_schema_registry(engine) {
+                Err(err) => Routing::Reply(err),
+                Ok(_) => shard!(
+                    key,
+                    ShardRequest::ProtoDelField { key, field_path },
+                    ResponseTag::OkAsOne
+                ),
             }
-            shard!(
-                key,
-                ShardRequest::ProtoDelField { key, field_path },
-                ResponseTag::OkAsOne
-            )
         }
 
         cmd => Routing::Other(cmd),

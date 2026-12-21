@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -400,9 +400,9 @@ impl ClusterCoordinator {
         let incarnation = self.lock_gossip().local_incarnation();
         let content = self.read_state().to_nodes_conf(incarnation);
 
-        let dir = dir.clone();
+        let target = dir.join("nodes.conf");
         let written = tokio::task::spawn_blocking(move || {
-            write_atomic(&dir, "nodes.conf", content.as_bytes())
+            crate::atomic_file::write_file_atomic(&target, content.as_bytes())
         })
         .await
         .unwrap_or_else(|e| Err(io::Error::other(e)));
@@ -411,23 +411,6 @@ impl ClusterCoordinator {
         }
         written
     }
-}
-
-/// Writes data to a temporary file and atomically renames it to the target path.
-///
-/// Ensures the file is fully flushed before rename so a crash mid-write
-/// never leaves a partial `nodes.conf`.
-fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-
-    let target = dir.join(name);
-    let tmp = dir.join(format!("{name}.tmp"));
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, &target)?;
-    // fsync the directory so the rename itself survives a crash
-    std::fs::File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]

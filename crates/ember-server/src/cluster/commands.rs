@@ -68,7 +68,7 @@ impl ClusterCoordinator {
         )
     }
 
-    /// CLUSTER SLOTS — returns slot ranges in the Redis array format.
+    /// `CLUSTER SLOTS`: returns slot ranges in the Redis array format.
     pub fn cluster_slots(&self) -> Frame {
         let state = self.read_state();
         let slots_by_node = state.slot_map.slots_by_node();
@@ -83,19 +83,9 @@ impl ClusterCoordinator {
                 let mut entry = Vec::with_capacity(3 + replicas.len());
                 entry.push(Frame::Integer(i64::from(range.start())));
                 entry.push(Frame::Integer(i64::from(range.end())));
-                // node info: [ip, port, id]
-                entry.push(Frame::Array(vec![
-                    Frame::Bulk(Bytes::from(node.addr.ip().to_string())),
-                    Frame::Integer(i64::from(node.addr.port())),
-                    Frame::Bulk(Bytes::from(node.id.to_string())),
-                ]));
-
+                entry.push(slot_node_frame(node));
                 for replica in &replicas {
-                    entry.push(Frame::Array(vec![
-                        Frame::Bulk(Bytes::from(replica.addr.ip().to_string())),
-                        Frame::Integer(i64::from(replica.addr.port())),
-                        Frame::Bulk(Bytes::from(replica.id.to_string())),
-                    ]));
+                    entry.push(slot_node_frame(replica));
                 }
 
                 result.push(Frame::Array(entry));
@@ -613,6 +603,15 @@ fn slot_check<'a>(
         Some(owner) => Frame::Error(format!("MOVED {} {}", slot, owner.addr)),
         None => Frame::Error("CLUSTERDOWN Hash slot not served".into()),
     })
+}
+
+/// Formats a node entry for `CLUSTER SLOTS` as `[ip, port, id]`.
+fn slot_node_frame(node: &ClusterNode) -> Frame {
+    Frame::Array(vec![
+        Frame::Bulk(Bytes::from(node.addr.ip().to_string())),
+        Frame::Integer(i64::from(node.addr.port())),
+        Frame::Bulk(Bytes::from(node.id.to_string())),
+    ])
 }
 
 /// The address of the primary that owns `slot`, if that owner is a known

@@ -22,7 +22,7 @@ pub(super) mod strings;
 
 /// Shared execution context passed to command handlers.
 ///
-/// Bundles the borrowed server dependencies — engine for shard routing,
+/// Bundles the borrowed server dependencies: engine for shard routing,
 /// server context for config/cluster state, pub/sub manager for
 /// notifications, and slow log.
 #[derive(Clone, Copy)]
@@ -90,6 +90,26 @@ pub(in crate::connection) fn wrongtype_error() -> Frame {
 #[inline]
 pub(in crate::connection) fn oom_error() -> Frame {
     Frame::Error("OOM command not allowed when used memory > 'maxmemory'".into())
+}
+
+/// Broadcasts `make_req` to all shards and sums all `ShardResponse::Len` replies.
+pub(in crate::connection) async fn broadcast_sum_len(
+    cx: &ExecCtx<'_>,
+    make_req: impl Fn() -> ShardRequest,
+) -> Frame {
+    match cx.engine.broadcast(make_req).await {
+        Ok(responses) => {
+            let total: usize = responses
+                .iter()
+                .map(|r| match r {
+                    ShardResponse::Len(n) => *n,
+                    _ => 0,
+                })
+                .sum();
+            Frame::Integer(total as i64)
+        }
+        Err(e) => Frame::Error(format!("ERR {e}")),
+    }
 }
 
 /// Converts a failed `Engine::broadcast_ok` into a RESP error frame.

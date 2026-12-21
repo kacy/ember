@@ -172,6 +172,16 @@ fn on_role_changed(state: &mut ClusterState, id: NodeId, role: PeerRole) -> Even
     EventOutcome::saved(true)
 }
 
+/// Returns `true` if a rate-limited warning should fire (at most once per 60
+/// seconds), updating `last_warned` when it does.
+fn should_warn_rate_limited(last_warned: &mut Option<Instant>) -> bool {
+    if last_warned.is_some_and(|t| t.elapsed().as_secs() < 60) {
+        return false;
+    }
+    *last_warned = Some(Instant::now());
+    true
+}
+
 /// Non-blocking forward from the UDP I/O loop into the bounded event channel,
 /// dropping excess events with rate-limited warnings so UDP floods cannot OOM
 /// or stall SWIM Ping/Ack replies.
@@ -184,16 +194,14 @@ fn try_forward_events(
         match event_tx.try_send(event) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                let quiet = last_full_warning.is_some_and(|t| t.elapsed().as_secs() < 60);
-                if quiet {
-                    debug!(
-                        "gossip event channel full ({GOSSIP_EVENT_CHANNEL_CAPACITY}); dropping event"
-                    );
-                } else {
+                if should_warn_rate_limited(last_full_warning) {
                     warn!(
                         "gossip event channel full ({GOSSIP_EVENT_CHANNEL_CAPACITY}); dropping events"
                     );
-                    *last_full_warning = Some(Instant::now());
+                } else {
+                    debug!(
+                        "gossip event channel full ({GOSSIP_EVENT_CHANNEL_CAPACITY}); dropping event"
+                    );
                 }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => break,
@@ -346,13 +354,10 @@ impl ClusterCoordinator {
                                 }
                             }
                             Err(e) => {
-                                let quiet = last_drop_warning
-                                    .is_some_and(|t| t.elapsed().as_secs() < 60);
-                                if quiet {
-                                    debug!("dropped a gossip message from {from}: {e}");
-                                } else {
+                                if should_warn_rate_limited(&mut last_drop_warning) {
                                     warn!("dropped a gossip message from {from}: {e}");
-                                    last_drop_warning = Some(Instant::now());
+                                } else {
+                                    debug!("dropped a gossip message from {from}: {e}");
                                 }
                             }
                         },

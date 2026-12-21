@@ -1,4 +1,4 @@
-//! Specialized connection handlers — transactions, blocking ops, monitor, pub/sub.
+//! Specialized connection handlers: transactions, blocking ops, monitor, and pub/sub.
 
 use std::fmt::Write as _;
 use std::io;
@@ -13,7 +13,7 @@ use ember_core::{
 };
 use ember_protocol::{parse_request, Command, Frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::monitor::format_monitor_event;
 use crate::pubsub::{PubMessage, Subscriber};
@@ -33,9 +33,9 @@ const MAX_BLOCKING_TIMEOUT: Duration = Duration::from_secs(300);
 /// rather than dispatched. EXEC replays them in order and collects results
 /// into a single Array response. DISCARD drops the queue.
 pub(super) enum TransactionState {
-    /// Normal mode — commands are dispatched immediately.
+    /// Normal mode: commands are dispatched immediately.
     None,
-    /// Queuing mode — frames accumulate until EXEC or DISCARD.
+    /// Queuing mode: frames accumulate until EXEC or DISCARD.
     Queuing {
         queue: Vec<Frame>,
         /// Bytes the queue and the watched keys hold, which may not pass
@@ -55,6 +55,15 @@ pub(super) enum BlockingPopExit {
     Disconnected,
 }
 
+/// Mutable per-connection state threaded through transaction helpers.
+struct TxContext<'a> {
+    tx_state: &'a mut TransactionState,
+    watched_keys: &'a mut Vec<(String, u64)>,
+    deps: &'a ConnDeps<'a>,
+    asking: &'a mut bool,
+    session: &'a mut Session,
+}
+
 /// Handles a single frame with transaction awareness.
 ///
 /// When not in a transaction, dispatches the frame normally (falling back to
@@ -69,11 +78,11 @@ pub(super) async fn handle_frame_with_tx(
     asking: &mut bool,
     session: &mut Session,
 ) -> Frame {
-    // peek at the command name without consuming the frame
+    // Peek at the command name without consuming the frame.
     let cmd_name = super::peek_command_name(&frame);
 
-    // the commands handled here, and every command queued inside MULTI,
-    // use up ASKING like any other: it covers only the next command
+    // Commands handled here, and every command queued inside MULTI,
+    // consume ASKING like any other: it covers only the next command.
     let handled_here = matches!(tx_state, TransactionState::Queuing { .. })
         || matches!(
             cmd_name,
@@ -85,178 +94,210 @@ pub(super) async fn handle_frame_with_tx(
         false
     };
 
-    match tx_state {
-        TransactionState::None => {
-            let Some(name) = cmd_name else {
-                return super::dispatch::process(frame, deps, asking, session, "toplevel").await;
-            };
-            let cmd = match session.parse_and_check_audited(frame, deps.audit("toplevel")) {
-                Ok(cmd) => cmd,
-                Err(err) => return err,
-            };
-            match (name, cmd) {
-                ("MULTI", Command::Multi) => {
-                    *tx_state = TransactionState::Queuing {
-                        queue: Vec::new(),
-                        bytes: watched_bytes(watched_keys),
-                        error: false,
-                    };
-                    Frame::Simple("OK".into())
-                }
-                ("EXEC", Command::Exec) => Frame::Error("ERR EXEC without MULTI".into()),
-                ("DISCARD", Command::Discard) => Frame::Error("ERR DISCARD without MULTI".into()),
-                ("WATCH", cmd @ Command::Watch { .. }) => {
-                    if let Some(err) = validate_command_sizes(&cmd, &deps.ctx.limits) {
-                        return err;
-                    }
-                    if let Some(redirect) =
-                        super::dispatch::cluster_slot_check(deps.ctx, deps.engine, &cmd, was_asking)
-                            .await
-                    {
-                        return redirect;
-                    }
-                    let Command::Watch { keys } = cmd else {
-                        unreachable!();
-                    };
-                    let watched = watched_bytes(watched_keys);
-                    let adding = keys
-                        .iter()
-                        .fold(0usize, |acc, k| acc.saturating_add(watch_size(k)));
-                    if watched.saturating_add(adding) > deps.ctx.limits.max_command_memory {
-                        return Frame::Error("ERR too many keys watched".into());
-                    }
-                    // Stage versions locally so a mid-loop error leaks no partial watches.
-                    let mut staged = Vec::with_capacity(keys.len());
-                    for key in keys {
-                        match deps
-                            .engine
-                            .route(&key, ShardRequest::KeyVersion { key: key.clone() })
-                            .await
-                        {
-                            Ok(ShardResponse::Version(ver)) => staged.push((key, ver)),
-                            Ok(other) => {
-                                return Frame::Error(format!(
-                                    "ERR unexpected shard response: {other:?}"
-                                ));
-                            }
-                            Err(e) => return Frame::Error(format!("ERR {e}")),
-                        }
-                    }
-                    watched_keys.extend(staged);
-                    Frame::Simple("OK".into())
-                }
-                ("UNWATCH", Command::Unwatch) => {
-                    watched_keys.clear();
-                    Frame::Simple("OK".into())
-                }
-                _ => Frame::Error("ERR unexpected parse result".into()),
-            }
-        }
-        TransactionState::Queuing {
-            queue,
-            bytes,
-            error,
-        } => {
-            if matches!(cmd_name, Some("MULTI" | "WATCH" | "EXEC" | "DISCARD")) {
-                session.refresh(deps.ctx);
-                let cmd = match session.parse_and_check_audited(frame, deps.audit("multi")) {
-                    Ok(cmd) => cmd,
-                    Err(err) => {
-                        *error = true;
-                        return err;
-                    }
-                };
-                return match cmd {
-                    Command::Multi => Frame::Error("ERR MULTI calls can not be nested".into()),
-                    Command::Watch { .. } => {
-                        Frame::Error("ERR WATCH inside MULTI is not allowed".into())
-                    }
-                    Command::Discard => {
-                        *tx_state = TransactionState::None;
-                        watched_keys.clear();
-                        Frame::Simple("OK".into())
-                    }
-                    Command::Exec => {
-                        if *error {
-                            *tx_state = TransactionState::None;
-                            watched_keys.clear();
-                            return Frame::Error(
-                                "EXECABORT Transaction discarded because of previous errors."
-                                    .into(),
-                            );
-                        }
-                        if let Some(err) = super::dispatch::cluster_slot_check(
-                            deps.ctx,
-                            deps.engine,
-                            &Command::Exec,
-                            was_asking,
-                        )
-                        .await
-                        {
-                            *tx_state = TransactionState::None;
-                            watched_keys.clear();
-                            return err;
-                        }
-                        let watches_ok = check_watched_keys(watched_keys, deps.engine).await;
-                        watched_keys.clear();
-                        if !watches_ok {
-                            *tx_state = TransactionState::None;
-                            return Frame::Null;
-                        }
+    let mut tx = TxContext {
+        tx_state,
+        watched_keys,
+        deps,
+        asking,
+        session,
+    };
 
-                        let q = std::mem::take(queue);
-                        *tx_state = TransactionState::None;
-                        let mut results = Vec::with_capacity(q.len());
-                        for queued_frame in q {
-                            session.refresh(deps.ctx);
-                            let response = super::dispatch::process(
-                                queued_frame,
-                                deps,
-                                asking,
-                                session,
-                                "multi",
-                            )
-                            .await;
-                            results.push(response);
-                        }
-                        Frame::Array(results)
-                    }
-                    _ => Frame::Error("ERR unexpected parse result".into()),
-                };
-            }
-
-            let req_size = request_size(&frame);
-            if bytes.saturating_add(req_size) > deps.ctx.limits.max_command_memory {
-                *error = true;
-                return Frame::Error("ERR transaction too large; it will be discarded".into());
-            }
-
-            // validate the command parses correctly before queuing
-            match Command::from_frame(frame.clone()) {
-                Ok(cmd) => {
-                    // UNWATCH is a transaction command: check ACL at queue time, as Redis does
-                    if matches!(cmd, Command::Unwatch) {
-                        if let Some(err) = session.check_audited(&cmd, deps.audit("multi")) {
-                            *error = true;
-                            return err;
-                        }
-                    }
-                    // AUTH and QUIT execute immediately, not queued
-                    if matches!(cmd, Command::Auth { .. } | Command::Quit) {
-                        super::dispatch::process(frame, deps, asking, session, "multi").await
-                    } else {
-                        *bytes = bytes.saturating_add(req_size);
-                        queue.push(frame);
-                        Frame::Simple("QUEUED".into())
-                    }
-                }
-                Err(e) => {
-                    *error = true;
-                    Frame::Error(format!("ERR {e}"))
-                }
-            }
+    match tx.tx_state {
+        TransactionState::None => handle_tx_none(frame, cmd_name, was_asking, &mut tx).await,
+        TransactionState::Queuing { .. } => {
+            handle_tx_queuing(frame, cmd_name, was_asking, &mut tx).await
         }
     }
+}
+
+/// Dispatches a frame when no `MULTI` transaction is active.
+async fn handle_tx_none(
+    frame: Frame,
+    cmd_name: Option<&'static str>,
+    was_asking: bool,
+    tx: &mut TxContext<'_>,
+) -> Frame {
+    let Some(name) = cmd_name else {
+        return super::dispatch::process(frame, tx.deps, tx.asking, tx.session, "toplevel").await;
+    };
+    let cmd = match tx
+        .session
+        .parse_and_check_audited(frame, tx.deps.audit("toplevel"))
+    {
+        Ok(cmd) => cmd,
+        Err(err) => return err,
+    };
+    match (name, cmd) {
+        ("MULTI", Command::Multi) => {
+            *tx.tx_state = TransactionState::Queuing {
+                queue: Vec::new(),
+                bytes: watched_bytes(tx.watched_keys),
+                error: false,
+            };
+            Frame::Simple("OK".into())
+        }
+        ("EXEC", Command::Exec) => Frame::Error("ERR EXEC without MULTI".into()),
+        ("DISCARD", Command::Discard) => Frame::Error("ERR DISCARD without MULTI".into()),
+        ("WATCH", cmd @ Command::Watch { .. }) => {
+            handle_watch(cmd, was_asking, tx.watched_keys, tx.deps).await
+        }
+        ("UNWATCH", Command::Unwatch) => {
+            tx.watched_keys.clear();
+            Frame::Simple("OK".into())
+        }
+        _ => Frame::Error("ERR unexpected parse result".into()),
+    }
+}
+
+/// Validates and registers keys for `WATCH`, staging versions locally so a
+/// mid-loop shard error never leaks partial watches.
+async fn handle_watch(
+    cmd: Command,
+    was_asking: bool,
+    watched_keys: &mut Vec<(String, u64)>,
+    deps: &ConnDeps<'_>,
+) -> Frame {
+    if let Some(err) = validate_command_sizes(&cmd, &deps.ctx.limits) {
+        return err;
+    }
+    if let Some(redirect) =
+        super::dispatch::cluster_slot_check(deps.ctx, deps.engine, &cmd, was_asking).await
+    {
+        return redirect;
+    }
+    let Command::Watch { keys } = cmd else {
+        unreachable!();
+    };
+    let watched = watched_bytes(watched_keys);
+    let adding = keys
+        .iter()
+        .fold(0usize, |acc, k| acc.saturating_add(watch_size(k)));
+    if watched.saturating_add(adding) > deps.ctx.limits.max_command_memory {
+        return Frame::Error("ERR too many keys watched".into());
+    }
+    let mut staged = Vec::with_capacity(keys.len());
+    for key in keys {
+        match deps
+            .engine
+            .route(&key, ShardRequest::KeyVersion { key: key.clone() })
+            .await
+        {
+            Ok(ShardResponse::Version(ver)) => staged.push((key, ver)),
+            Ok(other) => {
+                return Frame::Error(format!("ERR unexpected shard response: {other:?}"));
+            }
+            Err(e) => return Frame::Error(format!("ERR {e}")),
+        }
+    }
+    watched_keys.extend(staged);
+    Frame::Simple("OK".into())
+}
+
+/// Handles a frame while queuing inside `MULTI`: processes `MULTI`/`WATCH`/
+/// `EXEC`/`DISCARD` immediately and validates and buffers all other commands.
+async fn handle_tx_queuing(
+    frame: Frame,
+    cmd_name: Option<&'static str>,
+    was_asking: bool,
+    tx: &mut TxContext<'_>,
+) -> Frame {
+    if matches!(cmd_name, Some("MULTI" | "WATCH" | "EXEC" | "DISCARD")) {
+        tx.session.refresh(tx.deps.ctx);
+        let cmd = match tx
+            .session
+            .parse_and_check_audited(frame, tx.deps.audit("multi"))
+        {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                if let TransactionState::Queuing { error, .. } = tx.tx_state {
+                    *error = true;
+                }
+                return err;
+            }
+        };
+        return match cmd {
+            Command::Multi => Frame::Error("ERR MULTI calls can not be nested".into()),
+            Command::Watch { .. } => Frame::Error("ERR WATCH inside MULTI is not allowed".into()),
+            Command::Discard => {
+                *tx.tx_state = TransactionState::None;
+                tx.watched_keys.clear();
+                Frame::Simple("OK".into())
+            }
+            Command::Exec => handle_exec(was_asking, tx).await,
+            _ => Frame::Error("ERR unexpected parse result".into()),
+        };
+    }
+
+    let TransactionState::Queuing {
+        queue,
+        bytes,
+        error,
+    } = tx.tx_state
+    else {
+        unreachable!();
+    };
+
+    let req_size = request_size(&frame);
+    if bytes.saturating_add(req_size) > tx.deps.ctx.limits.max_command_memory {
+        *error = true;
+        return Frame::Error("ERR transaction too large; it will be discarded".into());
+    }
+
+    // Validate the command parses correctly before queuing.
+    match Command::from_frame(frame.clone()) {
+        Ok(cmd) => {
+            // UNWATCH is a transaction command: check ACL at queue time, as Redis does.
+            if matches!(cmd, Command::Unwatch) {
+                if let Some(err) = tx.session.check_audited(&cmd, tx.deps.audit("multi")) {
+                    *error = true;
+                    return err;
+                }
+            }
+            *bytes = bytes.saturating_add(req_size);
+            queue.push(frame);
+            Frame::Simple("QUEUED".into())
+        }
+        Err(e) => {
+            *error = true;
+            Frame::Error(format!("ERR {e}"))
+        }
+    }
+}
+
+/// Replays a queued `MULTI` transaction after checking error state, cluster
+/// slot health, and `WATCH` versions.
+async fn handle_exec(was_asking: bool, tx: &mut TxContext<'_>) -> Frame {
+    let TransactionState::Queuing { queue, error, .. } =
+        std::mem::replace(tx.tx_state, TransactionState::None)
+    else {
+        unreachable!();
+    };
+
+    if error {
+        tx.watched_keys.clear();
+        return Frame::Error("EXECABORT Transaction discarded because of previous errors.".into());
+    }
+    if let Some(err) =
+        super::dispatch::cluster_slot_check(tx.deps.ctx, tx.deps.engine, &Command::Exec, was_asking)
+            .await
+    {
+        tx.watched_keys.clear();
+        return err;
+    }
+    let watches_ok = check_watched_keys(tx.watched_keys, tx.deps.engine).await;
+    tx.watched_keys.clear();
+    if !watches_ok {
+        return Frame::Null;
+    }
+
+    let mut results = Vec::with_capacity(queue.len());
+    for queued_frame in queue {
+        tx.session.refresh(tx.deps.ctx);
+        let response =
+            super::dispatch::process(queued_frame, tx.deps, tx.asking, tx.session, "multi").await;
+        results.push(response);
+    }
+    Frame::Array(results)
 }
 
 /// The memory a watched key takes, counting its entry.
@@ -298,34 +339,115 @@ async fn check_watched_keys(watched: &[(String, u64)], engine: &Engine) -> bool 
     true
 }
 
-/// Pushes a popped element back onto the list end it was taken from.
-/// Used when a blocking pop received an element right as the client
-/// disconnected, was killed, the server began shutting down, or the session was revoked.
-async fn push_back_popped(engine: &Engine, key: String, data: Bytes, side: ListSide) {
-    let idx = engine.shard_for_key(&key);
-    let req = match side {
-        ListSide::Left => ShardRequest::LPush {
-            key,
-            values: vec![data],
-        },
-        ListSide::Right => ShardRequest::RPush {
-            key,
-            values: vec![data],
-        },
-    };
-    let _ = engine.send_to_shard(idx, req).await;
+/// Per-type operations for a blocking pop (`BLPOP`/`BRPOP` vs `BZPOPMIN`/`BZPOPMAX`).
+trait BlockingPop: Copy {
+    type Waiter: Clone;
+    type Delivery;
+
+    fn new_waiter() -> (Self::Waiter, mpsc::Receiver<Option<Self::Delivery>>);
+    fn claim(waiter: &Self::Waiter) -> bool;
+    fn register_request(self, key: String, waiter: Self::Waiter) -> ShardRequest;
+    fn rollback_request(self, engine: &Engine, delivery: Self::Delivery) -> (usize, ShardRequest);
+    fn format_delivery(delivery: Self::Delivery) -> Frame;
+    fn cmd_name(self) -> &'static str;
 }
 
-/// Restores a popped sorted-set member when a blocking `BZPOPMIN`/`BZPOPMAX`
-/// delivery raced with client disconnect, `CLIENT KILL`, shutdown, or ACL revocation.
-async fn push_back_zpopped(engine: &Engine, key: String, member: String, score: f64) {
-    let idx = engine.shard_for_key(&key);
-    let req = ShardRequest::ZAdd {
-        key,
-        members: vec![(score, member)],
-        flags: ZAddFlags::default(),
-    };
-    let _ = engine.send_to_shard(idx, req).await;
+impl BlockingPop for ListSide {
+    type Waiter = PopWaiter;
+    type Delivery = PopDelivery;
+
+    fn new_waiter() -> (Self::Waiter, mpsc::Receiver<Option<Self::Delivery>>) {
+        PopWaiter::new()
+    }
+    fn claim(waiter: &Self::Waiter) -> bool {
+        waiter.claim()
+    }
+    fn register_request(self, key: String, waiter: Self::Waiter) -> ShardRequest {
+        match self {
+            ListSide::Left => ShardRequest::BLPop { key, waiter },
+            ListSide::Right => ShardRequest::BRPop { key, waiter },
+        }
+    }
+    fn rollback_request(
+        self,
+        engine: &Engine,
+        (key, data): Self::Delivery,
+    ) -> (usize, ShardRequest) {
+        let idx = engine.shard_for_key(&key);
+        let req = match self {
+            ListSide::Left => ShardRequest::LPush {
+                key,
+                values: vec![data],
+            },
+            ListSide::Right => ShardRequest::RPush {
+                key,
+                values: vec![data],
+            },
+        };
+        (idx, req)
+    }
+    fn format_delivery((key, data): Self::Delivery) -> Frame {
+        Frame::Array(vec![Frame::Bulk(Bytes::from(key)), Frame::Bulk(data)])
+    }
+    fn cmd_name(self) -> &'static str {
+        match self {
+            ListSide::Left => "blpop",
+            ListSide::Right => "brpop",
+        }
+    }
+}
+
+impl BlockingPop for ScoreSide {
+    type Waiter = ZPopWaiter;
+    type Delivery = ZPopDelivery;
+
+    fn new_waiter() -> (Self::Waiter, mpsc::Receiver<Option<Self::Delivery>>) {
+        ZPopWaiter::new()
+    }
+    fn claim(waiter: &Self::Waiter) -> bool {
+        waiter.claim()
+    }
+    fn register_request(self, key: String, waiter: Self::Waiter) -> ShardRequest {
+        match self {
+            ScoreSide::Min => ShardRequest::BZPopMin { key, waiter },
+            ScoreSide::Max => ShardRequest::BZPopMax { key, waiter },
+        }
+    }
+    fn rollback_request(
+        self,
+        engine: &Engine,
+        (key, member, score): Self::Delivery,
+    ) -> (usize, ShardRequest) {
+        let idx = engine.shard_for_key(&key);
+        let req = ShardRequest::ZAdd {
+            key,
+            members: vec![(score, member)],
+            flags: ZAddFlags::default(),
+        };
+        (idx, req)
+    }
+    fn format_delivery((key, member, score): Self::Delivery) -> Frame {
+        Frame::Array(vec![
+            Frame::Bulk(Bytes::from(key)),
+            Frame::Bulk(Bytes::from(member)),
+            Frame::Bulk(Bytes::from(score.to_string())),
+        ])
+    }
+    fn cmd_name(self) -> &'static str {
+        match self {
+            ScoreSide::Min => "bzpopmin",
+            ScoreSide::Max => "bzpopmax",
+        }
+    }
+}
+
+/// Connection resources borrowed by [`run_blocking_pop`].
+struct BlockingConn<'a, S> {
+    deps: &'a ConnDeps<'a>,
+    session: &'a mut Session,
+    stream: &'a mut S,
+    buf: &'a mut BytesMut,
+    kill_rx: &'a mut watch::Receiver<bool>,
 }
 
 fn blocking_timeout(timeout_secs: f64) -> Duration {
@@ -366,12 +488,25 @@ where
         return BlockingPopExit::Reply(redirect);
     }
 
+    let mut conn = BlockingConn {
+        deps,
+        session,
+        stream,
+        buf,
+        kill_rx,
+    };
     match &cmd {
-        Command::BLPop { .. } | Command::BRPop { .. } => {
-            handle_blocking_list_pop(cmd, deps, session, stream, buf, kill_rx).await
+        Command::BLPop { keys, timeout_secs } => {
+            run_blocking_pop(ListSide::Left, keys, *timeout_secs, &cmd, &mut conn).await
         }
-        Command::BZPopMin { .. } | Command::BZPopMax { .. } => {
-            handle_blocking_zset_pop(cmd, deps, session, stream, buf, kill_rx).await
+        Command::BRPop { keys, timeout_secs } => {
+            run_blocking_pop(ListSide::Right, keys, *timeout_secs, &cmd, &mut conn).await
+        }
+        Command::BZPopMin { keys, timeout_secs } => {
+            run_blocking_pop(ScoreSide::Min, keys, *timeout_secs, &cmd, &mut conn).await
+        }
+        Command::BZPopMax { keys, timeout_secs } => {
+            run_blocking_pop(ScoreSide::Max, keys, *timeout_secs, &cmd, &mut conn).await
         }
         _ => BlockingPopExit::Reply(Frame::Error(
             "ERR expected BLPOP, BRPOP, BZPOPMIN, or BZPOPMAX".into(),
@@ -379,39 +514,27 @@ where
     }
 }
 
-async fn handle_blocking_list_pop<S>(
-    cmd: Command,
-    deps: &ConnDeps<'_>,
-    session: &mut Session,
-    stream: &mut S,
-    buf: &mut BytesMut,
-    kill_rx: &mut watch::Receiver<bool>,
+/// Shared blocking-pop driver for both list (`BLPOP`/`BRPOP`) and sorted-set
+/// (`BZPOPMIN`/`BZPOPMAX`) operations.
+async fn run_blocking_pop<P, S>(
+    pop: P,
+    keys: &[String],
+    timeout_secs: f64,
+    cmd: &Command,
+    conn: &mut BlockingConn<'_, S>,
 ) -> BlockingPopExit
 where
+    P: BlockingPop,
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (keys, timeout_secs, side) = match &cmd {
-        Command::BLPop { keys, timeout_secs } => (keys.as_slice(), *timeout_secs, ListSide::Left),
-        Command::BRPop { keys, timeout_secs } => (keys.as_slice(), *timeout_secs, ListSide::Right),
-        _ => unreachable!(),
-    };
-
+    let deps = conn.deps;
     let start = super::dispatch::start_timer(deps.ctx, deps.slow_log);
 
-    let (waiter, mut rx) = PopWaiter::new();
+    let (waiter, mut rx) = P::new_waiter();
     let mut stop_with = None;
     for key in keys {
         let idx = deps.engine.shard_for_key(key);
-        let req = match side {
-            ListSide::Left => ShardRequest::BLPop {
-                key: key.clone(),
-                waiter: waiter.clone(),
-            },
-            ListSide::Right => ShardRequest::BRPop {
-                key: key.clone(),
-                waiter: waiter.clone(),
-            },
-        };
+        let req = pop.register_request(key.clone(), waiter.clone());
         match deps.engine.dispatch_to_shard(idx, req).await {
             Ok(reply) => match reply.await {
                 Ok(ShardResponse::WrongType) => {
@@ -443,7 +566,7 @@ where
     let mut received = false;
     let mut disconnected = false;
     let mut shutting_down = false;
-    let mut popped: Option<PopDelivery> = None;
+    let mut popped: Option<P::Delivery> = None;
 
     if stop_with.is_none() {
         let sleep = tokio::time::sleep(timeout_dur);
@@ -453,7 +576,7 @@ where
         let max_buf = deps.ctx.limits.max_buf_size;
 
         loop {
-            let can_read = buf.len() < max_buf;
+            let can_read = conn.buf.len() < max_buf;
             tokio::select! {
                 biased;
                 res = rx.recv() => {
@@ -461,7 +584,7 @@ where
                     popped = res.flatten();
                     break;
                 }
-                _ = crate::server::wait_killed(kill_rx) => {
+                _ = crate::server::wait_killed(conn.kill_rx) => {
                     disconnected = true;
                     break;
                 }
@@ -472,7 +595,7 @@ where
                 _ = &mut sleep => {
                     break;
                 }
-                res = stream.read_buf(buf), if can_read => {
+                res = conn.stream.read_buf(conn.buf), if can_read => {
                     match res {
                         Ok(0) | Err(_) => {
                             disconnected = true;
@@ -485,216 +608,46 @@ where
         }
     }
 
+    // Resolve any race between exit and a shard claiming our waiter.
     let popped = match popped {
         Some(item) => Some(item),
         None if received => None,
-        None if waiter.claim() => None,
+        None if P::claim(&waiter) => None,
         None => tokio::select! {
             res = rx.recv() => res.flatten(),
             _ = deps.ctx.wait_shutdown() => None,
         },
     };
 
-    if disconnected {
-        if let Some((key, data)) = popped {
-            push_back_popped(deps.engine, key, data, side).await;
-        }
-        return BlockingPopExit::Disconnected;
-    }
-
-    if shutting_down {
-        if let Some((key, data)) = popped {
-            push_back_popped(deps.engine, key, data, side).await;
-        }
-        return BlockingPopExit::Reply(Frame::Error("ERR server shutting down".into()));
-    }
-
-    // Re-check ACL after wakeup so a user revoked/modified while blocked
-    // cannot receive popped data.
-    session.refresh(deps.ctx);
-    if let Some(err) = session.check_audited(&cmd, deps.audit("toplevel")) {
-        if let Some((key, data)) = popped {
-            push_back_popped(deps.engine, key, data, side).await;
-        }
-        return BlockingPopExit::Reply(err);
-    }
-
-    let cmd_name = match side {
-        ListSide::Left => "blpop",
-        ListSide::Right => "brpop",
+    let abort_exit = if disconnected {
+        Some(BlockingPopExit::Disconnected)
+    } else if shutting_down {
+        Some(BlockingPopExit::Reply(Frame::Error(
+            "ERR server shutting down".into(),
+        )))
+    } else {
+        // Re-check ACL after wakeup so a user revoked or modified while blocked
+        // cannot receive popped data.
+        conn.session.refresh(deps.ctx);
+        conn.session
+            .check_audited(cmd, deps.audit("toplevel"))
+            .map(BlockingPopExit::Reply)
     };
 
+    if let Some(exit) = abort_exit {
+        if let Some(item) = popped {
+            let (idx, req) = pop.rollback_request(deps.engine, item);
+            let _ = deps.engine.send_to_shard(idx, req).await;
+        }
+        return exit;
+    }
+
     let response = match popped {
-        Some((key, data)) => Frame::Array(vec![
-            Frame::Bulk(Bytes::from(key.into_bytes())),
-            Frame::Bulk(data),
-        ]),
+        Some(item) => P::format_delivery(item),
         None => stop_with.unwrap_or(Frame::Null),
     };
 
-    super::dispatch::record_telemetry(deps.ctx, deps.slow_log, cmd_name, start, &response);
-    deps.ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
-
-    BlockingPopExit::Reply(response)
-}
-
-async fn handle_blocking_zset_pop<S>(
-    cmd: Command,
-    deps: &ConnDeps<'_>,
-    session: &mut Session,
-    stream: &mut S,
-    buf: &mut BytesMut,
-    kill_rx: &mut watch::Receiver<bool>,
-) -> BlockingPopExit
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (keys, timeout_secs, side) = match &cmd {
-        Command::BZPopMin { keys, timeout_secs } => {
-            (keys.as_slice(), *timeout_secs, ScoreSide::Min)
-        }
-        Command::BZPopMax { keys, timeout_secs } => {
-            (keys.as_slice(), *timeout_secs, ScoreSide::Max)
-        }
-        _ => unreachable!(),
-    };
-
-    let start = super::dispatch::start_timer(deps.ctx, deps.slow_log);
-
-    let (waiter, mut rx) = ZPopWaiter::new();
-    let mut stop_with = None;
-    for key in keys {
-        let idx = deps.engine.shard_for_key(key);
-        let req = match side {
-            ScoreSide::Min => ShardRequest::BZPopMin {
-                key: key.clone(),
-                waiter: waiter.clone(),
-            },
-            ScoreSide::Max => ShardRequest::BZPopMax {
-                key: key.clone(),
-                waiter: waiter.clone(),
-            },
-        };
-        match deps.engine.dispatch_to_shard(idx, req).await {
-            Ok(reply) => match reply.await {
-                Ok(ShardResponse::WrongType) => {
-                    stop_with = Some(super::exec::wrongtype_error());
-                    break;
-                }
-                Ok(ShardResponse::Err(msg)) => {
-                    stop_with = Some(Frame::Error(msg));
-                    break;
-                }
-                Ok(ShardResponse::OutOfMemory) => {
-                    stop_with = Some(super::exec::oom_error());
-                    break;
-                }
-                _ => {}
-            },
-            Err(e) => {
-                stop_with = Some(Frame::Error(format!("ERR {e}")));
-                break;
-            }
-        }
-        if !rx.is_empty() {
-            break;
-        }
-    }
-
-    let timeout_dur = blocking_timeout(timeout_secs);
-
-    let mut received = false;
-    let mut disconnected = false;
-    let mut shutting_down = false;
-    let mut popped: Option<ZPopDelivery> = None;
-
-    if stop_with.is_none() {
-        let sleep = tokio::time::sleep(timeout_dur);
-        tokio::pin!(sleep);
-        let shutdown = deps.ctx.wait_shutdown();
-        tokio::pin!(shutdown);
-        let max_buf = deps.ctx.limits.max_buf_size;
-
-        loop {
-            let can_read = buf.len() < max_buf;
-            tokio::select! {
-                biased;
-                res = rx.recv() => {
-                    received = true;
-                    popped = res.flatten();
-                    break;
-                }
-                _ = crate::server::wait_killed(kill_rx) => {
-                    disconnected = true;
-                    break;
-                }
-                _ = &mut shutdown => {
-                    shutting_down = true;
-                    break;
-                }
-                _ = &mut sleep => {
-                    break;
-                }
-                res = stream.read_buf(buf), if can_read => {
-                    match res {
-                        Ok(0) | Err(_) => {
-                            disconnected = true;
-                            break;
-                        }
-                        Ok(_) => {}
-                    }
-                }
-            }
-        }
-    }
-
-    let popped = match popped {
-        Some(item) => Some(item),
-        None if received => None,
-        None if waiter.claim() => None,
-        None => tokio::select! {
-            res = rx.recv() => res.flatten(),
-            _ = deps.ctx.wait_shutdown() => None,
-        },
-    };
-
-    if disconnected {
-        if let Some((key, member, score)) = popped {
-            push_back_zpopped(deps.engine, key, member, score).await;
-        }
-        return BlockingPopExit::Disconnected;
-    }
-
-    if shutting_down {
-        if let Some((key, member, score)) = popped {
-            push_back_zpopped(deps.engine, key, member, score).await;
-        }
-        return BlockingPopExit::Reply(Frame::Error("ERR server shutting down".into()));
-    }
-
-    session.refresh(deps.ctx);
-    if let Some(err) = session.check_audited(&cmd, deps.audit("toplevel")) {
-        if let Some((key, member, score)) = popped {
-            push_back_zpopped(deps.engine, key, member, score).await;
-        }
-        return BlockingPopExit::Reply(err);
-    }
-
-    let cmd_name = match side {
-        ScoreSide::Min => "bzpopmin",
-        ScoreSide::Max => "bzpopmax",
-    };
-
-    let response = match popped {
-        Some((key, member, score)) => Frame::Array(vec![
-            Frame::Bulk(Bytes::from(key)),
-            Frame::Bulk(Bytes::from(member)),
-            Frame::Bulk(Bytes::from(score.to_string())),
-        ]),
-        None => stop_with.unwrap_or(Frame::Null),
-    };
-
-    super::dispatch::record_telemetry(deps.ctx, deps.slow_log, cmd_name, start, &response);
+    super::dispatch::record_telemetry(deps.ctx, deps.slow_log, pop.cmd_name(), start, &response);
     deps.ctx.commands_processed.fetch_add(1, Ordering::Relaxed);
 
     BlockingPopExit::Reply(response)
@@ -738,7 +691,7 @@ where
                         super::maybe_shrink_buf(&mut out, ctx.limits.buf_capacity);
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        // subscriber fell behind — skip missed events
+                        // Subscriber fell behind; skip missed events.
                         let msg = format!("monitor: skipped {n} events (slow consumer)");
                         Frame::Simple(msg).serialize(&mut out);
                         stream.write_all(&out).await?;
@@ -755,8 +708,8 @@ where
                 match result {
                     Ok(0) | Err(_) => return Ok(()),
                     Ok(_) => {
-                        // discard any data sent while in monitor mode
-                        // (redis does the same — MONITOR clients can't send commands)
+                        // Discard any data sent while in monitor mode
+                        // (matches Redis, where MONITOR clients cannot send commands).
                         buf.clear();
                         super::maybe_shrink_buf(buf, ctx.limits.buf_capacity);
                     }

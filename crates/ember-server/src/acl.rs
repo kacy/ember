@@ -7,7 +7,7 @@
 //! through three boolean flags (`allcommands`, `allkeys`, `allchannels`).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
@@ -73,26 +73,6 @@ pub struct AclDenial {
     pub frame: Frame,
 }
 
-/// All category flags OR'd together.
-const ALL_CATEGORIES: u64 = cat::READ
-    | cat::WRITE
-    | cat::STRING
-    | cat::LIST
-    | cat::SET
-    | cat::SORTEDSET
-    | cat::HASH
-    | cat::KEYSPACE
-    | cat::SERVER
-    | cat::CONNECTION
-    | cat::TRANSACTION
-    | cat::PUBSUB
-    | cat::FAST
-    | cat::SLOW
-    | cat::ADMIN
-    | cat::DANGEROUS
-    | cat::CLUSTER
-    | cat::HYPERLOGLOG;
-
 /// All known category names, sorted alphabetically.
 const CATEGORY_NAMES: &[(&str, u64)] = &[
     ("admin", cat::ADMIN),
@@ -114,6 +94,21 @@ const CATEGORY_NAMES: &[(&str, u64)] = &[
     ("transaction", cat::TRANSACTION),
     ("write", cat::WRITE),
 ];
+
+/// Computes the union of every category bit in [`CATEGORY_NAMES`] so adding a
+/// category cannot silently drift out of sync with [`ALL_CATEGORIES`].
+const fn all_categories() -> u64 {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < CATEGORY_NAMES.len() {
+        mask |= CATEGORY_NAMES[i].1;
+        i += 1;
+    }
+    mask
+}
+
+/// All category flags OR'd together.
+const ALL_CATEGORIES: u64 = all_categories();
 
 /// Resolves a category name (case-insensitive) to its bitmask.
 pub fn category_from_name(name: &str) -> Option<u64> {
@@ -198,8 +193,8 @@ impl AclUser {
         }
     }
 
-    /// Creates the default "unrestricted" user — full access, no password required.
-    pub fn unrestricted() -> Self {
+    /// Creates the default "unrestricted" user with full access and no password required.
+    pub(crate) fn unrestricted() -> Self {
         Self {
             enabled: true,
             password_hashes: Vec::new(),
@@ -332,159 +327,183 @@ fn sha256_hash(password: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Adds `hash` to `user`, clearing `nopass` and rotating `credential_epoch`.
+fn add_password_hash(user: &mut AclUser, hash: [u8; 32]) {
+    if !user.password_hashes.contains(&hash) {
+        user.password_hashes.push(hash);
+    }
+    // Adding a password implicitly clears nopass.
+    user.nopass = false;
+    user.credential_epoch = next_credential_epoch();
+}
+
+/// Removes `hash` from `user` and rotates `credential_epoch`.
+fn remove_password_hash(user: &mut AclUser, hash: [u8; 32]) {
+    user.password_hashes.retain(|h| h != &hash);
+    user.credential_epoch = next_credential_epoch();
+}
+
+/// Decodes a 64-character hex SHA-256 password hash for `#`/`!` ACL rules.
+fn decode_password_hash(hex: &str) -> Result<[u8; 32], String> {
+    hex_decode(hex).ok_or_else(|| "ERR the password hash must be 64 hexadecimal characters".into())
+}
+
+/// Applies a `+`/`-` command or `@category` rule token (without the leading sign).
+fn apply_command_rule(user: &mut AclUser, allow: bool, target: &str) -> Result<(), String> {
+    if let Some(cat_name) = target.strip_prefix('@') {
+        let flags = if cat_name.eq_ignore_ascii_case("all") {
+            ALL_CATEGORIES
+        } else {
+            category_from_name(cat_name)
+                .ok_or_else(|| format!("ERR unknown ACL category '{cat_name}'"))?
+        };
+        user.push_rule(CommandRule::Category { flags, allow });
+        return Ok(());
+    }
+    if target.is_empty() {
+        return Err("ERR empty command name".into());
+    }
+    let canonical = ember_protocol::normalize_acl_command_name(target)
+        .ok_or_else(|| format!("ERR unknown command '{target}'"))?;
+    user.push_rule(CommandRule::Command {
+        name: canonical.to_string(),
+        allow,
+    });
+    Ok(())
+}
+
+/// Adds a glob `pattern` to `patterns` unless `all` already grants every target.
+fn add_glob_pattern(
+    all: bool,
+    patterns: &mut Vec<String>,
+    pattern: &str,
+    kind: &str,
+) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Err(format!("ERR empty {kind} pattern"));
+    }
+    // When `allkeys`/`allchannels` is already set, adding a pattern must not
+    // narrow access down to that one pattern.
+    if !all && !patterns.iter().any(|p| p == pattern) {
+        patterns.push(pattern.to_string());
+    }
+    Ok(())
+}
+
 /// Applies a single SETUSER rule token to a user.
 ///
 /// Rules follow Redis ACL syntax:
-/// - `on`/`off` — enable/disable the user
-/// - `>password` — add a hashed password
-/// - `<password` — remove a hashed password
-/// - `nopass` — allow auth without a password
-/// - `resetpass` — clear all passwords and disable nopass
-/// - `+cmd` — allow a specific command
-/// - `-cmd` — deny a specific command
-/// - `+@category` — allow all commands in a category
-/// - `-@category` — deny all commands in a category
-/// - `allcommands` / `nocommands` — allow/deny everything
-/// - `~pattern` — add a key pattern
-/// - `allkeys` — allow access to all keys
-/// - `resetkeys` — clear all key patterns
-/// - `&pattern` — add a pub/sub channel pattern
-/// - `allchannels` / `&*` — allow every channel
-/// - `resetchannels` — clear all channel patterns
-/// - `reset` — reset the user to defaults
-pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
+/// - `on`/`off`: enable/disable the user
+/// - `>password`: add a hashed password
+/// - `<password`: remove a hashed password
+/// - `nopass`: allow auth without a password
+/// - `resetpass`: clear all passwords and disable nopass
+/// - `+cmd`: allow a specific command
+/// - `-cmd`: deny a specific command
+/// - `+@category`: allow all commands in a category
+/// - `-@category`: deny all commands in a category
+/// - `allcommands` / `nocommands`: allow/deny everything
+/// - `~pattern`: add a key pattern
+/// - `allkeys`: allow access to all keys
+/// - `resetkeys`: clear all key patterns
+/// - `&pattern`: add a pub/sub channel pattern
+/// - `allchannels` / `&*`: allow every channel
+/// - `resetchannels`: clear all channel patterns
+/// - `reset`: reset the user to defaults
+pub(crate) fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
     match rule {
         "on" => {
             if !user.enabled {
                 user.enabled = true;
                 user.credential_epoch = next_credential_epoch();
             }
+            return Ok(());
         }
         "off" => {
             user.enabled = false;
             user.credential_epoch = next_credential_epoch();
+            return Ok(());
         }
         "nopass" => {
             user.nopass = true;
             user.password_hashes.clear();
             user.credential_epoch = next_credential_epoch();
+            return Ok(());
         }
         "resetpass" => {
             user.nopass = false;
             user.password_hashes.clear();
             user.credential_epoch = next_credential_epoch();
+            return Ok(());
         }
-        "allcommands" => user.push_rule(CommandRule::Category {
-            flags: ALL_CATEGORIES,
-            allow: true,
-        }),
-        "nocommands" => user.push_rule(CommandRule::Category {
-            flags: ALL_CATEGORIES,
-            allow: false,
-        }),
+        "allcommands" => {
+            user.push_rule(CommandRule::Category {
+                flags: ALL_CATEGORIES,
+                allow: true,
+            });
+            return Ok(());
+        }
+        "nocommands" => {
+            user.push_rule(CommandRule::Category {
+                flags: ALL_CATEGORIES,
+                allow: false,
+            });
+            return Ok(());
+        }
         "allkeys" | "~*" => {
             user.allkeys = true;
             user.key_patterns.clear();
+            return Ok(());
         }
         "resetkeys" => {
             user.allkeys = false;
             user.key_patterns.clear();
+            return Ok(());
         }
         "allchannels" | "&*" => {
             user.allchannels = true;
             user.channel_patterns.clear();
+            return Ok(());
         }
         "resetchannels" => {
             user.allchannels = false;
             user.channel_patterns.clear();
+            return Ok(());
         }
         "reset" => {
             *user = AclUser::new();
+            return Ok(());
         }
-        _ if rule.starts_with('>') => {
-            let password = &rule[1..];
-            if password.is_empty() {
-                return Err("ERR empty password is not allowed".into());
-            }
-            let hash = sha256_hash(password);
-            if !user.password_hashes.iter().any(|h| h == &hash) {
-                user.password_hashes.push(hash);
-            }
-            // adding a password implicitly clears nopass
-            user.nopass = false;
-            user.credential_epoch = next_credential_epoch();
+        _ => {}
+    }
+
+    if let Some(password) = rule.strip_prefix('>') {
+        if password.is_empty() {
+            return Err("ERR empty password is not allowed".into());
         }
-        _ if rule.starts_with('<') => {
-            let password = &rule[1..];
-            let hash = sha256_hash(password);
-            user.password_hashes.retain(|h| h != &hash);
-            user.credential_epoch = next_credential_epoch();
-        }
-        // a password given by its SHA-256 hash, as ACL LIST prints it
-        _ if rule.starts_with('#') => {
-            let hash = hex_decode(&rule[1..])
-                .ok_or("ERR the password hash must be 64 hexadecimal characters")?;
-            if !user.password_hashes.contains(&hash) {
-                user.password_hashes.push(hash);
-            }
-            user.nopass = false;
-            user.credential_epoch = next_credential_epoch();
-        }
-        _ if rule.starts_with('!') => {
-            let hash = hex_decode(&rule[1..])
-                .ok_or("ERR the password hash must be 64 hexadecimal characters")?;
-            user.password_hashes.retain(|h| h != &hash);
-            user.credential_epoch = next_credential_epoch();
-        }
-        _ if rule.starts_with("+@") || rule.starts_with("-@") => {
-            let cat_name = &rule[2..];
-            let flags = if cat_name.eq_ignore_ascii_case("all") {
-                ALL_CATEGORIES
-            } else {
-                category_from_name(cat_name)
-                    .ok_or_else(|| format!("ERR unknown ACL category '{cat_name}'"))?
-            };
-            user.push_rule(CommandRule::Category {
-                flags,
-                allow: rule.starts_with('+'),
-            });
-        }
-        _ if rule.starts_with('+') || rule.starts_with('-') => {
-            let raw = &rule[1..];
-            if raw.is_empty() {
-                return Err("ERR empty command name".into());
-            }
-            let canonical = ember_protocol::normalize_acl_command_name(raw)
-                .ok_or_else(|| format!("ERR unknown command '{raw}'"))?;
-            user.push_rule(CommandRule::Command {
-                name: canonical.to_string(),
-                allow: rule.starts_with('+'),
-            });
-        }
-        _ if rule.starts_with('&') => {
-            let pattern = &rule[1..];
-            if pattern.is_empty() {
-                return Err("ERR empty channel pattern".into());
-            }
-            // `allchannels` already matches every channel
-            if !user.allchannels && !user.channel_patterns.iter().any(|p| p == pattern) {
-                user.channel_patterns.push(pattern.to_string());
-            }
-        }
-        _ if rule.starts_with('~') => {
-            let pattern = &rule[1..];
-            if pattern.is_empty() {
-                return Err("ERR empty key pattern".into());
-            }
-            // `allkeys` already matches every key. adding a pattern after it
-            // must not narrow access down to that one pattern.
-            if !user.allkeys && !user.key_patterns.iter().any(|p| p == pattern) {
-                user.key_patterns.push(pattern.to_string());
-            }
-        }
-        _ => {
-            return Err(format!("ERR unrecognized ACL rule '{rule}'"));
-        }
+        add_password_hash(user, sha256_hash(password));
+    } else if let Some(password) = rule.strip_prefix('<') {
+        remove_password_hash(user, sha256_hash(password));
+    } else if let Some(hex) = rule.strip_prefix('#') {
+        // Password given by its SHA-256 hash, as ACL LIST prints it.
+        add_password_hash(user, decode_password_hash(hex)?);
+    } else if let Some(hex) = rule.strip_prefix('!') {
+        remove_password_hash(user, decode_password_hash(hex)?);
+    } else if let Some(target) = rule.strip_prefix('+') {
+        apply_command_rule(user, true, target)?;
+    } else if let Some(target) = rule.strip_prefix('-') {
+        apply_command_rule(user, false, target)?;
+    } else if let Some(pattern) = rule.strip_prefix('&') {
+        add_glob_pattern(
+            user.allchannels,
+            &mut user.channel_patterns,
+            pattern,
+            "channel",
+        )?;
+    } else if let Some(pattern) = rule.strip_prefix('~') {
+        add_glob_pattern(user.allkeys, &mut user.key_patterns, pattern, "key")?;
+    } else {
+        return Err(format!("ERR unrecognized ACL rule '{rule}'"));
     }
     Ok(())
 }
@@ -493,10 +512,9 @@ pub fn apply_rule(user: &mut AclUser, rule: &str) -> Result<(), String> {
 ///
 /// `cmd_name` must already be lowercase (as returned by `Command::acl_name`).
 /// Returns `None` if allowed, or `Some(Frame::Error(...))` if denied.
-/// The caller should check `allcommands && allkeys && allchannels` before
-/// calling this function as a fast path — this function handles the
-/// detailed checks.
-pub fn check_permission(
+/// Callers should check `allcommands && allkeys && allchannels` first as a
+/// fast path; this function handles the detailed checks.
+pub(crate) fn check_permission(
     user: &AclUser,
     cmd: &ember_protocol::Command,
     cmd_name: &str,
@@ -590,10 +608,10 @@ fn format_patterns(prefix: char, all: bool, patterns: &[String]) -> Vec<String> 
     }
 }
 
-/// Shared ACL state. Protected by RwLock — writes happen only on
-/// ACL SETUSER/DELUSER/LOAD (admin operations) and denial logging, reads on AUTH.
+/// Shared ACL state protected by an RwLock. Writes happen only on
+/// ACL SETUSER/DELUSER/LOAD (admin operations) and denial logging; reads on AUTH.
 #[derive(Debug)]
-pub struct AclState {
+pub(crate) struct AclState {
     users: HashMap<String, AclUser>,
     log: VecDeque<AclLogEntry>,
 }
@@ -939,15 +957,6 @@ impl Acl {
         self.users.read()
     }
 
-    /// Changes the users under the write lock and bumps the generation.
-    /// Returns `None` if the lock is poisoned.
-    fn modify<T>(&self, change: impl FnOnce(&mut AclState) -> T) -> Option<T> {
-        let mut users = self.users.write().ok()?;
-        let result = change(&mut users);
-        self.generation.fetch_add(1, Ordering::Release);
-        Some(result)
-    }
-
     /// Runs a fallible mutation under the write lock, bumping the generation
     /// only when `change` returns `Ok`.
     fn try_modify<T, E>(
@@ -1038,18 +1047,18 @@ pub fn run_admin_command(acl: &Acl, cmd: ember_protocol::Command) -> Frame {
                 .get_user_detail(&username)
                 .unwrap_or_else(|| Frame::Error(format!("ERR no such user '{username}'")))
         }),
-        Command::AclSetUser { username, rules } => {
-            acl.modify(|state| match state.set_user(&username, &rules) {
+        Command::AclSetUser { username, rules } => acl
+            .try_modify(|state| state.set_user(&username, &rules))
+            .map(|res| match res {
                 Ok(()) => Frame::Simple("OK".into()),
                 Err(msg) => Frame::Error(msg),
-            })
-        }
-        Command::AclDelUser { usernames } => {
-            acl.modify(|state| match state.del_users(&usernames) {
+            }),
+        Command::AclDelUser { usernames } => acl
+            .try_modify(|state| state.del_users(&usernames))
+            .map(|res| match res {
                 Ok(count) => Frame::Integer(count as i64),
                 Err(msg) => Frame::Error(msg),
-            })
-        }
+            }),
         Command::AclCat { category } => Some(handle_acl_cat(category.as_deref())),
         Command::AclLog { count, reset } => {
             if reset {
@@ -1099,7 +1108,7 @@ static ACL_FILE_LOCK: Mutex<()> = Mutex::new(());
 /// (`.tmp` + `sync_all` + rename + parent directory fsync).
 ///
 /// Designed to run inside `tokio::task::spawn_blocking`.
-pub fn save_to_file(acl: &Acl, path: &Path) -> Result<(), String> {
+pub(crate) fn save_to_file(acl: &Acl, path: &Path) -> Result<(), String> {
     let _guard = ACL_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let contents = {
         let state = acl.read().map_err(|_| LOCK_POISONED.to_string())?;
@@ -1107,7 +1116,7 @@ pub fn save_to_file(acl: &Acl, path: &Path) -> Result<(), String> {
         buf.push('\n');
         buf
     };
-    write_acl_file_atomic(path, contents.as_bytes())
+    crate::atomic_file::write_file_atomic(path, contents.as_bytes())
         .map_err(|e| format!("ERR There was an error trying to save the ACLs: {e}"))
 }
 
@@ -1115,7 +1124,7 @@ pub fn save_to_file(acl: &Acl, path: &Path) -> Result<(), String> {
 /// in `acl`, and bumps both `acl.generation` and every user's `credential_epoch`.
 ///
 /// Designed to run inside `tokio::task::spawn_blocking`.
-pub fn load_from_file(acl: &Acl, path: &Path) -> Result<(), String> {
+pub(crate) fn load_from_file(acl: &Acl, path: &Path) -> Result<(), String> {
     let _guard = ACL_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let contents = std::fs::read_to_string(path).map_err(|e| {
         format!(
@@ -1128,71 +1137,6 @@ pub fn load_from_file(acl: &Acl, path: &Path) -> Result<(), String> {
         Some(Err(e)) => Err(format!("ERR {e}")),
         None => Err(LOCK_POISONED.to_string()),
     }
-}
-
-/// Replaces `path` with `contents` atomically through a `0o600` temp file,
-/// `sync_all`, rename, and parent directory sync. Preserves existing file
-/// permissions when `path` already exists.
-fn write_acl_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    struct TempFileGuard {
-        path: PathBuf,
-        armed: bool,
-    }
-
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
-    let existing_perms = match std::fs::metadata(path) {
-        Ok(meta) => Some(meta.permissions()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-    let _ = std::fs::remove_file(&tmp_path);
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&tmp_path)?;
-    let mut guard = TempFileGuard {
-        path: tmp_path,
-        armed: true,
-    };
-
-    file.write_all(contents)?;
-    if let Some(perms) = existing_perms {
-        file.set_permissions(perms)?;
-    }
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&guard.path, path)?;
-    guard.armed = false;
-
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(dir_file) = std::fs::File::open(dir) {
-            let _ = dir_file.sync_all();
-        }
-    }
-
-    Ok(())
 }
 
 /// Handles the ACL CAT command.
@@ -1458,7 +1402,7 @@ mod tests {
             nx: false,
             xx: false,
         };
-        // SET has WRITE category — should be denied
+        // SET has WRITE category, so it must be denied.
         let result = check_permission(&user, &cmd, "set", cat::WRITE | cat::STRING | cat::SLOW);
         assert!(result.is_some());
     }
@@ -1505,7 +1449,7 @@ mod tests {
 
     #[test]
     fn permission_check_covers_keys_of_every_command() {
-        // these commands used to skip the key check entirely
+        // Verify both primary keys and secondary source keys are checked.
         let mut user = AclUser::unrestricted();
         user.allkeys = false;
         user.key_patterns = vec!["user:*".into()];
@@ -2019,7 +1963,7 @@ mod tests {
         let path = dir.path().join("users.acl");
 
         let acl = Acl::new(AclState::new(None));
-        acl.modify(|s| {
+        acl.try_modify(|s| {
             s.set_user(
                 "alice",
                 &[
@@ -2030,8 +1974,9 @@ mod tests {
                     "&news.*".into(),
                 ],
             )
-            .unwrap();
-        });
+        })
+        .unwrap()
+        .unwrap();
         save_to_file(&acl, &path).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("user alice "));
@@ -2063,5 +2008,40 @@ mod tests {
         assert!(load_from_file(&acl, &path).is_err());
         assert_eq!(acl.generation(), gen_mid);
         assert!(authenticate(&acl, "alice", "pw1").is_ok());
+    }
+
+    #[test]
+    fn failed_admin_mutations_do_not_bump_generation() {
+        let acl = Acl::new(AclState::new(None));
+        let gen0 = acl.generation();
+
+        let err = run_admin_command(
+            &acl,
+            ember_protocol::Command::AclSetUser {
+                username: "alice".into(),
+                rules: vec!["on".into(), "bogusrule".into()],
+            },
+        );
+        assert!(matches!(err, Frame::Error(_)));
+        assert_eq!(acl.generation(), gen0);
+
+        let err = run_admin_command(
+            &acl,
+            ember_protocol::Command::AclDelUser {
+                usernames: vec!["default".into()],
+            },
+        );
+        assert!(matches!(err, Frame::Error(_)));
+        assert_eq!(acl.generation(), gen0);
+
+        let ok = run_admin_command(
+            &acl,
+            ember_protocol::Command::AclSetUser {
+                username: "alice".into(),
+                rules: vec!["on".into(), ">secret".into()],
+            },
+        );
+        assert_eq!(ok, Frame::Simple("OK".into()));
+        assert_eq!(acl.generation(), gen0 + 1);
     }
 }
