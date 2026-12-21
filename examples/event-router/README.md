@@ -1,39 +1,39 @@
-# event router
+# Event router
 
-a multi-tenant SaaS event bus. each tenant's services publish domain events (`order.placed`, `payment.failed`, `user.created`) and subscribers receive only their tenant's events using pattern subscriptions.
+A multi-tenant event bus where each tenant's services publish domain events (`order.placed`, `payment.failed`, `user.created`) and subscribers receive only their own tenant's stream through pattern subscriptions.
 
-this example uses **redis-py unchanged** over the RESP3 port — no gRPC client, no ember-specific code. it demonstrates that any redis-compatible client works with ember out of the box.
+This example uses `redis-py` directly over the RESP3 port on `6379`, without a custom client library, showing standard Redis client compatibility with Ember.
 
-## how it works
+## How it works
 
-producers publish to channels named `events:{acme}:order.placed`. the hash-tag notation (`{acme}`) is conventional; ember routes based on the full channel name.
+Producers publish to channels named `events:{acme}:order.placed` (covering three tenants: `acme`, `globex`, and `initech`). The `{acme}` hash tag follows standard naming conventions; Ember routes pub/sub messages by the full channel name.
 
-subscribers call `PSUBSCRIBE events:{acme}:*` and receive only acme events, regardless of how many other tenants are active. when a consumer starts late, it fetches the most recent event on each channel from a short-lived string key (`last:events:{tenant}:...`) that the producer sets with a 5-minute TTL.
+Subscribers run `PSUBSCRIBE events:{acme}:*` and receive only `acme` events even while other tenants publish concurrently. When a consumer starts late, it reads the most recent event per channel from a string key (`last:events:{tenant}:...`) written by the producer with a 5-minute TTL.
 
-`PUBSUB CHANNELS` and `PUBSUB NUMSUB` let you inspect which channels are active and how many subscribers each has at any point.
+`PUBSUB CHANNELS` and `PUBSUB NUMSUB` report active channels and subscriber counts at any point.
 
-## run it
+## Running the example
 
-in three terminals:
+Start the producer and two tenant consumers in separate terminals:
 
 ```sh
-# terminal 1 — publish events for all three tenants
+# terminal 1: publish events for all three tenants
 cd examples/event-router
 pip install -r requirements.txt
 python producer.py
 
-# terminal 2 — consume only acme events
+# terminal 2: consume only acme events
 python consumer.py acme
 
-# terminal 3 — consume only globex events
+# terminal 3: consume only globex events
 python consumer.py globex
 ```
 
-## what to look for
+## Expected behavior
 
-each consumer sees only its own tenant's events even though the producer is publishing to all three simultaneously. swap consumer.py against a real redis instance (just change `host` to your redis address) and the output is identical — ember is a drop-in replacement at the protocol level.
+Each consumer prints only events for its assigned tenant while the producer publishes across all three. Pointing `consumer.py` and `producer.py` at a standard Redis server produces the same output.
 
-to inspect active channels while the producer is running:
+While the producer is running, you can inspect active channels with `redis-cli`:
 
 ```sh
 redis-cli -p 6379 PUBSUB CHANNELS 'events:*'

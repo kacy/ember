@@ -1,35 +1,35 @@
-# semantic search
+# Semantic search
 
-an e-commerce product catalog showing how to pair HNSW vector search (**VADD_BATCH** / **VSIM**) with hash metadata (**HSET** / **HGETALL**) and a TTL string cache (**SET** / **GET**).
+An e-commerce product catalog pairing HNSW vector search (`VADD_BATCH` and `VSIM`) with hash metadata (`HSET` and `HGETALL`) and a TTL string cache (`SET` and `GET`).
 
-## how it works
+## How it works
 
-each product is stored in two places:
+Each product is stored under two keys:
 
-- **HSET** `product:{id}` — name, category, price, description
-- **VADD_BATCH** `products:vecs` — 128-dimensional embedding of the product text
+- `product:{id}` stores the product's `name`, `category`, `price`, and `description` via `HSET`.
+- `products:vecs` stores a 128-dimensional embedding of the product text via `VADD_BATCH`.
 
-on a search query the demo:
+For each incoming query, the script:
 
-1. checks a **string cache** (`SET` with 60-second TTL) for a recent identical query
-2. on a cache miss, runs **VSIM** to find the 5 nearest embeddings
-3. fetches full metadata with **HGETALL** for each match
-4. stores the result in the cache before returning
+1. Checks a string cache (`SET` with a 60-second TTL) for a recent identical query.
+2. On a cache miss, runs `VSIM` to find the 5 nearest embeddings.
+3. Fetches metadata for each match with `HGETALL`.
+4. Stores the serialized results in the string cache before returning them.
 
-the second identical query hits the string cache and returns in microseconds rather than going through the HNSW index.
+A repeated identical query reads straight from the string cache in microseconds, skipping the HNSW search.
 
-> in a real system the embeddings would come from sentence-transformers or the openai embeddings api so queries match by meaning (e.g. "warm gear for winter camping" surfacing sleeping bags and down jackets). to stay self-contained and offline, `embed()` here generates deterministic SHA-256-seeded unit vectors — the same text always maps to the same vector, so rankings and low cosine similarities reflect random 128-dim geometry rather than true semantic relevance.
+> In production, embeddings come from a model such as `sentence-transformers` or the OpenAI embeddings API so queries match by meaning (for example, "warm gear for winter camping" surfacing sleeping bags and down jackets). To stay offline and self-contained, `embed()` here generates deterministic SHA-256-seeded unit vectors. The same text always maps to the same vector, so the printed rankings and low cosine scores come from random 128-dimensional geometry instead of semantic similarity.
 
-## run it
+## Running the example
 
-start ember with both the `grpc` and `vector` features enabled:
+Build and start Ember with both `grpc` and `vector` enabled:
 
 ```sh
 cargo build --release --features grpc,vector
 ./target/release/ember-server
 ```
 
-then run the demo:
+Then run the demo:
 
 ```sh
 cd examples/semantic-search
@@ -37,11 +37,11 @@ pip install -r requirements.txt
 python main.py
 ```
 
-## what to look for
+## Expected output
 
-the first run of a query shows the vsim search time (typically a few milliseconds) along with the top-5 nearest neighbors and their cosine similarity scores. repeat the same query and the timing drops to sub-millisecond — the cache line shows `cache hit` and prints the cached results directly:
+The first run prints the `VSIM` search latency (typically a few milliseconds) along with the top 5 matches and their cosine similarity scores. Running the same query again hits the cache and drops to sub-millisecond latency:
 
-```
+```text
 query: "warm gear for winter camping"  [4.31ms — vsim search, cached for 60s]
   1. Emergency bivy sack (camping) — $19.99  similarity=0.142
   2. Alpine sleeping bag (camping) — $199.99  similarity=0.098
@@ -54,4 +54,4 @@ query: "warm gear for winter camping"  [0.18ms — cache hit]
   ...
 ```
 
-*(the illustrative similarity values above reflect the deterministic demo pseudo-embeddings; swapping `embed()` for a real embedding model yields semantic matches with much higher cosine similarity.)*
+The similarity scores above come from the deterministic demo pseudo-embeddings. Swapping `embed()` for a real embedding model produces semantic matches with higher cosine similarity.

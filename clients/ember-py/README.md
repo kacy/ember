@@ -1,8 +1,8 @@
 # ember-py
 
-Python gRPC client for the [ember](https://github.com/kacy/ember) cache server. Implements all 130 RPCs in `proto/ember/v1/ember.proto`, including bidirectional streaming `Pipeline`.
+Python gRPC client for [Ember](https://github.com/kacy/ember), covering all 130 RPCs in `proto/ember/v1/ember.proto` and bidirectional streaming via `Pipeline`.
 
-## installation
+## Installation
 
 ```bash
 pip install ember-py
@@ -15,7 +15,7 @@ cd clients/ember-py
 pip install -e ".[dev]"
 ```
 
-## quickstart
+## Quick start
 
 ```python
 from ember import EmberClient
@@ -25,9 +25,9 @@ with EmberClient("localhost:6380") as client:
     print(client.get("greeting"))  # b"hello world"
 ```
 
-## pipelining
+## Pipelining
 
-Batch commands over a single bidirectional gRPC `Pipeline` stream using the context manager or fluent chaining:
+Batch multiple commands over one bidirectional gRPC `Pipeline` stream using the context manager or chained calls:
 
 ```python
 with client.pipeline() as pipe:
@@ -37,9 +37,9 @@ with client.pipeline() as pipe:
     results = pipe.execute()  # [True, b"hello", 1]
 ```
 
-Use `pipe.add(ember_pb2.PipelineRequest(...))` for any raw `PipelineRequest`. Pass `execute(raise_on_error=False)` to receive `PipelineError` instances inline instead of raising on the first command error.
+Use `pipe.add(ember_pb2.PipelineRequest(...))` to queue any raw `PipelineRequest`. Pass `execute(raise_on_error=False)` to return `PipelineError` instances inline instead of raising on the first failed command.
 
-## authentication & tls
+## Authentication and TLS
 
 ```python
 client = EmberClient("localhost:6380", username="alice", password="secret")
@@ -48,9 +48,11 @@ with open("ca.crt", "rb") as f:
     secure = EmberClient("localhost:6380", root_certificates=f.read())
 ```
 
-## typed errors
+Pass `tls=True` to connect over TLS using the system CA certificates, or pass `root_certificates` with PEM bytes for a custom CA.
 
-gRPC errors are wrapped into `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`) while preserving `code`, `details`, and the original `grpc.RpcError` as `cause` / `__cause__`:
+## Typed errors
+
+gRPC errors are wrapped in `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`) while keeping `code`, `details`, and the original `grpc.RpcError` as `cause` and `__cause__`:
 
 ```python
 from ember import AclError, AuthError, EmberError, OutOfMemoryError, WrongTypeError
@@ -65,9 +67,9 @@ except EmberError as err:
     print("ember error:", err.code, err.details)
 ```
 
-## connection pooling
+## Connection pooling
 
-Use `EmberPool` to distribute multi-threaded calls across `N` independent gRPC channels via thread-safe round-robin:
+Use `EmberPool` to spread multi-threaded calls across `N` independent gRPC channels with thread-safe round-robin selection (default `size=4`):
 
 ```python
 from ember import EmberPool
@@ -77,23 +79,27 @@ with EmberPool("localhost:6380", size=4, password="secret") as pool:
     print(pool.client().get("greeting"))
 ```
 
+`len(pool)` returns the number of underlying channels, and `pool.close()` closes all of them.
+
 ## API reference
 
-`EmberClient` exposes full 130/130 RPC parity with `proto/ember/v1/ember.proto`:
+`EmberClient` covers all 130 RPCs in `proto/ember/v1/ember.proto`:
 
-- **strings**: `get`, `set`, `mget`, `mset`, `getset`, `msetnx`, `incr`, `incr_by`, `decr`, `decr_by`, `incr_by_float`, `append`, `strlen`, `getdel`, `getex`, `getrange`, `setrange`
-- **bitmaps**: `getbit`, `setbit`, `bitcount`, `bitpos`, `bitop`
-- **keys**: `delete`, `unlink`, `exists`, `expire`, `pexpire`, `persist`, `ttl`, `pttl`, `expiretime`, `pexpiretime`, `expireat`, `pexpireat`, `type`, `keys`, `rename`, `scan`, `copy`, `randomkey`, `touch`
-- **lists**: `lpush`, `rpush`, `lpop`, `rpop`, `lrange`, `llen`, `lindex`, `lset`, `ltrim`, `linsert`, `lrem`, `lpos`, `lmove`, `lmpop`
-- **hashes**: `hset`, `hget`, `hgetall`, `hdel`, `hexists`, `hlen`, `hincrby`, `hkeys`, `hvals`, `hmget`, `hscan`, `hrandfield`
-- **sets**: `sadd`, `srem`, `smembers`, `sismember`, `scard`, `sunion`, `sinter`, `sdiff`, `sunionstore`, `sinterstore`, `sdiffstore`, `srandmember`, `spop`, `smismember`, `sscan`, `smove`, `sintercard`
-- **sorted sets**: `zadd`, `zrem`, `zscore`, `zrank`, `zrevrank`, `zcard`, `zrange`, `zrevrange`, `zcount`, `zincrby`, `zrangebyscore`, `zrevrangebyscore`, `zpopmin`, `zpopmax`, `zdiff`, `zinter`, `zunion`, `zscan`, `zmpop`, `zrandmember`
-- **vectors**: `vadd`, `vadd_batch`, `vsim`, `vrem`, `vget`, `vcard`, `vdim`, `vinfo`
-- **pub/sub**: `publish`, `subscribe`, `pubsub_channels`, `pubsub_numsub`, `pubsub_numpat`
-- **server & slowlog**: `ping`, `echo`, `flushdb`, `dbsize`, `info`, `bgsave`, `bgrewriteaof`, `time`, `lastsave`, `slowlog_get`, `slowlog_len`, `slowlog_reset`
-- **streaming**: `pipeline()` -> `Pipeline`
+| Category | Methods |
+|----------|---------|
+| Strings | `get`, `set`, `mget`, `mset`, `getset`, `msetnx`, `incr`, `incr_by`, `decr`, `decr_by`, `incr_by_float`, `append`, `strlen`, `getdel`, `getex`, `getrange`, `setrange` |
+| Bitmaps | `getbit`, `setbit`, `bitcount`, `bitpos`, `bitop` |
+| Keys | `delete`, `unlink`, `exists`, `expire`, `pexpire`, `persist`, `ttl`, `pttl`, `expiretime`, `pexpiretime`, `expireat`, `pexpireat`, `type`, `keys`, `rename`, `scan`, `copy`, `randomkey`, `touch` |
+| Lists | `lpush`, `rpush`, `lpop`, `rpop`, `lrange`, `llen`, `lindex`, `lset`, `ltrim`, `linsert`, `lrem`, `lpos`, `lmove`, `lmpop` |
+| Hashes | `hset`, `hget`, `hgetall`, `hdel`, `hexists`, `hlen`, `hincrby`, `hkeys`, `hvals`, `hmget`, `hscan`, `hrandfield` |
+| Sets | `sadd`, `srem`, `smembers`, `sismember`, `scard`, `sunion`, `sinter`, `sdiff`, `sunionstore`, `sinterstore`, `sdiffstore`, `srandmember`, `spop`, `smismember`, `sscan`, `smove`, `sintercard` |
+| Sorted sets | `zadd`, `zrem`, `zscore`, `zrank`, `zrevrank`, `zcard`, `zrange`, `zrevrange`, `zcount`, `zincrby`, `zrangebyscore`, `zrevrangebyscore`, `zpopmin`, `zpopmax`, `zdiff`, `zinter`, `zunion`, `zscan`, `zmpop`, `zrandmember` |
+| Vectors | `vadd`, `vadd_batch`, `vsim`, `vrem`, `vget`, `vcard`, `vdim`, `vinfo` |
+| Pub/sub | `publish`, `subscribe`, `pubsub_channels`, `pubsub_numsub`, `pubsub_numpat` |
+| Server and slowlog | `ping`, `echo`, `flushdb`, `dbsize`, `info`, `bgsave`, `bgrewriteaof`, `time`, `lastsave`, `slowlog_get`, `slowlog_len`, `slowlog_reset` |
+| Streaming | `pipeline()` (returns `Pipeline`) |
 
-## development
+## Development
 
 Run unit tests:
 
@@ -107,7 +113,7 @@ Run live-server integration tests against a running `ember-server --grpc-port 63
 EMBER_TEST_ADDR=127.0.0.1:6380 pytest -v
 ```
 
-Regenerate protobuf stubs after changing `proto/ember/v1/ember.proto`:
+Regenerate protobuf stubs after editing `proto/ember/v1/ember.proto`:
 
 ```bash
 make proto-gen

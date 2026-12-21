@@ -1,18 +1,18 @@
 # ember-client
 
-async Rust client for [ember](https://github.com/kacy/ember), a low-latency distributed cache.
+Async Rust RESP3 client for [Ember](https://github.com/kacy/ember).
 
-## features
+## Overview
 
-- typed API for common commands (strings, keys, lists, hashes, sets, sorted sets, bitmaps, server/config/ACL/client, pub/sub, slowlog)
-- async connection pooling (`Pool`, `PoolConfig`, `PooledClient`, `PoolStatus`)
-- pipelining to batch commands into a single round trip
-- optional TLS via the `tls` cargo feature (enabled by default)
-- optional vector commands via the `vector` cargo feature
-- binary-safe values: inputs accept `&str`, `String`, `Vec<u8>`, or `bytes::Bytes`, and outputs return `Bytes`
-- dedicated `Subscriber` type for pub/sub with typed message frames
+- Typed API for strings, keys, lists, hashes, sets, sorted sets, bitmaps, server/config/ACL/client, pub/sub, and slowlog commands.
+- Async connection pooling via `Pool`, `PoolConfig`, `PooledClient`, and `PoolStatus`.
+- Pipelining to batch multiple commands into a single network round trip.
+- Optional TLS via the `tls` Cargo feature (enabled by default).
+- Optional vector commands via the `vector` Cargo feature.
+- Binary-safe values: inputs accept `&str`, `String`, `Vec<u8>`, or `bytes::Bytes`, and outputs return `Bytes`.
+- Dedicated `Subscriber` type for pub/sub with typed message frames.
 
-## quick start
+## Quick start
 
 ```toml
 [dependencies]
@@ -36,9 +36,9 @@ async fn main() -> Result<(), ember_client::ClientError> {
 }
 ```
 
-## connection pooling
+## Connection pooling
 
-`Pool` manages a bounded set of reusable connections backed by a Tokio semaphore and a LIFO idle queue. cloning a `Pool` is cheap and shares the same connection limit across tasks.
+`Pool` manages a bounded set of reusable connections backed by a Tokio semaphore and a LIFO idle queue. Cloning a `Pool` is cheap and shares the same connection limit across tasks.
 
 ```rust
 use std::time::Duration;
@@ -63,15 +63,15 @@ async fn main() -> Result<(), ember_client::ClientError> {
 }
 ```
 
-`PoolConfig` defaults to `max_size = 16` (`0` is clamped to `1`), `acquire_timeout = 5s`, `idle_timeout = Some(60s)`, and `test_on_checkout = false`. builder methods cover auth (`with_password`, `with_username`, `with_credentials`), TLS (`with_tls`), per-connection timeouts (`with_client_config`), and pool sizing/health (`with_max_size`, `with_acquire_timeout`, `with_idle_timeout`, `with_test_on_checkout`).
+`PoolConfig` defaults to `max_size = 16` (`0` is clamped to `1`), `acquire_timeout = 5s`, `idle_timeout = Some(60s)`, and `test_on_checkout = false`. Builder methods configure authentication (`with_password`, `with_username`, `with_credentials`), TLS (`with_tls`), per-connection timeouts (`with_client_config`), and pool sizing and health checks (`with_max_size`, `with_acquire_timeout`, `with_idle_timeout`, `with_test_on_checkout`).
 
 `Pool::status()` returns a `PoolStatus` snapshot (`size`, `available`, `max_size`), and `Pool::config()` returns `&PoolConfig`.
 
-`PooledClient` implements `Deref<Target = Client>` and `DerefMut`, so every typed command method works directly. broken connections are discarded on drop rather than recycled; callers can also inspect `is_broken()`, call `mark_broken()` to dispose a connection on drop, or call `detach()` to take ownership of the underlying `Client` (for example before `subscribe` or `psubscribe`).
+`PooledClient` implements `Deref<Target = Client>` and `DerefMut`, so every typed command method works directly on a checked-out connection. Broken connections are discarded on drop instead of returning to the idle queue. Callers can also inspect `is_broken()`, call `mark_broken()` to force disposal on drop, or call `detach()` to take ownership of the underlying `Client` (for example before calling `subscribe` or `psubscribe`).
 
-## pipelining
+## Pipelining
 
-send multiple commands in a single network round trip:
+Send multiple commands in one network round trip:
 
 ```rust
 use ember_client::{Client, Pipeline};
@@ -96,11 +96,11 @@ async fn main() -> Result<(), ember_client::ClientError> {
 }
 ```
 
-## commands
+## Commands
 
-### strings
+### Strings
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `get` | `get(key)` | `Option<Bytes>` |
 | `set` | `set(key, value)` | `()` |
@@ -124,9 +124,9 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `mset` | `mset(&[(key, value), ...])` | `()` |
 | `msetnx` | `msetnx(&[(key, value), ...])` | `bool` (false if any key exists) |
 
-### keys
+### Keys
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `del` | `del(&[key, ...])` | `i64` (count deleted) |
 | `unlink` | `unlink(&[key, ...])` | `i64` |
@@ -136,10 +136,10 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `expireat` | `expireat(key, timestamp)` | `bool` |
 | `pexpireat` | `pexpireat(key, timestamp_ms)` | `bool` |
 | `persist` | `persist(key)` | `bool` |
-| `ttl` | `ttl(key)` | `i64` (-2 missing, -1 no expiry) |
+| `ttl` | `ttl(key)` | `i64` (`-2` missing, `-1` no expiry) |
 | `pttl` | `pttl(key)` | `i64` |
-| `expiretime` | `expiretime(key)` | `i64` (unix seconds, -1 or -2 if no expiry/missing) |
-| `pexpiretime` | `pexpiretime(key)` | `i64` (unix millis) |
+| `expiretime` | `expiretime(key)` | `i64` (Unix seconds, `-1` or `-2` if no expiry or missing) |
+| `pexpiretime` | `pexpiretime(key)` | `i64` (Unix milliseconds) |
 | `key_type` | `key_type(key)` | `String` |
 | `keys` | `keys(pattern)` | `Vec<Bytes>` |
 | `rename` | `rename(key, newkey)` | `()` |
@@ -150,9 +150,9 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `object_encoding` | `object_encoding(key)` | `Option<String>` |
 | `scan` | `scan(cursor, count, pattern)` | `ScanPage` |
 
-### lists
+### Lists
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `lpush` | `lpush(key, &[value, ...])` | `i64` (new length) |
 | `rpush` | `rpush(key, &[value, ...])` | `i64` |
@@ -171,9 +171,9 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `lmove` | `lmove(source, destination, src_dir, dst_dir)` | `Option<Bytes>` |
 | `lmpop` | `lmpop(&[key, ...], direction, count)` | `Option<(String, Vec<Bytes>)>` |
 
-### hashes
+### Hashes
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `hset` | `hset(key, &[(field, value), ...])` | `i64` (new fields added) |
 | `hget` | `hget(key, field)` | `Option<Bytes>` |
@@ -190,9 +190,9 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `hrandfield_withvalues` | `hrandfield_withvalues(key, count)` | `Vec<(Bytes, Bytes)>` |
 | `hscan` | `hscan(key, cursor, count, pattern)` | `HashScanPage` |
 
-### sets
+### Sets
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `sadd` | `sadd(key, &[member, ...])` | `i64` (new members) |
 | `srem` | `srem(key, &[member, ...])` | `i64` |
@@ -209,12 +209,12 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `sunionstore` | `sunionstore(dest, &[key, ...])` | `i64` |
 | `sinterstore` | `sinterstore(dest, &[key, ...])` | `i64` |
 | `sdiffstore` | `sdiffstore(dest, &[key, ...])` | `i64` |
-| `sintercard` | `sintercard(&[key, ...], limit)` | `i64` (`None` = no limit) |
+| `sintercard` | `sintercard(&[key, ...], limit)` | `i64` (`None` means no limit) |
 | `sscan` | `sscan(key, cursor, count, pattern)` | `SetScanPage` |
 
-### sorted sets
+### Sorted sets
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `zadd` | `zadd(key, &[(score, member), ...])` | `i64` (new members) |
 | `zrange` | `zrange(key, start, stop)` | `Vec<Bytes>` |
@@ -239,9 +239,9 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `zrandmember_withscores` | `zrandmember_withscores(key, count)` | `Vec<(Bytes, f64)>` |
 | `zscan` | `zscan(key, cursor, count, pattern)` | `ZScanPage` |
 
-### bitmaps
+### Bitmaps
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `getbit` | `getbit(key, offset)` | `bool` |
 | `setbit` | `setbit(key, offset, value)` | `bool` (previous bit value) |
@@ -249,9 +249,9 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `bitpos` | `bitpos(key, bit, range)` | `i64` (position of first matching bit, or `-1`) |
 | `bitop` | `bitop(op, dest, &[key, ...])` | `i64` (length of result string; `op` is `BitOp`) |
 
-### server, config, client, and ACL
+### Server, config, client, and ACL
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `ping` | `ping()` | `()` |
 | `echo` | `echo(message)` | `Bytes` |
@@ -272,17 +272,17 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `config_get` | `config_get(pattern)` | `Vec<(String, String)>` |
 | `config_set` | `config_set(param, value)` | `()` |
 
-### slowlog
+### Slowlog
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `slowlog_get` | `slowlog_get(count)` | `Vec<SlowlogEntry>` |
 | `slowlog_len` | `slowlog_len()` | `i64` |
 | `slowlog_reset` | `slowlog_reset()` | `()` |
 
-### pub/sub
+### Pub/sub
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `publish` | `publish(channel, message)` | `i64` (receivers) |
 | `pubsub_channels` | `pubsub_channels(pattern)` | `Vec<Bytes>` |
@@ -291,15 +291,15 @@ async fn main() -> Result<(), ember_client::ClientError> {
 | `subscribe` | `subscribe(&[channel, ...])` (consumes `self`) | `Subscriber` |
 | `psubscribe` | `psubscribe(&[pattern, ...])` (consumes `self`) | `Subscriber` |
 
-### raw
+### Raw commands
 
 ```rust
 client.send(&["COMMAND", "arg1", "arg2"]).await?;
 ```
 
-## pub/sub
+## Pub/sub subscriptions
 
-`subscribe` and `psubscribe` consume the `Client` and return a dedicated `Subscriber` handle so pub/sub traffic cannot be mixed with regular commands on the same connection. call `into_client` to unsubscribe from all active channels and patterns and reclaim the `Client`.
+`subscribe` and `psubscribe` consume the `Client` and return a `Subscriber` handle so pub/sub frames cannot mix with regular commands on the same connection. Call `into_client` to unsubscribe from all active channels and patterns and recover the `Client`.
 
 ```rust
 use ember_client::Client;
@@ -322,17 +322,18 @@ let mut client = sub.into_client().await?;
 client.ping().await?;
 ```
 
-pattern subscriptions work the same way via `psubscribe`. the `Message` type also carries the `pattern` field when using pattern subscriptions.
+Pattern subscriptions work the same way through `psubscribe`, with `Message::pattern` populated on each received message.
 
-## vector commands
+## Vector commands
 
-requires the `vector` cargo feature:
+Enable the `vector` Cargo feature to use vector similarity commands:
 
 ```toml
+[dependencies]
 ember-client = { version = "0.4.10", features = ["vector"] }
 ```
 
-| command | signature | returns |
+| Command | Signature | Returns |
 |---------|-----------|---------|
 | `vadd` | `vadd(key, element, vector)` | `bool` |
 | `vadd_batch` | `vadd_batch(key, &[(element, vector), ...])` | `i64` |
@@ -359,7 +360,7 @@ for r in results {
 }
 ```
 
-## public types
+## Public types
 
 ### `PoolStatus`
 
@@ -442,11 +443,11 @@ pub struct SimResult {
 }
 ```
 
-## pipeline builder
+## Pipeline builder
 
-`Pipeline` methods mirror the async API. the builder is chainable and defers framing until `execute_pipeline` is called (`Pipeline::with_capacity`, `len`, `is_empty`, `clear`, and `push_cmd` are also available for building batches in loops).
+`Pipeline` methods mirror the async `Client` API. The builder is chainable and defers RESP3 framing until `execute_pipeline` is called (`Pipeline::with_capacity`, `len`, `is_empty`, `clear`, and `push_cmd` are also available when building batches in loops).
 
-| method | notes |
+| Method | Notes |
 |--------|-------|
 | `get(key)` | |
 | `set(key, value)` | |
@@ -518,27 +519,30 @@ pub struct SimResult {
 | `info(section)` | |
 | `lastsave()` | |
 | `publish(channel, message)` | |
-| `send(&[arg, ...])` | raw escape hatch (chainable) |
-| `push_cmd(&[arg, ...])` | raw escape hatch (in-place `&mut self`) |
+| `send(&[arg, ...])` | Raw escape hatch (chainable) |
+| `push_cmd(&[arg, ...])` | Raw escape hatch (in-place `&mut self`) |
 
-## errors
+## Errors
 
-`ClientError` is `#[non_exhaustive]` and covers:
+`ClientError` is `#[non_exhaustive]` and has the following variants:
 
-| variant | meaning |
+| Variant | Meaning |
 |---------|---------|
-| `Io` | TCP/TLS-level failure |
-| `Protocol` | unexpected RESP3 frame shape |
-| `Server` | server returned an error reply (`WRONGTYPE`, `NOAUTH`, etc.) |
-| `Disconnected` | server closed the connection or client was disconnected |
-| `AuthFailed` | `AUTH` rejected the provided credentials |
-| `Timeout` | connect, write, or per-frame read timed out (5 s / 30 s / 10 s defaults) |
-| `ResponseTooLarge` | reply exceeded the configurable read buffer safety cap (64 MiB default) |
-| `InvalidArgument` | caller passed invalid command arguments |
+| `Io` | TCP or TLS I/O failure |
+| `Protocol` | Unexpected RESP3 frame shape |
+| `Server` | Server error reply (`WRONGTYPE`, `NOAUTH`, etc.) |
+| `Disconnected` | Server closed the connection or client disconnected |
+| `AuthFailed` | `AUTH` rejected the credentials |
+| `Timeout` | Connect, write, or per-frame read timed out (5s, 30s, and 10s defaults) |
+| `ResponseTooLarge` | Reply exceeded the read buffer limit (64 MiB default) |
+| `InvalidArgument` | Invalid command argument passed by the caller |
 
-## tls
+## TLS
+
+TLS is enabled by default via the `tls` feature:
 
 ```toml
+[dependencies]
 ember-client = { version = "0.4.10", features = ["tls"] }
 ```
 
@@ -549,13 +553,13 @@ let tls = TlsClientConfig::new().prepare()?; // caches native root certs across 
 let mut client = Client::connect_tls("my-ember-host", 6381, &tls).await?;
 ```
 
-## related crates
+## Related crates
 
-| crate | what it does |
+| Crate | Description |
 |-------|-------------|
-| [emberkv-core](../ember-core) | storage engine, keyspace, sharding |
-| [ember-protocol](../ember-protocol) | RESP3 parsing and command dispatch |
-| [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
-| [ember-server](../ember-server) | TCP server and connection handling |
-| [ember-cluster](../ember-cluster) | distributed coordination |
-| [emberkv-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |
+| [emberkv-core](../ember-core/README.md) | Storage engine, keyspace, sharding |
+| [ember-protocol](../ember-protocol/README.md) | RESP3 parsing and command dispatch |
+| [ember-persistence](../ember-persistence/README.md) | AOF, snapshots, and crash recovery |
+| [ember-server](../ember-server/README.md) | TCP server and connection handling |
+| [ember-cluster](../ember-cluster/README.md) | Distributed coordination |
+| [emberkv-cli](../ember-cli/README.md) | Interactive CLI client (REPL, `doctor`, cluster subcommands, benchmark) |

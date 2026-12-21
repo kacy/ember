@@ -1,39 +1,37 @@
 # emberkv-core
 
-the storage engine for [ember](https://github.com/kacy/ember). owns the keyspace, data types, sharding, expiration, and memory management.
+Storage engine for [Ember](https://github.com/kacy/ember), covering the keyspace, data types, sharding, expiration, and memory accounting. Each shard runs on its own partition of keys with no cross-thread synchronization on the hot path. The Cargo package is `emberkv-core`, and the Rust library crate name is `ember_core`.
 
-each shard runs independently on its own partition of keys with no cross-thread synchronization on the hot path.
+## Modules
 
-## what's in here
+- `engine`: routes requests to shards by hashing the key's `{tag}` hash tag with 64-bit FNV-1a, supporting single-key, multi-key, and broadcast operations.
+- `shard`: single-threaded event loop per partition for command dispatch, AOF recording, active expiry and fsync ticks, blocking list and sorted-set waiters, and forkless point-in-time background snapshots. During `BGSAVE`, `BgSaveState` captures pre-mutation copies via copy-on-write, drains 256-key chunks to a `spawn_blocking` writer terminated by `SnapshotMsg::Finish`, replays `post_snapshot_aof` deltas, and finishes cleanly on shutdown via `run_prepared_until`.
+- `keyspace`: `IndexMap`-backed key-value store with O(1) random sampling, TTL tracking via `ExpirySet`, approximate LRU eviction, and lazy `WATCH` version tracking.
+- `types`: `Value` enum with `String(Bytes)`, `List(ListValue)` (`VecDeque<Bytes>` plus a running byte count), `SortedSet(Box<SortedSet>)` (`BlockList` and `AHashMap` dual index sharing `Arc<str>` members), `Hash(Box<HashValue>)` (packed byte buffer for small hashes that promotes to `IndexMap`), `Set(Box<SetValue>)` (`IndexSet`), `HyperLogLog(Box<HyperLogLog>)` (14-bit precision, 16,384 registers, sparse `Vec<u32>` promoting to a packed 12 KiB dense array past 1,024 non-zero registers, cached `AtomicU64` cardinality, deterministic MurmurHash64A hashing), plus optional `Vector(Box<VectorSet>)` (`--features vector`) and `Proto { type_name, data }` (`--features protobuf`).
+- `memory`: per-shard memory tracking and O(1) entry size estimation.
+- `expiry`: lazy (on access) and active (background sampling) TTL expiration.
 
-- `engine`: routes requests to shards by hashing the key's `{tag}` hash tag with 64-bit FNV-1a; supports single-key, multi-key, and broadcast operations
-- `shard`: single-threaded event loop per partition handling command dispatch, AOF recording, active expiry ticks, fsync ticks, blocking list and sorted-set waiters, and non-blocking forkless point-in-time background snapshots (`BgSaveState`: pre-mutation CoW capture, 256-key chunked draining to a `spawn_blocking` writer with a `SnapshotMsg::Finish` sentinel, `post_snapshot_aof` delta replay, and clean completion on shutdown via `run_prepared_until`)
-- `keyspace`: `IndexMap`-backed key-value store with O(1) random sampling, TTL tracking via `ExpirySet`, approximate LRU eviction, and lazy `WATCH` version tracking
-- `types`: `Value` enum with `String(Bytes)`, `List(ListValue)` (`VecDeque<Bytes>` + running byte count), `SortedSet(Box<SortedSet>)` (`BlockList` + `AHashMap` dual index sharing `Arc<str>` members), `Hash(Box<HashValue>)` (packed bytes for small hashes promoting to `IndexMap`), `Set(Box<SetValue>)` (`IndexSet`), plus optional `Vector(Box<VectorSet>)` (`--features vector`) and `Proto { type_name, data }` (`--features protobuf`)
-- `memory`: per-shard memory tracking and O(1) entry size estimation
-- `expiry`: lazy (on access) and active (background sampling) TTL expiration
-
-## key types
+## Usage
 
 ```rust
-use ember_core::{Engine, EngineConfig, ShardRequest, ShardResponse};
+use ember_core::{Engine, ShardRequest};
 
 // create a 4-shard engine
 let engine = Engine::new(4);
 
-// route a GET to the correct shard
+// route a GET to the owning shard
 let response = engine.route("mykey", ShardRequest::Get {
     key: "mykey".into(),
 }).await?;
 ```
 
-## related crates
+## Related crates
 
-| crate | what it does |
+| Crate | Description |
 |-------|-------------|
-| [ember-protocol](../ember-protocol) | RESP3 parsing and command dispatch |
-| [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
-| [ember-server](../ember-server) | TCP server and connection handling |
-| [ember-cluster](../ember-cluster) | distributed coordination |
-| [ember-client](../ember-client) | async Rust RESP3 client library |
-| [emberkv-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |
+| [ember-protocol](../ember-protocol/README.md) | RESP3 parsing and command dispatch |
+| [ember-persistence](../ember-persistence/README.md) | AOF, snapshots, and crash recovery |
+| [ember-server](../ember-server/README.md) | TCP server and connection handling |
+| [ember-cluster](../ember-cluster/README.md) | Distributed coordination |
+| [ember-client](../ember-client/README.md) | Async Rust RESP3 client library |
+| [emberkv-cli](../ember-cli/README.md) | Interactive CLI client (REPL, `doctor`, cluster subcommands, benchmark) |

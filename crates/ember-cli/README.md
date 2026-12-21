@@ -1,8 +1,8 @@
 # emberkv-cli
 
-interactive command-line client for [ember](https://github.com/kacy/ember). tokenizes input, sends RESP3 frames over TCP or TLS, and pretty-prints responses without client-side command validation.
+Interactive command-line client for [Ember](https://github.com/kacy/ember). The CLI tokenizes user input, sends RESP3 frames over TCP or TLS, and formats server replies without client-side command validation. The Cargo package is `emberkv-cli` and installs the `ember-cli` binary.
 
-## usage
+## Usage
 
 ```bash
 # start interactive REPL (connects to 127.0.0.1:6379)
@@ -24,11 +24,16 @@ ember-cli SET msg "hello world"
 
 # health check and diagnostic snapshot
 ember-cli doctor
+
+# poll a key every 1000ms and print changes
+ember-cli watch mykey 1000
 ```
+
+When standard input is not a terminal, `ember-cli` reads and runs commands in batch mode.
 
 ## TLS
 
-connect to a TLS-enabled server (for example on `--tls-port 6381`):
+Connect to a TLS-enabled server (for example on `--tls-port 6381`):
 
 ```bash
 # with system CA trust store
@@ -47,33 +52,33 @@ ember-cli -p 6381 --tls-insecure
 ember-cli -p 6381 --tls-insecure benchmark -n 10000
 ```
 
-## options
+## Options
 
-| flag | default | description |
+| Flag | Default | Description |
 |------|---------|-------------|
-| `-H`, `--host` | `127.0.0.1` | server hostname |
-| `-p`, `--port` | `6379` | server port |
-| `-a`, `--password` | none | password for AUTH (also `EMBER_PASSWORD`) |
-| `--password-file` | none | path to file containing AUTH password (also `EMBER_PASSWORD_FILE`) |
-| `--tls` | false | enable TLS for the connection |
-| `--tls-ca-cert` | none | path to CA certificate (PEM) for server verification (enables TLS) |
-| `--tls-insecure` | false | skip server certificate verification (enables TLS) |
+| `-H`, `--host` | `127.0.0.1` | Server hostname |
+| `-p`, `--port` | `6379` | Server port |
+| `-a`, `--password` | None | Password for `AUTH` (also `EMBER_PASSWORD`) |
+| `--password-file` | None | Path to a file containing the `AUTH` password (also `EMBER_PASSWORD_FILE`) |
+| `--tls` | `false` | Enable TLS for the connection |
+| `--tls-ca-cert` | None | Path to a PEM CA certificate for server verification (enables TLS) |
+| `--tls-insecure` | `false` | Skip server certificate verification (enables TLS) |
 
-## repl features
+## REPL behavior
 
-- dynamic command and subcommand catalog derived directly from `ember_protocol::command::table` (`COMMAND_TABLE`), overlaid with curated argument synopses and summaries (new protocol commands appear automatically with fallback examples and ACL-inferred groups)
-- tab completion for all protocol command names and subcommands
-- syntax highlighting (known commands in cyan, unknown in red, quoted strings in green)
-- inline argument hints as you type
-- command history persisted to `~/.emberkv_history` (excluding commands carrying credentials)
-- inline help (`help` for all commands, `help SET` for details)
-- automatic reconnection if the server disconnects
-- double and single quoted arguments with backslash escapes
-- 5s connect timeout and 10s read timeout to avoid hanging
+- Dynamic command and subcommand catalog derived from `ember_protocol::command::table` (`COMMAND_TABLE`), overlaid with argument synopses and summaries (new protocol commands appear automatically with fallback examples and ACL-inferred groups).
+- Tab completion for all protocol command names and subcommands.
+- Syntax highlighting (known commands in cyan, unknown in red, quoted strings in green).
+- Inline argument hints while typing.
+- Command history saved to `~/.emberkv_history` (commands carrying credentials are excluded).
+- Inline help (`help` for all commands, `help SET` for details).
+- Automatic reconnection when the server drops the connection.
+- Double-quoted and single-quoted arguments with backslash escapes.
+- 5-second connect timeout and 10-second read timeout.
 
-## doctor
+## Doctor
 
-check server health and print a one-shot diagnostic report:
+Check server health and print a one-shot diagnostic report:
 
 ```bash
 ember-cli doctor
@@ -81,11 +86,11 @@ ember-cli -H 10.0.0.1 -p 6379 -a mypassword doctor
 ember-cli -p 6381 --tls --tls-ca-cert /path/to/ca.pem doctor
 ```
 
-`doctor` connects, measures `PING` latency, fetches `INFO`, `DBSIZE`, `SLOWLOG LEN`, and `CLUSTER INFO`, and prints server metadata, client utilization, memory (used, RSS, limit), keyspace/slowlog counts, command/connection/hit-rate/eviction/OOM stats, persistence state, and cluster health. it prints `[WARN]` lines for OOM rejections, failed `BGSAVE` or `BGREWRITEAOF` runs, client usage at or above 90% of `maxclients`, and non-`ok` cluster state, and exits non-zero if connecting, authenticating, or running core commands fails.
+`doctor` connects to the server, measures `PING` latency, queries `INFO`, `DBSIZE`, `SLOWLOG LEN`, and `CLUSTER INFO`, and prints server metadata, client usage, memory (used, RSS, limit), keyspace and slowlog counts, command/connection/hit-rate/eviction/OOM stats, persistence status, and cluster health. It emits `[WARN]` lines for OOM rejections, failed `BGSAVE` or `BGREWRITEAOF` runs, client usage at or above 90% of `maxclients`, and non-`ok` cluster state. It exits non-zero if connecting, authenticating, or running the core diagnostic commands fails.
 
-## cluster subcommands
+## Cluster subcommands
 
-manage a cluster directly from the CLI without manually typing `CLUSTER` commands:
+Manage a cluster directly from the CLI without typing raw `CLUSTER` commands:
 
 ```bash
 ember-cli cluster info
@@ -96,6 +101,7 @@ ember-cli cluster myid
 ember-cli cluster meet 10.0.0.1 6379
 ember-cli cluster forget <node-id>
 ember-cli cluster addslots 0 1 2 3
+ember-cli cluster addslotsrange 0 5460
 ember-cli cluster delslots 100 200
 ember-cli cluster setslot 42 importing <node-id>
 ember-cli cluster setslot 42 migrating <node-id>
@@ -106,11 +112,15 @@ ember-cli cluster failover --force
 ember-cli cluster failover --takeover
 ember-cli cluster countkeysinslot 42
 ember-cli cluster getkeysinslot 42 10
+ember-cli cluster create 127.0.0.1:6379 127.0.0.1:6380 127.0.0.1:6381
+ember-cli cluster check 127.0.0.1:6379
+ember-cli cluster reshard 127.0.0.1:6379 --slots 100 --from <src-id> --to <dst-id>
+ember-cli cluster rebalance 127.0.0.1:6379
 ```
 
-## built-in benchmark
+## Built-in benchmark
 
-run a built-in benchmark with pipelining support and latency percentile reporting:
+Run a built-in benchmark with pipelining and latency percentile reporting:
 
 ```bash
 # basic benchmark (100k requests, 50 clients)
@@ -129,19 +139,19 @@ ember-cli benchmark -d 128 --keyspace 1000000
 ember-cli benchmark -q
 ```
 
-| flag | default | description |
+| Flag | Default | Description |
 |------|---------|-------------|
-| `-n`, `--requests` | `100,000` | total number of requests |
-| `-c`, `--clients` | `50` | concurrent client connections |
-| `-P`, `--pipeline` | `1` | commands per pipeline batch |
-| `-d`, `--data-size` | `64` | value payload size in bytes |
-| `-t`, `--tests` | `set,get` | comma-separated workloads (`set`, `get`, `ping`, etc.) |
-| `--keyspace` | `100,000` | number of unique keys |
-| `-q`, `--quiet` | false | only print summary lines |
+| `-n`, `--requests` | `100,000` | Total number of requests |
+| `-c`, `--clients` | `50` | Concurrent client connections |
+| `-P`, `--pipeline` | `1` | Commands per pipeline batch |
+| `-d`, `--data-size` | `64` | Value payload size in bytes |
+| `-t`, `--tests` | `set,get` | Comma-separated workloads (`ping`, `set`, `get`, `multi`, `lpush`, `sadd`, `zadd`, `hset`, `hget`) |
+| `--keyspace` | `100,000` | Number of unique keys |
+| `-q`, `--quiet` | `false` | Print summary lines only |
 
-output:
+Sample output:
 
-```
+```text
 === ember benchmark ===
 server:     127.0.0.1:6379
 requests:   100,000
@@ -153,24 +163,24 @@ SET: 523,809 rps    p50: 120us  p99: 410us  p99.9: 1.23ms  max: 4.56ms
 GET: 612,345 rps    p50: 100us  p99: 380us  p99.9: 1.01ms  max: 3.21ms
 ```
 
-## local commands
+## Local commands
 
-these are handled by the client and not sent to the server:
+These commands run inside the REPL and are not sent to the server:
 
-| command | description |
+| Command | Description |
 |---------|-------------|
-| `help` | show all commands grouped by category |
-| `help <command>` | show usage for a specific command |
-| `quit` / `exit` | exit the REPL |
-| `clear` | clear the terminal screen |
+| `help` | Show all commands grouped by category |
+| `help <command>` | Show usage for a specific command |
+| `quit` / `exit` | Exit the REPL |
+| `clear` | Clear the terminal screen |
 
-## related crates
+## Related crates
 
-| crate | what it does |
+| Crate | Description |
 |-------|-------------|
-| [emberkv-core](../ember-core) | storage engine, keyspace, sharding |
-| [ember-protocol](../ember-protocol) | RESP3 parsing and command dispatch |
-| [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
-| [ember-server](../ember-server) | TCP server and connection handling |
-| [ember-cluster](../ember-cluster) | distributed coordination |
-| [ember-client](../ember-client) | async Rust RESP3 client library |
+| [emberkv-core](../ember-core/README.md) | Storage engine, keyspace, sharding |
+| [ember-protocol](../ember-protocol/README.md) | RESP3 parsing and command dispatch |
+| [ember-persistence](../ember-persistence/README.md) | AOF, snapshots, and crash recovery |
+| [ember-server](../ember-server/README.md) | TCP server and connection handling |
+| [ember-cluster](../ember-cluster/README.md) | Distributed coordination |
+| [ember-client](../ember-client/README.md) | Async Rust RESP3 client library |

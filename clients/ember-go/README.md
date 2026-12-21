@@ -1,14 +1,14 @@
 # ember-go
 
-Go gRPC client for the [ember](https://github.com/kacy/ember) cache server. Implements all 130 RPCs in `proto/ember/v1/ember.proto`, including bidirectional streaming `Pipeline`.
+Go gRPC client for [Ember](https://github.com/kacy/ember), implementing all 130 RPCs in `proto/ember/v1/ember.proto` along with the bidirectional streaming `Pipeline`.
 
-## installation
+## Installation
 
 ```bash
 go get github.com/kacy/ember-go
 ```
 
-## quickstart
+## Quick start
 
 ```go
 package main
@@ -36,9 +36,9 @@ func main() {
 }
 ```
 
-## pipelining
+## Pipelining
 
-Batch commands over a single bidirectional gRPC `Pipeline` stream with typed command handles:
+Batch multiple commands over one bidirectional gRPC `Pipeline` stream using typed command handles:
 
 ```go
 pipe := client.Pipeline()
@@ -52,29 +52,29 @@ if err := pipe.Exec(ctx); err != nil {
 fmt.Println(setCmd.Val(), string(getCmd.Val()), incrCmd.Val())
 ```
 
-Use `pipe.Do(&pb.PipelineRequest{...})` to queue any raw `PipelineRequest` command. Per-command server failures (such as `WRONGTYPE`) are exposed as `*PipelineError` on the failing command handle while other commands in the batch still populate their results.
+Call `pipe.Do(&pb.PipelineRequest{...})` to queue any raw `PipelineRequest`. Per-command server failures (such as `WRONGTYPE`) are stored as `*PipelineError` on the failing command handle while other handles in the batch still receive their results. `*PipelineError` also supports `errors.Is` for `ErrWrongType`, `ErrOutOfMemory`, and `ErrInvalidArgument`.
 
-## authentication
+## Authentication
 
-Use `WithPassword` to authenticate on every request:
+Pass `WithPassword` to authenticate on every request:
 
 ```go
 client, err := ember.Dial("localhost:6380", ember.WithPassword("secret"))
 ```
 
-The password is sent as gRPC metadata (`authorization` header) on each RPC call. To log in as an ACL user, add `ember.WithUsername("alice")`.
+The password is sent in the gRPC `authorization` metadata header on each call. To authenticate as an ACL user, add `ember.WithUsername("alice")`.
 
-## tls
+## TLS
 
-A server with `tls-port` set serves gRPC over TLS only. Use `WithTLS` with a `*tls.Config` (a nil `RootCAs` trusts the system CAs):
+When a server has `tls-port` set, gRPC listens over TLS only. Pass `WithTLS` with a `*tls.Config` (a `nil` `RootCAs` trusts the system CA bundle):
 
 ```go
 client, err := ember.Dial("localhost:6380", ember.WithTLS(&tls.Config{}))
 ```
 
-## typed errors
+## Typed errors
 
-RPC errors are wrapped as `*ember.Error` with sentinel error classification (`ErrWrongType`, `ErrAuth`, `ErrPermissionDenied`, `ErrOutOfMemory`, `ErrInvalidArgument`, `ErrUnavailable`, `ErrTimeout`) while remaining compatible with `google.golang.org/grpc/status.FromError`:
+RPC errors are wrapped in `*ember.Error` with sentinel classification (`ErrWrongType`, `ErrAuth`, `ErrPermissionDenied`, `ErrOutOfMemory`, `ErrInvalidArgument`, `ErrUnavailable`, `ErrTimeout`) and stay compatible with `google.golang.org/grpc/status.FromError`:
 
 ```go
 _, err := client.LPush(ctx, "string-key", []byte("val"))
@@ -93,9 +93,9 @@ if errors.As(err, &emberErr) {
 }
 ```
 
-## connection pooling
+## Connection pooling
 
-Use `DialPool` to spread concurrent calls across `N` independent gRPC channels via lock-free atomic round-robin:
+Use `DialPool` to spread concurrent calls across `N` independent gRPC channels with lock-free atomic round-robin selection:
 
 ```go
 pool, err := ember.DialPool("localhost:6380", 4, ember.WithPassword("secret"))
@@ -107,11 +107,13 @@ defer pool.Close()
 val, err := pool.Client().Get(ctx, "greeting")
 ```
 
+`pool.Client()` returns the next `*Client` in round-robin order, `pool.Len()` returns the number of channels, and `pool.Close()` closes every channel in the pool.
+
 ## API reference
 
-All 130 gRPC RPCs are organized by command category across `strings.go`, `keys.go`, `lists.go`, `hashes.go`, `sets.go`, `zsets.go`, `vectors.go`, `pubsub.go`, `server.go`, and `pipeline.go`.
+All 130 gRPC RPCs are grouped by command category across `strings.go`, `keys.go`, `lists.go`, `hashes.go`, `sets.go`, `zsets.go`, `vectors.go`, `pubsub.go`, `server.go`, and `pipeline.go`.
 
-### strings & bitmaps
+### Strings and bitmaps
 
 ```go
 Get(ctx, key) ([]byte, error)
@@ -138,7 +140,7 @@ Bitpos(ctx, key, bit, start, end, unit, hasRange) (int64, error)
 Bitop(ctx, op, dest, keys) (int64, error)
 ```
 
-### keys
+### Keys
 
 ```go
 Del(ctx, keys...) (int64, error)
@@ -162,7 +164,7 @@ RandomKey(ctx) (*string, error)
 Touch(ctx, keys...) (int64, error)
 ```
 
-### lists
+### Lists
 
 ```go
 LPush(ctx, key, values...) (int64, error)
@@ -181,7 +183,7 @@ LMove(ctx, source, destination, srcLeft, dstLeft) ([]byte, error)
 Lmpop(ctx, left, count, keys...) (*LmpopResult, error)
 ```
 
-### hashes
+### Hashes
 
 ```go
 HSet(ctx, key, fields) (int64, error)
@@ -198,7 +200,7 @@ HScan(ctx, key, cursor, ...ScanOption) (*HScanPage, error)
 Hrandfield(ctx, key, count, withValues) ([][]byte, error)
 ```
 
-### sets
+### Sets
 
 ```go
 SAdd(ctx, key, members...) (int64, error)
@@ -220,7 +222,7 @@ Smove(ctx, source, destination, member) (bool, error)
 Sintercard(ctx, limit, keys...) (int64, error)
 ```
 
-### sorted sets
+### Sorted sets
 
 ```go
 ZAdd(ctx, key, members...) (int64, error)
@@ -246,7 +248,7 @@ Zmpop(ctx, min, count, keys...) (*ZmpopResult, error)
 Zrandmember(ctx, key, count, withScores) ([][]byte, error)
 ```
 
-### vectors
+### Vectors
 
 ```go
 VAdd(ctx, key, element, vector, ...VAddOption) (bool, error)
@@ -259,9 +261,9 @@ VDim(ctx, key) (int64, error)
 VInfo(ctx, key) (*VInfoResult, error)
 ```
 
-Vector options: `WithMetric`, `WithQuantization`, `WithConnectivity`, `WithEfConstruction`. Query options: `WithEfSearch`.
+Vector index options: `WithMetric`, `WithQuantization`, `WithConnectivity`, `WithEfConstruction`. Query option: `WithEfSearch`.
 
-### pub/sub
+### Pub/sub
 
 ```go
 Publish(ctx, channel, message) (int64, error)
@@ -271,7 +273,7 @@ PubSubNumSub(ctx, channels...) (map[string]int64, error)
 PubSubNumPat(ctx) (int64, error)
 ```
 
-### server & slowlog
+### Server and slowlog
 
 ```go
 Ping(ctx) (string, error)
@@ -290,7 +292,7 @@ SlowLogLen(ctx) (int64, error)
 SlowLogReset(ctx) error
 ```
 
-## development
+## Development
 
 Run unit tests:
 
@@ -304,7 +306,7 @@ Run live-server integration tests against a running `ember-server --grpc-port 63
 EMBER_TEST_ADDR=127.0.0.1:6380 go test -v -race ./...
 ```
 
-Regenerate protobuf stubs after changing `proto/ember/v1/ember.proto`:
+Regenerate protobuf stubs after editing `proto/ember/v1/ember.proto`:
 
 ```bash
 make proto-gen

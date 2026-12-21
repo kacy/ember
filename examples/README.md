@@ -1,30 +1,30 @@
-# examples
+# Examples
 
-four self-contained demos showing how to use ember in real applications. each targets a concrete use case where ember's capabilities provide a meaningful edge.
+Four self-contained applications demonstrating Ember over gRPC and RESP3.
 
-| example | language | features |
-|---------|----------|---------|
-| [semantic-search](./semantic-search/) | python (gRPC) | vector similarity, HSET metadata, string caching |
-| [live-leaderboard](./live-leaderboard/) | go (gRPC) | sorted sets, pub/sub push, expiring match keys |
-| [event-router](./event-router/) | python (RESP3) | pattern subscriptions, multi-tenant isolation |
-| [protobuf-profiles](./protobuf-profiles/) | python (gRPC) | protobuf serialization, field-level hash index, TTL |
+| Example | Language | Capabilities used |
+|---------|----------|-------------------|
+| [semantic-search](./semantic-search/README.md) | Python (gRPC) | Vector similarity, `HSET` metadata, string caching |
+| [live-leaderboard](./live-leaderboard/README.md) | Go (gRPC) | Sorted sets, pub/sub push, expiring match keys |
+| [event-router](./event-router/README.md) | Python (RESP3) | Pattern subscriptions, multi-tenant isolation |
+| [protobuf-profiles](./protobuf-profiles/README.md) | Python (gRPC) | Client-side protobuf serialization, field-level hash index, TTL |
 
-## prerequisites
+## Prerequisites
 
-all examples expect a running ember server.
+All four examples expect a running `ember-server` instance.
 
-the gRPC examples (`live-leaderboard`, `protobuf-profiles`) connect to port `6380` and require the `grpc` feature:
+The gRPC examples (`live-leaderboard` and `protobuf-profiles`) connect on port `6380` and require the `grpc` feature:
 
 ```sh
 cargo build --release --features grpc
 ./target/release/ember-server
 ```
 
-for `semantic-search`, also enable the `vector` feature:
+For `semantic-search`, enable both `grpc` and `vector`:
 
 ```sh
 cargo build --release --features grpc,vector
 ./target/release/ember-server
 ```
 
-the `event-router` example uses RESP3 on port `6379` and works with a default build (`cargo build --release`).
+The `event-router` example connects over RESP3 on port `6379` and works with a default build (`cargo build --release`).
