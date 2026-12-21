@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import grpc
+
 from ember.client import (
     _build_set_request,
     _build_vadd_request,
@@ -17,17 +19,29 @@ from ember.client import (
     _opt_values,
     _score_pairs,
 )
+from ember.errors import EmberError, wrap_grpc_error
 from ember.proto.ember.v1 import ember_pb2
 
 if TYPE_CHECKING:
     from ember.client import EmberClient
 
+_PIPELINE_KIND_TO_STATUS: dict[int, grpc.StatusCode] = {
+    ember_pb2.ERROR_KIND_WRONG_TYPE: grpc.StatusCode.FAILED_PRECONDITION,
+    ember_pb2.ERROR_KIND_OUT_OF_MEMORY: grpc.StatusCode.RESOURCE_EXHAUSTED,
+    ember_pb2.ERROR_KIND_INVALID_ARGUMENT: grpc.StatusCode.INVALID_ARGUMENT,
+    ember_pb2.ERROR_KIND_INTERNAL: grpc.StatusCode.INTERNAL,
+}
 
-class PipelineError(Exception):
+
+class PipelineError(EmberError):
     """Application-level error returned for a single command inside a pipeline."""
 
     def __init__(self, message: str, kind: int = 0):
-        super().__init__(message)
+        super().__init__(
+            message,
+            code=_PIPELINE_KIND_TO_STATUS.get(kind),
+            details=message,
+        )
         self.message = message
         self.kind = kind
 
@@ -107,28 +121,30 @@ class Pipeline:
             req.id = idx + 1
             requests.append(req)
 
-        stream = self._client._stub.Pipeline(
-            iter(requests),
-            metadata=self._client._metadata(),
-        )
-
         results: list[Any] = [None] * len(entries)
         seen = [False] * len(entries)
         first_error: PipelineError | None = None
 
-        for resp in stream:
-            if resp.id == 0 or resp.id > len(entries):
-                raise RuntimeError(f"ember pipeline: unexpected response id {resp.id}")
-            idx = resp.id - 1
-            seen[idx] = True
-            if resp.WhichOneof("result") == "error":
-                err = PipelineError(resp.error.message, kind=resp.error.kind)
-                results[idx] = err
-                if first_error is None:
-                    first_error = err
-            else:
-                _, decoder = entries[idx]
-                results[idx] = decoder(resp)
+        try:
+            stream = self._client._stub.Pipeline(
+                iter(requests),
+                metadata=self._client._metadata(),
+            )
+            for resp in stream:
+                if resp.id == 0 or resp.id > len(entries):
+                    raise RuntimeError(f"ember pipeline: unexpected response id {resp.id}")
+                idx = resp.id - 1
+                seen[idx] = True
+                if resp.WhichOneof("result") == "error":
+                    err = PipelineError(resp.error.message, kind=resp.error.kind)
+                    results[idx] = err
+                    if first_error is None:
+                        first_error = err
+                else:
+                    _, decoder = entries[idx]
+                    results[idx] = decoder(resp)
+        except grpc.RpcError as exc:
+            raise wrap_grpc_error(exc) from exc
 
         for idx, ok in enumerate(seen):
             if not ok:

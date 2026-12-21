@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -432,8 +433,8 @@ func TestIntegrationPipelineAndServerAndErrors(t *testing.T) {
 	if !errors.As(err, &pipeErr) || pipeErr.Kind != pb.ErrorKind_ERROR_KIND_WRONG_TYPE {
 		t.Fatalf("expected WRONGTYPE PipelineError, got %v", err)
 	}
-	if badCmd.Err() == nil {
-		t.Fatal("expected badCmd error")
+	if !errors.Is(err, ErrWrongType) || !errors.Is(badCmd.Err(), ErrWrongType) {
+		t.Fatalf("expected PipelineError to match ErrWrongType: exec=%v cmd=%v", err, badCmd.Err())
 	}
 	if val, err := okCmd.Result(); err != nil || string(val) != "v1" {
 		t.Fatalf("expected subsequent command in pipeline to succeed: %q err=%v", val, err)
@@ -465,13 +466,101 @@ func TestIntegrationPipelineAndServerAndErrors(t *testing.T) {
 		t.Fatalf("SlowLogGet: %v", err)
 	}
 
-	// Unary error handling: WRONGTYPE + RENAME missing key
+	// Unary typed error handling: WRONGTYPE + RENAME missing key
 	if _, err := c.LPush(ctx, "{go:p}:k", []byte("boom")); err == nil {
 		t.Fatal("expected WRONGTYPE error on LPush against string key")
-	} else if st, ok := status.FromError(err); !ok || st.Code() == codes.OK {
-		t.Fatalf("expected gRPC status error, got %v", err)
+	} else {
+		if !errors.Is(err, ErrWrongType) {
+			t.Fatalf("expected ErrWrongType, got %v", err)
+		}
+		var emberErr *Error
+		if !errors.As(err, &emberErr) || emberErr.Code != codes.FailedPrecondition {
+			t.Fatalf("expected *Error with FailedPrecondition, got %v", err)
+		}
+		if st, ok := status.FromError(err); !ok || st.Code() != codes.FailedPrecondition {
+			t.Fatalf("expected gRPC FailedPrecondition status, got (%v, %v)", st, ok)
+		}
 	}
 	if err := c.Rename(ctx, fmt.Sprintf("{go:missing}:%d", time.Now().UnixNano()), "{go:missing}:dst"); err == nil {
 		t.Fatal("expected error renaming missing key")
+	} else {
+		var emberErr *Error
+		if !errors.As(err, &emberErr) || emberErr.Code != codes.NotFound {
+			t.Fatalf("expected *Error with NotFound for missing key rename, got %v", err)
+		}
+		if errors.Is(err, ErrWrongType) {
+			t.Fatalf("NotFound error must not match ErrWrongType: %v", err)
+		}
+	}
+}
+
+func TestIntegrationPoolConcurrent(t *testing.T) {
+	addr := os.Getenv("EMBER_TEST_ADDR")
+	if addr == "" {
+		t.Skip("EMBER_TEST_ADDR not set; skipping live-server integration test")
+	}
+
+	pool, err := DialPool(addr, 4)
+	if err != nil {
+		t.Fatalf("DialPool(%s, 4): %v", addr, err)
+	}
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("pool.Close(): %v", err)
+		}
+	}()
+	if pool.Len() != 4 {
+		t.Fatalf("pool.Len() = %d, want 4", pool.Len())
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := pool.Client().FlushDB(ctx); err != nil {
+		t.Fatalf("FlushDB: %v", err)
+	}
+
+	const (
+		workers = 8
+		perTask = 20
+	)
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(workerID int) {
+			defer wg.Done()
+			for i := range perTask {
+				key := fmt.Sprintf("go:pool:%d:%d", workerID, i)
+				val := fmt.Sprintf("v-%d-%d", workerID, i)
+				if ok, err := pool.Client().Set(ctx, key, []byte(val)); err != nil || !ok {
+					errCh <- fmt.Errorf("Set %s: ok=%v err=%w", key, ok, err)
+					return
+				}
+				got, err := pool.Client().Get(ctx, key)
+				if err != nil || string(got) != val {
+					errCh <- fmt.Errorf("Get %s: got=%q want=%q err=%w", key, got, val, err)
+					return
+				}
+				if _, err := pool.Client().Incr(ctx, "go:pool:counter"); err != nil {
+					errCh <- fmt.Errorf("Incr: %w", err)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent pool op failed: %v", err)
+	}
+
+	cntBytes, err := pool.Client().Get(ctx, "go:pool:counter")
+	if err != nil || string(cntBytes) != fmt.Sprintf("%d", workers*perTask) {
+		t.Fatalf("counter = %q err=%v, want %d", cntBytes, err, workers*perTask)
+	}
+
+	// Typed error classification through pooled client.
+	if _, err := pool.Client().LPush(ctx, "go:pool:counter", []byte("x")); !errors.Is(err, ErrWrongType) {
+		t.Fatalf("expected ErrWrongType via pool client, got %v", err)
 	}
 }

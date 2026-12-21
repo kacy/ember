@@ -44,6 +44,43 @@ import { readFileSync } from 'node:fs';
 const client = new EmberClient('localhost:6380', { rootCerts: readFileSync('ca.crt') });
 ```
 
+## typed errors
+
+gRPC errors are wrapped into `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`) preserving `kind`, `grpcCode`, `details`, and `cause`:
+
+```ts
+import { AclError, AuthError, EmberError, OutOfMemoryError, WrongTypeError } from 'emberdb';
+
+try {
+  await client.lPush('string-key', 'val');
+} catch (err) {
+  if (err instanceof WrongTypeError) {
+    console.error('wrong key type:', err.details);
+  } else if (err instanceof AuthError || err instanceof AclError || err instanceof OutOfMemoryError) {
+    console.error('server rejected request:', err.kind, err.grpcCode);
+  } else if (err instanceof EmberError) {
+    console.error('ember error:', err.kind, err.details);
+  }
+}
+```
+
+## connection pooling
+
+Use `EmberPool` to distribute concurrent calls across `N` independent gRPC channels via round-robin (default `size: 4`):
+
+```ts
+import { EmberPool } from 'emberdb';
+
+const pool = new EmberPool('localhost:6380', { size: 4, password: 'secret' });
+try {
+  await pool.client().set('greeting', 'hello');
+  const val = await pool.client().get('greeting');
+  console.log(val?.toString());
+} finally {
+  pool.close();
+}
+```
+
 ## api
 
 All unary methods return `Promise<T>` and reject on gRPC errors. Option and result types are exported from `emberdb` (see [src/types.ts](src/types.ts) for full definitions).

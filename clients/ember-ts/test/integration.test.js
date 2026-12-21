@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { EmberClient, PipelineError } = require('../dist');
+const { EmberClient, EmberError, EmberPool, PipelineError, WrongTypeError } = require('../dist');
 
 const TEST_ADDR = process.env.EMBER_TEST_ADDR || '';
 const skipReason = TEST_ADDR ? false : 'EMBER_TEST_ADDR not set';
@@ -261,8 +261,56 @@ test('integration: pipeline, server, slowlog, and error handling', { skip: skipR
     assert.ok((await client.slowLogLen()) >= 0);
     assert.ok(Array.isArray(await client.slowLogGet()));
 
-    // Unary error handling
-    await assert.rejects(() => client.lPush('{ts:p}:k', 'boom'));
-    await assert.rejects(() => client.rename('{ts:missing}:key', '{ts:missing}:dst'));
+    // Unary typed error handling
+    await assert.rejects(
+      () => client.lPush('{ts:p}:k', 'boom'),
+      err =>
+        err instanceof WrongTypeError &&
+        err instanceof EmberError &&
+        err.grpcCode === 9 &&
+        err.kind === 'wrong_type',
+    );
+    await assert.rejects(
+      () => client.rename('{ts:missing}:key', '{ts:missing}:dst'),
+      err =>
+        err instanceof EmberError &&
+        !(err instanceof WrongTypeError) &&
+        err.grpcCode === 5,
+    );
   });
+});
+
+test('integration: pool concurrent operations', { skip: skipReason }, async () => {
+  const pool = new EmberPool(TEST_ADDR, { size: 4 });
+  try {
+    assert.equal(pool.size, 4);
+    await pool.client().flushDb();
+
+    const workers = 8;
+    const perWorker = 20;
+    await Promise.all(
+      Array.from({ length: workers }, async (_, w) => {
+        for (let i = 0; i < perWorker; i++) {
+          const key = `ts:pool:${w}:${i}`;
+          const val = `v-${w}-${i}`;
+          assert.equal(await pool.client().set(key, val), true);
+          assert.deepEqual(await pool.client().get(key), Buffer.from(val));
+          await pool.client().incr('ts:pool:counter');
+        }
+      }),
+    );
+
+    assert.deepEqual(
+      await pool.client().get('ts:pool:counter'),
+      Buffer.from(String(workers * perWorker)),
+    );
+
+    // Typed error classification through pooled client
+    await assert.rejects(
+      () => pool.client().lPush('ts:pool:counter', 'x'),
+      err => err instanceof WrongTypeError && err instanceof EmberError,
+    );
+  } finally {
+    pool.close();
+  }
 });

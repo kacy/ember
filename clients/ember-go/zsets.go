@@ -67,7 +67,7 @@ func (c *Client) ZAddWithOptions(ctx context.Context, key string, members []Scor
 	}
 	resp, err := c.rpc.ZAdd(c.ctx(ctx), req)
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -76,7 +76,7 @@ func (c *Client) ZAddWithOptions(ctx context.Context, key string, members []Scor
 func (c *Client) ZRem(ctx context.Context, key string, members ...string) (int64, error) {
 	resp, err := c.rpc.ZRem(c.ctx(ctx), &pb.ZRemRequest{Key: key, Members: members})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -85,7 +85,7 @@ func (c *Client) ZRem(ctx context.Context, key string, members ...string) (int64
 func (c *Client) ZScore(ctx context.Context, key, member string) (*float64, error) {
 	resp, err := c.rpc.ZScore(c.ctx(ctx), &pb.ZScoreRequest{Key: key, Member: member})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -94,7 +94,7 @@ func (c *Client) ZScore(ctx context.Context, key, member string) (*float64, erro
 func (c *Client) ZRank(ctx context.Context, key, member string) (*int64, error) {
 	resp, err := c.rpc.ZRank(c.ctx(ctx), &pb.ZRankRequest{Key: key, Member: member})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -103,7 +103,7 @@ func (c *Client) ZRank(ctx context.Context, key, member string) (*int64, error) 
 func (c *Client) ZRevRank(ctx context.Context, key, member string) (*int64, error) {
 	resp, err := c.rpc.ZRevRank(c.ctx(ctx), &pb.ZRevRankRequest{Key: key, Member: member})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -112,7 +112,7 @@ func (c *Client) ZRevRank(ctx context.Context, key, member string) (*int64, erro
 func (c *Client) ZCard(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.ZCard(c.ctx(ctx), &pb.ZCardRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -126,7 +126,7 @@ func (c *Client) ZRange(ctx context.Context, key string, start, stop int64, with
 		WithScores: withScores,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -140,7 +140,7 @@ func (c *Client) ZRevRange(ctx context.Context, key string, start, stop int64, w
 		WithScores: withScores,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -149,7 +149,7 @@ func (c *Client) ZRevRange(ctx context.Context, key string, start, stop int64, w
 func (c *Client) ZCount(ctx context.Context, key, min, max string) (int64, error) {
 	resp, err := c.rpc.ZCount(c.ctx(ctx), &pb.ZCountRequest{Key: key, Min: min, Max: max})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -162,7 +162,7 @@ func (c *Client) ZIncrBy(ctx context.Context, key string, delta float64, member 
 		Member: member,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	val, err := strconv.ParseFloat(resp.Value, 64)
 	if err != nil {
@@ -221,7 +221,7 @@ func (c *Client) ZRangeByScore(ctx context.Context, key, min, max string, opts .
 		WithScores: cfg.withScores,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -238,7 +238,7 @@ func (c *Client) ZRevRangeByScore(ctx context.Context, key, max, min string, opt
 		WithScores: cfg.withScores,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -247,7 +247,7 @@ func (c *Client) ZRevRangeByScore(ctx context.Context, key, max, min string, opt
 func (c *Client) ZPopMin(ctx context.Context, key string, count uint32) ([]ScoreMember, error) {
 	resp, err := c.rpc.ZPopMin(c.ctx(ctx), &pb.ZPopMinRequest{Key: key, Count: count})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -256,7 +256,7 @@ func (c *Client) ZPopMin(ctx context.Context, key string, count uint32) ([]Score
 func (c *Client) ZPopMax(ctx context.Context, key string, count uint32) ([]ScoreMember, error) {
 	resp, err := c.rpc.ZPopMax(c.ctx(ctx), &pb.ZPopMaxRequest{Key: key, Count: count})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -265,7 +265,7 @@ func (c *Client) ZPopMax(ctx context.Context, key string, count uint32) ([]Score
 func (c *Client) ZDiff(ctx context.Context, withScores bool, keys ...string) ([]ScoreMember, error) {
 	resp, err := c.rpc.ZDiff(c.ctx(ctx), &pb.ZDiffRequest{Keys: keys, WithScores: withScores})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -274,7 +274,7 @@ func (c *Client) ZDiff(ctx context.Context, withScores bool, keys ...string) ([]
 func (c *Client) ZInter(ctx context.Context, withScores bool, keys ...string) ([]ScoreMember, error) {
 	resp, err := c.rpc.ZInter(c.ctx(ctx), &pb.ZInterRequest{Keys: keys, WithScores: withScores})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -283,7 +283,7 @@ func (c *Client) ZInter(ctx context.Context, withScores bool, keys ...string) ([
 func (c *Client) ZUnion(ctx context.Context, withScores bool, keys ...string) ([]ScoreMember, error) {
 	resp, err := c.rpc.ZUnion(c.ctx(ctx), &pb.ZUnionRequest{Keys: keys, WithScores: withScores})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return scoreMembersFromPB(resp.Members), nil
 }
@@ -298,7 +298,7 @@ func (c *Client) ZScan(ctx context.Context, key string, cursor uint64, opts ...S
 		Count:   cfg.count,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return &ZScanPage{Cursor: resp.Cursor, Members: scoreMembersFromPB(resp.Members)}, nil
 }
@@ -318,7 +318,7 @@ func (c *Client) Zmpop(ctx context.Context, min bool, count uint32, keys ...stri
 		Count: count,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	if !resp.Found {
 		return nil, nil
@@ -336,7 +336,7 @@ func (c *Client) Zrandmember(ctx context.Context, key string, count *int32, with
 	}
 	resp, err := c.rpc.Zrandmember(c.ctx(ctx), req)
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Values, nil
 }

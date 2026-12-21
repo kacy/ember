@@ -16,7 +16,7 @@ type SScanPage struct {
 func (c *Client) SAdd(ctx context.Context, key string, members ...string) (int64, error) {
 	resp, err := c.rpc.SAdd(c.ctx(ctx), &pb.SAddRequest{Key: key, Members: members})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -25,7 +25,7 @@ func (c *Client) SAdd(ctx context.Context, key string, members ...string) (int64
 func (c *Client) SRem(ctx context.Context, key string, members ...string) (int64, error) {
 	resp, err := c.rpc.SRem(c.ctx(ctx), &pb.SRemRequest{Key: key, Members: members})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -34,7 +34,7 @@ func (c *Client) SRem(ctx context.Context, key string, members ...string) (int64
 func (c *Client) SMembers(ctx context.Context, key string) ([]string, error) {
 	resp, err := c.rpc.SMembers(c.ctx(ctx), &pb.SMembersRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Keys, nil
 }
@@ -43,7 +43,7 @@ func (c *Client) SMembers(ctx context.Context, key string) ([]string, error) {
 func (c *Client) SIsMember(ctx context.Context, key, member string) (bool, error) {
 	resp, err := c.rpc.SIsMember(c.ctx(ctx), &pb.SIsMemberRequest{Key: key, Member: member})
 	if err != nil {
-		return false, err
+		return false, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -52,7 +52,7 @@ func (c *Client) SIsMember(ctx context.Context, key, member string) (bool, error
 func (c *Client) SCard(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.SCard(c.ctx(ctx), &pb.SCardRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -61,7 +61,7 @@ func (c *Client) SCard(ctx context.Context, key string) (int64, error) {
 func (c *Client) SUnion(ctx context.Context, keys ...string) ([]string, error) {
 	resp, err := c.rpc.SUnion(c.ctx(ctx), &pb.SUnionRequest{Keys: keys})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Keys, nil
 }
@@ -70,7 +70,7 @@ func (c *Client) SUnion(ctx context.Context, keys ...string) ([]string, error) {
 func (c *Client) SInter(ctx context.Context, keys ...string) ([]string, error) {
 	resp, err := c.rpc.SInter(c.ctx(ctx), &pb.SInterRequest{Keys: keys})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Keys, nil
 }
@@ -79,7 +79,7 @@ func (c *Client) SInter(ctx context.Context, keys ...string) ([]string, error) {
 func (c *Client) SDiff(ctx context.Context, keys ...string) ([]string, error) {
 	resp, err := c.rpc.SDiff(c.ctx(ctx), &pb.SDiffRequest{Keys: keys})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Keys, nil
 }
@@ -91,7 +91,7 @@ func (c *Client) SUnionStore(ctx context.Context, destination string, keys ...st
 		Keys:        keys,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -103,7 +103,7 @@ func (c *Client) SInterStore(ctx context.Context, destination string, keys ...st
 		Keys:        keys,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -115,7 +115,7 @@ func (c *Client) SDiffStore(ctx context.Context, destination string, keys ...str
 		Keys:        keys,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -125,7 +125,7 @@ func (c *Client) SDiffStore(ctx context.Context, destination string, keys ...str
 func (c *Client) SRandMember(ctx context.Context, key string, count int32) ([]string, error) {
 	resp, err := c.rpc.SRandMember(c.ctx(ctx), &pb.SRandMemberRequest{Key: key, Count: count})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return bytesToStrings(resp.Values), nil
 }
@@ -134,7 +134,7 @@ func (c *Client) SRandMember(ctx context.Context, key string, count int32) ([]st
 func (c *Client) SPop(ctx context.Context, key string, count uint32) ([]string, error) {
 	resp, err := c.rpc.SPop(c.ctx(ctx), &pb.SPopRequest{Key: key, Count: count})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return bytesToStrings(resp.Values), nil
 }
@@ -143,7 +143,7 @@ func (c *Client) SPop(ctx context.Context, key string, count uint32) ([]string, 
 func (c *Client) SMisMember(ctx context.Context, key string, members ...string) ([]bool, error) {
 	resp, err := c.rpc.SMisMember(c.ctx(ctx), &pb.SMisMemberRequest{Key: key, Members: members})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Values, nil
 }
@@ -158,7 +158,7 @@ func (c *Client) SScan(ctx context.Context, key string, cursor uint64, opts ...S
 		Count:   cfg.count,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return &SScanPage{Cursor: resp.Cursor, Members: resp.Members}, nil
 }
@@ -171,7 +171,7 @@ func (c *Client) Smove(ctx context.Context, source, destination, member string) 
 		Member:      member,
 	})
 	if err != nil {
-		return false, err
+		return false, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -180,7 +180,7 @@ func (c *Client) Smove(ctx context.Context, source, destination, member string) 
 func (c *Client) Sintercard(ctx context.Context, limit uint64, keys ...string) (int64, error) {
 	resp, err := c.rpc.Sintercard(c.ctx(ctx), &pb.SintercardRequest{Keys: keys, Limit: limit})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }

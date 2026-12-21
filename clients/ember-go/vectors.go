@@ -74,7 +74,7 @@ func (c *Client) VAdd(ctx context.Context, key, element string, vector []float32
 	}
 	resp, err := c.rpc.VAdd(c.ctx(ctx), req)
 	if err != nil {
-		return false, err
+		return false, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -99,7 +99,7 @@ func (c *Client) VAddBatch(ctx context.Context, key string, entries []VAddBatchE
 		EfConstruction: cfg.EfConstruction,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -126,7 +126,7 @@ func (c *Client) VSim(ctx context.Context, key string, query []float32, count ui
 	}
 	resp, err := c.rpc.VSim(c.ctx(ctx), req)
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	results := make([]VSimResult, len(resp.Results))
 	for i, r := range resp.Results {
@@ -139,7 +139,7 @@ func (c *Client) VSim(ctx context.Context, key string, query []float32, count ui
 func (c *Client) VRem(ctx context.Context, key, element string) (bool, error) {
 	resp, err := c.rpc.VRem(c.ctx(ctx), &pb.VRemRequest{Key: key, Element: element})
 	if err != nil {
-		return false, err
+		return false, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -148,7 +148,7 @@ func (c *Client) VRem(ctx context.Context, key, element string) (bool, error) {
 func (c *Client) VGet(ctx context.Context, key, element string) (*VGetResult, error) {
 	resp, err := c.rpc.VGet(c.ctx(ctx), &pb.VGetRequest{Key: key, Element: element})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	exists := resp.Exists != nil && *resp.Exists
 	return &VGetResult{Exists: exists, Vector: resp.Vector}, nil
@@ -158,7 +158,7 @@ func (c *Client) VGet(ctx context.Context, key, element string) (*VGetResult, er
 func (c *Client) VCard(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.VCard(c.ctx(ctx), &pb.VCardRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -167,7 +167,7 @@ func (c *Client) VCard(ctx context.Context, key string) (int64, error) {
 func (c *Client) VDim(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.VDim(c.ctx(ctx), &pb.VDimRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -176,7 +176,7 @@ func (c *Client) VDim(ctx context.Context, key string) (int64, error) {
 func (c *Client) VInfo(ctx context.Context, key string) (*VInfoResult, error) {
 	resp, err := c.rpc.VInfo(c.ctx(ctx), &pb.VInfoRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	info := make(map[string]string, len(resp.Info))
 	for _, fv := range resp.Info {

@@ -12,7 +12,7 @@ import (
 func (c *Client) Get(ctx context.Context, key string) ([]byte, error) {
 	resp, err := c.rpc.Get(c.ctx(ctx), &pb.GetRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -56,7 +56,7 @@ func (c *Client) Set(ctx context.Context, key string, value []byte, opts ...SetO
 	}
 	resp, err := c.rpc.Set(c.ctx(ctx), req)
 	if err != nil {
-		return false, err
+		return false, wrapErr(err)
 	}
 	return resp.Ok, nil
 }
@@ -65,7 +65,7 @@ func (c *Client) Set(ctx context.Context, key string, value []byte, opts ...SetO
 func (c *Client) MGet(ctx context.Context, keys ...string) ([][]byte, error) {
 	resp, err := c.rpc.MGet(c.ctx(ctx), &pb.MGetRequest{Keys: keys})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return optValuesSlice(resp.Values), nil
 }
@@ -73,14 +73,14 @@ func (c *Client) MGet(ctx context.Context, keys ...string) ([][]byte, error) {
 // MSet atomically sets multiple key-value pairs.
 func (c *Client) MSet(ctx context.Context, pairs map[string][]byte) error {
 	_, err := c.rpc.MSet(c.ctx(ctx), &pb.MSetRequest{Pairs: pbKeyValues(pairs)})
-	return err
+	return wrapErr(err)
 }
 
 // Getset sets key to value and returns the old value. Returns nil if the key didn't exist.
 func (c *Client) Getset(ctx context.Context, key string, value []byte) ([]byte, error) {
 	resp, err := c.rpc.Getset(c.ctx(ctx), &pb.GetsetRequest{Key: key, Value: value})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -89,7 +89,7 @@ func (c *Client) Getset(ctx context.Context, key string, value []byte) ([]byte, 
 func (c *Client) Msetnx(ctx context.Context, pairs map[string][]byte) (bool, error) {
 	resp, err := c.rpc.Msetnx(c.ctx(ctx), &pb.MsetnxRequest{Pairs: pbKeyValues(pairs)})
 	if err != nil {
-		return false, err
+		return false, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -98,7 +98,7 @@ func (c *Client) Msetnx(ctx context.Context, pairs map[string][]byte) (bool, err
 func (c *Client) Incr(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.Incr(c.ctx(ctx), &pb.IncrRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -107,7 +107,7 @@ func (c *Client) Incr(ctx context.Context, key string) (int64, error) {
 func (c *Client) IncrBy(ctx context.Context, key string, delta int64) (int64, error) {
 	resp, err := c.rpc.IncrBy(c.ctx(ctx), &pb.IncrByRequest{Key: key, Delta: delta})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -116,7 +116,7 @@ func (c *Client) IncrBy(ctx context.Context, key string, delta int64) (int64, er
 func (c *Client) Decr(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.Decr(c.ctx(ctx), &pb.DecrRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -125,7 +125,7 @@ func (c *Client) Decr(ctx context.Context, key string) (int64, error) {
 func (c *Client) DecrBy(ctx context.Context, key string, delta int64) (int64, error) {
 	resp, err := c.rpc.DecrBy(c.ctx(ctx), &pb.DecrByRequest{Key: key, Delta: delta})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -134,7 +134,7 @@ func (c *Client) DecrBy(ctx context.Context, key string, delta int64) (int64, er
 func (c *Client) IncrByFloat(ctx context.Context, key string, delta float64) (float64, error) {
 	resp, err := c.rpc.IncrByFloat(c.ctx(ctx), &pb.IncrByFloatRequest{Key: key, Delta: delta})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	val, err := strconv.ParseFloat(resp.Value, 64)
 	if err != nil {
@@ -147,7 +147,7 @@ func (c *Client) IncrByFloat(ctx context.Context, key string, delta float64) (fl
 func (c *Client) Append(ctx context.Context, key string, value []byte) (int64, error) {
 	resp, err := c.rpc.Append(c.ctx(ctx), &pb.AppendRequest{Key: key, Value: value})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -156,7 +156,7 @@ func (c *Client) Append(ctx context.Context, key string, value []byte) (int64, e
 func (c *Client) Strlen(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.Strlen(c.ctx(ctx), &pb.StrlenRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -165,7 +165,7 @@ func (c *Client) Strlen(ctx context.Context, key string) (int64, error) {
 func (c *Client) GetDel(ctx context.Context, key string) ([]byte, error) {
 	resp, err := c.rpc.GetDel(c.ctx(ctx), &pb.GetDelRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -202,7 +202,7 @@ func (c *Client) GetEx(ctx context.Context, key string, opts ...GetExOption) ([]
 	}
 	resp, err := c.rpc.GetEx(c.ctx(ctx), req)
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -215,7 +215,7 @@ func (c *Client) GetRange(ctx context.Context, key string, start, end int64) ([]
 		End:   end,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -228,7 +228,7 @@ func (c *Client) SetRange(ctx context.Context, key string, offset int64, value [
 		Value:  value,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -239,7 +239,7 @@ func (c *Client) SetRange(ctx context.Context, key string, offset int64, value [
 func (c *Client) Getbit(ctx context.Context, key string, offset uint64) (int64, error) {
 	resp, err := c.rpc.Getbit(c.ctx(ctx), &pb.GetbitRequest{Key: key, Offset: offset})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -248,7 +248,7 @@ func (c *Client) Getbit(ctx context.Context, key string, offset uint64) (int64, 
 func (c *Client) Setbit(ctx context.Context, key string, offset uint64, value uint32) (int64, error) {
 	resp, err := c.rpc.Setbit(c.ctx(ctx), &pb.SetbitRequest{Key: key, Offset: offset, Value: value})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -264,7 +264,7 @@ func (c *Client) Bitcount(ctx context.Context, key string, start, end int64, uni
 		Unit:     unit,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -281,7 +281,7 @@ func (c *Client) Bitpos(ctx context.Context, key string, bit uint32, start, end 
 		Unit:     unit,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -290,7 +290,7 @@ func (c *Client) Bitpos(ctx context.Context, key string, bit uint32, start, end 
 func (c *Client) Bitop(ctx context.Context, op, dest string, keys []string) (int64, error) {
 	resp, err := c.rpc.Bitop(c.ctx(ctx), &pb.BitopRequest{Op: op, Dest: dest, Keys: keys})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }

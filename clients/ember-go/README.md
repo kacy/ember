@@ -72,6 +72,41 @@ A server with `tls-port` set serves gRPC over TLS only. Use `WithTLS` with a `*t
 client, err := ember.Dial("localhost:6380", ember.WithTLS(&tls.Config{}))
 ```
 
+## typed errors
+
+RPC errors are wrapped as `*ember.Error` with sentinel error classification (`ErrWrongType`, `ErrAuth`, `ErrPermissionDenied`, `ErrOutOfMemory`, `ErrInvalidArgument`, `ErrUnavailable`, `ErrTimeout`) while remaining compatible with `google.golang.org/grpc/status.FromError`:
+
+```go
+_, err := client.LPush(ctx, "string-key", []byte("val"))
+switch {
+case errors.Is(err, ember.ErrWrongType):
+	// key holds a different data type
+case errors.Is(err, ember.ErrOutOfMemory):
+	// server hit maxmemory
+case errors.Is(err, ember.ErrAuth), errors.Is(err, ember.ErrPermissionDenied):
+	// authentication or ACL rejection
+}
+
+var emberErr *ember.Error
+if errors.As(err, &emberErr) {
+	fmt.Println(emberErr.Code, emberErr.Message)
+}
+```
+
+## connection pooling
+
+Use `DialPool` to spread concurrent calls across `N` independent gRPC channels via lock-free atomic round-robin:
+
+```go
+pool, err := ember.DialPool("localhost:6380", 4, ember.WithPassword("secret"))
+if err != nil {
+	log.Fatal(err)
+}
+defer pool.Close()
+
+val, err := pool.Client().Get(ctx, "greeting")
+```
+
 ## API reference
 
 All 130 gRPC RPCs are organized by command category across `strings.go`, `keys.go`, `lists.go`, `hashes.go`, `sets.go`, `zsets.go`, `vectors.go`, `pubsub.go`, `server.go`, and `pipeline.go`.

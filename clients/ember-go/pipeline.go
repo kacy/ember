@@ -21,6 +21,24 @@ func (e *PipelineError) Error() string {
 	return fmt.Sprintf("ember pipeline (%s): %s", e.Kind.String(), e.Message)
 }
 
+// Is reports whether target matches the sentinel error corresponding to this
+// pipeline error's Kind.
+func (e *PipelineError) Is(target error) bool {
+	if e == nil || target == nil {
+		return false
+	}
+	switch e.Kind {
+	case pb.ErrorKind_ERROR_KIND_WRONG_TYPE:
+		return target == ErrWrongType
+	case pb.ErrorKind_ERROR_KIND_OUT_OF_MEMORY:
+		return target == ErrOutOfMemory
+	case pb.ErrorKind_ERROR_KIND_INVALID_ARGUMENT:
+		return target == ErrInvalidArgument
+	default:
+		return false
+	}
+}
+
 // Cmd holds the typed result of a single command queued in a [Pipeline].
 // Call Result, Val, or Err after [Pipeline.Exec] returns.
 type Cmd[T any] struct {
@@ -89,6 +107,7 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 
 	stream, err := p.client.rpc.Pipeline(streamCtx)
 	if err != nil {
+		err = wrapErr(err)
 		for _, e := range entries {
 			e.fail(err)
 		}
@@ -103,12 +122,12 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 		for i, e := range entries {
 			e.req.Id = uint64(i + 1)
 			if err := stream.Send(e.req); err != nil {
-				sendErr = err
+				sendErr = wrapErr(err)
 				break
 			}
 		}
 		if closeErr := stream.CloseSend(); sendErr == nil && closeErr != nil {
-			sendErr = closeErr
+			sendErr = wrapErr(closeErr)
 		}
 		sendErrCh <- sendErr
 	}()
@@ -123,7 +142,7 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 			break
 		}
 		if err != nil {
-			recvErr = err
+			recvErr = wrapErr(err)
 			cancel()
 			break
 		}

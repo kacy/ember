@@ -16,7 +16,7 @@ type ServerTime struct {
 func (c *Client) Ping(ctx context.Context) (string, error) {
 	resp, err := c.rpc.Ping(c.ctx(ctx), &pb.PingRequest{})
 	if err != nil {
-		return "", err
+		return "", wrapErr(err)
 	}
 	return resp.Message, nil
 }
@@ -25,7 +25,7 @@ func (c *Client) Ping(ctx context.Context) (string, error) {
 func (c *Client) PingMessage(ctx context.Context, message string) (string, error) {
 	resp, err := c.rpc.Ping(c.ctx(ctx), &pb.PingRequest{Message: &message})
 	if err != nil {
-		return "", err
+		return "", wrapErr(err)
 	}
 	return resp.Message, nil
 }
@@ -34,7 +34,7 @@ func (c *Client) PingMessage(ctx context.Context, message string) (string, error
 func (c *Client) Echo(ctx context.Context, message string) (string, error) {
 	resp, err := c.rpc.Echo(c.ctx(ctx), &pb.EchoRequest{Message: message})
 	if err != nil {
-		return "", err
+		return "", wrapErr(err)
 	}
 	return resp.Message, nil
 }
@@ -42,20 +42,20 @@ func (c *Client) Echo(ctx context.Context, message string) (string, error) {
 // FlushDB removes all keys from the database.
 func (c *Client) FlushDB(ctx context.Context) error {
 	_, err := c.rpc.FlushDb(c.ctx(ctx), &pb.FlushDbRequest{})
-	return err
+	return wrapErr(err)
 }
 
 // FlushDBAsync removes all keys from the database asynchronously.
 func (c *Client) FlushDBAsync(ctx context.Context) error {
 	_, err := c.rpc.FlushDb(c.ctx(ctx), &pb.FlushDbRequest{Async: true})
-	return err
+	return wrapErr(err)
 }
 
 // DBSize returns the total number of keys across all shards.
 func (c *Client) DBSize(ctx context.Context) (int64, error) {
 	resp, err := c.rpc.DbSize(c.ctx(ctx), &pb.DbSizeRequest{})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -64,7 +64,7 @@ func (c *Client) DBSize(ctx context.Context) (int64, error) {
 func (c *Client) Info(ctx context.Context, section *string) (string, error) {
 	resp, err := c.rpc.Info(c.ctx(ctx), &pb.InfoRequest{Section: section})
 	if err != nil {
-		return "", err
+		return "", wrapErr(err)
 	}
 	return resp.Info, nil
 }
@@ -73,7 +73,7 @@ func (c *Client) Info(ctx context.Context, section *string) (string, error) {
 func (c *Client) BgSave(ctx context.Context) (string, error) {
 	resp, err := c.rpc.BgSave(c.ctx(ctx), &pb.BgSaveRequest{})
 	if err != nil {
-		return "", err
+		return "", wrapErr(err)
 	}
 	return resp.Status, nil
 }
@@ -82,7 +82,7 @@ func (c *Client) BgSave(ctx context.Context) (string, error) {
 func (c *Client) BgRewriteAof(ctx context.Context) (string, error) {
 	resp, err := c.rpc.BgRewriteAof(c.ctx(ctx), &pb.BgRewriteAofRequest{})
 	if err != nil {
-		return "", err
+		return "", wrapErr(err)
 	}
 	return resp.Status, nil
 }
@@ -91,7 +91,7 @@ func (c *Client) BgRewriteAof(ctx context.Context) (string, error) {
 func (c *Client) Time(ctx context.Context) (ServerTime, error) {
 	resp, err := c.rpc.Time(c.ctx(ctx), &pb.TimeRequest{})
 	if err != nil {
-		return ServerTime{}, err
+		return ServerTime{}, wrapErr(err)
 	}
 	return ServerTime{Seconds: resp.Seconds, Microseconds: resp.Microseconds}, nil
 }
@@ -100,7 +100,7 @@ func (c *Client) Time(ctx context.Context) (ServerTime, error) {
 func (c *Client) LastSave(ctx context.Context) (int64, error) {
 	resp, err := c.rpc.LastSave(c.ctx(ctx), &pb.LastSaveRequest{})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -123,7 +123,7 @@ func (c *Client) SlowLogGet(ctx context.Context, count *uint32) ([]SlowLogEntry,
 	}
 	resp, err := c.rpc.SlowLogGet(c.ctx(ctx), req)
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	entries := make([]SlowLogEntry, len(resp.Entries))
 	for i, e := range resp.Entries {
@@ -141,7 +141,7 @@ func (c *Client) SlowLogGet(ctx context.Context, count *uint32) ([]SlowLogEntry,
 func (c *Client) SlowLogLen(ctx context.Context) (int64, error) {
 	resp, err := c.rpc.SlowLogLen(c.ctx(ctx), &pb.SlowLogLenRequest{})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -149,5 +149,5 @@ func (c *Client) SlowLogLen(ctx context.Context) (int64, error) {
 // SlowLogReset clears the slow log.
 func (c *Client) SlowLogReset(ctx context.Context) error {
 	_, err := c.rpc.SlowLogReset(c.ctx(ctx), &pb.SlowLogResetRequest{})
-	return err
+	return wrapErr(err)
 }

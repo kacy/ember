@@ -48,6 +48,35 @@ with open("ca.crt", "rb") as f:
     secure = EmberClient("localhost:6380", root_certificates=f.read())
 ```
 
+## typed errors
+
+gRPC errors are wrapped into `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`) while preserving `code`, `details`, and the original `grpc.RpcError` as `cause` / `__cause__`:
+
+```python
+from ember import AclError, AuthError, EmberError, OutOfMemoryError, WrongTypeError
+
+try:
+    client.lpush("string-key", b"val")
+except WrongTypeError as err:
+    print(err.code, err.details)
+except (AuthError, AclError, OutOfMemoryError) as err:
+    print("server rejected request:", err)
+except EmberError as err:
+    print("ember error:", err.code, err.details)
+```
+
+## connection pooling
+
+Use `EmberPool` to distribute multi-threaded calls across `N` independent gRPC channels via thread-safe round-robin:
+
+```python
+from ember import EmberPool
+
+with EmberPool("localhost:6380", size=4, password="secret") as pool:
+    pool.client().set("greeting", b"hello")
+    print(pool.client().get("greeting"))
+```
+
 ## API reference
 
 `EmberClient` exposes full 130/130 RPC parity with `proto/ember/v1/ember.proto`:

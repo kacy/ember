@@ -1,7 +1,21 @@
 export { EmberClient } from './client';
+export {
+  EmberError,
+  WrongTypeError,
+  AuthError,
+  AclError,
+  OutOfMemoryError,
+  InvalidArgumentError,
+  UnavailableError,
+  TimeoutError,
+  wrapGrpcError,
+} from './errors';
 export { Pipeline, PipelineError } from './pipeline';
+export { EmberPool } from './pool';
+export type { EmberErrorOptions } from './errors';
 export type {
   ClientOptions,
+  PoolOptions,
   SetOptions,
   GetExOptions,
   ScanOptions,

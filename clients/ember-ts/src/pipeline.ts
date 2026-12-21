@@ -1,5 +1,6 @@
-import type * as grpc from '@grpc/grpc-js';
+import * as grpc from '@grpc/grpc-js';
 
+import { EmberError, wrapGrpcError } from './errors';
 import type {
   PipelineExecOptions,
   ScoreMember,
@@ -22,17 +23,33 @@ function fieldValuesToRecord(fields: Array<{ field: string; value: Buffer }>): R
   return result;
 }
 
+function pipelineKindToGrpcCode(kind: string): number | undefined {
+  switch (kind) {
+    case 'ERROR_KIND_WRONG_TYPE':
+      return grpc.status.FAILED_PRECONDITION;
+    case 'ERROR_KIND_OUT_OF_MEMORY':
+      return grpc.status.RESOURCE_EXHAUSTED;
+    case 'ERROR_KIND_INVALID_ARGUMENT':
+      return grpc.status.INVALID_ARGUMENT;
+    case 'ERROR_KIND_INTERNAL':
+      return grpc.status.INTERNAL;
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Application-level error returned for a single command inside a pipeline batch
  * (e.g. `ERROR_KIND_WRONG_TYPE` or `ERROR_KIND_INVALID_ARGUMENT`).
  */
-export class PipelineError extends Error {
-  readonly kind: string;
-
+export class PipelineError extends EmberError {
   constructor(message: string, kind = 'ERROR_KIND_UNSPECIFIED') {
-    super(message);
+    super(message, {
+      kind,
+      grpcCode: pipelineKindToGrpcCode(kind),
+      details: message,
+    });
     this.name = 'PipelineError';
-    this.kind = kind;
   }
 }
 
@@ -123,7 +140,12 @@ export class Pipeline {
     }
 
     const throwOnError = opts.throwOnError ?? true;
-    const stream = this.openStream();
+    let stream: grpc.ClientDuplexStream<Record<string, unknown>, RawPipelineResponse>;
+    try {
+      stream = this.openStream();
+    } catch (err) {
+      return Promise.reject(wrapGrpcError(err));
+    }
 
     return new Promise<unknown[]>((resolve, reject) => {
       const results = new Array<unknown>(entries.length);
@@ -170,7 +192,7 @@ export class Pipeline {
       stream.on('error', (err: Error) => {
         if (settled) return;
         settled = true;
-        reject(err);
+        reject(wrapGrpcError(err));
       });
 
       stream.on('end', () => {

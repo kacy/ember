@@ -19,7 +19,7 @@ func (c *Client) HSet(ctx context.Context, key string, fields map[string][]byte)
 		Fields: pbFieldValues(fields),
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -28,7 +28,7 @@ func (c *Client) HSet(ctx context.Context, key string, fields map[string][]byte)
 func (c *Client) HGet(ctx context.Context, key, field string) ([]byte, error) {
 	resp, err := c.rpc.HGet(c.ctx(ctx), &pb.HGetRequest{Key: key, Field: field})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -37,7 +37,7 @@ func (c *Client) HGet(ctx context.Context, key, field string) ([]byte, error) {
 func (c *Client) HGetAll(ctx context.Context, key string) (map[string][]byte, error) {
 	resp, err := c.rpc.HGetAll(c.ctx(ctx), &pb.HGetAllRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return fieldValuesMap(resp.Fields), nil
 }
@@ -46,7 +46,7 @@ func (c *Client) HGetAll(ctx context.Context, key string) (map[string][]byte, er
 func (c *Client) HDel(ctx context.Context, key string, fields ...string) (int64, error) {
 	resp, err := c.rpc.HDel(c.ctx(ctx), &pb.HDelRequest{Key: key, Fields: fields})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -55,7 +55,7 @@ func (c *Client) HDel(ctx context.Context, key string, fields ...string) (int64,
 func (c *Client) HExists(ctx context.Context, key, field string) (bool, error) {
 	resp, err := c.rpc.HExists(c.ctx(ctx), &pb.HExistsRequest{Key: key, Field: field})
 	if err != nil {
-		return false, err
+		return false, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -64,7 +64,7 @@ func (c *Client) HExists(ctx context.Context, key, field string) (bool, error) {
 func (c *Client) HLen(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.HLen(c.ctx(ctx), &pb.HLenRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -77,7 +77,7 @@ func (c *Client) HIncrBy(ctx context.Context, key, field string, delta int64) (i
 		Delta: delta,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -86,7 +86,7 @@ func (c *Client) HIncrBy(ctx context.Context, key, field string, delta int64) (i
 func (c *Client) HKeys(ctx context.Context, key string) ([]string, error) {
 	resp, err := c.rpc.HKeys(c.ctx(ctx), &pb.HKeysRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Keys, nil
 }
@@ -95,7 +95,7 @@ func (c *Client) HKeys(ctx context.Context, key string) ([]string, error) {
 func (c *Client) HVals(ctx context.Context, key string) ([][]byte, error) {
 	resp, err := c.rpc.HVals(c.ctx(ctx), &pb.HValsRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Values, nil
 }
@@ -105,7 +105,7 @@ func (c *Client) HVals(ctx context.Context, key string) ([][]byte, error) {
 func (c *Client) HMGet(ctx context.Context, key string, fields ...string) ([][]byte, error) {
 	resp, err := c.rpc.HMGet(c.ctx(ctx), &pb.HMGetRequest{Key: key, Fields: fields})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return optValuesSlice(resp.Values), nil
 }
@@ -120,7 +120,7 @@ func (c *Client) HScan(ctx context.Context, key string, cursor uint64, opts ...S
 		Count:   cfg.count,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return &HScanPage{Cursor: resp.Cursor, Fields: fieldValuesMap(resp.Fields)}, nil
 }
@@ -135,7 +135,7 @@ func (c *Client) Hrandfield(ctx context.Context, key string, count *int32, withV
 	}
 	resp, err := c.rpc.Hrandfield(c.ctx(ctx), req)
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Values, nil
 }

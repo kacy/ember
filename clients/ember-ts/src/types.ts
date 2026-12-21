@@ -1,3 +1,5 @@
+import type * as grpc from '@grpc/grpc-js';
+
 export interface ClientOptions {
   /** sent as the `authorization` metadata header. */
   password?: string;
@@ -7,6 +9,13 @@ export interface ClientOptions {
   tls?: boolean;
   /** PEM CA certificates to trust instead of the system CAs; implies `tls: true`. */
   rootCerts?: Buffer;
+  /** optional low-level gRPC channel arguments forwarded to `@grpc/grpc-js`. */
+  channelOptions?: grpc.ChannelOptions;
+}
+
+export interface PoolOptions extends ClientOptions {
+  /** number of independent gRPC channels in the pool; defaults to `4`. */
+  size?: number;
 }
 
 export interface SetOptions {

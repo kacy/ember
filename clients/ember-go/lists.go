@@ -10,7 +10,7 @@ import (
 func (c *Client) LPush(ctx context.Context, key string, values ...[]byte) (int64, error) {
 	resp, err := c.rpc.LPush(c.ctx(ctx), &pb.LPushRequest{Key: key, Values: values})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -19,7 +19,7 @@ func (c *Client) LPush(ctx context.Context, key string, values ...[]byte) (int64
 func (c *Client) RPush(ctx context.Context, key string, values ...[]byte) (int64, error) {
 	resp, err := c.rpc.RPush(c.ctx(ctx), &pb.RPushRequest{Key: key, Values: values})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -28,7 +28,7 @@ func (c *Client) RPush(ctx context.Context, key string, values ...[]byte) (int64
 func (c *Client) LPop(ctx context.Context, key string) ([]byte, error) {
 	resp, err := c.rpc.LPop(c.ctx(ctx), &pb.LPopRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -37,7 +37,7 @@ func (c *Client) LPop(ctx context.Context, key string) ([]byte, error) {
 func (c *Client) RPop(ctx context.Context, key string) ([]byte, error) {
 	resp, err := c.rpc.RPop(c.ctx(ctx), &pb.RPopRequest{Key: key})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -46,7 +46,7 @@ func (c *Client) RPop(ctx context.Context, key string) ([]byte, error) {
 func (c *Client) LRange(ctx context.Context, key string, start, stop int64) ([][]byte, error) {
 	resp, err := c.rpc.LRange(c.ctx(ctx), &pb.LRangeRequest{Key: key, Start: start, Stop: stop})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Values, nil
 }
@@ -55,7 +55,7 @@ func (c *Client) LRange(ctx context.Context, key string, start, stop int64) ([][
 func (c *Client) LLen(ctx context.Context, key string) (int64, error) {
 	resp, err := c.rpc.LLen(c.ctx(ctx), &pb.LLenRequest{Key: key})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -64,7 +64,7 @@ func (c *Client) LLen(ctx context.Context, key string) (int64, error) {
 func (c *Client) LIndex(ctx context.Context, key string, index int64) ([]byte, error) {
 	resp, err := c.rpc.LIndex(c.ctx(ctx), &pb.LIndexRequest{Key: key, Index: index})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -72,13 +72,13 @@ func (c *Client) LIndex(ctx context.Context, key string, index int64) ([]byte, e
 // LSet sets the list element at index to value.
 func (c *Client) LSet(ctx context.Context, key string, index int64, value []byte) error {
 	_, err := c.rpc.LSet(c.ctx(ctx), &pb.LSetRequest{Key: key, Index: index, Value: value})
-	return err
+	return wrapErr(err)
 }
 
 // LTrim trims the list at key so that it contains only elements in [start, stop].
 func (c *Client) LTrim(ctx context.Context, key string, start, stop int64) error {
 	_, err := c.rpc.LTrim(c.ctx(ctx), &pb.LTrimRequest{Key: key, Start: start, Stop: stop})
-	return err
+	return wrapErr(err)
 }
 
 // LInsert inserts value before (before=true) or after (before=false) the first
@@ -91,7 +91,7 @@ func (c *Client) LInsert(ctx context.Context, key string, before bool, pivot, va
 		Value:  value,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -105,7 +105,7 @@ func (c *Client) LRem(ctx context.Context, key string, count int64, value []byte
 		Value: value,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -118,7 +118,7 @@ func (c *Client) LPos(ctx context.Context, key string, value []byte, count *uint
 		Count: count,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -133,7 +133,7 @@ func (c *Client) LMove(ctx context.Context, source, destination string, srcLeft,
 		DstLeft:     dstLeft,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -153,7 +153,7 @@ func (c *Client) Lmpop(ctx context.Context, left bool, count uint32, keys ...str
 		Count: count,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	if !resp.Found {
 		return nil, nil

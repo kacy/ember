@@ -16,7 +16,7 @@ func (c *Client) Publish(ctx context.Context, channel string, message []byte) (i
 		Message: message,
 	})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }
@@ -58,7 +58,7 @@ func (c *Client) Subscribe(ctx context.Context, channels []string, patterns []st
 		Patterns: patterns,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 
 	ch := make(chan SubscribeEvent, 64)
@@ -70,7 +70,7 @@ func (c *Client) Subscribe(ctx context.Context, channels []string, patterns []st
 			evt, recvErr := stream.Recv()
 			if recvErr != nil {
 				if !errors.Is(recvErr, io.EOF) && ctx.Err() == nil {
-					errc <- recvErr
+					errc <- wrapErr(recvErr)
 				}
 				return
 			}
@@ -101,7 +101,7 @@ func (c *Client) PubSubChannels(ctx context.Context, pattern *string) ([]string,
 	}
 	resp, err := c.rpc.PubSubChannels(c.ctx(ctx), req)
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	return resp.Keys, nil
 }
@@ -110,7 +110,7 @@ func (c *Client) PubSubChannels(ctx context.Context, pattern *string) ([]string,
 func (c *Client) PubSubNumSub(ctx context.Context, channels ...string) (map[string]int64, error) {
 	resp, err := c.rpc.PubSubNumSub(c.ctx(ctx), &pb.PubSubNumSubRequest{Channels: channels})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 	result := make(map[string]int64, len(resp.Counts))
 	for _, cnt := range resp.Counts {
@@ -123,7 +123,7 @@ func (c *Client) PubSubNumSub(ctx context.Context, channels ...string) (map[stri
 func (c *Client) PubSubNumPat(ctx context.Context) (int64, error) {
 	resp, err := c.rpc.PubSubNumPat(c.ctx(ctx), &pb.PubSubNumPatRequest{})
 	if err != nil {
-		return 0, err
+		return 0, wrapErr(err)
 	}
 	return resp.Value, nil
 }

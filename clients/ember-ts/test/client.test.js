@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
 
-const { EmberClient, PipelineError } = require('../dist');
+const { EmberClient, EmberError, PipelineError, UnavailableError } = require('../dist');
 const { toBuffer } = require('../dist/client');
 
 function createMockedClient(options = {}, handlers = {}) {
@@ -266,7 +266,7 @@ test('sorted sets, vectors, slowlog, and pop helpers map requests and responses'
   assert.deepEqual(await client.pubSubNumSub('news'), new Map([['news', 3]]));
 });
 
-test('unary RPC errors reject the returned promise', async () => {
+test('unary RPC errors reject the returned promise with typed EmberError', async () => {
   const boom = Object.assign(new Error('UNAVAILABLE'), { code: 14 });
   const { client } = createMockedClient(
     {},
@@ -277,7 +277,14 @@ test('unary RPC errors reject the returned promise', async () => {
     },
   );
 
-  await assert.rejects(() => client.get('k'), err => err === boom);
+  await assert.rejects(
+    () => client.get('k'),
+    err =>
+      err instanceof UnavailableError &&
+      err instanceof EmberError &&
+      err.grpcCode === 14 &&
+      err.cause === boom,
+  );
 });
 
 test('subscribe streams events cleanly and cancels on early break', async () => {

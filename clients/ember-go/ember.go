@@ -81,6 +81,9 @@ func Dial(addr string, opts ...Option) (*Client, error) {
 
 // Close releases the underlying gRPC connection.
 func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
 	return c.conn.Close()
 }
 

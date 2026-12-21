@@ -2,6 +2,7 @@ import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
 import path from 'path';
 
+import { wrapGrpcError } from './errors';
 import { Pipeline } from './pipeline';
 import type {
   BitRange,
@@ -94,7 +95,9 @@ export class EmberClient {
       options.tls || options.rootCerts
         ? grpc.credentials.createSsl(options.rootCerts ?? null)
         : grpc.credentials.createInsecure();
-    this.stub = new Ctor(address, credentials);
+    this.stub = options.channelOptions
+      ? new Ctor(address, credentials, options.channelOptions)
+      : new Ctor(address, credentials);
     this.meta = new grpc.Metadata();
     if (options.password) {
       if (options.username) {
@@ -117,7 +120,7 @@ export class EmberClient {
   private call<T>(method: string, req: object): Promise<T> {
     return new Promise((resolve, reject) => {
       (this.stub as any)[method](req, this.meta, (err: Error | null, res: T) => {
-        if (err) reject(err);
+        if (err) reject(wrapGrpcError(err));
         else resolve(res);
       });
     });
@@ -1038,6 +1041,8 @@ export class EmberClient {
         };
       }
       ended = true;
+    } catch (err) {
+      throw wrapGrpcError(err);
     } finally {
       if (!ended) call.cancel();
     }
