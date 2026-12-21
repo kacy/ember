@@ -33,9 +33,13 @@ impl Frame {
                 0 => dst.put_slice(wire::ZERO),
                 1 => dst.put_slice(wire::ONE),
                 -1 => dst.put_slice(wire::NEG_ONE),
-                _ => write_integer_frame(*n, dst),
+                _ => write_prefixed_int(b':', *n, dst),
             },
-            Frame::Bulk(data) => write_bulk_frame(data, dst),
+            Frame::Bulk(data) => {
+                write_prefixed_int(b'$', data.len(), dst);
+                dst.put_slice(data);
+                dst.put_slice(b"\r\n");
+            }
             Frame::Null => dst.put_slice(wire::NULL),
             Frame::Array(_) | Frame::Map(_) => self.serialize_nested(dst, 0),
         }
@@ -49,17 +53,13 @@ impl Frame {
                 dst.put_slice(b"-ERR nesting too deep\r\n");
             }
             Frame::Array(items) => {
-                dst.put_u8(b'*');
-                write_int(items.len(), dst);
-                dst.put_slice(b"\r\n");
+                write_prefixed_int(b'*', items.len(), dst);
                 for item in items {
                     item.serialize_at(dst, depth + 1);
                 }
             }
             Frame::Map(pairs) => {
-                dst.put_u8(b'%');
-                write_int(pairs.len(), dst);
-                dst.put_slice(b"\r\n");
+                write_prefixed_int(b'%', pairs.len(), dst);
                 for (key, val) in pairs {
                     key.serialize_at(dst, depth + 1);
                     val.serialize_at(dst, depth + 1);
@@ -125,11 +125,7 @@ impl Frame {
                     return Err(total);
                 }
                 for item in items {
-                    let remaining = limit - total;
-                    match item.encoded_len_bounded(depth + 1, remaining) {
-                        Ok(item_len) => total += item_len,
-                        Err(over) => return Err(total.saturating_add(over)),
-                    }
+                    item.add_child_len(depth + 1, &mut total, limit)?;
                 }
                 return Ok(total);
             }
@@ -140,16 +136,8 @@ impl Frame {
                     return Err(total);
                 }
                 for (key, val) in pairs {
-                    let remaining = limit - total;
-                    match key.encoded_len_bounded(depth + 1, remaining) {
-                        Ok(key_len) => total += key_len,
-                        Err(over) => return Err(total.saturating_add(over)),
-                    }
-                    let remaining = limit - total;
-                    match val.encoded_len_bounded(depth + 1, remaining) {
-                        Ok(val_len) => total += val_len,
-                        Err(over) => return Err(total.saturating_add(over)),
-                    }
+                    key.add_child_len(depth + 1, &mut total, limit)?;
+                    val.add_child_len(depth + 1, &mut total, limit)?;
                 }
                 return Ok(total);
             }
@@ -160,34 +148,30 @@ impl Frame {
             Ok(len)
         }
     }
+
+    fn add_child_len(&self, depth: usize, total: &mut usize, limit: usize) -> Result<(), usize> {
+        match self.encoded_len_bounded(depth, limit - *total) {
+            Ok(len) => {
+                *total += len;
+                Ok(())
+            }
+            Err(over) => Err(total.saturating_add(over)),
+        }
+    }
 }
 
+/// Writes `<prefix><decimal n>\r\n` into `dst` via a single stack buffer copy.
 #[inline]
-fn write_bulk_frame(data: &[u8], dst: &mut BytesMut) {
-    let mut len_buf = itoa::Buffer::new();
-    let len_str = len_buf.format(data.len()).as_bytes();
-    let mut hdr = [0u8; 24];
-    hdr[0] = b'$';
-    let hdr_len = 1 + len_str.len();
-    hdr[1..hdr_len].copy_from_slice(len_str);
-    hdr[hdr_len] = b'\r';
-    hdr[hdr_len + 1] = b'\n';
-    dst.put_slice(&hdr[..hdr_len + 2]);
-    dst.put_slice(data);
-    dst.put_slice(b"\r\n");
-}
-
-#[inline]
-fn write_integer_frame(n: i64, dst: &mut BytesMut) {
+fn write_prefixed_int<I: itoa::Integer>(prefix: u8, n: I, dst: &mut BytesMut) {
     let mut buf = itoa::Buffer::new();
     let digits = buf.format(n).as_bytes();
-    let mut line = [0u8; 24];
-    line[0] = b':';
+    let mut hdr = [0u8; 24];
+    hdr[0] = prefix;
     let end = 1 + digits.len();
-    line[1..end].copy_from_slice(digits);
-    line[end] = b'\r';
-    line[end + 1] = b'\n';
-    dst.put_slice(&line[..end + 2]);
+    hdr[1..end].copy_from_slice(digits);
+    hdr[end] = b'\r';
+    hdr[end + 1] = b'\n';
+    dst.put_slice(&hdr[..end + 2]);
 }
 
 /// Writes a simple string or error line. CR and LF become spaces, because
@@ -206,13 +190,6 @@ fn put_line(prefix: u8, text: &str, dst: &mut BytesMut) {
         dst.put_slice(bytes);
     }
     dst.put_slice(b"\r\n");
-}
-
-/// Writes an integer as its decimal ASCII representation directly into the buffer.
-#[inline]
-fn write_int<I: itoa::Integer>(val: I, dst: &mut BytesMut) {
-    let mut buf = itoa::Buffer::new();
-    dst.put_slice(buf.format(val).as_bytes());
 }
 
 #[cfg(test)]

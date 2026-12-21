@@ -474,8 +474,7 @@ impl GossipEngine {
         let mut outgoing = self.check_probe_timeouts(now);
         self.check_suspicion_timeouts(now);
         self.cleanup_stale_relays(now);
-        self.pending_joins
-            .retain(|_, at| now.duration_since(*at) <= PENDING_JOIN_TTL);
+        self.prune_pending_joins(now);
 
         if let Some(probe) = self.probe_random_member(now) {
             outgoing.push(probe);
@@ -643,8 +642,7 @@ impl GossipEngine {
 
     fn handle_welcome(&mut self, sender: NodeId, members: Vec<MemberInfo>, from: SocketAddr) {
         let now = Instant::now();
-        self.pending_joins
-            .retain(|_, at| now.duration_since(*at) <= PENDING_JOIN_TTL);
+        self.prune_pending_joins(now);
 
         let expected_from_join = self.pending_joins.contains_key(&from);
         let from_known_alive = self
@@ -666,88 +664,7 @@ impl GossipEngine {
         );
 
         for member in members {
-            if member.id == self.local_id {
-                continue;
-            }
-            if !self.plausible_incarnation(member.id, member.incarnation) {
-                warn!(
-                    "rejecting welcome member {} with incarnation {}",
-                    member.id.short(),
-                    member.incarnation
-                );
-                continue;
-            }
-            if let Some(existing) = self.members.get_mut(&member.id) {
-                let role_inc = self.role_incarnations.entry(member.id).or_insert(0);
-                let (relay_role, relay_slots) =
-                    update_known_member(existing, role_inc, member, &mut self.pending_events);
-                if let Some(role_update) = relay_role {
-                    self.queue_update(role_update);
-                }
-                if let Some(slots_update) = relay_slots {
-                    self.queue_update(slots_update);
-                }
-                continue;
-            }
-            if self.members.len() >= MAX_CLUSTER_NODES {
-                warn!(
-                    "ignoring welcome member {}: cluster node cap ({MAX_CLUSTER_NODES}) reached",
-                    member.id.short()
-                );
-                continue;
-            }
-            let MemberInfo {
-                id,
-                addr,
-                incarnation,
-                role,
-                config_epoch,
-                slots,
-            } = member;
-            let incarnation = incarnation.min(MAX_INCARNATION);
-            let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
-            self.members.insert(
-                id,
-                MemberState {
-                    id,
-                    addr,
-                    incarnation,
-                    state: MemberStatus::Alive,
-                    state_change: now,
-                    role,
-                    slots: slots.clone(),
-                    config_epoch,
-                    repl_offset: 0,
-                },
-            );
-            if incarnation > 0 {
-                self.role_incarnations.insert(id, incarnation);
-            }
-            self.emit(GossipEvent::MemberJoined {
-                node: id,
-                addr,
-                slots,
-                config_epoch,
-            });
-            // Disseminate newly learned peers so nodes introduced via a
-            // common seed (star-topology MEET) converge to a full mesh.
-            self.queue_update(NodeUpdate::Alive {
-                node: id,
-                addr,
-                incarnation,
-            });
-            // Joining nodes start out as primaries; notify cluster state
-            // about replicas so they are not counted as voting primaries.
-            if !role.is_primary() {
-                self.emit(GossipEvent::RoleChanged { node: id, role });
-                if incarnation > 0 {
-                    self.queue_update(NodeUpdate::RoleChanged {
-                        node: id,
-                        incarnation,
-                        role,
-                    });
-                }
-            }
+            self.apply_welcome_member(member, now);
         }
 
         if self.ensure_member(sender, from) {
@@ -756,6 +673,134 @@ impl GossipEngine {
                 addr: from,
                 incarnation: 0,
             });
+        }
+    }
+
+    /// Merges one member entry from a validated `Welcome` message, updating an
+    /// existing peer's role/slots or inserting a newly learned peer.
+    fn apply_welcome_member(&mut self, info: MemberInfo, now: Instant) {
+        if info.id == self.local_id {
+            return;
+        }
+        if !self.plausible_incarnation(info.id, info.incarnation) {
+            warn!(
+                "rejecting welcome member {} with incarnation {}",
+                info.id.short(),
+                info.incarnation
+            );
+            return;
+        }
+
+        let config_epoch = info.config_epoch.min(MAX_CONFIG_EPOCH);
+        if let Some(member) = self.members.get_mut(&info.id) {
+            let role_inc = self.role_incarnations.entry(info.id).or_insert(0);
+            let mut relay_role = None;
+            let mut relay_slots = None;
+
+            if info.incarnation >= member.incarnation && info.incarnation > *role_inc {
+                member.incarnation = member.incarnation.max(info.incarnation);
+                *role_inc = info.incarnation;
+                if member.role != info.role {
+                    member.role = info.role;
+                    self.pending_events.push(GossipEvent::RoleChanged {
+                        node: info.id,
+                        role: info.role,
+                    });
+                    relay_role = Some(NodeUpdate::RoleChanged {
+                        node: info.id,
+                        incarnation: info.incarnation,
+                        role: info.role,
+                    });
+                }
+            }
+
+            if config_epoch > member.config_epoch {
+                member.config_epoch = config_epoch;
+                member.slots = info.slots.clone();
+                self.pending_events.push(GossipEvent::SlotsChanged {
+                    node: info.id,
+                    slots: info.slots.clone(),
+                    config_epoch,
+                });
+                // Never relay SlotsChanged for a replica (e.g. a former primary
+                // after DELSLOTS + CLUSTER REPLICATE), since peers treat
+                // SlotsChanged as a Primary claim.
+                if info.role.is_primary() && member.role.is_primary() {
+                    relay_slots = Some(NodeUpdate::SlotsChanged {
+                        node: info.id,
+                        incarnation: member.incarnation,
+                        config_epoch,
+                        slots: info.slots,
+                    });
+                }
+            }
+
+            if let Some(role_update) = relay_role {
+                self.queue_update(role_update);
+            }
+            if let Some(slots_update) = relay_slots {
+                self.queue_update(slots_update);
+            }
+            return;
+        }
+
+        if self.members.len() >= MAX_CLUSTER_NODES {
+            warn!(
+                "ignoring welcome member {}: cluster node cap ({MAX_CLUSTER_NODES}) reached",
+                info.id.short()
+            );
+            return;
+        }
+
+        let MemberInfo {
+            id,
+            addr,
+            incarnation,
+            role,
+            slots,
+            ..
+        } = info;
+        self.members.insert(
+            id,
+            MemberState {
+                id,
+                addr,
+                incarnation,
+                state: MemberStatus::Alive,
+                state_change: now,
+                role,
+                slots: slots.clone(),
+                config_epoch,
+                repl_offset: 0,
+            },
+        );
+        if incarnation > 0 {
+            self.role_incarnations.insert(id, incarnation);
+        }
+        self.emit(GossipEvent::MemberJoined {
+            node: id,
+            addr,
+            slots,
+            config_epoch,
+        });
+        // Disseminate newly learned peers so nodes introduced via a common seed
+        // (star-topology MEET) converge to a full mesh.
+        self.queue_update(NodeUpdate::Alive {
+            node: id,
+            addr,
+            incarnation,
+        });
+        // Joining nodes start out as primaries; notify cluster state about
+        // replicas so they are not counted as voting primaries.
+        if !role.is_primary() {
+            self.emit(GossipEvent::RoleChanged { node: id, role });
+            if incarnation > 0 {
+                self.queue_update(NodeUpdate::RoleChanged {
+                    node: id,
+                    incarnation,
+                    role,
+                });
+            }
         }
     }
 
@@ -834,10 +879,14 @@ impl GossipEngine {
         }
     }
 
-    fn record_pending_join(&mut self, addr: SocketAddr) {
-        let now = Instant::now();
+    fn prune_pending_joins(&mut self, now: Instant) {
         self.pending_joins
             .retain(|_, at| now.duration_since(*at) <= PENDING_JOIN_TTL);
+    }
+
+    fn record_pending_join(&mut self, addr: SocketAddr) {
+        let now = Instant::now();
+        self.prune_pending_joins(now);
         if self.pending_joins.contains_key(&addr) || self.pending_joins.len() < MAX_CLUSTER_NODES {
             self.pending_joins.insert(addr, now);
         }
@@ -942,181 +991,197 @@ impl GossipEngine {
                 node,
                 addr,
                 incarnation,
-            } => {
-                if node == self.local_id {
-                    return;
-                }
-                if let Some(member) = self.members.get_mut(&node) {
-                    // Keep the existing known address: any node sharing the
-                    // cluster secret can emit Alive, so moving a peer's
-                    // address would redirect its election messages.
-                    if incarnation > member.incarnation {
-                        member.incarnation = incarnation;
-                        let trusted_addr = member.addr;
-                        if member.state != MemberStatus::Alive {
-                            member.state = MemberStatus::Alive;
-                            member.state_change = now;
-                            self.emit(GossipEvent::MemberAlive { node });
-                        }
-                        self.queue_update(NodeUpdate::Alive {
-                            node,
-                            addr: trusted_addr,
-                            incarnation,
-                        });
-                    }
-                } else if self.members.len() < MAX_CLUSTER_NODES {
-                    self.members
-                        .insert(node, MemberState::new(node, addr, incarnation, now));
-                    self.emit(GossipEvent::MemberJoined {
-                        node,
-                        addr,
-                        slots: Vec::new(),
-                        config_epoch: 0,
-                    });
-                    self.queue_update(NodeUpdate::Alive {
-                        node,
-                        addr,
-                        incarnation,
-                    });
-                } else {
-                    warn!(
-                        "ignoring alive update for {}: cluster node cap ({MAX_CLUSTER_NODES}) reached",
-                        node.short()
-                    );
-                }
-            }
-
+            } => self.apply_alive(node, addr, incarnation, now),
             NodeUpdate::Suspect { node, incarnation } => {
-                if node == self.local_id {
-                    if incarnation >= self.incarnation {
-                        self.refute_self(incarnation);
-                    }
-                    return;
-                }
-                if let Some(member) = self.members.get_mut(&node) {
-                    if incarnation >= member.incarnation && member.state == MemberStatus::Alive {
-                        member.incarnation = incarnation;
-                        member.state = MemberStatus::Suspect;
-                        member.state_change = now;
-                        self.queue_update(NodeUpdate::Suspect { node, incarnation });
-                        self.emit(GossipEvent::MemberSuspected { node });
-                    }
-                }
+                self.apply_suspect(node, incarnation, now);
             }
-
             NodeUpdate::Dead { node, incarnation } => {
-                if node == self.local_id {
-                    if incarnation >= self.incarnation {
-                        self.refute_self(incarnation);
-                    }
-                    return;
-                }
-                if let Some(member) = self.members.get_mut(&node) {
-                    if incarnation >= member.incarnation && member.state != MemberStatus::Dead {
-                        member.incarnation = incarnation;
-                        member.state = MemberStatus::Dead;
-                        member.state_change = now;
-                        self.queue_update(NodeUpdate::Dead { node, incarnation });
-                        self.emit(GossipEvent::MemberFailed { node });
-                    }
-                }
+                self.apply_dead(node, incarnation, now);
             }
-
             NodeUpdate::SlotsChanged {
                 node,
                 incarnation,
                 config_epoch,
                 slots,
-            } => {
-                if node == self.local_id {
-                    return;
-                }
-                let incarnation = incarnation.min(MAX_INCARNATION);
-                let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
-                let Some(member) = self.members.get_mut(&node) else {
-                    return;
-                };
-                if incarnation < member.incarnation || config_epoch < member.config_epoch {
-                    return;
-                }
-
-                let role_inc = self.role_incarnations.entry(node).or_insert(0);
-                // Only a non-empty slot claim at a strictly newer role
-                // incarnation or config epoch may promote a known replica back
-                // to Primary; an empty or equal-incarnation SlotsChanged must
-                // never flip a replica or lock out its RoleChanged anti-entropy.
-                if !member.role.is_primary()
-                    && (slots.is_empty()
-                        || (incarnation <= *role_inc && config_epoch <= member.config_epoch))
-                {
-                    return;
-                }
-
-                let strictly_newer = config_epoch > member.config_epoch
-                    || incarnation > member.incarnation
-                    || member.role != PeerRole::Primary
-                    || (member.slots.is_empty() && !slots.is_empty());
-                let content_changed = config_epoch > member.config_epoch
-                    || member.role != PeerRole::Primary
-                    || member.slots != slots;
-
-                member.incarnation = member.incarnation.max(incarnation);
-                if !slots.is_empty() {
-                    *role_inc = (*role_inc).max(incarnation);
-                }
-
-                if !content_changed {
-                    return;
-                }
-
-                member.role = PeerRole::Primary;
-                member.slots = slots.clone();
-                member.config_epoch = config_epoch;
-                let relay_incarnation = member.incarnation;
-                self.emit(GossipEvent::SlotsChanged {
-                    node,
-                    slots: slots.clone(),
-                    config_epoch,
-                });
-                // Re-queue only on strictly advancing claims so conflicting slot
-                // lists at the same (incarnation, config_epoch) cannot oscillate.
-                if strictly_newer {
-                    self.queue_update(NodeUpdate::SlotsChanged {
-                        node,
-                        incarnation: relay_incarnation,
-                        config_epoch,
-                        slots,
-                    });
-                }
-            }
-
+            } => self.apply_slots_changed(node, incarnation, config_epoch, slots),
             NodeUpdate::RoleChanged {
                 node,
                 incarnation,
                 role,
-            } => {
-                if node == self.local_id {
-                    return;
+            } => self.apply_role_changed(node, incarnation, role),
+        }
+    }
+
+    fn apply_alive(&mut self, node: NodeId, addr: SocketAddr, incarnation: u64, now: Instant) {
+        if node == self.local_id {
+            return;
+        }
+        if let Some(member) = self.members.get_mut(&node) {
+            // Keep the existing known address: any node sharing the cluster
+            // secret can emit Alive, so moving a peer's address would redirect
+            // its election messages.
+            if incarnation > member.incarnation {
+                member.incarnation = incarnation;
+                let trusted_addr = member.addr;
+                if member.state != MemberStatus::Alive {
+                    member.state = MemberStatus::Alive;
+                    member.state_change = now;
+                    self.emit(GossipEvent::MemberAlive { node });
                 }
-                if let Some(member) = self.members.get_mut(&node) {
-                    let role_inc = self.role_incarnations.entry(node).or_insert(0);
-                    if incarnation >= member.incarnation && incarnation > *role_inc {
-                        member.incarnation = member.incarnation.max(incarnation);
-                        *role_inc = incarnation;
-                        let changed = member.role != role;
-                        if changed {
-                            member.role = role;
-                            self.emit(GossipEvent::RoleChanged { node, role });
-                        }
-                        if changed || incarnation > 1 {
-                            self.queue_update(NodeUpdate::RoleChanged {
-                                node,
-                                incarnation,
-                                role,
-                            });
-                        }
-                    }
-                }
+                self.queue_update(NodeUpdate::Alive {
+                    node,
+                    addr: trusted_addr,
+                    incarnation,
+                });
+            }
+        } else if self.members.len() < MAX_CLUSTER_NODES {
+            self.members
+                .insert(node, MemberState::new(node, addr, incarnation, now));
+            self.emit(GossipEvent::MemberJoined {
+                node,
+                addr,
+                slots: Vec::new(),
+                config_epoch: 0,
+            });
+            self.queue_update(NodeUpdate::Alive {
+                node,
+                addr,
+                incarnation,
+            });
+        } else {
+            warn!(
+                "ignoring alive update for {}: cluster node cap ({MAX_CLUSTER_NODES}) reached",
+                node.short()
+            );
+        }
+    }
+
+    fn apply_suspect(&mut self, node: NodeId, incarnation: u64, now: Instant) {
+        if node == self.local_id {
+            if incarnation >= self.incarnation {
+                self.refute_self(incarnation);
+            }
+            return;
+        }
+        if let Some(member) = self.members.get_mut(&node) {
+            if incarnation >= member.incarnation && member.state == MemberStatus::Alive {
+                member.incarnation = incarnation;
+                member.state = MemberStatus::Suspect;
+                member.state_change = now;
+                self.queue_update(NodeUpdate::Suspect { node, incarnation });
+                self.emit(GossipEvent::MemberSuspected { node });
+            }
+        }
+    }
+
+    fn apply_dead(&mut self, node: NodeId, incarnation: u64, now: Instant) {
+        if node == self.local_id {
+            if incarnation >= self.incarnation {
+                self.refute_self(incarnation);
+            }
+            return;
+        }
+        if let Some(member) = self.members.get_mut(&node) {
+            if incarnation >= member.incarnation && member.state != MemberStatus::Dead {
+                member.incarnation = incarnation;
+                member.state = MemberStatus::Dead;
+                member.state_change = now;
+                self.queue_update(NodeUpdate::Dead { node, incarnation });
+                self.emit(GossipEvent::MemberFailed { node });
+            }
+        }
+    }
+
+    fn apply_slots_changed(
+        &mut self,
+        node: NodeId,
+        incarnation: u64,
+        config_epoch: u64,
+        slots: Vec<SlotRange>,
+    ) {
+        if node == self.local_id {
+            return;
+        }
+        let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
+        let Some(member) = self.members.get_mut(&node) else {
+            return;
+        };
+        if incarnation < member.incarnation || config_epoch < member.config_epoch {
+            return;
+        }
+
+        let role_inc = self.role_incarnations.entry(node).or_insert(0);
+        // Only a non-empty slot claim at a strictly newer role incarnation or
+        // config epoch may promote a known replica back to Primary; an empty or
+        // equal-incarnation SlotsChanged must never flip a replica or lock out
+        // its RoleChanged anti-entropy.
+        if !member.role.is_primary()
+            && (slots.is_empty()
+                || (incarnation <= *role_inc && config_epoch <= member.config_epoch))
+        {
+            return;
+        }
+
+        let strictly_newer = config_epoch > member.config_epoch
+            || incarnation > member.incarnation
+            || member.role != PeerRole::Primary
+            || (member.slots.is_empty() && !slots.is_empty());
+        let content_changed = config_epoch > member.config_epoch
+            || member.role != PeerRole::Primary
+            || member.slots != slots;
+
+        member.incarnation = member.incarnation.max(incarnation);
+        if !slots.is_empty() {
+            *role_inc = (*role_inc).max(incarnation);
+        }
+
+        if !content_changed {
+            return;
+        }
+
+        member.role = PeerRole::Primary;
+        member.slots = slots.clone();
+        member.config_epoch = config_epoch;
+        let relay_incarnation = member.incarnation;
+        self.emit(GossipEvent::SlotsChanged {
+            node,
+            slots: slots.clone(),
+            config_epoch,
+        });
+        // Re-queue only on strictly advancing claims so conflicting slot lists
+        // at the same (incarnation, config_epoch) cannot oscillate.
+        if strictly_newer {
+            self.queue_update(NodeUpdate::SlotsChanged {
+                node,
+                incarnation: relay_incarnation,
+                config_epoch,
+                slots,
+            });
+        }
+    }
+
+    fn apply_role_changed(&mut self, node: NodeId, incarnation: u64, role: PeerRole) {
+        if node == self.local_id {
+            return;
+        }
+        let Some(member) = self.members.get_mut(&node) else {
+            return;
+        };
+        let role_inc = self.role_incarnations.entry(node).or_insert(0);
+        if incarnation >= member.incarnation && incarnation > *role_inc {
+            member.incarnation = member.incarnation.max(incarnation);
+            *role_inc = incarnation;
+            let changed = member.role != role;
+            if changed {
+                member.role = role;
+                self.emit(GossipEvent::RoleChanged { node, role });
+            }
+            if changed || incarnation > 1 {
+                self.queue_update(NodeUpdate::RoleChanged {
+                    node,
+                    incarnation,
+                    role,
+                });
             }
         }
     }
@@ -1135,62 +1200,4 @@ impl GossipEngine {
             incarnation: self.incarnation,
         });
     }
-}
-
-/// Applies newer role or slot information from a `Welcome` entry for an
-/// already-known member, appending any resulting events to `events` and
-/// returning any role/slot updates that should be epidemically relayed.
-fn update_known_member(
-    member: &mut MemberState,
-    role_incarnation: &mut u64,
-    info: MemberInfo,
-    events: &mut Vec<GossipEvent>,
-) -> (Option<NodeUpdate>, Option<NodeUpdate>) {
-    let mut relay_role = None;
-    let mut relay_slots = None;
-
-    if info.incarnation <= MAX_INCARNATION
-        && info.incarnation >= member.incarnation
-        && info.incarnation > *role_incarnation
-        && info.incarnation <= member.incarnation.saturating_add(MAX_INCARNATION_JUMP)
-    {
-        member.incarnation = member.incarnation.max(info.incarnation);
-        *role_incarnation = info.incarnation;
-        if member.role != info.role {
-            member.role = info.role;
-            events.push(GossipEvent::RoleChanged {
-                node: info.id,
-                role: info.role,
-            });
-            relay_role = Some(NodeUpdate::RoleChanged {
-                node: info.id,
-                incarnation: info.incarnation,
-                role: info.role,
-            });
-        }
-    }
-
-    let config_epoch = info.config_epoch.min(MAX_CONFIG_EPOCH);
-    if config_epoch > member.config_epoch {
-        member.config_epoch = config_epoch;
-        member.slots = info.slots.clone();
-        events.push(GossipEvent::SlotsChanged {
-            node: info.id,
-            slots: info.slots.clone(),
-            config_epoch,
-        });
-        // Never relay SlotsChanged for a replica (e.g. a former primary after
-        // DELSLOTS + CLUSTER REPLICATE), since peers treat SlotsChanged as a
-        // Primary claim.
-        if info.role.is_primary() && member.role.is_primary() {
-            relay_slots = Some(NodeUpdate::SlotsChanged {
-                node: info.id,
-                incarnation: member.incarnation,
-                config_epoch,
-                slots: info.slots,
-            });
-        }
-    }
-
-    (relay_role, relay_slots)
 }

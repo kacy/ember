@@ -15,10 +15,10 @@ use crate::types::Frame;
 
 use super::{
     cluster, extract_string, extract_strings, hashes, hyperloglog, keys, lists,
-    parse_key_and_bytes, parse_key_and_i64, parse_key_and_strings, parse_key_and_u64,
-    parse_key_only, parse_key_range, parse_key_scan, parse_keys_nonempty, parse_no_args,
-    parse_rand_member_args, parse_scan, parse_two_strings, proto, pubsub, server, sets,
-    sorted_sets, strings, vector,
+    parse_key_and_bytes, parse_key_and_count, parse_key_and_i64, parse_key_and_strings,
+    parse_key_and_u64, parse_key_only, parse_key_range, parse_key_scan, parse_keys_nonempty,
+    parse_no_args, parse_rand_member_args, parse_scan, parse_two_strings, proto, pubsub, server,
+    sets, sorted_sets, strings, vector,
 };
 
 /// Returns `s` as an uppercase ASCII `Cow`, borrowing without allocation when
@@ -56,7 +56,7 @@ pub fn handle_command_cmd(subcommand: Option<&str>, args: &[String]) -> Frame {
             Frame::Array(frames)
         }
         (Some("DOCS"), names) => {
-            // Return empty docs — clients use this for documentation display,
+            // Return empty docs: clients use this for documentation display,
             // not capability detection. An empty array per command is valid.
             if names.is_empty() {
                 return Frame::Array(vec![]);
@@ -401,7 +401,8 @@ command_table! {
     ("SMOVE", sets::parse_smove, 4, ["write", "fast"], 1, 2, 1, ["SMOVE a b m"]),
     ("SORT", keys::parse_sort, -2, ["write", "denyoom", "movablekeys"], 1, 1, 1,
         ["SORT k", "SORT k STORE d"]),
-    ("SPOP", sets::parse_spop, -2, ["write", "random", "fast"], 1, 1, 1, ["SPOP s"]),
+    ("SPOP", |a| parse_key_and_count(a, "SPOP", |key, count| Command::SPop { key, count }),
+        -2, ["write", "random", "fast"], 1, 1, 1, ["SPOP s"]),
     ("SRANDMEMBER", sets::parse_srandmember, -2, ["readonly", "random"], 1, 1, 1,
         ["SRANDMEMBER s"]),
     ("SREM", |a| parse_key_and_strings("SREM", a, |key, members| Command::SRem { key, members }),
@@ -469,9 +470,9 @@ command_table! {
         ["ZMPOP 2 a b MIN"]),
     ("ZMSCORE", |a| parse_key_and_strings("ZMSCORE", a, |key, members| Command::ZMScore { key, members }),
         -3, ["readonly", "fast"], 1, 1, 1, ["ZMSCORE z m"]),
-    ("ZPOPMAX", |a| sorted_sets::parse_zpop(a, "ZPOPMAX", |key, count| Command::ZPopMax { key, count }),
+    ("ZPOPMAX", |a| parse_key_and_count(a, "ZPOPMAX", |key, count| Command::ZPopMax { key, count }),
         -2, ["write", "fast"], 1, 1, 1, ["ZPOPMAX z"]),
-    ("ZPOPMIN", |a| sorted_sets::parse_zpop(a, "ZPOPMIN", |key, count| Command::ZPopMin { key, count }),
+    ("ZPOPMIN", |a| parse_key_and_count(a, "ZPOPMIN", |key, count| Command::ZPopMin { key, count }),
         -2, ["write", "fast"], 1, 1, 1, ["ZPOPMIN z"]),
     ("ZRANDMEMBER", |a| parse_rand_member_args(a, "ZRANDMEMBER", "WITHSCORES").map(
         |(key, count, with_scores)| Command::ZRandMember { key, count, with_scores }),

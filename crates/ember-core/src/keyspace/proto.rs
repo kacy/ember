@@ -24,8 +24,8 @@ pub struct ProtoFindOpts<'a> {
 }
 
 impl Keyspace {
-    /// Stores a protobuf value. No schema validation here — that's the
-    /// server's responsibility. Follows the same pattern as `set()`, checking
+    /// Stores a protobuf value. Schema validation is the server's
+    /// responsibility. Follows the same pattern as `set()`, checking
     /// `condition` (`NX`/`XX`) in the same single hash lookup.
     pub fn proto_set(
         &mut self,
@@ -56,28 +56,22 @@ impl Keyspace {
         let old_total = existing_idx.map_or(0, |idx| self.entries[idx].total_size(&key));
         let net_increase = new_total.saturating_sub(old_total);
 
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(&key, net_increase) {
+        let Some(resolved_idx) = self.enforce_memory_and_rebind(&key, existing_idx, net_increase)
+        else {
             return SetResult::OutOfMemory;
-        }
+        };
 
-        if let Some(idx) = existing_idx {
-            let entry_opt = if self.evicted_total == evicted_before {
-                self.entries.get_index_mut(idx).map(|(_, e)| e)
-            } else {
-                self.entries.get_mut(key.as_str())
-            };
-            if let Some(entry) = entry_opt {
-                let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
-                let old_value = std::mem::replace(&mut entry.value, new_value);
-                entry.expires_at_ms = expires_at_ms;
-                entry.touch(self.track_access);
-                self.memory.adjust(old_size, new_size);
-                self.track_expiry(&key, had_expiry, has_expiry);
-                self.bump_version(&key);
-                self.defer_drop(old_value);
-                return SetResult::Ok;
-            }
+        if let Some(idx) = resolved_idx {
+            let entry = &mut self.entries[idx];
+            let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
+            let old_value = std::mem::replace(&mut entry.value, new_value);
+            entry.expires_at_ms = expires_at_ms;
+            entry.touch(self.track_access);
+            self.memory.adjust(old_size, new_size);
+            self.track_expiry(&key, had_expiry, has_expiry);
+            self.bump_version(&key);
+            self.defer_drop(old_value);
+            return SetResult::Ok;
         }
 
         self.memory.add(&key, &new_value);

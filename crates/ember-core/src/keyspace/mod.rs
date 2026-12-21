@@ -10,6 +10,7 @@ use std::time::Duration;
 use ahash::AHashMap;
 use compact_str::CompactString;
 use rand::Rng;
+use smallvec::SmallVec;
 use thiserror::Error;
 use tracing::warn;
 
@@ -35,11 +36,23 @@ mod zset;
 
 pub use crate::types::list::{InsertPosition, ListSide};
 pub use hyperloglog::PfRegistersError;
-pub(crate) use list::PopIfOutcome;
 #[cfg(feature = "protobuf")]
 pub use proto::ProtoFindOpts;
 pub use string::{ExpiryUpdate, SetCondition};
-pub(crate) use zset::ZPopIfOutcome;
+
+/// Outcome of [`Keyspace::pop_list_if`] and [`Keyspace::pop_zset_if`].
+pub(crate) enum PopIfOutcome<T> {
+    /// Key is missing, expired, or holds an empty collection.
+    Empty,
+    /// Collection has elements, but the caller declined to pop.
+    Skipped,
+    /// One item was popped, alongside the key's prior monotonic expiry
+    /// deadline (so a rolled-back pop on a 1-element key restores its TTL).
+    Popped { item: T, expires_at_ms: u64 },
+}
+
+pub(super) type MultiIndices = SmallVec<[usize; 8]>;
+pub(super) type DiffIndices = (usize, MultiIndices);
 
 const WRONGTYPE_MSG: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 const OOM_MSG: &str = "OOM command not allowed when used memory > 'maxmemory'";
@@ -437,7 +450,7 @@ impl Entry {
     }
 
     /// Marks this entry as accessed right now. When `track` is false
-    /// (`NoEviction` policy), this is a no-op — skipping the `now_secs()`
+    /// (`NoEviction` policy), this is a no-op so we skip the `now_secs()`
     /// call on every access.
     #[inline(always)]
     pub(super) fn touch(&mut self, track: bool) {
@@ -534,7 +547,7 @@ fn version_entry_bytes(key: &str) -> usize {
 
 /// The core key-value store.
 ///
-/// All operations are single-threaded per shard — no internal locking.
+/// All operations are single-threaded per shard, so no internal locking is needed.
 /// Memory usage is tracked incrementally on every mutation.
 pub struct Keyspace {
     entries: EntryMap,
@@ -779,17 +792,10 @@ impl Keyspace {
             if pick(&mut self.entries[idx].value).is_none() {
                 return Err(WriteError::WrongType);
             }
-            let evicted_before = self.evicted_total;
-            if !self.enforce_memory_limit(key, increase) {
-                return Err(WriteError::OutOfMemory);
-            }
-            let idx = if self.evicted_total == evicted_before {
-                idx
-            } else {
-                self.entries
-                    .get_index_of(key)
-                    .ok_or(WriteError::WrongType)?
-            };
+            let idx = self
+                .enforce_memory_and_rebind(key, Some(idx), increase)
+                .ok_or(WriteError::OutOfMemory)?
+                .ok_or(WriteError::WrongType)?;
             let track_access = self.track_access;
             let entry = &mut self.entries[idx];
             let old_size = entry.entry_size(key);
@@ -975,6 +981,198 @@ impl Keyspace {
             .min_by_key(|&i| self.entries[i].last_access_secs)
     }
 
+    /// Pops one element from a collection at `key` only if `can_pop` returns
+    /// `true`, centralizing expiry, type checking, empty-collection removal,
+    /// memory accounting, and WATCH version bookkeeping.
+    pub(super) fn pop_collection_if<C: ?Sized, T>(
+        &mut self,
+        key: &str,
+        pick: fn(&mut Value) -> Option<&mut C>,
+        is_empty: fn(&C) -> bool,
+        pop: impl FnOnce(&mut C) -> Option<T>,
+        can_pop: impl FnOnce() -> bool,
+    ) -> Result<PopIfOutcome<T>, WrongType> {
+        let Some(idx) = self.live_index(key) else {
+            return Ok(PopIfOutcome::Empty);
+        };
+        let Some(collection) = pick(&mut self.entries[idx].value) else {
+            return Err(WrongType);
+        };
+        if is_empty(collection) {
+            return Ok(PopIfOutcome::Empty);
+        }
+        if !can_pop() {
+            return Ok(PopIfOutcome::Skipped);
+        }
+        let track_access = self.track_access;
+        let entry = &mut self.entries[idx];
+        let old_size = entry.entry_size(key);
+        let expires_at_ms = entry.expires_at_ms;
+        let collection = pick(&mut entry.value).ok_or(WrongType)?;
+        let Some(item) = pop(collection) else {
+            return Ok(PopIfOutcome::Empty);
+        };
+        entry.touch(track_access);
+        if entry.value.is_empty_collection() {
+            if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
+                self.untrack_expiry(key, &removed);
+            }
+            self.memory.remove_with_size(old_size);
+            self.remove_version(key);
+        } else {
+            let new_size = entry.entry_size(key);
+            self.memory.adjust(old_size, new_size);
+            self.bump_version(key);
+        }
+        Ok(PopIfOutcome::Popped {
+            item,
+            expires_at_ms,
+        })
+    }
+
+    /// Expires and type-checks every key in `keys`, touching LRU timestamps on
+    /// present entries and returning their indices.
+    pub(super) fn resolve_multi_present(
+        &mut self,
+        keys: &[String],
+        is_type: fn(&Value) -> bool,
+    ) -> Result<MultiIndices, WrongType> {
+        if keys.is_empty() {
+            return Ok(MultiIndices::new());
+        }
+        for key in keys {
+            self.remove_if_expired(key);
+        }
+        let mut indices = MultiIndices::with_capacity(keys.len());
+        for key in keys {
+            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
+                if !is_type(&entry.value) {
+                    return Err(WrongType);
+                }
+                indices.push(idx);
+            }
+        }
+        if self.track_access {
+            for &idx in &indices {
+                self.entries[idx].touch(true);
+            }
+        }
+        Ok(indices)
+    }
+
+    /// Expires and type-checks every key in `keys` for intersection commands.
+    ///
+    /// Returns `Ok(None)` if `keys` is empty or any key is missing (after
+    /// checking all keys for `WrongType`), otherwise touches LRU timestamps
+    /// and returns `Ok(Some(indices))`.
+    pub(super) fn resolve_multi_all(
+        &mut self,
+        keys: &[String],
+        is_type: fn(&Value) -> bool,
+    ) -> Result<Option<MultiIndices>, WrongType> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        for key in keys {
+            self.remove_if_expired(key);
+        }
+        let mut indices = MultiIndices::with_capacity(keys.len());
+        let mut any_missing = false;
+        for key in keys {
+            match self.entries.get_full(key.as_str()) {
+                None => any_missing = true,
+                Some((idx, _, entry)) => {
+                    if !is_type(&entry.value) {
+                        return Err(WrongType);
+                    }
+                    indices.push(idx);
+                }
+            }
+        }
+        if any_missing {
+            return Ok(None);
+        }
+        if self.track_access {
+            for &idx in &indices {
+                self.entries[idx].touch(true);
+            }
+        }
+        Ok(Some(indices))
+    }
+
+    /// Expires and type-checks every key in `keys` for difference commands.
+    ///
+    /// Returns `Ok(None)` if `keys` is empty or the first key is missing
+    /// (after checking all keys for `WrongType`), otherwise touches LRU
+    /// timestamps and returns `Ok(Some((first_idx, other_indices)))`.
+    pub(super) fn resolve_multi_diff(
+        &mut self,
+        keys: &[String],
+        is_type: fn(&Value) -> bool,
+    ) -> Result<Option<DiffIndices>, WrongType> {
+        let Some((first_key, rest_keys)) = keys.split_first() else {
+            return Ok(None);
+        };
+        for key in keys {
+            self.remove_if_expired(key);
+        }
+        let first_idx = match self.entries.get_full(first_key.as_str()) {
+            None => None,
+            Some((idx, _, entry)) => {
+                if !is_type(&entry.value) {
+                    return Err(WrongType);
+                }
+                Some(idx)
+            }
+        };
+        let mut other_indices = MultiIndices::with_capacity(rest_keys.len());
+        for key in rest_keys {
+            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
+                if !is_type(&entry.value) {
+                    return Err(WrongType);
+                }
+                other_indices.push(idx);
+            }
+        }
+        let Some(first_idx) = first_idx else {
+            return Ok(None);
+        };
+        if self.track_access {
+            self.entries[first_idx].touch(true);
+            for &idx in &other_indices {
+                self.entries[idx].touch(true);
+            }
+        }
+        Ok(Some((first_idx, other_indices)))
+    }
+
+    /// Rebinds a pre-eviction entry index for `key` without an extra hash
+    /// probe when no evictions occurred (`self.evicted_total == evicted_before`).
+    #[inline]
+    pub(super) fn rebind_index(&self, key: &str, idx: usize, evicted_before: u64) -> Option<usize> {
+        if self.evicted_total == evicted_before {
+            Some(idx)
+        } else {
+            self.entries.get_index_of(key)
+        }
+    }
+
+    /// Enforces `max_memory` for `increase` bytes while protecting `key`, then
+    /// rebinds `existing_idx` if eviction shifted indices. Returns `None` on OOM.
+    #[inline]
+    pub(super) fn enforce_memory_and_rebind(
+        &mut self,
+        key: &str,
+        existing_idx: Option<usize>,
+        increase: usize,
+    ) -> Option<Option<usize>> {
+        let evicted_before = self.evicted_total;
+        if !self.enforce_memory_limit(key, increase) {
+            return None;
+        }
+        Some(existing_idx.and_then(|idx| self.rebind_index(key, idx, evicted_before)))
+    }
+
     /// Checks whether the memory limit allows a write that would increase
     /// usage by `estimated_increase` bytes. Attempts eviction if the
     /// policy allows it. Returns `true` if the write can proceed.
@@ -1077,7 +1275,7 @@ impl Keyspace {
 
     /// Returns aggregated stats for this keyspace.
     ///
-    /// All fields are tracked incrementally — this is O(1).
+    /// All fields are tracked incrementally, so this is O(1).
     pub fn stats(&self) -> KeyspaceStats {
         KeyspaceStats {
             key_count: self.memory.key_count(),

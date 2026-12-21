@@ -87,10 +87,7 @@ fn write_key_bytes_list(
 // values are stable and must not change (on-disk format).
 
 // string
-#[cfg(test)]
 pub(super) const TAG_SET: u8 = 1;
-#[cfg(not(test))]
-const TAG_SET: u8 = 1;
 const TAG_INCR: u8 = 12;
 const TAG_DECR: u8 = 13;
 const TAG_INCRBY: u8 = 19;
@@ -128,34 +125,22 @@ const TAG_LSET: u8 = 28;
 const TAG_LTRIM: u8 = 29;
 const TAG_LINSERT: u8 = 30;
 const TAG_LREM: u8 = 31;
-#[cfg(test)]
 pub(super) const TAG_SETRANGE: u8 = 32;
-#[cfg(not(test))]
-const TAG_SETRANGE: u8 = 32;
 
 // bitmap
-#[cfg(test)]
 pub(super) const TAG_SETBIT: u8 = 33;
-#[cfg(not(test))]
-const TAG_SETBIT: u8 = 33;
 const TAG_BITOP: u8 = 34;
 
 // whole keyspace and serialized values
 const TAG_FLUSH_ALL: u8 = 36;
 const TAG_RESTORE: u8 = 37;
 const TAG_SET_EXPIRE_AT: u8 = 38;
-#[cfg(test)]
 pub(super) const TAG_CHECKPOINT_LEGACY: u8 = 39;
-#[cfg(not(test))]
-const TAG_CHECKPOINT_LEGACY: u8 = 39;
 const TAG_CHECKPOINT: u8 = 40;
 
 // hyperloglog
 const TAG_PFADD: u8 = 41;
-#[cfg(test)]
 pub(super) const TAG_PFSETREGISTERS: u8 = 42;
-#[cfg(not(test))]
-const TAG_PFSETREGISTERS: u8 = 42;
 
 // vector
 #[cfg(feature = "vector")]
@@ -218,11 +203,11 @@ pub enum AofRecord {
     },
     /// ZREM key member [member ...].
     ZRem { key: String, members: Vec<String> },
-    /// PERSIST key — remove expiration.
+    /// PERSIST key: remove expiration.
     Persist { key: String },
     /// PEXPIRE key milliseconds.
     Pexpire { key: String, milliseconds: u64 },
-    /// PEXPIREAT key timestamp-ms — set expiry at an absolute Unix timestamp (ms).
+    /// PEXPIREAT key timestamp-ms: set expiry at an absolute Unix timestamp (ms).
     ///
     /// Used to persist EXPIREAT and PEXPIREAT commands so that after recovery
     /// the expiry deadline is the same absolute point in time rather than

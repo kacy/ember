@@ -18,7 +18,7 @@ pub mod types;
 #[cfg(feature = "protobuf")]
 pub mod schema;
 
-pub use engine::{Engine, EngineConfig, DEFAULT_SHARD_BUFFER};
+pub use engine::{BgSaveReceiver, Engine, EngineConfig, DEFAULT_SHARD_BUFFER};
 pub use error::{BroadcastError, ShardError};
 pub use glob::{glob_match, glob_match_nocase};
 pub use keyspace::{
@@ -30,9 +30,9 @@ pub use keyspace::{
 #[cfg(feature = "vector")]
 pub use keyspace::{VAddResult, VectorSearchError, VectorWriteError};
 pub use shard::{
-    from_aof_record, run_prepared, LInsertRequest, PopDelivery, PopWaiter, PreparedShard,
-    ReplicationEvent, ScoreSide, ShardHandle, ShardPersistenceConfig, ShardRequest, ShardResponse,
-    ZLexCountRequest, ZPopDelivery, ZPopWaiter, ZRangeByLexRequest,
+    from_aof_record, run_prepared, BlockingWaiter, LInsertRequest, PopDelivery, PopWaiter,
+    PreparedShard, ReplicationEvent, ScoreSide, ShardHandle, ShardPersistenceConfig, ShardRequest,
+    ShardResponse, ZLexCountRequest, ZPopDelivery, ZPopWaiter, ZRangeByLexRequest,
 };
 #[cfg(feature = "protobuf")]
 pub use shard::{ProtoFindRequest, ProtoSetRequest};

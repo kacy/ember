@@ -32,11 +32,33 @@ fn shrink_if_oversized(buf: &mut Vec<u8>) {
     }
 }
 
-/// Zeroizes and clears `buf` so decrypted or staged plaintext does not linger.
-#[cfg(feature = "encryption")]
-fn zeroize_and_clear(buf: &mut Vec<u8>) {
-    buf.zeroize();
-    buf.clear();
+/// Atomically creates or replaces an AOF at `path` via a sibling `.aof.tmp`
+/// file: writes the header plus any body produced by `write_body`, fsyncs,
+/// atomically renames into `path`, and fsyncs the parent directory.
+fn create_atomic_aof(
+    path: &Path,
+    key: Option<&Key>,
+    shard_id: Option<u16>,
+    write_body: impl FnOnce(&mut Codec, &mut Vec<u8>) -> Result<(), FormatError>,
+) -> Result<(File, Codec, u64), FormatError> {
+    let tmp_path = path.with_extension("aof.tmp");
+    match fs::remove_file(&tmp_path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let mut guard = format::TempGuard::new(tmp_path);
+    let mut tmp_file =
+        format::open_private_file(guard.path(), OpenOptions::new().create(true).append(true))?;
+    let mut contents = Vec::with_capacity(frame::MAX_AOF_HEADER_LEN);
+    let mut codec =
+        frame::write_header_with_shard(&mut contents, format::AOF_MAGIC, key, shard_id)?;
+    write_body(&mut codec, &mut contents)?;
+    tmp_file.write_all(&contents)?;
+    tmp_file.sync_all()?;
+    fs::rename(guard.path(), path)?;
+    guard.disarm();
+    format::sync_parent_dir(path);
+    Ok((tmp_file, codec, contents.len() as u64))
 }
 
 /// Configurable fsync policy for the AOF writer.
@@ -128,44 +150,9 @@ impl AofWriter {
         // plaintext or append past a torn tail.
         let (file, codec, needs_rewrite, written_len) = match existing_len {
             None | Some(0) => {
-                let tmp_path = path.with_extension("aof.tmp");
-                match fs::remove_file(&tmp_path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
-                }
-                let mut tmp_file = format::open_private_file(
-                    &tmp_path,
-                    OpenOptions::new().create(true).append(true),
-                )?;
-                let mut header = Vec::with_capacity(frame::MAX_AOF_HEADER_LEN);
-                let codec = match frame::write_header_with_shard(
-                    &mut header,
-                    format::AOF_MAGIC,
-                    key.as_ref(),
-                    shard_id,
-                ) {
-                    Ok(codec) => codec,
-                    Err(e) => {
-                        drop(tmp_file);
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(e);
-                    }
-                };
-                if let Err(e) = tmp_file
-                    .write_all(&header)
-                    .and_then(|()| tmp_file.sync_all())
-                {
-                    drop(tmp_file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e.into());
-                }
-                if let Err(e) = fs::rename(&tmp_path, &path) {
-                    drop(tmp_file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e.into());
-                }
-                format::sync_parent_dir(&path);
-                (tmp_file, codec, false, header.len() as u64)
+                let (file, codec, written_len) =
+                    create_atomic_aof(&path, key.as_ref(), shard_id, |_, _| Ok(()))?;
+                (file, codec, false, written_len)
             }
             Some(_) => {
                 let file =
@@ -255,7 +242,7 @@ impl AofWriter {
         shrink_if_oversized(&mut self.pending);
         #[cfg(feature = "encryption")]
         {
-            zeroize_and_clear(&mut self.scratch);
+            format::clear_plain_buf(&mut self.scratch);
             shrink_if_oversized(&mut self.scratch);
         }
         Ok(())
@@ -301,74 +288,45 @@ impl AofWriter {
         // until the rename replaces the file
         let _ = self.flush();
 
-        // write a fresh header, checkpoint, and initial records to a temp file
-        // next to the real AOF. the file is opened for appending like the real
-        // one, which needs it to start empty
-        let tmp_path = self.path.with_extension("aof.tmp");
-        match fs::remove_file(&tmp_path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        let mut tmp_file =
-            format::open_private_file(&tmp_path, OpenOptions::new().create(true).append(true))?;
-
-        let write_result = (|| -> Result<(Codec, usize), FormatError> {
-            let mut contents = Vec::new();
-            let mut codec = frame::write_header_with_shard(
-                &mut contents,
-                format::AOF_MAGIC,
-                self.key.as_ref(),
-                self.shard_id,
-            )?;
-            encode_record(
-                &mut codec,
-                &AofRecord::Checkpoint { snapshot_id },
-                &mut contents,
-                #[cfg(feature = "encryption")]
-                &mut self.scratch,
-            )?;
-            for record in initial_records {
+        // Write a fresh header, checkpoint, and initial records to a temp file
+        // next to the real AOF, sync it, and rename it into place. The open
+        // handle follows the file across the rename so nothing needs reopening.
+        #[cfg(feature = "encryption")]
+        let scratch = &mut self.scratch;
+        let (tmp_file, codec, written_len) = create_atomic_aof(
+            &self.path,
+            self.key.as_ref(),
+            self.shard_id,
+            |codec, contents| {
                 encode_record(
-                    &mut codec,
-                    record,
-                    &mut contents,
+                    codec,
+                    &AofRecord::Checkpoint { snapshot_id },
+                    contents,
                     #[cfg(feature = "encryption")]
-                    &mut self.scratch,
+                    scratch,
                 )?;
-            }
-            tmp_file.write_all(&contents)?;
-            tmp_file.sync_all()?;
-            Ok((codec, contents.len()))
-        })();
-
-        let (codec, written_len) = match write_result {
-            Ok(res) => res,
-            Err(e) => {
-                drop(tmp_file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-        };
-
-        // atomic rename: old AOF is replaced only after new file is durable.
-        // the open handle follows the file to its new name, so there is
-        // nothing to reopen
-        if let Err(e) = fs::rename(&tmp_path, &self.path) {
-            drop(tmp_file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
-        format::sync_parent_dir(&self.path);
+                for record in initial_records {
+                    encode_record(
+                        codec,
+                        record,
+                        contents,
+                        #[cfg(feature = "encryption")]
+                        scratch,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
         self.file = tmp_file;
         self.codec = codec;
         self.pending.clear();
         shrink_if_oversized(&mut self.pending);
         #[cfg(feature = "encryption")]
         {
-            zeroize_and_clear(&mut self.scratch);
+            format::clear_plain_buf(&mut self.scratch);
             shrink_if_oversized(&mut self.scratch);
         }
-        self.written_len = written_len as u64;
+        self.written_len = written_len;
         self.torn = false;
         self.needs_rewrite = false;
         Ok(())
@@ -386,11 +344,11 @@ fn encode_record(
         Codec::Plain => frame::write_frame_with(out, |buf| record.encode_into(buf)),
         #[cfg(feature = "encryption")]
         Codec::Encrypted { .. } => {
-            zeroize_and_clear(scratch);
+            format::clear_plain_buf(scratch);
             let res = record
                 .encode_into(scratch)
                 .and_then(|()| frame::write_frame_with(out, |buf| codec.seal_append(scratch, buf)));
-            zeroize_and_clear(scratch);
+            format::clear_plain_buf(scratch);
             res
         }
         Codec::LockedNeedsRewrite => Err(FormatError::InvalidData(
@@ -523,8 +481,7 @@ impl AofReader {
     /// mid-write also returns `Ok(None)`; [`valid_len`](Self::valid_len)
     /// then tells the caller where the whole records end.
     pub fn read_record(&mut self) -> Result<Option<AofRecord>, FormatError> {
-        #[cfg(feature = "encryption")]
-        zeroize_and_clear(&mut self.buf);
+        format::clear_plain_buf(&mut self.buf);
         match frame::read_frame(&mut self.reader, &mut self.buf)? {
             (Frame::End | Frame::Torn, _) => Ok(None),
             (Frame::Body, consumed) => {
@@ -532,8 +489,7 @@ impl AofReader {
                     .codec
                     .open(&mut self.buf)
                     .and_then(AofRecord::from_bytes);
-                #[cfg(feature = "encryption")]
-                zeroize_and_clear(&mut self.buf);
+                format::clear_plain_buf(&mut self.buf);
                 let record = res?;
                 self.valid_len += consumed as u64;
                 Ok(Some(record))

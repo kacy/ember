@@ -1,4 +1,4 @@
-//! Command attribute methods — name, write classification, ACL categories.
+//! Command attribute methods: name, write classification, and ACL categories.
 //!
 //! Separated from the enum definition for readability. Each method is a
 //! simple match over all variants.
@@ -35,7 +35,7 @@ pub mod category {
 impl Command {
     /// Returns the lowercase command name as a static string.
     ///
-    /// Used for metrics labels and slow log entries. Zero allocation —
+    /// Used for metrics labels and slow log entries. Zero allocation:
     /// returns a `&'static str` for every known variant.
     ///
     /// The match is explicit rather than derive-generated: a proc macro would
@@ -422,7 +422,7 @@ impl Command {
                 CONNECTION | ADMIN | SLOW
             }
 
-            // string — reads
+            // string: reads
             Command::Get { .. }
             | Command::MGet { .. }
             | Command::Strlen { .. }
@@ -431,7 +431,7 @@ impl Command {
             | Command::BitCount { .. }
             | Command::BitPos { .. } => READ | STRING | FAST,
 
-            // string — writes
+            // string: writes
             Command::Set { .. }
             | Command::MSet { .. }
             | Command::MSetNx { .. }
@@ -448,7 +448,7 @@ impl Command {
             | Command::GetDel { .. }
             | Command::GetEx { .. } => WRITE | STRING | FAST,
 
-            // keyspace — reads
+            // keyspace: reads
             Command::Exists { .. }
             | Command::Type { .. }
             | Command::Touch { .. }
@@ -467,7 +467,7 @@ impl Command {
             | Command::ZScan { .. }
             | Command::MemoryUsage { .. } => READ | KEYSPACE | SLOW,
 
-            // keyspace — writes
+            // keyspace: writes
             Command::Del { .. }
             | Command::Unlink { .. }
             | Command::Expire { .. }
@@ -479,13 +479,13 @@ impl Command {
                 WRITE | KEYSPACE | SLOW
             }
 
-            // list — reads
+            // list: reads
             Command::LRange { .. } | Command::LLen { .. } | Command::LPos { .. } => {
                 READ | LIST | SLOW
             }
             Command::LIndex { .. } => READ | LIST | FAST,
 
-            // list — writes
+            // list: writes
             Command::LPush { .. }
             | Command::LPushX { .. }
             | Command::RPush { .. }
@@ -501,7 +501,7 @@ impl Command {
             | Command::BRPop { .. }
             | Command::Lmpop { .. } => WRITE | LIST | SLOW,
 
-            // sorted set — reads
+            // sorted set: reads
             Command::ZScore { .. }
             | Command::ZMScore { .. }
             | Command::ZRank { .. }
@@ -519,7 +519,7 @@ impl Command {
             | Command::ZUnion { .. }
             | Command::ZRandMember { .. } => READ | SORTEDSET | SLOW,
 
-            // sorted set — writes
+            // sorted set: writes
             Command::ZAdd { .. }
             | Command::ZRem { .. }
             | Command::ZIncrBy { .. }
@@ -532,7 +532,7 @@ impl Command {
             | Command::ZInterStore { .. }
             | Command::ZUnionStore { .. } => WRITE | SORTEDSET | SLOW,
 
-            // hash — reads
+            // hash: reads
             Command::HGet { .. } | Command::HExists { .. } | Command::HLen { .. } => {
                 READ | HASH | FAST
             }
@@ -542,14 +542,14 @@ impl Command {
             | Command::HMGet { .. }
             | Command::HRandField { .. } => READ | HASH | SLOW,
 
-            // hash — writes
+            // hash: writes
             Command::HSet { .. }
             | Command::HMSet { .. }
             | Command::HDel { .. }
             | Command::HIncrBy { .. }
             | Command::HIncrByFloat { .. } => WRITE | HASH | FAST,
 
-            // set — reads
+            // set: reads
             Command::SIsMember { .. } | Command::SCard { .. } | Command::SMisMember { .. } => {
                 READ | SET | FAST
             }
@@ -560,7 +560,7 @@ impl Command {
             | Command::SDiff { .. }
             | Command::SInterCard { .. } => READ | SET | SLOW,
 
-            // set — writes
+            // set: writes
             Command::SAdd { .. }
             | Command::SRem { .. }
             | Command::SPop { .. }
@@ -1029,30 +1029,18 @@ pub fn normalize_acl_command_name(name: &str) -> Option<&'static str> {
     let len = name.len();
     buf[..len].copy_from_slice(name.as_bytes());
     buf[..len].make_ascii_lowercase();
+    // Rewrite legacy underscore cluster names (e.g. `cluster_info`) to canonical
+    // `cluster|subcmd` form before lookup so new CLUSTER subcommands work automatically.
+    if buf[..len].starts_with(b"cluster_") {
+        buf[7] = b'|';
+    }
     // Safe because we verified `name.is_ascii()` above and ASCII lowercasing preserves UTF-8.
     let lower = std::str::from_utf8(&buf[..len]).ok()?;
 
-    // Aliases parsed into another canonical Command variant, and legacy
-    // underscore cluster names from `Command::command_name()`.
+    // Aliases parsed into another canonical Command variant.
     let canonical = match lower {
         "setex" | "psetex" | "setnx" => return Some("set"),
         "substr" => return Some("getrange"),
-        "cluster_info" => return Some("cluster|info"),
-        "cluster_nodes" => return Some("cluster|nodes"),
-        "cluster_slots" => return Some("cluster|slots"),
-        "cluster_keyslot" => return Some("cluster|keyslot"),
-        "cluster_myid" => return Some("cluster|myid"),
-        "cluster_setslot" => return Some("cluster|setslot"),
-        "cluster_meet" => return Some("cluster|meet"),
-        "cluster_addslots" => return Some("cluster|addslots"),
-        "cluster_addslotsrange" => return Some("cluster|addslotsrange"),
-        "cluster_delslots" => return Some("cluster|delslots"),
-        "cluster_forget" => return Some("cluster|forget"),
-        "cluster_replicate" => return Some("cluster|replicate"),
-        "cluster_replicas" => return Some("cluster|replicas"),
-        "cluster_failover" => return Some("cluster|failover"),
-        "cluster_countkeysinslot" => return Some("cluster|countkeysinslot"),
-        "cluster_getkeysinslot" => return Some("cluster|getkeysinslot"),
         other => other,
     };
 

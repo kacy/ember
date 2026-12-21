@@ -672,22 +672,30 @@ impl ClusterState {
 
     /// Generates the response for the `CLUSTER NODES` command.
     pub fn cluster_nodes(&self) -> String {
+        let mut out = String::new();
+        self.write_sorted_node_lines(&mut out, false);
+        out
+    }
+
+    /// Appends all nodes sorted by ID in `CLUSTER NODES` line format.
+    pub(crate) fn write_sorted_node_lines(&self, out: &mut String, trailing_newline: bool) {
         let slots_by_node = self.slot_map.slots_by_node();
         let mut nodes: Vec<&ClusterNode> = self.nodes.values().collect();
         nodes.sort_by_key(|n| n.id.0);
 
-        let mut out = String::new();
         for (i, node) in nodes.into_iter().enumerate() {
-            if i > 0 {
+            if i > 0 && !trailing_newline {
                 out.push('\n');
             }
             let slots = slots_by_node
                 .get(&node.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            node.write_cluster_nodes_line(&mut out, slots);
+            node.write_cluster_nodes_line(out, slots);
+            if trailing_newline {
+                out.push('\n');
+            }
         }
-        out
     }
 }
 

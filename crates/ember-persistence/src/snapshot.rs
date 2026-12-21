@@ -2,7 +2,7 @@
 //!
 //! Each shard writes its own snapshot (`shard-{id}.snap`). The format
 //! stores all live entries in a single pass. Writes go to a `.tmp`
-//! file first and are atomically renamed on completion — this ensures
+//! file first and are atomically renamed on completion, ensuring
 //! a partial/crashed snapshot never corrupts the existing `.snap` file.
 //!
 //! File layout, with the header and frames described in [`crate::frame`]:
@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 
-use crate::format::{self, FormatError};
+use crate::format::{self, FormatError, TempGuard};
 use crate::frame::{self, Codec, Frame, Key};
 
 #[cfg(feature = "encryption")]
@@ -428,11 +428,87 @@ fn generate_snapshot_id() -> u64 {
     }
 }
 
-/// Zeroizes and clears `buf` when encryption is enabled.
-fn clear_plain_buf(buf: &mut Vec<u8>) {
+/// Validates a decrypted snapshot trailer against the expected shard ID,
+/// entry count, and CRC32, returning the snapshot ID (or widened CRC for
+/// legacy v6 trailers).
+pub(crate) fn parse_trailer(
+    fields: &[u8],
+    expected_shard_id: u16,
+    expected_count: u32,
+    computed_crc: u32,
+) -> Result<u64, FormatError> {
+    let has_id = match fields.len() {
+        TRAILER_LEN => true,
+        LEGACY_TRAILER_LEN => false,
+        _ => {
+            return Err(FormatError::InvalidData(
+                "snapshot trailer has the wrong length".into(),
+            ));
+        }
+    };
+    let mut r = fields;
+    let stored_count = format::read_u32(&mut r)?;
+    let stored_crc = format::read_u32(&mut r)?;
+    if format::read_u16(&mut r)? != expected_shard_id {
+        return Err(FormatError::InvalidData(
+            "snapshot header and trailer name different shards".into(),
+        ));
+    }
+    let snapshot_id = if has_id {
+        let id = format::read_u64(&mut r)?;
+        if id == 0 {
+            return Err(FormatError::InvalidData(
+                "snapshot trailer has zero snapshot_id".into(),
+            ));
+        }
+        id
+    } else {
+        u64::from(stored_crc)
+    };
+    if stored_count != expected_count {
+        return Err(FormatError::InvalidData(format!(
+            "snapshot holds {expected_count} entries but its trailer says {stored_count}"
+        )));
+    }
+    format::verify_crc32_values(computed_crc, stored_crc)?;
+    Ok(snapshot_id)
+}
+
+/// Writes the empty sentinel frame and sealed snapshot trailer to `out`.
+///
+/// Preserves the legacy 10-byte trailer format only when rotating an empty v6
+/// snapshot whose widened CRC `snapshot_id` was zero.
+pub(crate) fn write_trailer<W: Write>(
+    out: &mut W,
+    codec: &mut Codec,
+    sealed: &mut Vec<u8>,
+    entry_count: u32,
+    crc: u32,
+    shard_id: u16,
+    snapshot_id: u64,
+) -> Result<(), FormatError> {
+    let mut fields = [0u8; TRAILER_LEN];
+    fields[..4].copy_from_slice(&entry_count.to_le_bytes());
+    fields[4..8].copy_from_slice(&crc.to_le_bytes());
+    fields[8..10].copy_from_slice(&shard_id.to_le_bytes());
+    let len = if snapshot_id != 0 {
+        fields[10..18].copy_from_slice(&snapshot_id.to_le_bytes());
+        TRAILER_LEN
+    } else if entry_count == 0 && crc == 0 {
+        // Legacy empty snapshot whose widened CRC snapshot_id was 0.
+        LEGACY_TRAILER_LEN
+    } else {
+        return Err(FormatError::InvalidData(
+            "legacy snapshot with zero CRC cannot preserve snapshot_id across rotation".into(),
+        ));
+    };
+    frame::write_frame_to(out, &[])?;
+    let res = codec
+        .seal_with_scratch(&fields[..len], sealed)
+        .and_then(|trailer| frame::write_frame_to(out, trailer));
     #[cfg(feature = "encryption")]
-    buf.zeroize();
-    buf.clear();
+    fields.zeroize();
+    res
 }
 
 /// Writes a snapshot to any output: to a file through [`SnapshotWriter`],
@@ -476,7 +552,7 @@ impl<W: Write> Encoder<W> {
     }
 
     fn write_entry(&mut self, entry: &SnapEntry) -> Result<(), FormatError> {
-        clear_plain_buf(&mut self.plain);
+        format::clear_plain_buf(&mut self.plain);
         let write_res = (|| -> Result<(), FormatError> {
             encode_entry_into(entry, &mut self.plain)?;
             let body = self
@@ -486,7 +562,7 @@ impl<W: Write> Encoder<W> {
             frame::write_frame_to(&mut self.out, body)?;
             Ok(())
         })();
-        clear_plain_buf(&mut self.plain);
+        format::clear_plain_buf(&mut self.plain);
         write_res?;
         self.count = self.count.checked_add(1).ok_or_else(|| {
             FormatError::InvalidData("snapshot has more than u32::MAX entries".into())
@@ -497,19 +573,15 @@ impl<W: Write> Encoder<W> {
     /// Writes the trailer and returns the output and the snapshot's random ID.
     fn finish(mut self) -> Result<(W, u64), FormatError> {
         let crc = self.hasher.finalize();
-        let mut fields = [0u8; TRAILER_LEN];
-        fields[..4].copy_from_slice(&self.count.to_le_bytes());
-        fields[4..8].copy_from_slice(&crc.to_le_bytes());
-        fields[8..10].copy_from_slice(&self.shard_id.to_le_bytes());
-        fields[10..18].copy_from_slice(&self.snapshot_id.to_le_bytes());
-        frame::write_frame_to(&mut self.out, &[])?;
-        let trailer_res = self
-            .codec
-            .seal_with_scratch(&fields, &mut self.sealed)
-            .and_then(|trailer| frame::write_frame_to(&mut self.out, trailer));
-        #[cfg(feature = "encryption")]
-        fields.zeroize();
-        trailer_res?;
+        write_trailer(
+            &mut self.out,
+            &mut self.codec,
+            &mut self.sealed,
+            self.count,
+            crc,
+            self.shard_id,
+            self.snapshot_id,
+        )?;
         Ok((self.out, self.snapshot_id))
     }
 }
@@ -559,7 +631,7 @@ impl<R: io::Read> Decoder<R> {
         if let Some(id) = self.snapshot_id {
             return Ok(EntryOrId::Done(id));
         }
-        clear_plain_buf(&mut self.buf);
+        format::clear_plain_buf(&mut self.buf);
         match frame::read_frame(&mut self.input, &mut self.buf)? {
             // A snapshot is renamed into place only once it is complete.
             (Frame::End | Frame::Torn, _) => Err(FormatError::UnexpectedEof),
@@ -567,47 +639,11 @@ impl<R: io::Read> Decoder<R> {
                 let (Frame::Body, _) = frame::read_frame(&mut self.input, &mut self.buf)? else {
                     return Err(FormatError::UnexpectedEof);
                 };
-                let parsed = (|| -> Result<u64, FormatError> {
-                    let fields = self.codec.open(&mut self.buf)?;
-                    let has_id = match fields.len() {
-                        TRAILER_LEN => true,
-                        LEGACY_TRAILER_LEN => false,
-                        _ => {
-                            return Err(FormatError::InvalidData(
-                                "snapshot trailer has the wrong length".into(),
-                            ));
-                        }
-                    };
-                    let mut r = fields;
-                    let count = format::read_u32(&mut r)?;
-                    let stored_crc = format::read_u32(&mut r)?;
-                    if format::read_u16(&mut r)? != self.shard_id {
-                        return Err(FormatError::InvalidData(
-                            "snapshot header and trailer name different shards".into(),
-                        ));
-                    }
-                    let snapshot_id = if has_id {
-                        let id = format::read_u64(&mut r)?;
-                        if id == 0 {
-                            return Err(FormatError::InvalidData(
-                                "snapshot trailer has zero snapshot_id".into(),
-                            ));
-                        }
-                        id
-                    } else {
-                        u64::from(stored_crc)
-                    };
-                    if count != self.count {
-                        return Err(FormatError::InvalidData(format!(
-                            "snapshot holds {} entries but its trailer says {count}",
-                            self.count
-                        )));
-                    }
-                    let crc = self.hasher.clone().finalize();
-                    format::verify_crc32_values(crc, stored_crc)?;
-                    Ok(snapshot_id)
-                })();
-                clear_plain_buf(&mut self.buf);
+                let computed_crc = self.hasher.clone().finalize();
+                let parsed = self.codec.open(&mut self.buf).and_then(|fields| {
+                    parse_trailer(fields, self.shard_id, self.count, computed_crc)
+                });
+                format::clear_plain_buf(&mut self.buf);
                 let snapshot_id = parsed?;
                 self.snapshot_id = Some(snapshot_id);
                 Ok(EntryOrId::Done(snapshot_id))
@@ -618,7 +654,7 @@ impl<R: io::Read> Decoder<R> {
                     FormatError::InvalidData("snapshot entry count overflow".into())
                 })?;
                 let entry_res = self.codec.open(&mut self.buf).and_then(decode_entry);
-                clear_plain_buf(&mut self.buf);
+                format::clear_plain_buf(&mut self.buf);
                 Ok(EntryOrId::Entry(entry_res?))
             }
         }
@@ -639,30 +675,6 @@ impl<R: io::Read> Decoder<R> {
             if let EntryOrId::Done(id) = self.next_entry_or_id()? {
                 return Ok(id);
             }
-        }
-    }
-}
-
-/// Removes a temporary file on drop unless disarmed after a successful rename.
-struct TempGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -726,7 +738,7 @@ impl SnapshotWriter {
         let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
 
-        fs::rename(&self.tmp.path, &self.final_path)?;
+        fs::rename(self.tmp.path(), &self.final_path)?;
         self.tmp.disarm();
         // fsync the parent directory so the rename is durable across crashes
         format::sync_parent_dir(&self.final_path);
@@ -923,7 +935,7 @@ mod tests {
                 value: SnapValue::String(Bytes::from("partial")),
                 expires_at_ms: 0,
             })?;
-            // drop without finish — simulates a crash
+            // drop without finish to simulate a crash
             drop(writer);
         }
 

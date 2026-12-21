@@ -9,7 +9,7 @@ use crate::time;
 use crate::types::list::{InsertPosition, ListSide, ListValue};
 use crate::types::{normalize_range, Value};
 
-use super::{Entry, Keyspace, LsetError, WriteError, WrongType};
+use super::{Entry, Keyspace, LsetError, PopIfOutcome, WriteError, WrongType};
 
 /// Resolves a signed index into a list position.
 /// Negative indices count from the end (-1 = last element).
@@ -25,18 +25,6 @@ fn resolve_index(index: i64, len: usize) -> Option<usize> {
     } else {
         Some(resolved as usize)
     }
-}
-
-/// Outcome of [`Keyspace::pop_list_if`].
-pub(crate) enum PopIfOutcome {
-    /// Key is missing, expired, or holds an empty list.
-    Empty,
-    /// List has elements, but the caller declined to pop.
-    Skipped,
-    /// One element was popped from the list, alongside the key's prior
-    /// monotonic expiry deadline (so a rolled-back pop on a 1-element list can
-    /// restore the key's TTL too).
-    Popped { data: Bytes, expires_at_ms: u64 },
 }
 
 fn empty_list() -> Value {
@@ -88,43 +76,14 @@ impl Keyspace {
         key: &str,
         side: ListSide,
         can_pop: impl FnOnce() -> bool,
-    ) -> Result<PopIfOutcome, WrongType> {
-        let Some(idx) = self.live_index(key) else {
-            return Ok(PopIfOutcome::Empty);
-        };
-        let Some(list) = self.entries[idx].value.as_list_mut() else {
-            return Err(WrongType);
-        };
-        if list.is_empty() {
-            return Ok(PopIfOutcome::Empty);
-        }
-        if !can_pop() {
-            return Ok(PopIfOutcome::Skipped);
-        }
-        let track_access = self.track_access;
-        let entry = &mut self.entries[idx];
-        let old_size = entry.entry_size(key);
-        let expires_at_ms = entry.expires_at_ms;
-        let list = entry.value.as_list_mut().ok_or(WrongType)?;
-        let Some(data) = list.pop(side) else {
-            return Ok(PopIfOutcome::Empty);
-        };
-        entry.touch(track_access);
-        if entry.value.is_empty_collection() {
-            if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
-                self.untrack_expiry(key, &removed);
-            }
-            self.memory.remove_with_size(old_size);
-            self.remove_version(key);
-        } else {
-            let new_size = entry.entry_size(key);
-            self.memory.adjust(old_size, new_size);
-            self.bump_version(key);
-        }
-        Ok(PopIfOutcome::Popped {
-            data,
-            expires_at_ms,
-        })
+    ) -> Result<PopIfOutcome<Bytes>, WrongType> {
+        self.pop_collection_if(
+            key,
+            Value::as_list_mut,
+            ListValue::is_empty,
+            |list| list.pop(side),
+            can_pop,
+        )
     }
 
     /// Restores an element popped by `BLPOP`/`BRPOP` after an AOF write/flush
@@ -242,16 +201,10 @@ impl Keyspace {
         };
         let old_len = list.get(pos).map_or(0, Bytes::len);
 
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(key, value.len().saturating_sub(old_len)) {
-            return Err(LsetError::OutOfMemory);
-        }
-
-        let idx = if self.evicted_total == evicted_before {
-            idx
-        } else {
-            self.entries.get_index_of(key).ok_or(LsetError::NoSuchKey)?
-        };
+        let idx = self
+            .enforce_memory_and_rebind(key, Some(idx), value.len().saturating_sub(old_len))
+            .ok_or(LsetError::OutOfMemory)?
+            .ok_or(LsetError::NoSuchKey)?;
         let track_access = self.track_access;
         let entry = &mut self.entries[idx];
         let old_entry_size = entry.entry_size(key);
@@ -308,18 +261,10 @@ impl Keyspace {
         };
 
         let increase = memory::VECDEQUE_ELEMENT_OVERHEAD.saturating_add(value.len());
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(key, increase) {
-            return Err(WriteError::OutOfMemory);
-        }
-
-        let idx = if self.evicted_total == evicted_before {
-            idx
-        } else {
-            self.entries
-                .get_index_of(key)
-                .ok_or(WriteError::WrongType)?
-        };
+        let idx = self
+            .enforce_memory_and_rebind(key, Some(idx), increase)
+            .ok_or(WriteError::OutOfMemory)?
+            .ok_or(WriteError::WrongType)?;
         let track_access = self.track_access;
         let entry = &mut self.entries[idx];
         let old_size = entry.entry_size(key);
@@ -451,17 +396,11 @@ impl Keyspace {
             acc.saturating_add(memory::VECDEQUE_ELEMENT_OVERHEAD)
                 .saturating_add(v.len())
         });
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(key, increase) {
-            return Err(WriteError::OutOfMemory);
-        }
-        let idx = if self.evicted_total == evicted_before {
-            idx
-        } else {
-            let Some(i) = self.entries.get_index_of(key) else {
-                return Ok(0);
-            };
-            i
+        let Some(idx) = self
+            .enforce_memory_and_rebind(key, Some(idx), increase)
+            .ok_or(WriteError::OutOfMemory)?
+        else {
+            return Ok(0);
         };
         let track_access = self.track_access;
         let entry = &mut self.entries[idx];
@@ -710,7 +649,7 @@ mod tests {
             SetResult::Ok
         );
 
-        // lpush should be rejected — not enough room
+        // lpush should be rejected because there is not enough room
         let result = ks.lpush("list", &[Bytes::from("big-value-here")]);
         assert_eq!(result, Err(WriteError::OutOfMemory));
 

@@ -5,8 +5,8 @@ use crate::error::ProtocolError;
 use crate::types::Frame;
 
 use super::{
-    extract_bytes, extract_string, parse_i64, parse_key_only, parse_positive_expire, parse_u64,
-    uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+    extract_bytes, extract_raw_bytes, extract_string, parse_i64, parse_key_only,
+    parse_positive_expire, parse_u64, wrong_arity, Keyword,
 };
 
 /// EXPIRE / PEXPIRE: `key ttl` (rejecting zero).
@@ -28,9 +28,8 @@ pub(super) fn parse_object(args: &[Frame]) -> Result<Command, ProtocolError> {
         return Err(wrong_arity("OBJECT"));
     };
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
-    match subcmd {
+    let kw = Keyword::from_frame(subcmd_frame)?;
+    match kw.as_str() {
         "ENCODING" => parse_key_only("OBJECT|ENCODING", rest, |key| Command::ObjectEncoding {
             key,
         }),
@@ -53,8 +52,8 @@ pub(super) fn parse_copy(args: &[Frame]) -> Result<Command, ProtocolError> {
     let mut replace = false;
     let mut i = 2;
     while i < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let arg = uppercase_arg(&args[i], &mut kw)?;
+        let kw = Keyword::from_frame(&args[i])?;
+        let arg = kw.as_str();
         match arg {
             "REPLACE" => replace = true,
             "DB" => {
@@ -92,13 +91,13 @@ pub(super) fn parse_restore(args: &[Frame]) -> Result<Command, ProtocolError> {
 
     let mut replace = false;
     for arg in &args[3..] {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let opt = uppercase_arg(arg, &mut kw)?;
-        if opt == "REPLACE" {
+        if extract_raw_bytes(arg)?.eq_ignore_ascii_case(b"REPLACE") {
             replace = true;
         } else {
+            let opt = Keyword::from_frame(arg)?;
             return Err(ProtocolError::InvalidCommandFrame(format!(
-                "unknown RESTORE option '{opt}'"
+                "unknown RESTORE option '{}'",
+                opt.as_str()
             )));
         }
     }
@@ -122,8 +121,8 @@ pub(super) fn parse_sort(args: &[Frame]) -> Result<Command, ProtocolError> {
     let mut store = None;
     let mut i = 1;
     while i < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let flag = uppercase_arg(&args[i], &mut kw)?;
+        let kw = Keyword::from_frame(&args[i])?;
+        let flag = kw.as_str();
         match flag {
             "ASC" => {
                 desc = false;

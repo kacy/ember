@@ -19,30 +19,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::OsRng;
 use tracing::warn;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::aof::AofRecord;
-use crate::encryption::{EncryptionKey, NONCE_SIZE, SALT_SIZE, TAG_SIZE};
+use crate::encryption::EncryptionKey;
 use crate::format::{self, FormatError};
 use crate::frame::{self, Frame};
-use crate::snapshot::SnapshotReader;
-
-/// Snapshot trailer length with explicit 64-bit `snapshot_id`:
-/// `[entry_count: 4B][crc32: 4B][shard_id: 2B][snapshot_id: 8B]`.
-const SNAP_TRAILER_LEN: usize = 18;
-
-/// Legacy v6 snapshot trailer length without explicit `snapshot_id`:
-/// `[entry_count: 4B][crc32: 4B][shard_id: 2B]`.
-const SNAP_LEGACY_TRAILER_LEN: usize = 10;
+use crate::manifest::MANIFEST_FILE;
+use crate::snapshot::{self, SnapshotReader};
 
 /// Suffix appended to staged temporary files during Phase 1.
 const ROTATE_TMP_SUFFIX: &str = ".rotate.tmp";
-
-/// Filename of the shard-count manifest written by [`crate::manifest`].
-const MANIFEST_FILE: &str = "shards";
 
 /// Summary of a completed key rotation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -178,7 +166,7 @@ pub fn rotate_data_dir(
     old_key: &EncryptionKey,
     new_key: &EncryptionKey,
 ) -> Result<RotationReport, RotationError> {
-    if keys_equal(old_key, new_key) {
+    if old_key.ct_eq(new_key) {
         return Err(RotationError::SameKey);
     }
 
@@ -225,33 +213,6 @@ pub fn rotate_data_dir(
     sync_dir(data_dir)?;
 
     Ok(report)
-}
-
-/// Checks whether two master keys are equal in constant time without exposing
-/// raw master key bytes outside [`crate::encryption`].
-///
-/// Derives a file cipher from each key using a fresh random salt and tests two
-/// independent AES-256-GCM authenticated probes; `aes-gcm` compares 128-bit
-/// authentication tags in constant time via `subtle::ConstantTimeEq`.
-fn keys_equal(old_key: &EncryptionKey, new_key: &EncryptionKey) -> bool {
-    let mut salt = [0u8; SALT_SIZE];
-    OsRng.fill_bytes(&mut salt);
-    let domain = b"ember-rotate-key-eq-v1";
-    let old_cipher = old_key.file_cipher(&salt, domain);
-    let new_cipher = new_key.file_cipher(&salt, domain);
-
-    let mut probe = Zeroizing::new(Vec::with_capacity(NONCE_SIZE + TAG_SIZE));
-    for pos in 0..2u64 {
-        probe.zeroize();
-        probe.clear();
-        if old_cipher.encrypt_into(pos, b"", &mut probe).is_err() {
-            return false;
-        }
-        if new_cipher.decrypt_in_place(pos, &mut probe).is_err() {
-            return false;
-        }
-    }
-    true
 }
 
 /// Returns `<path>.rotate.tmp` for a live persistence file path.
@@ -423,12 +384,6 @@ fn validate_manifest(
     Ok(())
 }
 
-/// Zeroizes and clears `buf` so decrypted plaintext does not linger in memory.
-fn zeroize_and_clear(buf: &mut Vec<u8>) {
-    buf.zeroize();
-    buf.clear();
-}
-
 /// Maps a [`FormatError`] while rotating a snapshot, promoting
 /// [`FormatError::NotEncrypted`] to [`RotationError::PlaintextFile`].
 fn map_snap_err(path: &Path, err: FormatError) -> RotationError {
@@ -522,7 +477,7 @@ fn stage_snapshot(
     let mut sealed_buf = Vec::new();
 
     loop {
-        zeroize_and_clear(&mut read_buf);
+        format::clear_plain_buf(&mut read_buf);
         match frame::read_frame(&mut reader, &mut read_buf)? {
             (Frame::End | Frame::Torn, _) => return Err(FormatError::UnexpectedEof),
             (Frame::Body, _) if read_buf.is_empty() => break,
@@ -538,61 +493,27 @@ fn stage_snapshot(
                     frame::write_frame_to(&mut writer, new_body)?;
                     Ok(())
                 })();
-                zeroize_and_clear(&mut read_buf);
+                format::clear_plain_buf(&mut read_buf);
                 res?;
             }
         }
     }
 
     // Read and authenticate the old trailer frame.
-    zeroize_and_clear(&mut read_buf);
+    format::clear_plain_buf(&mut read_buf);
     let (Frame::Body, _) = frame::read_frame(&mut reader, &mut read_buf)? else {
         return Err(FormatError::UnexpectedEof);
     };
-    let trailer_res = (|| -> Result<u64, FormatError> {
-        let fields = old_codec.open(&mut read_buf)?;
-        let has_id = match fields.len() {
-            SNAP_TRAILER_LEN => true,
-            SNAP_LEGACY_TRAILER_LEN => false,
-            _ => {
-                return Err(FormatError::InvalidData(
-                    "snapshot trailer has the wrong length".into(),
-                ));
-            }
-        };
-        let mut r = fields;
-        let stored_count = format::read_u32(&mut r)?;
-        let stored_crc = format::read_u32(&mut r)?;
-        if format::read_u16(&mut r)? != expected_shard_id {
-            return Err(FormatError::InvalidData(
-                "snapshot header and trailer name different shards".into(),
-            ));
-        }
-        let snapshot_id = if has_id {
-            let id = format::read_u64(&mut r)?;
-            if id == 0 {
-                return Err(FormatError::InvalidData(
-                    "snapshot trailer has zero snapshot_id".into(),
-                ));
-            }
-            id
-        } else {
-            u64::from(stored_crc)
-        };
-        if stored_count != entry_count {
-            return Err(FormatError::InvalidData(format!(
-                "snapshot holds {entry_count} entries but its trailer says {stored_count}"
-            )));
-        }
-        format::verify_crc32_values(old_hasher.finalize(), stored_crc)?;
-        Ok(snapshot_id)
-    })();
-    zeroize_and_clear(&mut read_buf);
+    let old_crc = old_hasher.finalize();
+    let trailer_res = old_codec.open(&mut read_buf).and_then(|fields| {
+        snapshot::parse_trailer(fields, expected_shard_id, entry_count, old_crc)
+    });
+    format::clear_plain_buf(&mut read_buf);
     let snapshot_id = trailer_res?;
 
     // Reject trailing data after the trailer frame.
     let (after_trailer, _) = frame::read_frame(&mut reader, &mut read_buf)?;
-    zeroize_and_clear(&mut read_buf);
+    format::clear_plain_buf(&mut read_buf);
     if after_trailer != Frame::End {
         return Err(FormatError::InvalidData(
             "snapshot contains trailing data after trailer".into(),
@@ -601,28 +522,15 @@ fn stage_snapshot(
 
     // Write empty sentinel frame followed by the new sealed trailer preserving `snapshot_id`.
     let new_crc = new_hasher.finalize();
-    frame::write_frame_to(&mut writer, &[])?;
-    if snapshot_id != 0 {
-        let mut fields = Zeroizing::new([0u8; SNAP_TRAILER_LEN]);
-        fields[..4].copy_from_slice(&entry_count.to_le_bytes());
-        fields[4..8].copy_from_slice(&new_crc.to_le_bytes());
-        fields[8..10].copy_from_slice(&expected_shard_id.to_le_bytes());
-        fields[10..18].copy_from_slice(&snapshot_id.to_le_bytes());
-        let trailer = new_codec.seal_with_scratch(&*fields, &mut sealed_buf)?;
-        frame::write_frame_to(&mut writer, trailer)?;
-    } else if entry_count == 0 && new_crc == 0 {
-        // Legacy empty snapshot whose widened CRC snapshot_id was 0.
-        let mut fields = Zeroizing::new([0u8; SNAP_LEGACY_TRAILER_LEN]);
-        fields[..4].copy_from_slice(&entry_count.to_le_bytes());
-        fields[4..8].copy_from_slice(&new_crc.to_le_bytes());
-        fields[8..10].copy_from_slice(&expected_shard_id.to_le_bytes());
-        let trailer = new_codec.seal_with_scratch(&*fields, &mut sealed_buf)?;
-        frame::write_frame_to(&mut writer, trailer)?;
-    } else {
-        return Err(FormatError::InvalidData(
-            "legacy snapshot with zero CRC cannot preserve snapshot_id across rotation".into(),
-        ));
-    }
+    snapshot::write_trailer(
+        &mut writer,
+        &mut new_codec,
+        &mut sealed_buf,
+        entry_count,
+        new_crc,
+        expected_shard_id,
+        snapshot_id,
+    )?;
 
     let file = writer
         .into_inner()
@@ -642,65 +550,43 @@ fn verify_staged_snapshot(
     expected_snapshot_id: u64,
     new_key: &EncryptionKey,
 ) -> Result<(), RotationError> {
-    let mut reader = SnapshotReader::open_encrypted(tmp_path, new_key).map_err(|source| {
-        RotationError::Snapshot {
-            path: src_path.to_path_buf(),
-            source,
-        }
-    })?;
+    let snap_err = |source: FormatError| RotationError::Snapshot {
+        path: src_path.to_path_buf(),
+        source,
+    };
+    let verify_err = |reason: String| RotationError::VerificationFailed {
+        path: src_path.to_path_buf(),
+        reason,
+    };
+
+    let mut reader = SnapshotReader::open_encrypted(tmp_path, new_key).map_err(snap_err)?;
 
     if reader.shard_id != expected_shard_id {
-        return Err(RotationError::VerificationFailed {
-            path: src_path.to_path_buf(),
-            reason: format!(
-                "staged snapshot shard_id {} != expected {expected_shard_id}",
-                reader.shard_id
-            ),
-        });
+        return Err(verify_err(format!(
+            "staged snapshot shard_id {} != expected {expected_shard_id}",
+            reader.shard_id
+        )));
     }
 
     let mut verified_entries: u32 = 0;
-    while reader
-        .read_entry()
-        .map_err(|source| RotationError::Snapshot {
-            path: src_path.to_path_buf(),
-            source,
-        })?
-        .is_some()
-    {
-        verified_entries =
-            verified_entries
-                .checked_add(1)
-                .ok_or_else(|| RotationError::VerificationFailed {
-                    path: src_path.to_path_buf(),
-                    reason: "staged snapshot entry count overflow".into(),
-                })?;
+    while reader.read_entry().map_err(snap_err)?.is_some() {
+        verified_entries = verified_entries
+            .checked_add(1)
+            .ok_or_else(|| verify_err("staged snapshot entry count overflow".into()))?;
     }
 
-    let verified_snapshot_id =
-        reader
-            .verify_footer()
-            .map_err(|source| RotationError::Snapshot {
-                path: src_path.to_path_buf(),
-                source,
-            })?;
+    let verified_snapshot_id = reader.verify_footer().map_err(snap_err)?;
 
     if verified_entries != expected_entries {
-        return Err(RotationError::VerificationFailed {
-            path: src_path.to_path_buf(),
-            reason: format!(
-                "staged snapshot holds {verified_entries} entries, expected {expected_entries}"
-            ),
-        });
+        return Err(verify_err(format!(
+            "staged snapshot holds {verified_entries} entries, expected {expected_entries}"
+        )));
     }
 
     if verified_snapshot_id != expected_snapshot_id {
-        return Err(RotationError::VerificationFailed {
-            path: src_path.to_path_buf(),
-            reason: format!(
-                "staged snapshot_id {verified_snapshot_id} != expected {expected_snapshot_id}"
-            ),
-        });
+        return Err(verify_err(format!(
+            "staged snapshot_id {verified_snapshot_id} != expected {expected_snapshot_id}"
+        )));
     }
 
     Ok(())
@@ -766,7 +652,7 @@ fn stage_aof(
         let mut sealed_buf = Vec::new();
 
         loop {
-            zeroize_and_clear(&mut read_buf);
+            format::clear_plain_buf(&mut read_buf);
             match frame::read_frame(&mut reader, &mut read_buf)? {
                 (Frame::End, _) => break,
                 (Frame::Torn, _) => {
@@ -791,7 +677,7 @@ fn stage_aof(
                         frame::write_frame_to(&mut writer, new_body)?;
                         Ok(())
                     })();
-                    zeroize_and_clear(&mut read_buf);
+                    format::clear_plain_buf(&mut read_buf);
                     res?;
                     valid_len += consumed as u64;
                     record_count += 1;
@@ -818,10 +704,16 @@ fn verify_staged_aof(
     expected_records: u64,
     new_key: &EncryptionKey,
 ) -> Result<(), RotationError> {
-    let file = File::open(tmp_path).map_err(|e| RotationError::Aof {
+    let aof_err = |source: FormatError| RotationError::Aof {
         path: src_path.to_path_buf(),
-        source: FormatError::Io(e),
-    })?;
+        source,
+    };
+    let verify_err = |reason: String| RotationError::VerificationFailed {
+        path: src_path.to_path_buf(),
+        reason,
+    };
+
+    let file = File::open(tmp_path).map_err(|e| aof_err(FormatError::Io(e)))?;
     let mut reader = BufReader::new(file);
     let (mut codec, _, file_shard_id) = frame::read_header_with_shard(
         &mut reader,
@@ -829,54 +721,36 @@ fn verify_staged_aof(
         Some(new_key),
         Some(expected_shard_id),
     )
-    .map_err(|source| RotationError::Aof {
-        path: src_path.to_path_buf(),
-        source,
-    })?;
+    .map_err(aof_err)?;
 
     if file_shard_id != Some(expected_shard_id) {
-        return Err(RotationError::VerificationFailed {
-            path: src_path.to_path_buf(),
-            reason: format!(
-                "staged aof header shard_id {file_shard_id:?} != Some({expected_shard_id})"
-            ),
-        });
+        return Err(verify_err(format!(
+            "staged aof header shard_id {file_shard_id:?} != Some({expected_shard_id})"
+        )));
     }
 
     let mut verified_records: u64 = 0;
     let mut buf = Zeroizing::new(Vec::new());
     loop {
-        zeroize_and_clear(&mut buf);
-        match frame::read_frame(&mut reader, &mut buf).map_err(|source| RotationError::Aof {
-            path: src_path.to_path_buf(),
-            source,
-        })? {
+        format::clear_plain_buf(&mut buf);
+        match frame::read_frame(&mut reader, &mut buf).map_err(aof_err)? {
             (Frame::End, _) => break,
             (Frame::Torn, _) => {
-                return Err(RotationError::VerificationFailed {
-                    path: src_path.to_path_buf(),
-                    reason: "staged aof ended with a torn frame".into(),
-                });
+                return Err(verify_err("staged aof ended with a torn frame".into()));
             }
             (Frame::Body, _) => {
                 let res = codec.open(&mut buf).and_then(AofRecord::from_bytes);
-                zeroize_and_clear(&mut buf);
-                res.map_err(|source| RotationError::Aof {
-                    path: src_path.to_path_buf(),
-                    source,
-                })?;
+                format::clear_plain_buf(&mut buf);
+                res.map_err(aof_err)?;
                 verified_records += 1;
             }
         }
     }
 
     if verified_records != expected_records {
-        return Err(RotationError::VerificationFailed {
-            path: src_path.to_path_buf(),
-            reason: format!(
-                "staged aof holds {verified_records} records, expected {expected_records}"
-            ),
-        });
+        return Err(verify_err(format!(
+            "staged aof holds {verified_records} records, expected {expected_records}"
+        )));
     }
 
     Ok(())

@@ -60,13 +60,9 @@ impl Keyspace {
             if increase > 0 && !self.enforce_memory_limit(key, increase) {
                 return Err(WriteError::OutOfMemory);
             }
-            let idx = if self.evicted_total == evicted_before {
-                idx
-            } else {
-                self.entries
-                    .get_index_of(key)
-                    .ok_or(WriteError::WrongType)?
-            };
+            let idx = self
+                .rebind_index(key, idx, evicted_before)
+                .ok_or(WriteError::WrongType)?;
 
             let track_access = self.track_access;
             let entry = &mut self.entries[idx];
@@ -117,7 +113,7 @@ impl Keyspace {
         if keys.len() == 1 {
             return self.pfcount(&keys[0]);
         }
-        let indices = self.resolve_hll_indices(keys)?;
+        let indices = self.resolve_multi_present(keys, |v| v.as_hll().is_some())?;
         match indices.as_slice() {
             [] => Ok(0),
             &[idx] => Ok(self.entries[idx]
@@ -129,11 +125,7 @@ impl Keyspace {
                     return Ok(0);
                 };
                 let mut merged = base.clone();
-                for &idx in rest {
-                    if let Some(other) = self.entries[idx].value.as_hll() {
-                        merged.merge(other);
-                    }
-                }
+                self.merge_hll_indices(&mut merged, rest);
                 Ok(merged.count())
             }
         }
@@ -145,7 +137,7 @@ impl Keyspace {
     /// `Err(WrongType)` if any key holds a non-HyperLogLog value. Used by
     /// cross-shard `PFCOUNT` and `PFMERGE`.
     pub fn pfmerge_read(&mut self, keys: &[String]) -> Result<Option<HyperLogLog>, WrongType> {
-        let indices = self.resolve_hll_indices(keys)?;
+        let indices = self.resolve_multi_present(keys, |v| v.as_hll().is_some())?;
         match indices.as_slice() {
             [] => Ok(None),
             &[idx] => Ok(self.entries[idx].value.as_hll().cloned()),
@@ -154,11 +146,7 @@ impl Keyspace {
                     return Ok(None);
                 };
                 let mut merged = base.clone();
-                for &idx in rest {
-                    if let Some(other) = self.entries[idx].value.as_hll() {
-                        merged.merge(other);
-                    }
-                }
+                self.merge_hll_indices(&mut merged, rest);
                 Ok(Some(merged))
             }
         }
@@ -215,27 +203,15 @@ impl Keyspace {
                 return Err(WriteError::WrongType);
             };
             let mut merged = existing.clone();
-            let mut changed = false;
-            for &src_idx in &src_indices {
-                if let Some(other) = self.entries[src_idx].value.as_hll() {
-                    if merged.merge(other) {
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
+            if !self.merge_hll_indices(&mut merged, &src_indices) {
                 return Ok(false);
             }
-            self.write_hll_preserving_ttl(dest, merged)?;
+            self.write_hll_preserving_ttl(dest, Some(idx), merged)?;
             Ok(true)
         } else {
             let mut merged = HyperLogLog::new();
-            for &src_idx in &src_indices {
-                if let Some(other) = self.entries[src_idx].value.as_hll() {
-                    merged.merge(other);
-                }
-            }
-            self.write_hll_preserving_ttl(dest, merged)?;
+            self.merge_hll_indices(&mut merged, &src_indices);
+            self.write_hll_preserving_ttl(dest, None, merged)?;
             Ok(true)
         }
     }
@@ -252,7 +228,8 @@ impl Keyspace {
         registers: &[u8],
     ) -> Result<bool, PfRegistersError> {
         let incoming = HyperLogLog::from_dense_bytes(registers)?;
-        if let Some(idx) = self.live_index(key) {
+        let existing_idx = self.live_index(key);
+        if let Some(idx) = existing_idx {
             let Some(existing) = self.entries[idx].value.as_hll() else {
                 return Err(PfRegistersError::WrongType);
             };
@@ -262,10 +239,10 @@ impl Keyspace {
             if !changed {
                 return Ok(false);
             }
-            self.write_hll_preserving_ttl(key, merged)?;
+            self.write_hll_preserving_ttl(key, Some(idx), merged)?;
             Ok(true)
         } else {
-            self.write_hll_preserving_ttl(key, incoming)?;
+            self.write_hll_preserving_ttl(key, None, incoming)?;
             Ok(true)
         }
     }
@@ -273,15 +250,16 @@ impl Keyspace {
     /// Replaces `key`'s HyperLogLog registers with the exact packed dense
     /// register bytes, preserving `key`'s TTL if it already existed.
     ///
-    /// Used by AOF replay and primary→replica streaming of `PfSetRegisters`.
+    /// Used by AOF replay and primary->replica streaming of `PfSetRegisters`.
     pub fn pfset_registers(&mut self, key: &str, registers: &[u8]) -> Result<(), PfRegistersError> {
         let hll = HyperLogLog::from_dense_bytes(registers)?;
-        if let Some(idx) = self.live_index(key) {
+        let existing_idx = self.live_index(key);
+        if let Some(idx) = existing_idx {
             if self.entries[idx].value.as_hll().is_none() {
                 return Err(PfRegistersError::WrongType);
             }
         }
-        self.write_hll_preserving_ttl(key, hll)?;
+        self.write_hll_preserving_ttl(key, existing_idx, hll)?;
         Ok(())
     }
 
@@ -292,12 +270,30 @@ impl Keyspace {
         value.as_hll().map(HyperLogLog::to_dense_bytes)
     }
 
+    /// Merges the HyperLogLogs at `indices` into `base`, returning `true` if
+    /// any register in `base` changed.
+    fn merge_hll_indices(&self, base: &mut HyperLogLog, indices: &[usize]) -> bool {
+        let mut changed = false;
+        for &idx in indices {
+            if let Some(other) = self.entries[idx].value.as_hll() {
+                if base.merge(other) {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Stores `hll` at `key` while preserving any existing TTL on `key`,
     /// enforcing memory limits and updating memory tracking + WATCH version.
-    fn write_hll_preserving_ttl(&mut self, key: &str, hll: HyperLogLog) -> Result<(), WriteError> {
+    fn write_hll_preserving_ttl(
+        &mut self,
+        key: &str,
+        existing_idx: Option<usize>,
+        hll: HyperLogLog,
+    ) -> Result<(), WriteError> {
         let value = Value::HyperLogLog(Box::new(hll));
         let new_entry_size = memory::entry_size(key, &value);
-        let existing_idx = self.live_index(key);
         let old_entry_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(key));
         let increase = new_entry_size.saturating_sub(old_entry_size);
 
@@ -307,13 +303,9 @@ impl Keyspace {
         }
 
         if let Some(idx) = existing_idx {
-            let idx = if self.evicted_total == evicted_before {
-                idx
-            } else {
-                self.entries
-                    .get_index_of(key)
-                    .ok_or(WriteError::WrongType)?
-            };
+            let idx = self
+                .rebind_index(key, idx, evicted_before)
+                .ok_or(WriteError::WrongType)?;
             let entry = &mut self.entries[idx];
             let old_val = std::mem::replace(&mut entry.value, value);
             entry.touch(self.track_access);
@@ -329,29 +321,6 @@ impl Keyspace {
             self.bump_version(key);
         }
         Ok(())
-    }
-
-    /// Expires and type-checks every key in `keys`, returning the dense indices
-    /// of existing HyperLogLog entries (touching LRU timestamps when tracked).
-    fn resolve_hll_indices(&mut self, keys: &[String]) -> Result<SmallVec<[usize; 8]>, WrongType> {
-        for key in keys {
-            self.remove_if_expired(key);
-        }
-        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
-        for key in keys {
-            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
-                if entry.value.as_hll().is_none() {
-                    return Err(WrongType);
-                }
-                indices.push(idx);
-            }
-        }
-        if self.track_access {
-            for &idx in &indices {
-                self.entries[idx].touch(true);
-            }
-        }
-        Ok(indices)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Encryption at rest using AES-256-GCM.
 //!
 //! Each record (AOF or snapshot entry) is encrypted independently with a
-//! random 12-byte nonce. AES-GCM provides authenticated encryption — a
+//! random 12-byte nonce. AES-GCM provides authenticated encryption: a
 //! tampered ciphertext is detected immediately rather than producing garbage.
 //!
 //! Each encrypted file's header holds a random salt, and its records are
@@ -47,7 +47,7 @@ const MAX_KEY_FILE_LEN: u64 = 4096;
 
 /// A 256-bit master key for AES-256-GCM.
 ///
-/// The key is stored inline — no heap allocation. `Debug` redacts it, and
+/// The key is stored inline with no heap allocation. `Debug` redacts it, and
 /// the bytes are zeroed on drop so the key doesn't linger in freed memory.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct EncryptionKey {
@@ -191,6 +191,29 @@ impl EncryptionKey {
         OsRng.fill_bytes(&mut salt);
         w.write_all(&salt)?;
         Ok(self.file_cipher(&salt, header))
+    }
+
+    /// Returns `true` if `self` and `other` hold the same key material,
+    /// compared in constant time via two independent AES-256-GCM authenticated
+    /// probes (`aes-gcm` compares 128-bit tags with `subtle::ConstantTimeEq`).
+    pub(crate) fn ct_eq(&self, other: &Self) -> bool {
+        let mut salt = [0u8; SALT_SIZE];
+        OsRng.fill_bytes(&mut salt);
+        let domain = b"ember-rotate-key-eq-v1";
+        let lhs = self.file_cipher(&salt, domain);
+        let rhs = other.file_cipher(&salt, domain);
+
+        let mut probe = Zeroizing::new(Vec::with_capacity(NONCE_SIZE + TAG_SIZE));
+        for pos in 0..2u64 {
+            format::clear_plain_buf(&mut probe);
+            if lhs.encrypt_into(pos, b"", &mut probe).is_err() {
+                return false;
+            }
+            if rhs.decrypt_in_place(pos, &mut probe).is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Reads a file's salt from `r`, which must be positioned at it, and

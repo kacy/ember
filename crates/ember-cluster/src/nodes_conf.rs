@@ -42,20 +42,7 @@ impl ClusterState {
             "vars currentEpoch {} lastIncarnation {} lastVoteEpoch {}",
             self.config_epoch, incarnation, self.last_vote_epoch
         );
-
-        let slots_by_node = self.slot_map.slots_by_node();
-        let mut nodes: Vec<&ClusterNode> = self.nodes.values().collect();
-        nodes.sort_by_key(|n| n.id.0);
-
-        for node in nodes {
-            let slots = slots_by_node
-                .get(&node.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            node.write_cluster_nodes_line(&mut out, slots);
-            out.push('\n');
-        }
-
+        self.write_sorted_node_lines(&mut out, true);
         out
     }
 
@@ -82,79 +69,14 @@ impl ClusterState {
                 continue;
             }
 
-            // Node line format:
-            // <id> <ip:port@bus-port> <flags> <master-id> <ping-sent> <pong-recv> <config-epoch> <link-state> [slots...]
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 8 {
-                return Err(ConfigParseError::InvalidNodeLine(line.to_string()));
-            }
-
-            let node_id = NodeId::parse(parts[0])
-                .map_err(|_| ConfigParseError::InvalidNodeId(parts[0].to_string()))?;
-            let (client_addr, bus_port) = parse_addr_field(parts[1])?;
-
-            let mut is_myself = false;
-            let mut is_replica = false;
-            let mut is_handshake = false;
-            for flag in parts[2].split(',') {
-                match flag {
-                    "myself" => {
-                        if is_myself {
-                            return Err(ConfigParseError::DuplicateMyselfNode);
-                        }
-                        is_myself = true;
-                    }
-                    "slave" => is_replica = true,
-                    "handshake" => is_handshake = true,
-                    _ => {}
-                }
-            }
-
-            let replicates = if parts[3] == "-" {
-                None
-            } else {
-                Some(
-                    NodeId::parse(parts[3])
-                        .map_err(|_| ConfigParseError::InvalidNodeId(parts[3].to_string()))?,
-                )
-            };
-
-            let node_config_epoch: u64 = parts[6]
-                .parse()
-                .map_err(|_| ConfigParseError::InvalidNodeLine(line.to_string()))?;
-
-            for part in &parts[8..] {
-                let range = parse_slot_range(part)?;
-                slot_map.assign_range(range, node_id);
-            }
-
-            let node = ClusterNode {
-                id: node_id,
-                addr: client_addr,
-                cluster_bus_addr: SocketAddr::new(client_addr.ip(), bus_port),
-                role: if is_replica {
-                    NodeRole::Replica
-                } else {
-                    NodeRole::Primary
-                },
-                slots: Vec::new(),
-                replicates,
-                flags: NodeFlags {
-                    myself: is_myself,
-                    handshake: is_handshake,
-                    ..NodeFlags::default()
-                },
-                config_epoch: node_config_epoch,
-            };
-
-            if is_myself {
+            let node = parse_node_line(line, &mut slot_map)?;
+            if node.flags.myself {
                 if local_id.is_some() {
                     return Err(ConfigParseError::DuplicateMyselfNode);
                 }
-                local_id = Some(node_id);
+                local_id = Some(node.id);
             }
-
-            nodes.insert(node_id, node);
+            nodes.insert(node.id, node);
         }
 
         if !found_vars {
@@ -176,6 +98,74 @@ impl ClusterState {
 
         Ok((state, incarnation))
     }
+}
+
+/// Parses one `CLUSTER NODES`-formatted line and assigns its slot ranges into `slot_map`.
+fn parse_node_line(line: &str, slot_map: &mut SlotMap) -> Result<ClusterNode, ConfigParseError> {
+    // Format:
+    // <id> <ip:port@bus-port> <flags> <master-id> <ping-sent> <pong-recv> <config-epoch> <link-state> [slots...]
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 8 {
+        return Err(ConfigParseError::InvalidNodeLine(line.to_string()));
+    }
+
+    let node_id = NodeId::parse(parts[0])
+        .map_err(|_| ConfigParseError::InvalidNodeId(parts[0].to_string()))?;
+    let (client_addr, bus_port) = parse_addr_field(parts[1])?;
+
+    let mut is_myself = false;
+    let mut is_replica = false;
+    let mut is_handshake = false;
+    for flag in parts[2].split(',') {
+        match flag {
+            "myself" => {
+                if is_myself {
+                    return Err(ConfigParseError::DuplicateMyselfNode);
+                }
+                is_myself = true;
+            }
+            "slave" => is_replica = true,
+            "handshake" => is_handshake = true,
+            _ => {}
+        }
+    }
+
+    let replicates = if parts[3] == "-" {
+        None
+    } else {
+        Some(
+            NodeId::parse(parts[3])
+                .map_err(|_| ConfigParseError::InvalidNodeId(parts[3].to_string()))?,
+        )
+    };
+
+    let config_epoch: u64 = parts[6]
+        .parse()
+        .map_err(|_| ConfigParseError::InvalidNodeLine(line.to_string()))?;
+
+    for part in &parts[8..] {
+        let range = parse_slot_range(part)?;
+        slot_map.assign_range(range, node_id);
+    }
+
+    Ok(ClusterNode {
+        id: node_id,
+        addr: client_addr,
+        cluster_bus_addr: SocketAddr::new(client_addr.ip(), bus_port),
+        role: if is_replica {
+            NodeRole::Replica
+        } else {
+            NodeRole::Primary
+        },
+        slots: Vec::new(),
+        replicates,
+        flags: NodeFlags {
+            myself: is_myself,
+            handshake: is_handshake,
+            ..NodeFlags::default()
+        },
+        config_epoch,
+    })
 }
 
 /// Parses `vars currentEpoch <n> lastIncarnation <n> [lastVoteEpoch <n>]`.

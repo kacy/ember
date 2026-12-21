@@ -6,8 +6,8 @@ use crate::types::Frame;
 
 use super::lists::parse_mpop_tail;
 use super::{
-    extract_string, parse_f64, parse_i64, parse_lex_bound, parse_numkeys, parse_score_bound,
-    parse_usize, uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+    extract_raw_bytes, extract_string, parse_f64, parse_i64, parse_lex_bound, parse_numkeys,
+    parse_score_bound, parse_usize, wrong_arity, Keyword,
 };
 
 pub(super) fn parse_zadd(args: &[Frame]) -> Result<Command, ProtocolError> {
@@ -21,9 +21,7 @@ pub(super) fn parse_zadd(args: &[Frame]) -> Result<Command, ProtocolError> {
     let mut idx = 1;
 
     while idx < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let s = uppercase_arg(&args[idx], &mut kw)?;
-        match s {
+        match Keyword::from_frame(&args[idx])?.as_str() {
             "NX" => flags.nx = true,
             "XX" => flags.xx = true,
             "GT" => flags.gt = true,
@@ -78,11 +76,11 @@ pub(super) fn parse_zrange(
     let stop = parse_i64(&args[2], cmd)?;
 
     let with_scores = if let Some(opt_frame) = args.get(3) {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let opt = uppercase_arg(opt_frame, &mut kw)?;
-        if opt != "WITHSCORES" {
+        if !extract_raw_bytes(opt_frame)?.eq_ignore_ascii_case(b"WITHSCORES") {
+            let opt = Keyword::from_frame(opt_frame)?;
             return Err(ProtocolError::InvalidCommandFrame(format!(
-                "unsupported {cmd} option '{opt}'"
+                "unsupported {cmd} option '{}'",
+                opt.as_str()
             )));
         }
         true
@@ -141,8 +139,8 @@ pub(super) fn parse_zrangebyscore(
     let mut idx = 3;
 
     while idx < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let opt = uppercase_arg(&args[idx], &mut kw)?;
+        let kw = Keyword::from_frame(&args[idx])?;
+        let opt = kw.as_str();
         match opt {
             "WITHSCORES" => {
                 with_scores = true;
@@ -195,11 +193,11 @@ pub(super) fn parse_zrangebylex(args: &[Frame]) -> Result<Command, ProtocolError
     let max = parse_lex_bound(&args[2])?;
 
     let (offset, count) = if args.len() == 6 {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let opt = uppercase_arg(&args[3], &mut kw)?;
-        if opt != "LIMIT" {
+        if !extract_raw_bytes(&args[3])?.eq_ignore_ascii_case(b"LIMIT") {
+            let opt = Keyword::from_frame(&args[3])?;
             return Err(ProtocolError::InvalidCommandFrame(format!(
-                "unsupported ZRANGEBYLEX option '{opt}'"
+                "unsupported ZRANGEBYLEX option '{}'",
+                opt.as_str()
             )));
         }
         let raw_offset = parse_i64(&args[4], "ZRANGEBYLEX")?;
@@ -248,23 +246,6 @@ pub(super) fn parse_zlexcount(args: &[Frame]) -> Result<Command, ProtocolError> 
     Ok(Command::ZLexCount { key, min, max })
 }
 
-/// ZPOPMIN / ZPOPMAX: `key [count]`.
-pub(super) fn parse_zpop(
-    args: &[Frame],
-    cmd: &'static str,
-    make: impl FnOnce(String, usize) -> Command,
-) -> Result<Command, ProtocolError> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(wrong_arity(cmd));
-    }
-    let key = extract_string(&args[0])?;
-    let count = match args.get(1) {
-        Some(frame) => parse_usize(frame, cmd)?,
-        None => 1,
-    };
-    Ok(make(key, count))
-}
-
 pub(super) fn parse_zmpop(args: &[Frame]) -> Result<Command, ProtocolError> {
     if args.len() < 3 {
         return Err(wrong_arity("ZMPOP"));
@@ -288,15 +269,14 @@ pub(super) fn parse_zset_multi(
     let with_scores = match rest {
         [] => false,
         [opt] => {
-            let mut kw = [0u8; MAX_KEYWORD_LEN];
-            match uppercase_arg(opt, &mut kw)? {
-                "WITHSCORES" => true,
-                other => {
-                    return Err(ProtocolError::InvalidCommandFrame(format!(
-                        "unsupported {cmd} option '{other}'"
-                    )));
-                }
+            if !extract_raw_bytes(opt)?.eq_ignore_ascii_case(b"WITHSCORES") {
+                let other = Keyword::from_frame(opt)?;
+                return Err(ProtocolError::InvalidCommandFrame(format!(
+                    "unsupported {cmd} option '{}'",
+                    other.as_str()
+                )));
             }
+            true
         }
         _ => return Err(wrong_arity(cmd)),
     };

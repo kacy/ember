@@ -171,19 +171,12 @@ impl Keyspace {
         };
 
         let encoded = Bytes::from(value.to_string());
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(key, increase) {
+        let Some(resolved_idx) = self.enforce_memory_and_rebind(key, existing_idx, increase) else {
             return Err(WriteError::OutOfMemory.into());
-        }
+        };
 
-        if let Some(idx) = existing_idx {
-            let idx = if self.evicted_total == evicted_before {
-                idx
-            } else {
-                self.entries
-                    .get_index_of(key)
-                    .ok_or(WriteError::WrongType)?
-            };
+        if existing_idx.is_some() {
+            let idx = resolved_idx.ok_or(WriteError::WrongType)?;
             let entry = &mut self.entries[idx];
             let old_size = entry.entry_size(key);
             let Value::Hash(ref mut hash) = entry.value else {

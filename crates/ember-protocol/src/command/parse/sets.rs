@@ -5,8 +5,7 @@ use crate::error::ProtocolError;
 use crate::types::Frame;
 
 use super::{
-    extract_string, parse_i64, parse_numkeys, parse_usize, uppercase_arg, wrong_arity,
-    MAX_KEYWORD_LEN,
+    extract_raw_bytes, extract_string, parse_i64, parse_numkeys, parse_usize, wrong_arity,
 };
 
 pub(super) fn parse_smove(args: &[Frame]) -> Result<Command, ProtocolError> {
@@ -31,8 +30,7 @@ pub(super) fn parse_sintercard(args: &[Frame]) -> Result<Command, ProtocolError>
     let limit = match rest {
         [] => 0,
         [tag, n] => {
-            let mut kw = [0u8; MAX_KEYWORD_LEN];
-            if uppercase_arg(tag, &mut kw)? != "LIMIT" {
+            if !extract_raw_bytes(tag)?.eq_ignore_ascii_case(b"LIMIT") {
                 return Err(ProtocolError::InvalidCommandFrame(
                     "SINTERCARD: expected LIMIT keyword".into(),
                 ));
@@ -54,16 +52,4 @@ pub(super) fn parse_srandmember(args: &[Frame]) -> Result<Command, ProtocolError
         .map(|f| parse_i64(f, "SRANDMEMBER"))
         .transpose()?;
     Ok(Command::SRandMember { key, count })
-}
-
-pub(super) fn parse_spop(args: &[Frame]) -> Result<Command, ProtocolError> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(wrong_arity("SPOP"));
-    }
-    let key = extract_string(&args[0])?;
-    let count = match args.get(1) {
-        Some(frame) => parse_usize(frame, "SPOP")?,
-        None => 1,
-    };
-    Ok(Command::SPop { key, count })
 }

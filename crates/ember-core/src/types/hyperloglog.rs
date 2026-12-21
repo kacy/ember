@@ -7,7 +7,7 @@
 //!   packed 4-per-3 bytes (matching Redis's exact 12 KiB dense footprint).
 //!
 //! Automatic promotion from sparse to dense happens once the number of non-zero
-//! registers exceeds [`SPARSE_MAX_ENTRIES`] (1,024). Hashing uses deterministic
+//! registers exceeds `SPARSE_MAX_ENTRIES` (1,024). Hashing uses deterministic
 //! MurmurHash64A with seed `0xadc83b19` in pure safe Rust so estimates are
 //! identical across restarts, architectures, and replicas.
 //!
@@ -20,27 +20,27 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use bytes::Bytes;
 use thiserror::Error;
 
-/// Precision bits (p = 14 → 16,384 registers, ~0.81% standard error).
-pub const HLL_P: usize = 14;
+/// Precision bits (p = 14 -> 16,384 registers, ~0.81% standard error).
+const HLL_P: usize = 14;
 
 /// Remaining hash bits inspected for leading/trailing zeros (64 - 14 = 50).
-pub const HLL_Q: usize = 64 - HLL_P;
+const HLL_Q: usize = 64 - HLL_P;
 
 /// Total number of registers (2^14 = 16,384).
-pub const HLL_REGISTERS: usize = 1 << HLL_P;
+const HLL_REGISTERS: usize = 1 << HLL_P;
 
 /// Bitmask extracting the register index from the low 14 hash bits.
-pub const HLL_P_MASK: usize = HLL_REGISTERS - 1;
+const HLL_P_MASK: usize = HLL_REGISTERS - 1;
 
-/// Bits per register in dense representation (holds values 0..=63; valid ρ ∈ 0..=51).
-pub const HLL_BITS: usize = 6;
+/// Bits per register in dense representation (holds values 0..=63; valid rho in 0..=51).
+const HLL_BITS: usize = 6;
 
-/// Packed dense representation size in bytes: 16,384 × 6 / 8 = 12,288 bytes (12 KiB).
+/// Packed dense representation size in bytes: 16,384 * 6 / 8 = 12,288 bytes (12 KiB).
 pub const HLL_DENSE_SIZE: usize = (HLL_REGISTERS * HLL_BITS) / 8;
 
 /// Maximum number of non-zero registers retained in sparse representation before
 /// promoting to dense. At 4 bytes/entry, 1,024 entries = 4 KiB (1/3 of dense).
-pub const SPARSE_MAX_ENTRIES: usize = 1_024;
+const SPARSE_MAX_ENTRIES: usize = 1_024;
 
 /// MurmurHash64A seed matching Redis's HyperLogLog hash seed.
 const HLL_HASH_SEED: u64 = 0xadc8_3b19;
@@ -295,10 +295,7 @@ impl HyperLogLog {
 
                 if merged.len() > SPARSE_MAX_ENTRIES {
                     let mut dense = Box::new([0u8; HLL_DENSE_SIZE]);
-                    for &entry in &merged {
-                        let (idx, val) = unpack_sparse(entry);
-                        dense_set(&mut dense, usize::from(idx), val);
-                    }
+                    fill_dense_from_sparse(&merged, &mut dense);
                     self.repr = HllRepr::Dense(dense);
                 } else {
                     *dst = merged;
@@ -355,8 +352,8 @@ impl HyperLogLog {
             HllRepr::Sparse(entries) => {
                 let target = idx as u16;
                 entries
-                    .binary_search_by_key(&target, |&e| (e >> 6) as u16)
-                    .map_or(0, |pos| (entries[pos] & 0x3F) as u8)
+                    .binary_search_by_key(&target, |&e| unpack_sparse(e).0)
+                    .map_or(0, |pos| unpack_sparse(entries[pos]).1)
             }
             HllRepr::Dense(regs) => dense_get(regs, idx),
         }
@@ -373,10 +370,7 @@ impl HyperLogLog {
                     .as_mut_slice()
                     .try_into()
                     .expect("vec has exact HLL_DENSE_SIZE length");
-                for &entry in entries {
-                    let (idx, val) = unpack_sparse(entry);
-                    dense_set(arr, usize::from(idx), val);
-                }
+                fill_dense_from_sparse(entries, arr);
                 Bytes::from(buf)
             }
         }
@@ -385,7 +379,7 @@ impl HyperLogLog {
     /// Reconstructs a `HyperLogLog` from exact [`HLL_DENSE_SIZE`] packed dense bytes.
     ///
     /// Automatically uses the sparse representation when at most
-    /// [`SPARSE_MAX_ENTRIES`] registers are non-zero, preserving low memory
+    /// `SPARSE_MAX_ENTRIES` registers are non-zero, preserving low memory
     /// footprint across snapshot/AOF recovery while round-tripping byte-for-byte
     /// identically through [`to_dense_bytes`](Self::to_dense_bytes).
     pub fn from_dense_bytes(bytes: &[u8]) -> Result<Self, HllError> {
@@ -396,46 +390,32 @@ impl HyperLogLog {
             })?;
 
         let mut sparse = Vec::new();
-        let mut exceeded = false;
-        for (group, &[b0, b1, b2]) in arr.as_chunks::<3>().0.iter().enumerate() {
-            if (b0 | b1 | b2) == 0 {
+        for (group, &chunk) in arr.as_chunks::<3>().0.iter().enumerate() {
+            if (chunk[0] | chunk[1] | chunk[2]) == 0 {
                 continue;
             }
             let base = (group * 4) as u16;
-            let regs = [
-                b0 & 0x3F,
-                (b0 >> 6) | ((b1 & 0x0F) << 2),
-                (b1 >> 4) | ((b2 & 0x03) << 4),
-                b2 >> 2,
-            ];
-            for (offset, val) in regs.into_iter().enumerate() {
-                if val != 0 {
-                    if sparse.len() >= SPARSE_MAX_ENTRIES {
-                        exceeded = true;
-                        break;
-                    }
-                    sparse.push(pack_sparse(base + offset as u16, val));
+            for (offset, val) in unpack_dense_quad(chunk).into_iter().enumerate() {
+                if val == 0 {
+                    continue;
                 }
-            }
-            if exceeded {
-                break;
+                if sparse.len() >= SPARSE_MAX_ENTRIES {
+                    let mut dense = Box::new([0u8; HLL_DENSE_SIZE]);
+                    dense.copy_from_slice(arr);
+                    return Ok(Self {
+                        repr: HllRepr::Dense(dense),
+                        cached_count: AtomicU64::new(CACHE_INVALID),
+                    });
+                }
+                sparse.push(pack_sparse(base + offset as u16, val));
             }
         }
 
-        if exceeded {
-            let mut dense = Box::new([0u8; HLL_DENSE_SIZE]);
-            dense.copy_from_slice(arr);
-            Ok(Self {
-                repr: HllRepr::Dense(dense),
-                cached_count: AtomicU64::new(CACHE_INVALID),
-            })
-        } else {
-            let cached = if sparse.is_empty() { 0 } else { CACHE_INVALID };
-            Ok(Self {
-                repr: HllRepr::Sparse(sparse),
-                cached_count: AtomicU64::new(cached),
-            })
-        }
+        let cached = if sparse.is_empty() { 0 } else { CACHE_INVALID };
+        Ok(Self {
+            repr: HllRepr::Sparse(sparse),
+            cached_count: AtomicU64::new(cached),
+        })
     }
 
     #[inline]
@@ -448,9 +428,9 @@ impl HyperLogLog {
         debug_assert!(rho > 0 && rho <= 63);
         match &mut self.repr {
             HllRepr::Sparse(entries) => {
-                match entries.binary_search_by_key(&idx, |&e| (e >> 6) as u16) {
+                match entries.binary_search_by_key(&idx, |&e| unpack_sparse(e).0) {
                     Ok(pos) => {
-                        let old = (entries[pos] & 0x3F) as u8;
+                        let (_, old) = unpack_sparse(entries[pos]);
                         if rho > old {
                             entries[pos] = pack_sparse(idx, rho);
                             true
@@ -490,10 +470,7 @@ impl HyperLogLog {
             return;
         };
         let mut dense = Box::new([0u8; HLL_DENSE_SIZE]);
-        for &entry in entries {
-            let (idx, val) = unpack_sparse(entry);
-            dense_set(&mut dense, usize::from(idx), val);
-        }
+        fill_dense_from_sparse(entries, &mut dense);
         self.repr = HllRepr::Dense(dense);
     }
 
@@ -503,21 +480,20 @@ impl HyperLogLog {
                 let zeros = HLL_REGISTERS - entries.len();
                 let mut sum = zeros as f64;
                 for &entry in entries {
-                    let val = (entry & 0x3F) as usize;
-                    sum += INV_POW2[val];
+                    let (_, val) = unpack_sparse(entry);
+                    sum += INV_POW2[usize::from(val)];
                 }
                 (sum, zeros)
             }
             HllRepr::Dense(regs) => {
                 let mut sum = 0.0f64;
                 let mut zeros = 0usize;
-                for &[b0, b1, b2] in regs.as_chunks::<3>().0 {
-                    let r0 = (b0 & 0x3F) as usize;
-                    let r1 = ((b0 >> 6) | ((b1 & 0x0F) << 2)) as usize;
-                    let r2 = ((b1 >> 4) | ((b2 & 0x03) << 4)) as usize;
-                    let r3 = (b2 >> 2) as usize;
-
-                    sum += INV_POW2[r0] + INV_POW2[r1] + INV_POW2[r2] + INV_POW2[r3];
+                for &chunk in regs.as_chunks::<3>().0 {
+                    let [r0, r1, r2, r3] = unpack_dense_quad(chunk);
+                    sum += INV_POW2[usize::from(r0)]
+                        + INV_POW2[usize::from(r1)]
+                        + INV_POW2[usize::from(r2)]
+                        + INV_POW2[usize::from(r3)];
                     zeros += usize::from(r0 == 0)
                         + usize::from(r1 == 0)
                         + usize::from(r2 == 0)
@@ -550,7 +526,7 @@ impl HyperLogLog {
 
 /// Deterministic MurmurHash64A in pure safe Rust (endian-independent, matches
 /// Redis's `MurmurHash64A` for HyperLogLog).
-pub fn murmurhash64a(data: &[u8], seed: u64) -> u64 {
+fn murmurhash64a(data: &[u8], seed: u64) -> u64 {
     const M: u64 = 0xc6a4_a793_5bd1_e995;
     const R: u32 = 47;
 
@@ -636,38 +612,51 @@ fn dense_set(regs: &mut [u8; HLL_DENSE_SIZE], idx: usize, val: u8) {
     }
 }
 
+#[inline(always)]
+const fn unpack_dense_quad([b0, b1, b2]: [u8; 3]) -> [u8; 4] {
+    [
+        b0 & 0x3F,
+        (b0 >> 6) | ((b1 & 0x0F) << 2),
+        (b1 >> 4) | ((b2 & 0x03) << 4),
+        b2 >> 2,
+    ]
+}
+
+#[inline(always)]
+const fn pack_dense_quad([r0, r1, r2, r3]: [u8; 4]) -> [u8; 3] {
+    [r0 | (r1 << 6), (r1 >> 2) | (r2 << 4), (r2 >> 4) | (r3 << 2)]
+}
+
+fn fill_dense_from_sparse(entries: &[u32], dst: &mut [u8; HLL_DENSE_SIZE]) {
+    for &entry in entries {
+        let (idx, val) = unpack_sparse(entry);
+        dense_set(dst, usize::from(idx), val);
+    }
+}
+
 /// Element-wise max of two packed 6-bit dense register arrays (4 registers per 3-byte chunk).
 /// Returns `true` if any register in `dst` increased.
 fn merge_dense_into(dst: &mut [u8; HLL_DENSE_SIZE], src: &[u8; HLL_DENSE_SIZE]) -> bool {
     let mut changed = false;
-    for (dst_chunk, src_chunk) in dst
+    for (dst_chunk, &src_chunk) in dst
         .as_chunks_mut::<3>()
         .0
         .iter_mut()
         .zip(src.as_chunks::<3>().0)
     {
-        if dst_chunk == src_chunk {
+        if *dst_chunk == src_chunk {
             continue;
         }
-        let d0 = dst_chunk[0] & 0x3F;
-        let d1 = (dst_chunk[0] >> 6) | ((dst_chunk[1] & 0x0F) << 2);
-        let d2 = (dst_chunk[1] >> 4) | ((dst_chunk[2] & 0x03) << 4);
-        let d3 = dst_chunk[2] >> 2;
-
-        let s0 = src_chunk[0] & 0x3F;
-        let s1 = (src_chunk[0] >> 6) | ((src_chunk[1] & 0x0F) << 2);
-        let s2 = (src_chunk[1] >> 4) | ((src_chunk[2] & 0x03) << 4);
-        let s3 = src_chunk[2] >> 2;
-
-        let m0 = d0.max(s0);
-        let m1 = d1.max(s1);
-        let m2 = d2.max(s2);
-        let m3 = d3.max(s3);
-
-        if m0 != d0 || m1 != d1 || m2 != d2 || m3 != d3 {
-            dst_chunk[0] = m0 | (m1 << 6);
-            dst_chunk[1] = (m1 >> 2) | (m2 << 4);
-            dst_chunk[2] = (m2 >> 4) | (m3 << 2);
+        let d = unpack_dense_quad(*dst_chunk);
+        let s = unpack_dense_quad(src_chunk);
+        let m = [
+            d[0].max(s[0]),
+            d[1].max(s[1]),
+            d[2].max(s[2]),
+            d[3].max(s[3]),
+        ];
+        if m != d {
+            *dst_chunk = pack_dense_quad(m);
             changed = true;
         }
     }

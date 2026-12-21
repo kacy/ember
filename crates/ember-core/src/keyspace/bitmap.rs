@@ -1,7 +1,7 @@
 //! Bitmap operations on string-typed keys.
 //!
-//! Bitmaps are not a separate data type — they use `Value::String(Bytes)`
-//! with big-endian bit ordering (Redis compatible): bit 0 is the most
+//! Bitmaps are not a separate data type: they use `Value::String(Bytes)`
+//! with big-endian bit ordering (Redis compatible), where bit 0 is the most
 //! significant bit of byte 0.
 
 use std::ops::RangeInclusive;
@@ -61,16 +61,9 @@ impl Keyspace {
 
         let needed = byte_idx.checked_add(1).ok_or(WriteError::OutOfMemory)?;
         let new_len = old_len.max(needed);
-        let evicted_before = self.evicted_total;
-        if !self.reserve_string_growth(key, existing_idx.is_some(), old_len, new_len) {
-            return Err(WriteError::OutOfMemory);
-        }
-
-        let resolved_idx = match existing_idx {
-            Some(idx) if self.evicted_total == evicted_before => Some(idx),
-            Some(_) => self.entries.get_index_of(key),
-            None => None,
-        };
+        let resolved_idx = self
+            .reserve_string_growth(key, existing_idx, old_len, new_len)
+            .ok_or(WriteError::OutOfMemory)?;
 
         let mut buf = match resolved_idx {
             Some(idx) => match &self.entries[idx].value {
@@ -361,54 +354,38 @@ fn bitpos_bit_range(data: &[u8], bit: u8, start_bit: u64, end_bit: u64) -> i64 {
     -1
 }
 
-/// Resolves a byte range with signed, inclusive ends (negative counts from
-/// the end) against a string of `len` bytes. Returns `None` when the range
-/// is empty (including when a negative `end` resolves before index 0).
-fn byte_range(start: i64, end: i64, len: usize) -> Option<RangeInclusive<usize>> {
+/// Resolves a signed, inclusive range against a sequence of length `len`
+/// (negative indices count from the end). Returns `None` when empty (including
+/// when a negative `end` resolves before index 0).
+fn resolve_range(start: i64, end: i64, len: i128) -> Option<(i128, i128)> {
     if len == 0 {
         return None;
     }
-    let len_i128 = len as i128;
     let s = if start < 0 {
-        (len_i128 + i128::from(start)).max(0)
+        (len + i128::from(start)).max(0)
     } else {
         i128::from(start)
     };
     let e = if end < 0 {
-        len_i128 + i128::from(end)
+        len + i128::from(end)
     } else {
         i128::from(end)
     };
-    if e < 0 || s >= len_i128 {
+    if e < 0 || s >= len {
         return None;
     }
-    let e = e.min(len_i128 - 1);
-    (s <= e).then_some(s as usize..=e as usize)
+    let e = e.min(len - 1);
+    (s <= e).then_some((s, e))
 }
 
-/// Resolves a signed, inclusive bit range against `len` bytes (`len * 8` bits).
-/// Returns `None` when the range is empty (including when a negative `end`
-/// resolves before bit 0).
+fn byte_range(start: i64, end: i64, len: usize) -> Option<RangeInclusive<usize>> {
+    let (s, e) = resolve_range(start, end, len as i128)?;
+    Some(s as usize..=e as usize)
+}
+
 fn bit_range(start: i64, end: i64, len: usize) -> Option<(u64, u64)> {
-    if len == 0 {
-        return None;
-    }
-    let len_bits = (len as i128) * 8;
-    let s = if start < 0 {
-        (len_bits + i128::from(start)).max(0)
-    } else {
-        i128::from(start)
-    };
-    let e = if end < 0 {
-        len_bits + i128::from(end)
-    } else {
-        i128::from(end)
-    };
-    if e < 0 || s >= len_bits {
-        return None;
-    }
-    let e = e.min(len_bits - 1);
-    (s <= e).then_some((s as u64, e as u64))
+    let (s, e) = resolve_range(start, end, (len as i128) * 8)?;
+    Some((s as u64, e as u64))
 }
 
 #[cfg(test)]
