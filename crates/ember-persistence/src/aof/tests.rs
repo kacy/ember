@@ -1272,3 +1272,193 @@ fn pfsetregisters_rejects_invalid_length_and_encrypted_v7_roundtrips() -> Result
 
     Ok(())
 }
+
+#[test]
+fn write_records_rolls_back_pending_buffer_and_frame_counter_on_mid_batch_error() -> Result {
+    let dir = temp_dir();
+    let path = dir.path().join("rollback.aof");
+
+    let good = AofRecord::Set {
+        key: "kept".into(),
+        value: Bytes::from("v1"),
+        expire_ms: -1,
+    };
+    let bad = AofRecord::PfSetRegisters {
+        key: "bad_hll".into(),
+        registers: Bytes::from_static(b"wrong_length"),
+    };
+    let after = AofRecord::Del {
+        key: "after".into(),
+    };
+
+    {
+        let mut writer = AofWriter::open(&path)?;
+        writer.write_record(&good)?;
+        let len_before = writer.pending.len();
+
+        // Record 0 succeeds, record 1 fails -> pending MUST roll back to len_before
+        // so Drop never flushes a truncated batch suffix.
+        let err = writer
+            .write_records(&[AofRecord::Checkpoint { snapshot_id: 99 }, bad.clone()])
+            .unwrap_err();
+        assert!(matches!(err, FormatError::InvalidData(_)));
+        assert_eq!(writer.pending.len(), len_before);
+
+        writer.write_record(&after)?;
+        // Let Drop flush & sync.
+    }
+
+    let mut reader = AofReader::open(&path)?;
+    assert_eq!(reader.read_record()?, Some(good));
+    assert_eq!(reader.read_record()?, Some(after));
+    assert_eq!(reader.read_record()?, None);
+
+    #[cfg(feature = "encryption")]
+    {
+        let enc_path = dir.path().join("rollback_enc.aof");
+        let key = crate::encryption::EncryptionKey::from_bytes([0x3C; 32]);
+        let g = AofRecord::Del { key: "k0".into() };
+        let after_ok = AofRecord::Del { key: "k1".into() };
+        {
+            let mut writer = AofWriter::open_encrypted_for_shard(&enc_path, key.clone(), 0)?;
+            writer.write_record(&g)?;
+            let len_before = writer.pending.len();
+            let pos_before = writer.codec.position();
+
+            // Mid-batch failure must roll back BOTH pending bytes AND encrypted
+            // frame position so subsequent sealed records still decrypt at `pos_before`.
+            let err = writer
+                .write_records(&[AofRecord::Checkpoint { snapshot_id: 77 }, bad])
+                .unwrap_err();
+            assert!(matches!(err, FormatError::InvalidData(_)));
+            assert_eq!(writer.pending.len(), len_before);
+            assert_eq!(writer.codec.position(), pos_before);
+
+            // Also test hitting MAX_ENCRYPTED_FRAMES mid-batch.
+            writer.sync()?;
+            writer.codec.set_next_for_test(MAX_ENCRYPTED_FRAMES - 1);
+            let pos_near_limit = writer.codec.position();
+            let err = writer
+                .write_records(&[
+                    AofRecord::Checkpoint { snapshot_id: 88 },
+                    AofRecord::Del { key: "over".into() },
+                ])
+                .unwrap_err();
+            assert!(matches!(err, FormatError::Encryption(_)));
+            assert!(writer.pending.is_empty());
+            assert_eq!(writer.codec.position(), pos_near_limit);
+
+            // Restore real position and verify appending works cleanly.
+            writer.codec.set_next_for_test(pos_before);
+            writer.write_record(&after_ok)?;
+            writer.sync_all()?;
+        }
+
+        let mut reader = AofReader::open_encrypted_for_shard(&enc_path, &key, 0)?;
+        assert_eq!(reader.read_record()?, Some(g));
+        assert_eq!(reader.read_record()?, Some(after_ok));
+        assert_eq!(reader.read_record()?, None);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn streaming_stage_and_install_staged_round_trip_plain_and_encrypted() -> Result {
+    let dir = temp_dir();
+    let path = dir.path().join("shard-0.aof");
+
+    let schema = AofRecord::Set {
+        key: "schema_marker".into(),
+        value: Bytes::from("v0"),
+        expire_ms: -1,
+    };
+    let post: Vec<AofRecord> = (0..500)
+        .map(|i| AofRecord::Set {
+            key: format!("k:{i}"),
+            value: Bytes::from(vec![b'x'; 512]),
+            expire_ms: -1,
+        })
+        .collect();
+    let tail = vec![
+        AofRecord::Incr { key: "tail".into() },
+        AofRecord::Del { key: "k:0".into() },
+    ];
+    let after_install = AofRecord::Incr { key: "tail".into() };
+
+    {
+        let mut writer = AofWriter::open(&path)?;
+        writer.write_record(&AofRecord::Del { key: "old".into() })?;
+        writer.sync()?;
+
+        let staged = writer
+            .rewrite_target()
+            .stage(42, std::slice::from_ref(&schema), &post)?;
+        assert!(path.with_extension("aof.tmp").exists());
+        writer.install_staged(staged, &tail)?;
+        assert!(!path.with_extension("aof.tmp").exists());
+
+        writer.write_record(&after_install)?;
+        writer.sync_all()?;
+    }
+
+    let mut reader = AofReader::open(&path)?;
+    assert_eq!(
+        reader.read_record()?,
+        Some(AofRecord::Checkpoint { snapshot_id: 42 })
+    );
+    assert_eq!(reader.read_record()?, Some(schema.clone()));
+    for expected in &post {
+        assert_eq!(reader.read_record()?, Some(expected.clone()));
+    }
+    for expected in &tail {
+        assert_eq!(reader.read_record()?, Some(expected.clone()));
+    }
+    assert_eq!(reader.read_record()?, Some(after_install.clone()));
+    assert_eq!(reader.read_record()?, None);
+
+    // Dropping an uninstalled StagedAof cleans up `.aof.tmp` and preserves live AOF.
+    {
+        let writer = AofWriter::open(&path)?;
+        let staged = writer.rewrite_target().stage(99, &[], &[])?;
+        assert!(path.with_extension("aof.tmp").exists());
+        drop(staged);
+        assert!(!path.with_extension("aof.tmp").exists());
+    }
+
+    #[cfg(feature = "encryption")]
+    {
+        let enc_path = dir.path().join("shard-1.aof");
+        let key = crate::encryption::EncryptionKey::from_bytes([0x6B; 32]);
+        {
+            let mut writer = AofWriter::open_encrypted_for_shard(&enc_path, key.clone(), 1)?;
+            writer.write_record(&AofRecord::Del { key: "old".into() })?;
+            writer.sync()?;
+
+            let staged =
+                writer
+                    .rewrite_target()
+                    .stage(777, std::slice::from_ref(&schema), &post[..100])?;
+            writer.install_staged(staged, &tail)?;
+            writer.write_record(&after_install)?;
+            writer.sync_all()?;
+        }
+
+        let mut reader = AofReader::open_encrypted_for_shard(&enc_path, &key, 1)?;
+        assert_eq!(
+            reader.read_record()?,
+            Some(AofRecord::Checkpoint { snapshot_id: 777 })
+        );
+        assert_eq!(reader.read_record()?, Some(schema));
+        for expected in &post[..100] {
+            assert_eq!(reader.read_record()?, Some(expected.clone()));
+        }
+        for expected in &tail {
+            assert_eq!(reader.read_record()?, Some(expected.clone()));
+        }
+        assert_eq!(reader.read_record()?, Some(after_install));
+        assert_eq!(reader.read_record()?, None);
+    }
+
+    Ok(())
+}

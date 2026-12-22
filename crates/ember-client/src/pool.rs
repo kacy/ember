@@ -228,6 +228,7 @@ pub struct PoolStatus {
 struct IdleConnection {
     client: Client,
     idle_since: Instant,
+    auth_epoch: u64,
 }
 
 impl IdleConnection {
@@ -239,6 +240,27 @@ impl IdleConnection {
 struct PoolState {
     idle: VecDeque<IdleConnection>,
     open: usize,
+    /// Monotonic authentication epoch incremented whenever a pooled connection
+    /// receives `-NOAUTH` (e.g. after `ACL LOAD` or credential rotation).
+    /// Idle connections stamped with an older epoch are evicted immediately.
+    auth_epoch: u64,
+}
+
+/// Removes every idle connection stamped with an older `auth_epoch` than
+/// `state.auth_epoch`, decrementing `state.open` and appending the sockets to
+/// `evicted` so the caller can drop them after releasing the mutex.
+fn evict_stale_idle(state: &mut PoolState, evicted: &mut Vec<Client>) {
+    let current = state.auth_epoch;
+    let mut kept = VecDeque::with_capacity(state.idle.len());
+    while let Some(conn) = state.idle.pop_front() {
+        if conn.auth_epoch < current {
+            state.open -= 1;
+            evicted.push(conn.client);
+        } else {
+            kept.push_back(conn);
+        }
+    }
+    state.idle = kept;
 }
 
 struct PoolInner {
@@ -252,6 +274,21 @@ impl PoolInner {
     fn lock_state(&self) -> MutexGuard<'_, PoolState> {
         // Recover from poisoning rather than panicking inside Drop.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Advances `auth_epoch` past `failed_epoch` and retires all idle sockets
+    /// authenticated in earlier epochs, dropping them outside the mutex.
+    fn invalidate_auth_epoch(&self, failed_epoch: u64) {
+        let mut evicted = Vec::new();
+        {
+            let mut state = self.lock_state();
+            let next_epoch = failed_epoch.saturating_add(1);
+            if state.auth_epoch < next_epoch {
+                state.auth_epoch = next_epoch;
+            }
+            evict_stale_idle(&mut state, &mut evicted);
+        }
+        drop(evicted);
     }
 }
 
@@ -306,6 +343,7 @@ impl Pool {
                 state: Mutex::new(PoolState {
                     idle: VecDeque::with_capacity(max_size),
                     open: 0,
+                    auth_epoch: 0,
                 }),
             }),
         }
@@ -352,59 +390,81 @@ impl Pool {
         loop {
             let candidate = {
                 let mut expired = Vec::new();
-                let popped = {
-                    let mut state = self.inner.lock_state();
-                    while state
-                        .idle
-                        .front()
-                        .is_some_and(|c| c.is_expired(idle_timeout))
+                let popped =
                     {
-                        if let Some(conn) = state.idle.pop_front() {
-                            state.open -= 1;
-                            expired.push(conn);
+                        let mut state = self.inner.lock_state();
+                        let current_epoch = state.auth_epoch;
+                        while state.idle.front().is_some_and(|c| {
+                            c.is_expired(idle_timeout) || c.auth_epoch < current_epoch
+                        }) {
+                            if let Some(conn) = state.idle.pop_front() {
+                                state.open -= 1;
+                                expired.push(conn);
+                            }
                         }
-                    }
-                    // LIFO reuse keeps hot connections warm while letting excess
-                    // connections age out naturally at the front of the queue.
-                    state.idle.pop_back()
-                };
+                        // LIFO reuse keeps hot connections warm while letting excess
+                        // connections age out naturally at the front of the queue.
+                        state.idle.pop_back().map(|conn| (conn, current_epoch))
+                    };
                 // Drop expired sockets outside the mutex.
                 drop(expired);
                 popped
             };
 
-            let Some(idle_conn) = candidate else {
+            let Some((idle_conn, current_epoch)) = candidate else {
                 break;
             };
 
             // Guard `open` before any `.await` so future cancellation during
             // `PING` cannot leak the connection count.
             let expired = idle_conn.is_expired(idle_timeout);
+            let conn_epoch = idle_conn.auth_epoch;
+            let stale_epoch = conn_epoch < current_epoch;
             let mut guard = OpenConnectionGuard {
                 client: Some(idle_conn.client),
                 inner: &self.inner,
             };
 
             if let Some(client) = guard.client.as_mut() {
-                if client.is_broken() || expired {
+                if client.is_broken() || client.is_auth_revoked() || expired || stale_epoch {
                     continue;
                 }
                 if self.inner.config.test_on_checkout {
                     if let Err(err) = client.ping().await {
                         tracing::debug!(error = %err, "discarding unhealthy idle pooled connection");
+                        if client.is_auth_revoked() {
+                            self.inner.invalidate_auth_epoch(conn_epoch);
+                        }
+                        continue;
+                    }
+                    if self.inner.lock_state().auth_epoch > conn_epoch {
                         continue;
                     }
                 }
             }
 
             if let Some(client) = guard.client.take() {
-                return Ok(PooledClient::new(client, permit, Arc::clone(&self.inner)));
+                return Ok(PooledClient::new(
+                    client,
+                    permit,
+                    Arc::clone(&self.inner),
+                    conn_epoch,
+                ));
             }
         }
 
+        // Capture the pool's auth epoch before authenticating so a concurrent
+        // revocation while `connect_fresh` is in flight cannot recycle a
+        // pre-reload connection into the newer epoch.
+        let connect_epoch = self.inner.lock_state().auth_epoch;
         let client = connect_fresh(&self.inner).await?;
         self.inner.lock_state().open += 1;
-        Ok(PooledClient::new(client, permit, Arc::clone(&self.inner)))
+        Ok(PooledClient::new(
+            client,
+            permit,
+            Arc::clone(&self.inner),
+            connect_epoch,
+        ))
     }
 }
 
@@ -412,30 +472,42 @@ impl Pool {
 ///
 /// Implements [`Deref`] and [`DerefMut`] to [`Client`], so every typed command
 /// method can be called directly. When dropped, healthy connections are
-/// returned to the pool's idle queue; broken or explicitly discarded
-/// connections are closed instead so dead sockets are never recycled.
+/// returned to the pool's idle queue; broken, auth-revoked, or explicitly
+/// discarded connections are closed instead so dead or revoked sockets are
+/// never recycled.
 pub struct PooledClient {
     client: Option<Client>,
     permit: Option<OwnedSemaphorePermit>,
     inner: Arc<PoolInner>,
+    auth_epoch: u64,
     discard: bool,
 }
 
 impl PooledClient {
-    fn new(client: Client, permit: OwnedSemaphorePermit, inner: Arc<PoolInner>) -> Self {
+    fn new(
+        client: Client,
+        permit: OwnedSemaphorePermit,
+        inner: Arc<PoolInner>,
+        auth_epoch: u64,
+    ) -> Self {
         Self {
             client: Some(client),
             permit: Some(permit),
             inner,
+            auth_epoch,
             discard: false,
         }
     }
 
     /// Returns `true` if the underlying connection has been poisoned by an
-    /// I/O, framing, or cancellation error, or explicitly marked broken via
-    /// [`mark_broken`](Self::mark_broken).
+    /// I/O, framing, cancellation, or authentication-revocation (`NOAUTH`)
+    /// error, or explicitly marked broken via [`mark_broken`](Self::mark_broken).
     pub fn is_broken(&self) -> bool {
-        self.discard || self.client.as_ref().is_none_or(Client::is_broken)
+        self.discard
+            || self
+                .client
+                .as_ref()
+                .is_none_or(|c| c.is_broken() || c.is_auth_revoked())
     }
 
     /// Marks this connection for disposal on drop instead of returning it to
@@ -457,7 +529,19 @@ impl PooledClient {
             .client
             .take()
             .expect("pooled client already detached or dropped");
-        self.inner.lock_state().open -= 1;
+        let mut evicted = Vec::new();
+        {
+            let mut state = self.inner.lock_state();
+            if client.is_auth_revoked() {
+                let next_epoch = self.auth_epoch.saturating_add(1);
+                if state.auth_epoch < next_epoch {
+                    state.auth_epoch = next_epoch;
+                }
+                evict_stale_idle(&mut state, &mut evicted);
+            }
+            state.open -= 1;
+        }
+        drop(evicted);
         drop(self.permit.take());
         client
     }
@@ -485,6 +569,7 @@ impl fmt::Debug for PooledClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PooledClient")
             .field("client", &self.client)
+            .field("auth_epoch", &self.auth_epoch)
             .field("discard", &self.discard)
             .finish()
     }
@@ -497,22 +582,33 @@ impl Drop for PooledClient {
         };
         let permit = self.permit.take();
 
-        if self.discard || client.is_broken() {
-            self.inner.lock_state().open -= 1;
-            drop(client);
-            drop(permit);
-            return;
-        }
-
+        let auth_revoked = client.is_auth_revoked();
+        let discard = self.discard || client.is_broken() || auth_revoked;
+        let mut evicted = Vec::new();
         {
             let mut state = self.inner.lock_state();
-            // Stamp `idle_since` under the lock so `idle` stays ordered from
-            // oldest (front) to newest (back).
-            state.idle.push_back(IdleConnection {
-                client,
-                idle_since: Instant::now(),
-            });
+            if auth_revoked {
+                let next_epoch = self.auth_epoch.saturating_add(1);
+                if state.auth_epoch < next_epoch {
+                    state.auth_epoch = next_epoch;
+                }
+                evict_stale_idle(&mut state, &mut evicted);
+            }
+            if discard || self.auth_epoch < state.auth_epoch {
+                state.open -= 1;
+                evicted.push(client);
+            } else {
+                // Stamp `idle_since` under the lock so `idle` stays ordered from
+                // oldest (front) to newest (back).
+                state.idle.push_back(IdleConnection {
+                    client,
+                    idle_since: Instant::now(),
+                    auth_epoch: self.auth_epoch,
+                });
+            }
         }
+        // Drop discarded and auth-evicted sockets outside the mutex.
+        drop(evicted);
         drop(permit);
     }
 }
@@ -944,6 +1040,210 @@ mod tests {
         assert!(timed_out.is_err());
         assert_eq!(pool.status().size, 0);
         assert_eq!(pool.status().available, 0);
+
+        server.abort();
+    }
+
+    /// Spawns a mock RESP server simulating `ACL LOAD` epoch revocation:
+    /// `PING` ALWAYS replies `+PONG` (matching Redis/Ember pre-auth semantics),
+    /// `AUTH` stamps the connection with the server's current `server_epoch`,
+    /// and `GET` returns `-NOAUTH Authentication required.` whenever a
+    /// connection's stamped epoch lags `server_epoch`.
+    async fn spawn_reloadable_auth_server() -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_epoch = Arc::new(AtomicUsize::new(1));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let epoch_clone = Arc::clone(&server_epoch);
+        let accepts_clone = Arc::clone(&accepts);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+                let server_epoch = Arc::clone(&epoch_clone);
+                tokio::spawn(async move {
+                    let mut conn_epoch: usize = 0;
+                    let mut buf = bytes::BytesMut::with_capacity(512);
+                    loop {
+                        match ember_protocol::parse::parse_frame(&buf) {
+                            Ok(Some((frame, consumed))) => {
+                                let _ = buf.split_to(consumed);
+                                let cmd = match frame {
+                                    ember_protocol::types::Frame::Array(parts) => {
+                                        match parts.first() {
+                                            Some(ember_protocol::types::Frame::Bulk(b)) => {
+                                                String::from_utf8_lossy(b).to_ascii_uppercase()
+                                            }
+                                            _ => String::new(),
+                                        }
+                                    }
+                                    _ => String::new(),
+                                };
+                                let reply: &[u8] = match cmd.as_str() {
+                                    "PING" => b"+PONG\r\n",
+                                    "AUTH" => {
+                                        conn_epoch = server_epoch.load(Ordering::SeqCst);
+                                        b"+OK\r\n"
+                                    }
+                                    "QUIT" => {
+                                        let _ = sock.write_all(b"+OK\r\n").await;
+                                        break;
+                                    }
+                                    _ => {
+                                        if conn_epoch == server_epoch.load(Ordering::SeqCst) {
+                                            b"$2\r\nok\r\n"
+                                        } else {
+                                            b"-NOAUTH Authentication required.\r\n"
+                                        }
+                                    }
+                                };
+                                if sock.write_all(reply).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {
+                                if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        (port, server_epoch, accepts, handle)
+    }
+
+    #[tokio::test]
+    async fn noauth_discards_revoked_socket_evicts_stale_idle_and_recovers_with_fresh_auth() {
+        let (port, server_epoch, accepts, server) = spawn_reloadable_auth_server().await;
+        let pool = Pool::new(
+            PoolConfig::new("127.0.0.1", port)
+                .with_credentials("svc", "secret")
+                .with_max_size(3)
+                .with_test_on_checkout(true),
+        );
+
+        // Warm 3 idle connections in the pool.
+        let mut c1 = pool.get().await.unwrap();
+        let mut c2 = pool.get().await.unwrap();
+        let mut c3 = pool.get().await.unwrap();
+        assert_eq!(c1.get("k").await.unwrap().as_deref(), Some(b"ok" as &[u8]));
+        assert_eq!(c2.get("k").await.unwrap().as_deref(), Some(b"ok" as &[u8]));
+        assert_eq!(c3.get("k").await.unwrap().as_deref(), Some(b"ok" as &[u8]));
+        drop((c1, c2, c3));
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+        assert_eq!(pool.status().size, 3);
+        assert_eq!(pool.status().available, 3);
+
+        // Simulate ACL LOAD bumping server credential epoch. PING still returns PONG!
+        server_epoch.store(2, Ordering::SeqCst);
+
+        // Checkout runs test_on_checkout (PING -> PONG), then GET gets -NOAUTH.
+        {
+            let mut conn = pool.get().await.unwrap();
+            let err = conn.get("k").await.unwrap_err();
+            assert!(
+                matches!(err, ClientError::Server(ref msg) if msg.starts_with("NOAUTH")),
+                "expected NOAUTH, got {err:?}"
+            );
+            assert!(conn.is_broken());
+            assert!(conn.is_auth_revoked());
+        }
+
+        // Dropping the revoked connection must discard it AND evict the other 2 stale idle sockets.
+        assert_eq!(pool.status().size, 0);
+        assert_eq!(pool.status().available, 0);
+
+        // The very next checkout opens a fresh authenticated connection and succeeds immediately.
+        {
+            let mut conn = pool.get().await.unwrap();
+            assert_eq!(
+                conn.get("k").await.unwrap().as_deref(),
+                Some(b"ok" as &[u8])
+            );
+            assert!(!conn.is_broken());
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 4);
+        assert_eq!(pool.status().size, 1);
+        assert_eq!(pool.status().available, 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_concurrent_checkout_drop_retires_itself_without_evicting_fresh_epoch() {
+        let (port, server_epoch, accepts, server) = spawn_reloadable_auth_server().await;
+        let pool = Pool::new(
+            PoolConfig::new("127.0.0.1", port)
+                .with_credentials("svc", "secret")
+                .with_max_size(3)
+                .with_test_on_checkout(true),
+        );
+
+        // Check out 3 connections simultaneously before reload.
+        let mut c1 = pool.get().await.unwrap();
+        let mut c2 = pool.get().await.unwrap();
+        let mut c3 = pool.get().await.unwrap();
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+
+        // Simulate ACL LOAD while all 3 are checked out.
+        server_epoch.store(2, Ordering::SeqCst);
+
+        // c1 hits NOAUTH and drops -> advances pool auth_epoch to 1.
+        assert!(matches!(
+            c1.get("k").await,
+            Err(ClientError::Server(ref msg)) if msg.starts_with("NOAUTH")
+        ));
+        drop(c1);
+        assert_eq!(pool.status().size, 2);
+
+        // A fresh checkout connects at epoch 1 and returns to idle.
+        {
+            let mut fresh = pool.get().await.unwrap();
+            assert_eq!(
+                fresh.get("k").await.unwrap().as_deref(),
+                Some(b"ok" as &[u8])
+            );
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 4);
+        assert_eq!(pool.status().available, 1);
+
+        // c2 (epoch 0) also hits NOAUTH and drops: must NOT evict the healthy epoch-1 idle socket.
+        assert!(matches!(
+            c2.get("k").await,
+            Err(ClientError::Server(ref msg)) if msg.starts_with("NOAUTH")
+        ));
+        drop(c2);
+        assert_eq!(pool.status().available, 1);
+
+        // c3 (epoch 0) only runs PING (never sees NOAUTH) and drops: must STILL be
+        // retired because its auth_epoch < pool's current auth_epoch, leaving the
+        // healthy epoch-1 socket intact.
+        c3.ping().await.unwrap();
+        drop(c3);
+        assert_eq!(pool.status().size, 1);
+        assert_eq!(pool.status().available, 1);
+
+        // Next checkout reuses the healthy epoch-1 socket (no 5th TCP connection!).
+        {
+            let mut reused = pool.get().await.unwrap();
+            assert_eq!(
+                reused.get("k").await.unwrap().as_deref(),
+                Some(b"ok" as &[u8])
+            );
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 4);
 
         server.abort();
     }

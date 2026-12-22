@@ -28,7 +28,7 @@ use crate::message::{ElectionMessage, GossipMessage, MemberInfo, NodeUpdate, Pee
 use crate::topology::{DEFAULT_BUS_PORT_OFFSET, MAX_CLUSTER_NODES, MAX_CONFIG_EPOCH};
 use crate::{NodeId, SlotRange};
 
-use self::dissemination::DisseminationQueue;
+use self::dissemination::{DisseminationQueue, MAX_PIGGYBACK_BYTES};
 use self::failure_detector::{PendingProbe, RelayEntry};
 
 /// Maximum allowed incarnation value. Rejects updates beyond this threshold so
@@ -79,6 +79,15 @@ impl RateWindow {
         self.count += 1;
         true
     }
+}
+
+/// Self-claims extracted from a `Ping` sent by a peer's verified address so
+/// `Ack` can return a unicast refutation hint if our local view is ahead or
+/// conflicting.
+#[derive(Default)]
+struct SenderClaims {
+    role: Option<(u64, PeerRole)>,
+    slots: Option<(u64, u64)>,
 }
 
 /// Configuration for the SWIM gossip protocol.
@@ -205,9 +214,17 @@ pub struct GossipEngine {
     /// (`RoleChanged`, `SlotsChanged`, or `Welcome`) was recorded for a member.
     /// Kept separate from `MemberState::incarnation` so liveness updates like
     /// `Alive` cannot mask a pending `RoleChanged` anti-entropy update at the
-    /// same incarnation, while preventing duplicate or conflicting role updates
-    /// at the same incarnation from oscillating or re-triggering dissemination.
+    /// same or lower incarnation, while preventing duplicate or conflicting
+    /// role updates at the same incarnation from oscillating or re-triggering
+    /// dissemination.
     role_incarnations: HashMap<NodeId, u64>,
+    /// Highest incarnation at which a slot claim (`SlotsChanged` or `Welcome`
+    /// carrying slots/epoch) was recorded for a member. Kept separate from
+    /// liveness `MemberState::incarnation` so a primary refuting a forged
+    /// `SlotsChanged` with an inflated `config_epoch` can restore peers' slot
+    /// state at a strictly higher incarnation even if its `Alive` refutation
+    /// arrives first.
+    slot_incarnations: HashMap<NodeId, u64>,
     dissemination: DisseminationQueue,
     next_seq: u64,
     pending_probes: HashMap<u64, PendingProbe>,
@@ -233,6 +250,7 @@ impl GossipEngine {
             config,
             members: HashMap::new(),
             role_incarnations: HashMap::new(),
+            slot_incarnations: HashMap::new(),
             dissemination: DisseminationQueue::default(),
             next_seq: 1,
             pending_probes: HashMap::new(),
@@ -407,6 +425,7 @@ impl GossipEngine {
     pub fn remove_member(&mut self, id: NodeId) {
         self.members.remove(&id);
         self.role_incarnations.remove(&id);
+        self.slot_incarnations.remove(&id);
     }
 
     /// Adds a seed node to bootstrap cluster discovery and marks its address
@@ -433,9 +452,21 @@ impl GossipEngine {
     ) {
         self.insert_member(id, addr);
         if let Some(member) = self.members.get_mut(&id) {
+            let clamped_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
+            let has_slot_state = !slots.is_empty() || clamped_epoch > 0;
             member.role = role;
             member.slots = slots;
-            member.config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
+            member.config_epoch = clamped_epoch;
+            // Initialize liveness and role incarnations to at least 1 so
+            // restarted nodes advertise non-zero role incarnations in `Welcome`
+            // and joiners relay persisted replica roles.
+            member.incarnation = member.incarnation.max(1);
+            let role_inc = self.role_incarnations.entry(id).or_insert(0);
+            *role_inc = (*role_inc).max(1);
+            if has_slot_state {
+                let slot_inc = self.slot_incarnations.entry(id).or_insert(0);
+                *slot_inc = (*slot_inc).max(1);
+            }
         }
     }
 
@@ -550,10 +581,12 @@ impl GossipEngine {
         }
         trace!("received ping seq={seq} from {}", sender.short());
         self.ensure_member(sender, from);
+        let sender_claims = self.extract_sender_claims(sender, from, &updates);
         self.apply_updates(updates);
         self.record_repl_offset(sender, repl_offset);
 
-        let response_updates = self.updates_for(sender);
+        let mut response_updates = self.updates_for(sender);
+        self.append_sender_refutation_hints(sender, sender_claims, &mut response_updates);
         vec![(
             from,
             GossipMessage::Ack {
@@ -679,15 +712,20 @@ impl GossipEngine {
     /// Merges one member entry from a validated `Welcome` message, updating an
     /// existing peer's role/slots or inserting a newly learned peer.
     fn apply_welcome_member(&mut self, info: MemberInfo, now: Instant) {
-        if info.id == self.local_id {
-            return;
-        }
         if !self.plausible_incarnation(info.id, info.incarnation) {
             warn!(
                 "rejecting welcome member {} with incarnation {}",
                 info.id.short(),
                 info.incarnation
             );
+            return;
+        }
+        if info.id == self.local_id {
+            if info.incarnation > self.incarnation
+                || (info.incarnation == self.incarnation && info.role != self.local_role)
+            {
+                self.refute_self_state(info.incarnation, false);
+            }
             return;
         }
 
@@ -697,11 +735,17 @@ impl GossipEngine {
             let mut relay_role = None;
             let mut relay_slots = None;
 
-            if info.incarnation >= member.incarnation && info.incarnation > *role_inc {
+            // Gate role updates on `role_inc` independently of liveness
+            // `member.incarnation` so a routine `Alive` refutation cannot
+            // reject an authoritative role advertised in `Welcome`.
+            if info.incarnation > *role_inc {
                 member.incarnation = member.incarnation.max(info.incarnation);
                 *role_inc = info.incarnation;
                 if member.role != info.role {
                     member.role = info.role;
+                    if !info.role.is_primary() {
+                        member.slots.clear();
+                    }
                     self.pending_events.push(GossipEvent::RoleChanged {
                         node: info.id,
                         role: info.role,
@@ -714,9 +758,16 @@ impl GossipEngine {
                 }
             }
 
-            if config_epoch > member.config_epoch {
+            if config_epoch > member.config_epoch
+                && info.incarnation >= *role_inc
+                && member.role.is_primary() == info.role.is_primary()
+            {
                 member.config_epoch = config_epoch;
                 member.slots = info.slots.clone();
+                if info.incarnation > 0 {
+                    let slot_inc = self.slot_incarnations.entry(info.id).or_insert(0);
+                    *slot_inc = (*slot_inc).max(info.incarnation);
+                }
                 self.pending_events.push(GossipEvent::SlotsChanged {
                     node: info.id,
                     slots: info.slots.clone(),
@@ -724,11 +775,18 @@ impl GossipEngine {
                 });
                 // Never relay SlotsChanged for a replica (e.g. a former primary
                 // after DELSLOTS + CLUSTER REPLICATE), since peers treat
-                // SlotsChanged as a Primary claim.
-                if info.role.is_primary() && member.role.is_primary() {
+                // SlotsChanged as a Primary claim. Also never inflate a stale
+                // Welcome entry's incarnation with `member.incarnation`: only
+                // relay when `info.incarnation` is current with both role and
+                // liveness incarnations, and always stamp `info.incarnation`.
+                if info.role.is_primary()
+                    && member.role.is_primary()
+                    && info.incarnation >= *role_inc
+                    && info.incarnation >= member.incarnation
+                {
                     relay_slots = Some(NodeUpdate::SlotsChanged {
                         node: info.id,
-                        incarnation: member.incarnation,
+                        incarnation: info.incarnation,
                         config_epoch,
                         slots: info.slots,
                     });
@@ -776,6 +834,9 @@ impl GossipEngine {
         );
         if incarnation > 0 {
             self.role_incarnations.insert(id, incarnation);
+            if !slots.is_empty() || config_epoch > 0 {
+                self.slot_incarnations.insert(id, incarnation);
+            }
         }
         self.emit(GossipEvent::MemberJoined {
             node: id,
@@ -947,10 +1008,115 @@ impl GossipEngine {
         let known = if node == self.local_id {
             Some(self.incarnation)
         } else {
-            self.members.get(&node).map(|m| m.incarnation)
+            self.members.get(&node).map(|m| {
+                let role_inc = self.role_incarnations.get(&node).copied().unwrap_or(0);
+                m.incarnation.max(role_inc)
+            })
         };
         incarnation <= MAX_INCARNATION
             && known.is_none_or(|k| incarnation <= k.saturating_add(MAX_INCARNATION_JUMP))
+    }
+
+    /// Extracts self-claims carried by a `Ping` from `sender`'s verified
+    /// address so `Ack` can remind `sender` if our local state for it is ahead
+    /// or conflicting (e.g. after a forged gossip update whose burst was lost).
+    fn extract_sender_claims(
+        &self,
+        sender: NodeId,
+        from: SocketAddr,
+        updates: &[NodeUpdate],
+    ) -> SenderClaims {
+        if sender == self.local_id || !self.members.get(&sender).is_some_and(|m| m.addr == from) {
+            return SenderClaims::default();
+        }
+        let mut claims = SenderClaims::default();
+        for update in updates {
+            match update {
+                NodeUpdate::RoleChanged {
+                    node,
+                    incarnation,
+                    role,
+                } if *node == sender => {
+                    claims.role = Some((*incarnation, *role));
+                }
+                NodeUpdate::SlotsChanged {
+                    node,
+                    incarnation,
+                    config_epoch,
+                    ..
+                } if *node == sender => {
+                    claims.slots = Some((*incarnation, *config_epoch));
+                }
+                _ => {}
+            }
+        }
+        claims
+    }
+
+    /// Appends unicast refutation hints to an outgoing `Ack` when `sender`
+    /// advertised an older incarnation, conflicting role, or older slot epoch
+    /// than we currently hold for it.
+    fn append_sender_refutation_hints(
+        &self,
+        sender: NodeId,
+        claims: SenderClaims,
+        response_updates: &mut Vec<NodeUpdate>,
+    ) {
+        if claims.role.is_none() && claims.slots.is_none() {
+            return;
+        }
+        let Some(member) = self.members.get(&sender) else {
+            return;
+        };
+        let role_inc = self.role_incarnations.get(&sender).copied().unwrap_or(0);
+        let slot_inc = self.slot_incarnations.get(&sender).copied().unwrap_or(0);
+        let mut used_bytes: usize = response_updates.iter().map(NodeUpdate::encoded_len).sum();
+        let mut push_hint = |hint: NodeUpdate| {
+            let len = hint.encoded_len();
+            if used_bytes.saturating_add(len) <= MAX_PIGGYBACK_BYTES
+                && !response_updates.contains(&hint)
+            {
+                used_bytes += len;
+                response_updates.push(hint);
+            }
+        };
+
+        if let Some((claimed_inc, claimed_role)) = claims.role {
+            if role_inc > 0
+                && (claimed_inc < role_inc
+                    || (claimed_inc == role_inc && claimed_role != member.role))
+            {
+                push_hint(NodeUpdate::RoleChanged {
+                    node: sender,
+                    incarnation: role_inc,
+                    role: member.role,
+                });
+            } else if claimed_inc < member.incarnation {
+                push_hint(NodeUpdate::Alive {
+                    node: sender,
+                    addr: member.addr,
+                    incarnation: member.incarnation,
+                });
+            }
+        }
+
+        if let Some((claimed_inc, claimed_epoch)) = claims.slots {
+            let clamped_epoch = claimed_epoch.min(MAX_CONFIG_EPOCH);
+            if claimed_inc <= slot_inc && clamped_epoch < member.config_epoch {
+                push_hint(NodeUpdate::SlotsChanged {
+                    node: sender,
+                    incarnation: slot_inc,
+                    config_epoch: member.config_epoch,
+                    slots: member.slots.clone(),
+                });
+            } else if claimed_inc < member.incarnation {
+                push_hint(NodeUpdate::Alive {
+                    node: sender,
+                    addr: member.addr,
+                    incarnation: member.incarnation,
+                });
+            }
+        }
     }
 
     fn apply_updates(&mut self, updates: Vec<NodeUpdate>) {
@@ -1014,6 +1180,9 @@ impl GossipEngine {
 
     fn apply_alive(&mut self, node: NodeId, addr: SocketAddr, incarnation: u64, now: Instant) {
         if node == self.local_id {
+            if incarnation > self.incarnation {
+                self.refute_self_state(incarnation, false);
+            }
             return;
         }
         if let Some(member) = self.members.get_mut(&node) {
@@ -1099,38 +1268,50 @@ impl GossipEngine {
         config_epoch: u64,
         slots: Vec<SlotRange>,
     ) {
+        let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
         if node == self.local_id {
+            let mismatched = if self.local_role.is_primary() {
+                incarnation > self.incarnation
+                    || slots != self.local_slots
+                    || config_epoch > self.local_config_epoch
+            } else {
+                incarnation > self.incarnation || !slots.is_empty()
+            };
+            if mismatched {
+                self.refute_self_state(incarnation, true);
+            }
             return;
         }
-        let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
         let Some(member) = self.members.get_mut(&node) else {
             return;
         };
-        if incarnation < member.incarnation || config_epoch < member.config_epoch {
-            return;
-        }
-
-        let role_inc = self.role_incarnations.entry(node).or_insert(0);
-        // Only a non-empty slot claim at a strictly newer role incarnation or
-        // config epoch may promote a known replica back to Primary; an empty or
-        // equal-incarnation SlotsChanged must never flip a replica or lock out
-        // its RoleChanged anti-entropy.
-        if !member.role.is_primary()
-            && (slots.is_empty()
-                || (incarnation <= *role_inc && config_epoch <= member.config_epoch))
+        let slot_inc = self.slot_incarnations.entry(node).or_insert(0);
+        if incarnation < member.incarnation
+            || (incarnation <= *slot_inc && config_epoch < member.config_epoch)
         {
             return;
         }
 
+        let role_inc = self.role_incarnations.entry(node).or_insert(0);
+        // Only a non-empty slot claim at a strictly newer role incarnation may
+        // promote a known replica back to Primary; an empty or equal/older
+        // incarnation SlotsChanged must never flip a replica (even with a
+        // higher stale config_epoch) or lock out its RoleChanged anti-entropy.
+        if !member.role.is_primary() && (slots.is_empty() || incarnation <= *role_inc) {
+            return;
+        }
+
         let strictly_newer = config_epoch > member.config_epoch
+            || incarnation > *slot_inc
             || incarnation > member.incarnation
             || member.role != PeerRole::Primary
             || (member.slots.is_empty() && !slots.is_empty());
-        let content_changed = config_epoch > member.config_epoch
+        let content_changed = config_epoch != member.config_epoch
             || member.role != PeerRole::Primary
             || member.slots != slots;
 
         member.incarnation = member.incarnation.max(incarnation);
+        *slot_inc = (*slot_inc).max(incarnation);
         if !slots.is_empty() {
             *role_inc = (*role_inc).max(incarnation);
         }
@@ -1142,7 +1323,6 @@ impl GossipEngine {
         member.role = PeerRole::Primary;
         member.slots = slots.clone();
         member.config_epoch = config_epoch;
-        let relay_incarnation = member.incarnation;
         self.emit(GossipEvent::SlotsChanged {
             node,
             slots: slots.clone(),
@@ -1153,7 +1333,7 @@ impl GossipEngine {
         if strictly_newer {
             self.queue_update(NodeUpdate::SlotsChanged {
                 node,
-                incarnation: relay_incarnation,
+                incarnation,
                 config_epoch,
                 slots,
             });
@@ -1162,18 +1342,24 @@ impl GossipEngine {
 
     fn apply_role_changed(&mut self, node: NodeId, incarnation: u64, role: PeerRole) {
         if node == self.local_id {
+            if role != self.local_role || incarnation > self.incarnation {
+                self.refute_self_state(incarnation, false);
+            }
             return;
         }
         let Some(member) = self.members.get_mut(&node) else {
             return;
         };
         let role_inc = self.role_incarnations.entry(node).or_insert(0);
-        if incarnation >= member.incarnation && incarnation > *role_inc {
+        if incarnation > *role_inc {
             member.incarnation = member.incarnation.max(incarnation);
             *role_inc = incarnation;
             let changed = member.role != role;
             if changed {
                 member.role = role;
+                if !role.is_primary() {
+                    member.slots.clear();
+                }
                 self.emit(GossipEvent::RoleChanged { node, role });
             }
             if changed || incarnation > 1 {
@@ -1199,5 +1385,29 @@ impl GossipEngine {
             addr: self.local_addr,
             incarnation: self.incarnation,
         });
+    }
+
+    /// Refutes a forged or conflicting `Alive`, `RoleChanged`, `SlotsChanged`,
+    /// or `Welcome` claim about this node by bumping incarnation past
+    /// `claimed_incarnation` and re-queueing authoritative local liveness,
+    /// role, and (when primary) slot ownership updates without mutating
+    /// `local_config_epoch`.
+    fn refute_self_state(&mut self, claimed_incarnation: u64, always_queue_slots_if_primary: bool) {
+        self.refute_self(claimed_incarnation);
+        self.queue_update(NodeUpdate::RoleChanged {
+            node: self.local_id,
+            incarnation: self.incarnation,
+            role: self.local_role,
+        });
+        if self.local_role.is_primary()
+            && (always_queue_slots_if_primary || !self.local_slots.is_empty())
+        {
+            self.queue_update(NodeUpdate::SlotsChanged {
+                node: self.local_id,
+                incarnation: self.incarnation,
+                config_epoch: self.local_config_epoch,
+                slots: self.local_slots.clone(),
+            });
+        }
     }
 }

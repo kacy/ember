@@ -344,7 +344,7 @@ fn commit_pop_delivery(
             } else {
                 record.take().expect("record present")
             };
-            delivery.bg_aof_index = Some(bg.push_post_aof_record(bg_record));
+            delivery.bg_aof_index = bg.push_post_aof_record(bg_record);
         }
     }
 

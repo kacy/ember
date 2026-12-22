@@ -455,12 +455,16 @@ impl AclFileServer {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
 
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+
         let binary = crate::helpers::server_binary();
-        // Pick a free port outside Linux's default ephemeral range (32768..=60999)
-        // and TestServer's cluster range (10000..30000) so parallel tests never collide.
-        let base = 61_000u16 + (std::process::id() as u16 % 3_000);
+        // Pick a unique free port outside Linux's default ephemeral range (32768..=60999)
+        // and TestServer's cluster range (10000..30000) so parallel tests in this process
+        // never collide on SO_REUSEPORT.
+        let base = 61_000u16 + (std::process::id() as u16 % 2_000);
         let port = (0..1_000u16)
-            .map(|offset| base + offset)
+            .map(|_| base + (NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % 1_000))
             .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
             .expect("failed to find free port for AclFileServer");
 
@@ -664,5 +668,167 @@ async fn acl_save_and_load_roundtrip_and_revalidate_active_sessions() {
     assert_eq!(
         admin.cmd(&["GET", "work:1"]).await,
         Frame::Bulk(bytes::Bytes::from_static(b"hello"))
+    );
+}
+
+#[tokio::test]
+async fn acl_load_preserves_non_default_nopass_user_and_pool_recovers_after_reload() {
+    use ember_client::{ClientError, Pool, PoolConfig};
+    use ember_protocol::Frame;
+
+    let dir = tempfile::tempdir().unwrap();
+    let acl_path = dir.path().join("users.acl");
+    std::fs::write(
+        &acl_path,
+        "user default on >admin-pass ~* &* +@all\n\
+         user svc on >svc-pass ~app:* -@all +@read +@write\n\
+         user open_reader on nopass ~pub:* -@all +get\n",
+    )
+    .unwrap();
+
+    let server = AclFileServer::start(&acl_path);
+    let mut admin = server.connect().await;
+    admin.ok(&["AUTH", "admin-pass"]).await;
+
+    // Non-default nopass user logs in and exercises initial key pattern.
+    let mut open_reader = server.connect().await;
+    open_reader.ok(&["AUTH", "open_reader", ""]).await;
+    assert_eq!(open_reader.cmd(&["GET", "pub:1"]).await, Frame::Null);
+    assert!(open_reader
+        .err(&["GET", "priv:1"])
+        .await
+        .starts_with("NOPERM"));
+
+    // Warm a 3-connection ember_client::Pool with test_on_checkout enabled.
+    let pool = Pool::new(
+        PoolConfig::new("127.0.0.1", server.port)
+            .with_credentials("svc", "svc-pass")
+            .with_max_size(3)
+            .with_test_on_checkout(true),
+    );
+    {
+        let mut c1 = pool.get().await.unwrap();
+        let mut c2 = pool.get().await.unwrap();
+        let mut c3 = pool.get().await.unwrap();
+        c1.set("app:k", "v1").await.unwrap();
+        assert_eq!(
+            c2.get("app:k").await.unwrap().as_deref(),
+            Some(b"v1" as &[u8])
+        );
+        assert_eq!(
+            c3.get("app:k").await.unwrap().as_deref(),
+            Some(b"v1" as &[u8])
+        );
+    }
+    assert_eq!(pool.status().size, 3);
+    assert_eq!(pool.status().available, 3);
+
+    // Reload ACL file: open_reader remains `on nopass` with updated key pattern;
+    // svc keeps its password (credential_epoch bumped by ACL LOAD).
+    std::fs::write(
+        &acl_path,
+        "user default on >admin-pass ~* &* +@all\n\
+         user svc on >svc-pass ~app:* -@all +@read +@write\n\
+         user open_reader on nopass ~priv:* -@all +get\n",
+    )
+    .unwrap();
+    admin.ok(&["ACL", "LOAD"]).await;
+
+    // 1. Non-default nopass session survives ACL LOAD and adopts the new rules.
+    assert_eq!(open_reader.cmd(&["GET", "priv:1"]).await, Frame::Null);
+    assert!(open_reader
+        .err(&["GET", "pub:1"])
+        .await
+        .starts_with("NOPERM"));
+
+    // 2. First pooled checkout after ACL LOAD passes PING health check, gets
+    //    NOAUTH on GET, discards itself AND evicts all sibling stale sockets.
+    {
+        let mut conn = pool.get().await.unwrap();
+        let err = conn.get("app:k").await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Server(ref msg) if msg.starts_with("NOAUTH")),
+            "expected NOAUTH after ACL LOAD, got {err:?}"
+        );
+        assert!(conn.is_broken());
+    }
+    assert_eq!(pool.status().size, 0);
+    assert_eq!(pool.status().available, 0);
+
+    // 3. Very next checkout opens a fresh authenticated connection and succeeds.
+    {
+        let mut conn = pool.get().await.unwrap();
+        assert_eq!(
+            conn.get("app:k").await.unwrap().as_deref(),
+            Some(b"v1" as &[u8])
+        );
+    }
+    assert_eq!(pool.status().size, 1);
+    assert_eq!(pool.status().available, 1);
+}
+
+#[tokio::test]
+async fn acl_log_truncates_oversized_fields_and_validates_auth_and_client_setname() {
+    use ember_protocol::Frame;
+
+    let server = TestServer::start_with(ServerOptions {
+        requirepass: Some("admin-pass".into()),
+        ..Default::default()
+    });
+    let mut admin = server.connect().await;
+    admin.ok(&["AUTH", "admin-pass"]).await;
+    admin
+        .ok(&[
+            "ACL",
+            "SETUSER",
+            "limited",
+            "on",
+            ">lpass",
+            "+get",
+            "+client|setname",
+            "~ok:*",
+        ])
+        .await;
+
+    // Oversized AUTH username and password are rejected before ACL LOG.
+    let mut probe = server.connect().await;
+    let big_user = "u".repeat(300);
+    let err = probe.err(&["AUTH", &big_user, "pw"]).await;
+    assert!(err.contains("username length"), "unexpected error: {err}");
+
+    let big_pass = "p".repeat(5000);
+    let err = probe.err(&["AUTH", "default", &big_pass]).await;
+    assert!(err.contains("password length"), "unexpected error: {err}");
+    assert_eq!(admin.cmd(&["ACL", "LOG"]).await, Frame::Array(vec![]));
+
+    // CLIENT SETNAME enforces 256-byte cap.
+    let mut client = server.connect().await;
+    client.ok(&["AUTH", "limited", "lpass"]).await;
+    let too_long_name = "n".repeat(257);
+    let err = client.err(&["CLIENT", "SETNAME", &too_long_name]).await;
+    assert!(
+        err.contains("client name length"),
+        "unexpected error: {err}"
+    );
+    let max_name = "n".repeat(256);
+    client.ok(&["CLIENT", "SETNAME", &max_name]).await;
+
+    // Oversized denied key is truncated cleanly in ACL LOG.
+    let big_key = format!("secret:{}", "k".repeat(1024));
+    assert!(client.err(&["GET", &big_key]).await.starts_with("NOPERM"));
+
+    let Frame::Array(entries) = admin.cmd(&["ACL", "LOG"]).await else {
+        panic!("expected array from ACL LOG");
+    };
+    assert_eq!(entries.len(), 1);
+    let entry = acl_log_entry_map(&entries[0]);
+    let object = entry.get("object").expect("missing object");
+    let client_info = entry.get("client-info").expect("missing client-info");
+    assert!(object.len() <= 256, "object len {} > 256", object.len());
+    assert!(object.starts_with("secret:kkkk"));
+    assert!(
+        client_info.len() <= 256,
+        "client-info len {} > 256",
+        client_info.len()
     );
 }

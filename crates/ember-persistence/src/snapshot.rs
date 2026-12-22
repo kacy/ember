@@ -198,8 +198,9 @@ pub enum SnapValue {
 }
 
 impl SnapValue {
-    /// Estimates the serialized byte size (`[type_tag][payload]`) for buffer pre-allocation.
-    fn estimated_size(&self) -> usize {
+    /// Estimates the serialized byte size (`[type_tag][payload]`) for buffer
+    /// pre-allocation and memory budgeting.
+    pub fn estimated_size(&self) -> usize {
         const LEN_PREFIX: usize = 4;
 
         match self {
@@ -251,8 +252,9 @@ pub struct SnapEntry {
 }
 
 impl SnapEntry {
-    /// Estimates the serialized byte size for buffer pre-allocation.
-    fn estimated_size(&self) -> usize {
+    /// Estimates the serialized byte size for buffer pre-allocation and memory
+    /// budgeting.
+    pub fn estimated_size(&self) -> usize {
         // key_len(4) + key + value + expires_at_ms(8)
         4 + self.key.len() + self.value.estimated_size() + 8
     }
@@ -394,7 +396,7 @@ const TRAILER_LEN: usize = 18;
 const LEGACY_TRAILER_LEN: usize = 10;
 
 /// Generates a random non-zero 64-bit identifier for a new snapshot.
-fn generate_snapshot_id() -> u64 {
+pub fn generate_snapshot_id() -> u64 {
     #[cfg(feature = "encryption")]
     {
         use aes_gcm::aead::rand_core::RngCore;
@@ -531,7 +533,21 @@ struct Encoder<W: Write> {
 }
 
 impl<W: Write> Encoder<W> {
-    fn new(mut out: W, shard_id: u16, key: Option<&Key>) -> Result<Self, FormatError> {
+    fn new(out: W, shard_id: u16, key: Option<&Key>) -> Result<Self, FormatError> {
+        Self::new_with_id(out, shard_id, key, generate_snapshot_id())
+    }
+
+    fn new_with_id(
+        mut out: W,
+        shard_id: u16,
+        key: Option<&Key>,
+        snapshot_id: u64,
+    ) -> Result<Self, FormatError> {
+        if snapshot_id == 0 {
+            return Err(FormatError::InvalidData(
+                "snapshot_id must be non-zero".into(),
+            ));
+        }
         let mut header = Vec::with_capacity(frame::HEADER_LEN + 18);
         let codec = frame::write_header(&mut header, format::SNAP_MAGIC, key)?;
         format::write_u16(&mut header, shard_id)?;
@@ -540,7 +556,7 @@ impl<W: Write> Encoder<W> {
             out,
             codec,
             shard_id,
-            snapshot_id: generate_snapshot_id(),
+            snapshot_id,
             hasher: crc32fast::Hasher::new(),
             count: 0,
             #[cfg(feature = "encryption")]
@@ -690,10 +706,24 @@ pub struct SnapshotWriter {
 }
 
 impl SnapshotWriter {
-    /// Creates a new snapshot writer. The file won't appear at `path`
-    /// until [`Self::finish`] is called successfully.
+    /// Creates a new snapshot writer with a freshly generated non-zero snapshot
+    /// ID. The file won't appear at `path` until [`Self::finish`] succeeds.
     pub fn create(path: impl Into<PathBuf>, shard_id: u16) -> Result<Self, FormatError> {
-        Self::create_with(path.into(), shard_id, None)
+        Self::create_with(path.into(), shard_id, None, generate_snapshot_id())
+    }
+
+    /// Creates a new snapshot writer using a caller-supplied non-zero
+    /// `snapshot_id`.
+    ///
+    /// Used by forkless background snapshots so the live AOF can durably record
+    /// `AofRecord::Checkpoint { snapshot_id }` at T0 before any post-T0 writes
+    /// occur and before `.snap.tmp` is renamed into place.
+    pub fn create_with_id(
+        path: impl Into<PathBuf>,
+        shard_id: u16,
+        snapshot_id: u64,
+    ) -> Result<Self, FormatError> {
+        Self::create_with(path.into(), shard_id, None, snapshot_id)
     }
 
     /// Creates a new snapshot writer that encrypts with `key`.
@@ -703,26 +733,55 @@ impl SnapshotWriter {
         shard_id: u16,
         key: impl Borrow<Key>,
     ) -> Result<Self, FormatError> {
-        Self::create_with(path.into(), shard_id, Some(key.borrow()))
+        Self::create_with(
+            path.into(),
+            shard_id,
+            Some(key.borrow()),
+            generate_snapshot_id(),
+        )
+    }
+
+    /// Creates a new encrypted snapshot writer using a caller-supplied non-zero
+    /// `snapshot_id`.
+    #[cfg(feature = "encryption")]
+    pub fn create_encrypted_with_id(
+        path: impl Into<PathBuf>,
+        shard_id: u16,
+        key: impl Borrow<Key>,
+        snapshot_id: u64,
+    ) -> Result<Self, FormatError> {
+        Self::create_with(path.into(), shard_id, Some(key.borrow()), snapshot_id)
     }
 
     fn create_with(
         final_path: PathBuf,
         shard_id: u16,
         key: Option<&Key>,
+        snapshot_id: u64,
     ) -> Result<Self, FormatError> {
+        if snapshot_id == 0 {
+            return Err(FormatError::InvalidData(
+                "snapshot_id must be non-zero".into(),
+            ));
+        }
         let tmp_path = final_path.with_extension("snap.tmp");
         let file = format::open_private_file(
             &tmp_path,
             OpenOptions::new().write(true).create(true).truncate(true),
         )?;
         let tmp = TempGuard::new(tmp_path);
-        let encoder = Encoder::new(BufWriter::new(file), shard_id, key)?;
+        let encoder = Encoder::new_with_id(BufWriter::new(file), shard_id, key, snapshot_id)?;
         Ok(Self {
             final_path,
             encoder,
             tmp,
         })
+    }
+
+    /// Returns the non-zero 64-bit snapshot ID that will be sealed into the
+    /// snapshot trailer on [`finish`](Self::finish).
+    pub fn snapshot_id(&self) -> u64 {
+        self.encoder.snapshot_id
     }
 
     /// Writes a single entry to the snapshot.
@@ -1716,6 +1775,57 @@ mod tests {
             deserialize_snap_value(&oom_tag),
             Err(FormatError::InvalidData(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn create_with_id_preserves_preassigned_id_and_rejects_zero() -> Result {
+        let dir = temp_dir();
+        let path = dir.path().join("preassigned.snap");
+
+        // Zero snapshot ID must be rejected immediately.
+        assert!(matches!(
+            SnapshotWriter::create_with_id(&path, 0, 0),
+            Err(FormatError::InvalidData(_))
+        ));
+
+        let id = 0x1234_5678_9ABC_DEF1u64;
+        let mut writer = SnapshotWriter::create_with_id(&path, 3, id)?;
+        assert_eq!(writer.snapshot_id(), id);
+        writer.write_entry(&SnapEntry {
+            key: "k".into(),
+            value: SnapValue::String(Bytes::from("v")),
+            expires_at_ms: 0,
+        })?;
+        assert_eq!(writer.finish()?, id);
+
+        let mut reader = SnapshotReader::open(&path)?;
+        assert_eq!(reader.shard_id, 3);
+        assert!(reader.read_entry()?.is_some());
+        assert_eq!(reader.verify_footer()?, id);
+
+        #[cfg(feature = "encryption")]
+        {
+            let enc_path = dir.path().join("preassigned_enc.snap");
+            let key = crate::encryption::EncryptionKey::from_bytes([0x77; 32]);
+            assert!(matches!(
+                SnapshotWriter::create_encrypted_with_id(&enc_path, 3, &key, 0),
+                Err(FormatError::InvalidData(_))
+            ));
+            let mut writer = SnapshotWriter::create_encrypted_with_id(&enc_path, 3, &key, id)?;
+            assert_eq!(writer.snapshot_id(), id);
+            writer.write_entry(&SnapEntry {
+                key: "ek".into(),
+                value: SnapValue::String(Bytes::from("ev")),
+                expires_at_ms: 0,
+            })?;
+            assert_eq!(writer.finish()?, id);
+
+            let mut reader = SnapshotReader::open_encrypted(&enc_path, &key)?;
+            assert!(reader.read_entry()?.is_some());
+            assert_eq!(reader.verify_footer()?, id);
+        }
+
         Ok(())
     }
 }

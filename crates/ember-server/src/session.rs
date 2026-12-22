@@ -153,6 +153,9 @@ impl Session {
         password: &str,
         audit: AclAuditContext<'_>,
     ) -> Result<Self, String> {
+        if let Some(err) = crate::validation::validate_auth_credentials(Some(username), password) {
+            return Err(err);
+        }
         let generation = audit.ctx.acl.generation();
         match crate::acl::authenticate(&audit.ctx.acl, username, password) {
             Ok(user) => {
@@ -193,6 +196,9 @@ impl Session {
             Ok(cmd) => cmd,
             Err(e) => return (Frame::Error(format!("ERR {e}")), false),
         };
+        if let Some(err) = crate::validation::validate_command_sizes(&cmd, &audit.ctx.limits) {
+            return (err, false);
+        }
         let (username, password) = match cmd {
             Command::Auth { username, password } => {
                 (username.unwrap_or_else(|| "default".into()), password)
@@ -213,10 +219,10 @@ impl Session {
     /// (including by `ACL LOAD`) leaves the session unauthenticated so its
     /// next command gets `NOAUTH`.
     ///
-    /// Exception: if `default` remains `enabled && nopass` across a reload,
-    /// existing `default` sessions adopt the refreshed `default` user and its
-    /// new rules instead of getting trapped in `NOAUTH` (where `AUTH` rejects
-    /// passwordless default logins).
+    /// Exception: if the user remains `enabled && nopass` across a reload,
+    /// existing sessions adopt the refreshed user and its new rules instead of
+    /// getting trapped in `NOAUTH` (for `default`, `AUTH` rejects passwordless
+    /// logins; for non-`default` `nopass` users, no password is required).
     pub fn refresh(&mut self, ctx: &ServerContext) {
         let generation = ctx.acl.generation();
         if generation == self.generation {
@@ -228,8 +234,7 @@ impl Session {
             let refreshed = ctx.acl.read().ok().and_then(|state| {
                 state.get_user(&self.username).and_then(|user| {
                     if user.enabled
-                        && (user.credential_epoch == self.credential_epoch
-                            || (self.username == "default" && user.nopass))
+                        && (user.credential_epoch == self.credential_epoch || user.nopass)
                     {
                         Some((user.credential_epoch, Arc::new(user.clone())))
                     } else {
@@ -412,5 +417,106 @@ mod tests {
             users_changed: false,
         };
         assert!(all.allows_key("anything"));
+    }
+
+    #[test]
+    fn refresh_preserves_non_default_nopass_user_across_acl_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let acl_path = dir.path().join("users.acl");
+        std::fs::write(
+            &acl_path,
+            "user default on >admin ~* &* +@all\n\
+             user open_reader on nopass ~pub:* -@all +get\n\
+             user pw_reader on >rpass ~pub:* -@all +get\n",
+        )
+        .unwrap();
+
+        let mut state = crate::acl::AclState::new(None);
+        state
+            .load_file(&std::fs::read_to_string(&acl_path).unwrap())
+            .unwrap();
+        let acl = Arc::new(crate::acl::Acl::new(state));
+        let ctx = ServerContext::test_default(Arc::clone(&acl));
+        let audit = AclAuditContext {
+            ctx: &ctx,
+            context: "toplevel",
+            client_id: 1,
+            peer_addr: PeerAddr::Str("127.0.0.1:1234"),
+        };
+
+        let mut open_session = Session::login_audited("open_reader", "", audit).unwrap();
+        let mut pw_session = Session::login_audited("pw_reader", "rpass", audit).unwrap();
+        assert!(open_session.is_authenticated());
+        assert!(open_session.allows_key("pub:1"));
+        assert!(!open_session.allows_key("priv:1"));
+        assert!(pw_session.is_authenticated());
+
+        // Reload ACL file with updated key patterns for open_reader (still enabled && nopass).
+        std::fs::write(
+            &acl_path,
+            "user default on >admin ~* &* +@all\n\
+             user open_reader on nopass ~all:* -@all +get\n\
+             user pw_reader on >rpass ~all:* -@all +get\n",
+        )
+        .unwrap();
+        crate::acl::load_from_file(&acl, &acl_path).unwrap();
+
+        // Non-default nopass user stays authenticated and adopts the refreshed key patterns.
+        open_session.refresh(&ctx);
+        assert!(open_session.is_authenticated());
+        assert!(open_session.allows_key("all:1"));
+        assert!(!open_session.allows_key("pub:1"));
+
+        // Password-protected user is still revoked on ACL LOAD.
+        pw_session.refresh(&ctx);
+        assert!(!pw_session.is_authenticated());
+
+        // Adding a password to open_reader clears nopass and revokes its active session.
+        std::fs::write(
+            &acl_path,
+            "user default on >admin ~* &* +@all\n\
+             user open_reader on >nowsecret ~all:* -@all +get\n",
+        )
+        .unwrap();
+        crate::acl::load_from_file(&acl, &acl_path).unwrap();
+        open_session.refresh(&ctx);
+        assert!(!open_session.is_authenticated());
+    }
+
+    #[test]
+    fn auth_audited_rejects_oversized_credentials_without_logging() {
+        use crate::validation::{MAX_AUTH_PASSWORD_LEN, MAX_AUTH_USERNAME_LEN};
+        use bytes::Bytes;
+
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(Some(
+            "secret",
+        ))));
+        let ctx = ServerContext::test_default(Arc::clone(&acl));
+        let audit = AclAuditContext {
+            ctx: &ctx,
+            context: "toplevel",
+            client_id: 1,
+            peer_addr: PeerAddr::Str("127.0.0.1:1234"),
+        };
+
+        let mut session = Session::new(&ctx);
+        let big_user_frame = Frame::Array(vec![
+            Frame::Bulk(Bytes::from_static(b"AUTH")),
+            Frame::Bulk(Bytes::from("u".repeat(MAX_AUTH_USERNAME_LEN + 1))),
+            Frame::Bulk(Bytes::from_static(b"secret")),
+        ]);
+        let (reply, ok) = session.auth_audited(big_user_frame, audit);
+        assert!(!ok);
+        assert!(matches!(reply, Frame::Error(ref msg) if msg.contains("username length")));
+        assert!(acl.log_entries(None).is_empty());
+
+        let big_pass_frame = Frame::Array(vec![
+            Frame::Bulk(Bytes::from_static(b"AUTH")),
+            Frame::Bulk(Bytes::from("p".repeat(MAX_AUTH_PASSWORD_LEN + 1))),
+        ]);
+        let (reply, ok) = session.auth_audited(big_pass_frame, audit);
+        assert!(!ok);
+        assert!(matches!(reply, Frame::Error(ref msg) if msg.contains("password length")));
+        assert!(acl.log_entries(None).is_empty());
     }
 }

@@ -48,7 +48,7 @@ use crate::config::{build_engine_config, parse_eviction_policy, parse_fsync_poli
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Parser)]
-#[command(name = "ember-server", about = "ember cache server")]
+#[command(name = "ember-server", version, about = "ember cache server")]
 struct Args {
     /// path to TOML configuration file
     #[arg(short = 'c', long, env = "EMBER_CONFIG")]
@@ -153,9 +153,9 @@ struct Args {
 
     // -- encryption at rest --
     /// path to a 32-byte key file for encrypting AOF and snapshot files.
-    /// accepts 32 raw bytes or 64 hex characters. when set, new persistence
-    /// files use AES-256-GCM encryption. existing plaintext files are read
-    /// normally and migrated on the next BGREWRITEAOF/BGSAVE.
+    /// accepts 32 raw bytes or 64 hex characters. when set, persistence files
+    /// use AES-256-GCM encryption and existing plaintext files are refused at
+    /// startup.
     #[arg(long, env = "EMBER_ENCRYPTION_KEY_FILE")]
     encryption_key_file: Option<PathBuf>,
 
@@ -1087,7 +1087,9 @@ fn thp_always() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::acquire_data_dir_lock;
+    use clap::Parser;
+
+    use super::{acquire_data_dir_lock, Args};
 
     #[test]
     fn data_dir_lock_is_exclusive_and_released_on_drop() {
@@ -1099,5 +1101,37 @@ mod tests {
 
         drop(lock);
         assert!(acquire_data_dir_lock(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn version_flag_exits_zero_and_prints_crate_version() {
+        let expected = format!("ember-server {}", env!("CARGO_PKG_VERSION"));
+        for flag in ["--version", "-V"] {
+            let err = Args::try_parse_from(["ember-server", flag])
+                .err()
+                .expect("version flag should short-circuit parsing");
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(err.exit_code(), 0);
+            assert_eq!(err.to_string().trim(), expected);
+        }
+    }
+
+    #[test]
+    fn vendored_proto_matches_workspace_canonical_proto() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let vendored = manifest_dir.join("proto/ember/v1/ember.proto");
+        let canonical = manifest_dir.join("../../proto/ember/v1/ember.proto");
+        assert!(
+            vendored.exists(),
+            "vendored proto missing at {}",
+            vendored.display()
+        );
+        if canonical.exists() {
+            assert_eq!(
+                std::fs::read(&vendored).unwrap(),
+                std::fs::read(&canonical).unwrap(),
+                "crates/ember-server/proto/ember/v1/ember.proto drifted from proto/ember/v1/ember.proto"
+            );
+        }
     }
 }

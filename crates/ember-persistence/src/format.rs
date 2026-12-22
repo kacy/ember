@@ -17,6 +17,11 @@ pub(crate) const AOF_MAGIC: &[u8; 4] = b"EAOF";
 /// Magic bytes for the snapshot file header.
 pub(crate) const SNAP_MAGIC: &[u8; 4] = b"ESNP";
 
+/// Filename of the two-phase commit journal written by offline key rotation
+/// (`ember-server --rotate-key`) before swapping staged `*.rotate.tmp` files
+/// over live persistence files.
+pub const ROTATE_JOURNAL_FILE: &str = ".rotate-commit.journal";
+
 /// Errors that can occur when reading or writing persistence formats.
 #[derive(Debug, Error)]
 pub enum FormatError {
@@ -442,6 +447,20 @@ pub(crate) fn write_atomic_private(dest: &Path, tmp: &Path, data: &[u8]) -> io::
     guard.disarm();
     sync_parent_dir(dest);
     Ok(())
+}
+
+/// Checks whether `data_dir` contains a leftover offline key-rotation commit
+/// journal from an interrupted Phase 2 swap.
+///
+/// Returns `Ok(Some(journal_path))` if the journal file exists, `Ok(None)` if
+/// it is absent, or `Err(io_err)` if checking its metadata failed.
+pub(crate) fn pending_rotation_journal(data_dir: &Path) -> io::Result<Option<PathBuf>> {
+    let journal_path = data_dir.join(ROTATE_JOURNAL_FILE);
+    match fs::metadata(&journal_path) {
+        Ok(_) => Ok(Some(journal_path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

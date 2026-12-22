@@ -387,3 +387,124 @@ fn cli_wrong_old_key_exits_nonzero_leaving_files_untouched() {
         assert!(!name.ends_with(".rotate.tmp"), "leftover tmp: {name}");
     }
 }
+
+#[test]
+fn cli_startup_rejects_interrupted_rotation_and_rotate_key_resumes_idempotently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir(&data_dir).unwrap();
+
+    let old_key_path = tmp.path().join("old.key");
+    let new_key_path = tmp.path().join("new.key");
+    write_key_file(&old_key_path, &[0x12; 32]);
+    write_key_file(&new_key_path, &[0x34; 32]);
+
+    let old_key = EncryptionKey::from_file(&old_key_path).unwrap();
+    let new_key = EncryptionKey::from_file(&new_key_path).unwrap();
+    let (snap0_id, snap1_id) = seed_encrypted_data_dir(&data_dir, &old_key);
+
+    // Stage rotated files under new_key in a separate directory, then assemble a
+    // realistic mid-Phase-2 state in `data_dir`: shard-0.snap already swapped,
+    // remaining 3 files still under old_key with verified `.rotate.tmp` siblings,
+    // plus a valid commit journal.
+    let staged_dir = tmp.path().join("staged");
+    fs::create_dir(&staged_dir).unwrap();
+    for entry in fs::read_dir(&data_dir).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), staged_dir.join(entry.file_name())).unwrap();
+    }
+    ember_persistence::rotate::rotate_data_dir(&staged_dir, &old_key, &new_key).unwrap();
+
+    // Swap only shard-0.snap; stage the remaining 3 as `.rotate.tmp`.
+    fs::copy(
+        staged_dir.join("shard-0.snap"),
+        data_dir.join("shard-0.snap"),
+    )
+    .unwrap();
+    for name in ["shard-1.snap", "shard-0.aof", "shard-1.aof"] {
+        fs::copy(
+            staged_dir.join(name),
+            data_dir.join(format!("{name}.rotate.tmp")),
+        )
+        .unwrap();
+    }
+
+    let body = format!(
+        "EMBER-ROTATE-JOURNAL-V1\n\
+         snap 0 shard-0.snap.rotate.tmp shard-0.snap 1 {snap0_id}\n\
+         snap 1 shard-1.snap.rotate.tmp shard-1.snap 1 {snap1_id}\n\
+         aof 0 shard-0.aof.rotate.tmp shard-0.aof 2\n\
+         aof 1 shard-1.aof.rotate.tmp shard-1.aof 2\n"
+    );
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in body.as_bytes() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    let journal_contents = format!("{body}crc32={:08x}\n", !crc);
+    let journal_path = data_dir.join(ember_persistence::rotate::ROTATE_JOURNAL_FILE);
+    fs::write(&journal_path, journal_contents).unwrap();
+
+    // Normal server startup MUST fail immediately with a clear error pointing
+    // the operator to `ember-server --rotate-key`.
+    let start_out = Command::new(server_bin())
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--shards")
+        .arg("2")
+        .arg("--encryption-key-file")
+        .arg(&new_key_path)
+        .output()
+        .unwrap();
+    assert!(
+        !start_out.status.success(),
+        "server startup must reject data_dir with leftover commit journal"
+    );
+    let stderr = String::from_utf8_lossy(&start_out.stderr);
+    assert!(
+        stderr.contains("--rotate-key"),
+        "expected startup error mentioning --rotate-key, got stderr: {stderr}"
+    );
+    assert!(journal_path.exists());
+
+    // Re-running `--rotate-key` resumes idempotently and finishes the swap.
+    let resume_out = Command::new(server_bin())
+        .arg("--rotate-key")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--encryption-key-file")
+        .arg(&old_key_path)
+        .arg("--new-encryption-key-file")
+        .arg(&new_key_path)
+        .output()
+        .unwrap();
+    assert!(
+        resume_out.status.success(),
+        "expected resume exit 0, stderr: {}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    assert!(!journal_path.exists());
+    for entry in fs::read_dir(&data_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".rotate.tmp"), "leftover tmp: {name}");
+    }
+
+    // Both shards recover cleanly under new_key.
+    let mut rec0 = Recorded::default();
+    let res0 = recovery::recover_shard_encrypted(&data_dir, 0, &new_key, &mut rec0).unwrap();
+    assert!(res0.loaded_snapshot && res0.replayed_aof && !res0.stale_aof);
+    assert_eq!(rec0.restored.len(), 1);
+    assert_eq!(rec0.applied.len(), 1);
+
+    let mut rec1 = Recorded::default();
+    let res1 = recovery::recover_shard_encrypted(&data_dir, 1, &new_key, &mut rec1).unwrap();
+    assert!(res1.loaded_snapshot && res1.replayed_aof && !res1.stale_aof);
+    assert_eq!(rec1.restored.len(), 1);
+    assert_eq!(rec1.applied.len(), 1);
+}

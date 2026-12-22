@@ -242,6 +242,12 @@ pub struct Client {
     /// stream unusable. Every subsequent call fails with `Disconnected`
     /// instead of returning leftover bytes for the wrong command.
     broken: bool,
+    /// Set when the server rejects a command with a `-NOAUTH` error (for
+    /// example after `ACL LOAD` or credential rotation). A standalone client
+    /// may re-authenticate with [`auth`](Self::auth) / [`auth_user`](Self::auth_user),
+    /// while [`Pool`](crate::Pool) discards auth-revoked connections and
+    /// retires stale idle sockets immediately.
+    auth_revoked: bool,
 }
 
 impl fmt::Debug for Client {
@@ -259,6 +265,7 @@ impl fmt::Debug for Client {
             .field("write_timeout", &self.write_timeout)
             .field("max_read_buf", &self.max_read_buf)
             .field("broken", &self.broken)
+            .field("auth_revoked", &self.auth_revoked)
             .finish()
     }
 }
@@ -370,6 +377,9 @@ impl<'a> ExchangeGuard<'a> {
                         self.client.note_read_buf_capacity();
                         let _ = self.client.read_buf.split_to(consumed);
                         self.client.shrink_read_buf();
+                        if frame_has_noauth(&frame) {
+                            self.client.auth_revoked = true;
+                        }
                         return Ok(frame);
                     }
                     Ok(None) => {
@@ -455,6 +465,7 @@ impl Client {
             read_timeout: config.read_timeout,
             write_timeout: config.write_timeout,
             broken: false,
+            auth_revoked: false,
         })
     }
 
@@ -567,7 +578,11 @@ impl Client {
     /// server rejects the password.
     pub async fn auth(&mut self, password: &str) -> Result<(), ClientError> {
         let frame = frame_builder::cmd2(b"AUTH", password);
-        decode_auth(self.send_frame(frame).await?)
+        let res = decode_auth(self.send_frame(frame).await?);
+        if res.is_ok() {
+            self.auth_revoked = false;
+        }
+        res
     }
 
     /// Authenticates with the server using ACL credentials (`AUTH username password`).
@@ -576,7 +591,11 @@ impl Client {
     /// server rejects the credentials.
     pub async fn auth_user(&mut self, username: &str, password: &str) -> Result<(), ClientError> {
         let frame = frame_builder::cmd3(b"AUTH", username, password);
-        decode_auth(self.send_frame(frame).await?)
+        let res = decode_auth(self.send_frame(frame).await?);
+        if res.is_ok() {
+            self.auth_revoked = false;
+        }
+        res
     }
 
     /// Gracefully disconnects from the server and marks the client closed.
@@ -618,6 +637,15 @@ impl Client {
         self.broken
     }
 
+    /// Whether the server rejected a command on this connection with `-NOAUTH`
+    /// (for example after `ACL LOAD` or credential rotation).
+    ///
+    /// Cleared automatically if [`auth`](Self::auth) or
+    /// [`auth_user`](Self::auth_user) subsequently succeeds.
+    pub fn is_auth_revoked(&self) -> bool {
+        self.auth_revoked
+    }
+
     fn note_read_buf_capacity(&mut self) {
         if self.read_buf.capacity() > RETAINED_BUF_MAX.max(self.read_buf_capacity) {
             self.read_buf_oversized = true;
@@ -656,6 +684,25 @@ fn decode_auth(frame: Frame) -> Result<(), ClientError> {
         _ => Err(ClientError::AuthFailed(
             "unexpected response to AUTH".into(),
         )),
+    }
+}
+
+/// Returns `true` if `msg` is a RESP `NOAUTH` error message (exact `"NOAUTH"`
+/// or `"NOAUTH ..."`).
+fn is_noauth_error(msg: &str) -> bool {
+    msg == "NOAUTH"
+        || msg
+            .strip_prefix("NOAUTH")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// Returns `true` if `frame` is a `NOAUTH` error or an array (such as a
+/// `MULTI`/`EXEC` reply) containing one.
+fn frame_has_noauth(frame: &Frame) -> bool {
+    match frame {
+        Frame::Error(msg) => is_noauth_error(msg),
+        Frame::Array(items) => items.iter().any(frame_has_noauth),
+        _ => false,
     }
 }
 
@@ -1175,5 +1222,61 @@ mod tests {
             "read_buf capacity not shrunk after pipelined large frame: {}",
             client.read_buf.capacity()
         );
+    }
+
+    #[tokio::test]
+    async fn noauth_server_error_marks_auth_revoked_and_successful_auth_clears_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            // 1. Non-NOAUTH server error does not set auth_revoked.
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"-WRONGTYPE Operation against wrong kind\r\n")
+                .await
+                .unwrap();
+            // 2. NOAUTH marks auth_revoked without breaking the transport stream.
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"-NOAUTH Authentication required.\r\n")
+                .await
+                .unwrap();
+            // 3. Successful AUTH clears auth_revoked.
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"+OK\r\n").await.unwrap();
+            // 4. Pipeline containing a NOAUTH reply also sets auth_revoked.
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"+PONG\r\n-NOAUTH Authentication required.\r\n")
+                .await
+                .unwrap();
+        });
+
+        let mut client = Client::connect("127.0.0.1", port).await.unwrap();
+        assert!(!client.is_auth_revoked());
+        assert!(!client.is_broken());
+
+        assert!(matches!(
+            client.get("k").await,
+            Err(ClientError::Server(ref msg)) if msg.starts_with("WRONGTYPE")
+        ));
+        assert!(!client.is_auth_revoked());
+
+        assert!(matches!(
+            client.get("k").await,
+            Err(ClientError::Server(ref msg)) if msg.starts_with("NOAUTH")
+        ));
+        assert!(client.is_auth_revoked());
+        assert!(!client.is_broken());
+
+        client.auth("secret").await.unwrap();
+        assert!(!client.is_auth_revoked());
+
+        let frames = client
+            .execute_pipeline(Pipeline::new().ping().get("k"))
+            .await
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!(client.is_auth_revoked());
     }
 }

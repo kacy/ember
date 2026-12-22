@@ -150,15 +150,16 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
       - name: build and publish
         working-directory: clients/ember-ts
         run: |
-          npm version --no-git-tag-version ${GITHUB_REF_NAME#v}
-          npm install
+          npm ci
+          npm version --no-git-tag-version "${GITHUB_REF_NAME#v}"
           npm run build
+          npm test
           npm publish --access public --provenance
 
   homebrew:

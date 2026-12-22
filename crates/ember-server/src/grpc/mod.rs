@@ -610,7 +610,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
 
-        let entries = acl.read().unwrap().log_entries(None);
+        let entries = acl.log_entries(None);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].context, "grpc");
         assert_eq!(entries[0].username, "reader");

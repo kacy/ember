@@ -34,7 +34,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use crate::aof::{self, AofReader, AofRecord};
-use crate::format::FormatError;
+use crate::format::{self, FormatError};
 use crate::frame::Key;
 use crate::snapshot::{self, SnapValue, SnapshotReader};
 
@@ -75,6 +75,13 @@ pub enum RecoveryError {
     /// Failed to open, scan, or replay the shard's AOF file.
     #[error("failed to read aof {}: {source}", path.display())]
     Aof { path: PathBuf, source: FormatError },
+    /// An offline key rotation was interrupted mid-swap and must be resumed
+    /// before starting the server.
+    #[error(
+        "interrupted key rotation detected (found {}); re-run `ember-server --rotate-key` to complete the rotation before starting the server",
+        path.display()
+    )]
+    InterruptedKeyRotation { path: PathBuf },
 }
 
 /// Recovers a shard's state from its snapshot and AOF into `target`.
@@ -104,6 +111,17 @@ fn recover_shard_impl(
     key: Option<&Key>,
     target: &mut impl Recover,
 ) -> Result<RecoveryResult, RecoveryError> {
+    match format::pending_rotation_journal(data_dir) {
+        Ok(Some(path)) => return Err(RecoveryError::InterruptedKeyRotation { path }),
+        Ok(None) => {}
+        Err(e) => {
+            return Err(RecoveryError::Snapshot {
+                path: data_dir.join(format::ROTATE_JOURNAL_FILE),
+                source: FormatError::Io(e),
+            });
+        }
+    }
+
     let mut result = RecoveryResult::default();
 
     let snap_path = snapshot::snapshot_path(data_dir, shard_id);
@@ -791,5 +809,52 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), ends[0]);
         write_aof(dir.path(), &[del("b")]);
         assert_eq!(recover(dir.path()).0.applied, [del("a"), del("b")]);
+    }
+
+    #[test]
+    fn aborted_bgsave_checkpoint_in_live_aof_is_treated_as_noop() {
+        // S_old is on disk; BGSAVE wrote Checkpoint(S_new) into the live AOF at T0
+        // and then aborted before renaming .snap.tmp -> .snap. All writes before
+        // and after Checkpoint(S_new) must still replay cleanly.
+        let dir = temp_dir();
+        let s_old = write_snapshot(dir.path(), &[("base", 0)]);
+        let s_aborted = s_old ^ 0xDEAD_BEEF;
+        write_aof(
+            dir.path(),
+            &[
+                checkpoint(s_old),
+                del("pre_t0"),
+                checkpoint(s_aborted),
+                del("post_t0"),
+            ],
+        );
+
+        let (target, result) = recover(dir.path());
+        assert!(result.loaded_snapshot);
+        assert!(result.replayed_aof);
+        assert!(!result.stale_aof);
+        assert!(!result.unanchored_aof);
+        assert_eq!(target.applied, [del("pre_t0"), del("post_t0")]);
+    }
+
+    #[test]
+    fn leftover_rotation_commit_journal_blocks_recovery_with_clear_error() {
+        let dir = temp_dir();
+        write_snapshot(dir.path(), &[("a", 0)]);
+        let journal = dir.path().join(crate::format::ROTATE_JOURNAL_FILE);
+        std::fs::write(&journal, b"EMBER-ROTATE-JOURNAL-V1\n").unwrap();
+
+        let mut target = Recorded::default();
+        let err = recover_shard(dir.path(), 0, &mut target).unwrap_err();
+        assert!(
+            matches!(err, RecoveryError::InterruptedKeyRotation { ref path } if path == &journal),
+            "expected InterruptedKeyRotation, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("--rotate-key"),
+            "error should instruct operator to re-run --rotate-key: {err}"
+        );
+        assert!(target.restored.is_empty());
+        assert!(target.applied.is_empty());
     }
 }

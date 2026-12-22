@@ -48,6 +48,7 @@ pub(super) enum TransactionState {
 }
 
 /// Outcome of [`handle_blocking_pop_cmd`].
+#[derive(Debug)]
 pub(super) enum BlockingPopExit {
     /// Reply frame to write back to the client.
     Reply(Frame),
@@ -514,6 +515,20 @@ where
     }
 }
 
+/// Receives an item already claimed by a shard on `rx` while guarding against
+/// phase-2 shard shutdown (not phase-1 connection shutdown, which may already
+/// be resolved when `run_blocking_pop` is aborting due to SIGTERM).
+async fn resolve_claimed_delivery<T>(
+    rx: &mut mpsc::Receiver<Option<T>>,
+    ctx: &ServerContext,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        res = rx.recv() => res.flatten(),
+        _ = ctx.wait_shard_shutdown() => None,
+    }
+}
+
 /// Shared blocking-pop driver for both list (`BLPOP`/`BRPOP`) and sorted-set
 /// (`BZPOPMIN`/`BZPOPMAX`) operations.
 async fn run_blocking_pop<P, S>(
@@ -609,14 +624,15 @@ where
     }
 
     // Resolve any race between exit and a shard claiming our waiter.
+    // Wait against phase-2 shard shutdown (not phase-1 connection shutdown,
+    // which is already resolved when `shutting_down` is true) so a shard
+    // delivery racing with SIGTERM is reliably received and rolled back before
+    // shards stop.
     let popped = match popped {
         Some(item) => Some(item),
         None if received => None,
         None if P::claim(&waiter) => None,
-        None => tokio::select! {
-            res = rx.recv() => res.flatten(),
-            _ = deps.ctx.wait_shutdown() => None,
-        },
+        None => resolve_claimed_delivery(&mut rx, deps.ctx).await,
     };
 
     let abort_exit = if disconnected {
@@ -637,7 +653,25 @@ where
     if let Some(exit) = abort_exit {
         if let Some(item) = popped {
             let (idx, req) = pop.rollback_request(deps.engine, item);
-            let _ = deps.engine.send_to_shard(idx, req).await;
+            match deps.engine.send_to_shard(idx, req).await {
+                Ok(ShardResponse::Len(_)) => {}
+                Ok(other) => {
+                    tracing::warn!(
+                        cmd = pop.cmd_name(),
+                        shard = idx,
+                        response = ?other,
+                        "blocking pop rollback returned unexpected shard response"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        cmd = pop.cmd_name(),
+                        shard = idx,
+                        error = %e,
+                        "failed to roll back popped item during blocking pop abort"
+                    );
+                }
+            }
         }
         return exit;
     }
@@ -1114,5 +1148,239 @@ mod tests {
         ])
         .serialize(&mut via_frame);
         assert_eq!(direct, via_frame);
+    }
+
+    #[tokio::test]
+    async fn resolve_claimed_delivery_receives_after_phase1_shutdown_and_stops_on_phase2() {
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx = ServerContext::test_with_shutdown(acl, shutdown_rx, shard_shutdown_rx);
+
+        // Fire phase-1 shutdown first (simulating SIGTERM while a shard has
+        // already claimed the waiter and is about to send the popped element).
+        shutdown_tx.send(true).unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<Option<PopDelivery>>(1);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx
+                .send(Some(("jobs".to_string(), Bytes::from_static(b"item-1"))))
+                .await;
+        });
+
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(1),
+            resolve_claimed_delivery(&mut rx, &ctx),
+        )
+        .await
+        .expect("resolve_claimed_delivery timed out");
+        assert_eq!(
+            delivered,
+            Some(("jobs".to_string(), Bytes::from_static(b"item-1")))
+        );
+
+        // When phase-2 shard shutdown fires with no delivery, it unblocks promptly.
+        let (_tx2, mut rx2) = mpsc::channel::<Option<ZPopDelivery>>(1);
+        shard_shutdown_tx.send(true).unwrap();
+        let none = tokio::time::timeout(
+            Duration::from_secs(1),
+            resolve_claimed_delivery(&mut rx2, &ctx),
+        )
+        .await
+        .expect("phase-2 shutdown did not unblock resolve_claimed_delivery");
+        assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn blocking_pop_concurrent_phase1_shutdown_never_loses_blpop_or_bzpopmin_items() {
+        use crate::pubsub::PubSubManager;
+        use crate::slowlog::{SlowLog, SlowLogConfig};
+
+        let engine = Engine::new(1);
+        let slow_log = SlowLog::new(SlowLogConfig::default());
+        let pubsub = Arc::new(PubSubManager::new());
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+
+        // Stress concurrent Phase-1 shutdown vs RPUSH on BLPOP and ZADD on BZPOPMIN.
+        // In every single iteration the item must either be delivered to the client
+        // or rolled back intact into the shard (never dropped).
+        for iter in 0..25usize {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (_shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+            let ctx =
+                ServerContext::test_with_shutdown(Arc::clone(&acl), shutdown_rx, shard_shutdown_rx);
+
+            // 1. BLPOP race
+            let list_key = format!("shutdown_list:{iter}");
+            let expected_val = Bytes::from(format!("val-{iter}"));
+            let (mut server_stream, _client_stream) = tokio::io::duplex(256);
+            let mut buf = BytesMut::new();
+            let mut session = Session::new(&ctx);
+            let (_kill_tx, mut kill_rx) = watch::channel(false);
+            let mut asking = false;
+            let deps = ConnDeps {
+                engine: &engine,
+                ctx: &ctx,
+                slow_log: &slow_log,
+                pubsub: &pubsub,
+                peer_addr: "127.0.0.1:12345",
+                client_id: 1,
+            };
+            let cmd = Command::BLPop {
+                keys: vec![list_key.clone()],
+                timeout_secs: 5.0,
+            };
+
+            let engine_push = engine.clone();
+            let push_key = list_key.clone();
+            let push_val = expected_val.clone();
+            let push_shutdown = shutdown_tx.clone();
+            let racer = tokio::spawn(async move {
+                // Barrier through the shard so BLPop is registered before racing.
+                let _ = engine_push
+                    .send_to_shard(
+                        0,
+                        ShardRequest::LLen {
+                            key: push_key.clone(),
+                        },
+                    )
+                    .await;
+                let push_fut = engine_push.send_to_shard(
+                    0,
+                    ShardRequest::RPush {
+                        key: push_key,
+                        values: vec![push_val],
+                    },
+                );
+                let _ = push_shutdown.send(true);
+                push_fut.await.unwrap()
+            });
+
+            let exit = handle_blocking_pop_cmd(
+                cmd,
+                &deps,
+                &mut asking,
+                &mut session,
+                &mut server_stream,
+                &mut buf,
+                &mut kill_rx,
+            )
+            .await;
+            racer.await.unwrap();
+
+            let popped_after = engine
+                .send_to_shard(0, ShardRequest::LPop { key: list_key })
+                .await
+                .unwrap();
+            match exit {
+                BlockingPopExit::Reply(Frame::Array(elems)) => {
+                    assert_eq!(elems.len(), 2);
+                    assert_eq!(elems[1], Frame::Bulk(expected_val));
+                    assert!(matches!(popped_after, ShardResponse::Value(None)));
+                }
+                BlockingPopExit::Reply(Frame::Error(msg)) if msg.contains("shutting down") => {
+                    assert!(
+                        matches!(
+                            popped_after,
+                            ShardResponse::Value(Some(ember_core::Value::String(ref b)))
+                                if b == &expected_val
+                        ),
+                        "BLPOP lost item on phase-1 shutdown (iter {iter}): {popped_after:?}"
+                    );
+                }
+                other => panic!("unexpected BLPOP exit on iter {iter}: {other:?}"),
+            }
+
+            // 2. BZPOPMIN race
+            let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+            let (_shard_shutdown_tx2, shard_shutdown_rx2) = watch::channel(false);
+            let ctx2 = ServerContext::test_with_shutdown(
+                Arc::clone(&acl),
+                shutdown_rx2,
+                shard_shutdown_rx2,
+            );
+            let zkey = format!("shutdown_zset:{iter}");
+            let member = format!("member-{iter}");
+            let (mut server_stream2, _client_stream2) = tokio::io::duplex(256);
+            let mut buf2 = BytesMut::new();
+            let mut session2 = Session::new(&ctx2);
+            let (_kill_tx2, mut kill_rx2) = watch::channel(false);
+            let mut asking2 = false;
+            let deps2 = ConnDeps {
+                engine: &engine,
+                ctx: &ctx2,
+                slow_log: &slow_log,
+                pubsub: &pubsub,
+                peer_addr: "127.0.0.1:12346",
+                client_id: 2,
+            };
+            let zcmd = Command::BZPopMin {
+                keys: vec![zkey.clone()],
+                timeout_secs: 5.0,
+            };
+
+            let engine_zadd = engine.clone();
+            let zadd_key = zkey.clone();
+            let zadd_member = member.clone();
+            let zadd_shutdown = shutdown_tx2.clone();
+            let zracer = tokio::spawn(async move {
+                let _ = engine_zadd
+                    .send_to_shard(
+                        0,
+                        ShardRequest::ZCard {
+                            key: zadd_key.clone(),
+                        },
+                    )
+                    .await;
+                let zadd_fut = engine_zadd.send_to_shard(
+                    0,
+                    ShardRequest::ZAdd {
+                        key: zadd_key,
+                        members: vec![(42.5, zadd_member)],
+                        flags: ZAddFlags::default(),
+                    },
+                );
+                let _ = zadd_shutdown.send(true);
+                zadd_fut.await.unwrap()
+            });
+
+            let zexit = handle_blocking_pop_cmd(
+                zcmd,
+                &deps2,
+                &mut asking2,
+                &mut session2,
+                &mut server_stream2,
+                &mut buf2,
+                &mut kill_rx2,
+            )
+            .await;
+            zracer.await.unwrap();
+
+            let zscore_after = engine
+                .send_to_shard(
+                    0,
+                    ShardRequest::ZScore {
+                        key: zkey,
+                        member: member.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            match zexit {
+                BlockingPopExit::Reply(Frame::Array(elems)) => {
+                    assert_eq!(elems.len(), 3);
+                    assert_eq!(elems[1], Frame::Bulk(Bytes::from(member)));
+                    assert!(matches!(zscore_after, ShardResponse::Score(None)));
+                }
+                BlockingPopExit::Reply(Frame::Error(msg)) if msg.contains("shutting down") => {
+                    assert!(
+                        matches!(zscore_after, ShardResponse::Score(Some(s)) if (s - 42.5).abs() < 1e-9),
+                        "BZPOPMIN lost item on phase-1 shutdown (iter {iter}): {zscore_after:?}"
+                    );
+                }
+                other => panic!("unexpected BZPOPMIN exit on iter {iter}: {other:?}"),
+            }
+        }
     }
 }

@@ -21,6 +21,28 @@ use subtle::ConstantTimeEq;
 /// Maximum number of entries retained in the ACL security event log ring buffer.
 pub const ACL_LOG_MAX_ENTRIES: usize = 128;
 
+/// Maximum byte length retained for `object`, `username`, and `client_info`
+/// fields in each [`AclLogEntry`]. Caps worst-case ring-buffer memory across
+/// [`ACL_LOG_MAX_ENTRIES`] entries to a few dozen KiB.
+pub const ACL_LOG_MAX_FIELD_LEN: usize = 256;
+
+/// Maximum byte length retained for the `context` field in each [`AclLogEntry`].
+const ACL_LOG_MAX_CONTEXT_LEN: usize = 64;
+
+/// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 character
+/// boundary, reallocating when excess backing capacity would otherwise pin
+/// memory in the ACL log ring buffer.
+fn truncate_utf8(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        if s.capacity() > max_bytes {
+            return s.as_str().to_owned();
+        }
+        return s;
+    }
+    let end = s.floor_char_boundary(max_bytes);
+    s[..end].to_owned()
+}
+
 /// Category of security event recorded in `ACL LOG`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AclDenialReason {
@@ -608,12 +630,76 @@ fn format_patterns(prefix: char, all: bool, patterns: &[String]) -> Vec<String> 
     }
 }
 
-/// Shared ACL state protected by an RwLock. Writes happen only on
-/// ACL SETUSER/DELUSER/LOAD (admin operations) and denial logging; reads on AUTH.
+/// Shared ACL user table protected by an RwLock. Writes happen only on
+/// ACL SETUSER/DELUSER/LOAD (admin operations); reads happen on AUTH and
+/// session refreshes. Security denial logs live in a separate mutex on [`Acl`]
+/// so unauthenticated denial bursts never starve ACL readers.
 #[derive(Debug)]
 pub(crate) struct AclState {
     users: HashMap<String, AclUser>,
-    log: VecDeque<AclLogEntry>,
+}
+
+/// Bounded ring buffer for `ACL LOG` security denials, protected by its own
+/// mutex on [`Acl`].
+#[derive(Debug, Default)]
+struct AclLog {
+    entries: VecDeque<AclLogEntry>,
+}
+
+impl AclLog {
+    /// Records a pre-bounded security denial in the ring buffer (max
+    /// [`ACL_LOG_MAX_ENTRIES`]).
+    ///
+    /// Coalesces repeated denials with identical
+    /// `(reason, context, object, username, client_info)` by incrementing
+    /// `count`, refreshing `last_seen`, and moving the entry to the front.
+    fn record(
+        &mut self,
+        reason: AclDenialReason,
+        context: String,
+        object: String,
+        username: String,
+        client_info: String,
+    ) {
+        let now = Instant::now();
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.reason == reason
+                && e.context == context
+                && e.object == object
+                && e.username == username
+                && e.client_info == client_info
+        }) {
+            if let Some(mut entry) = self.entries.remove(pos) {
+                entry.count = entry.count.saturating_add(1);
+                entry.last_seen = now;
+                self.entries.push_front(entry);
+                return;
+            }
+        }
+        if self.entries.len() >= ACL_LOG_MAX_ENTRIES {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(AclLogEntry {
+            count: 1,
+            reason,
+            context,
+            object,
+            username,
+            last_seen: now,
+            client_info,
+        });
+    }
+
+    /// Returns up to `count` (or all) security log entries, newest first.
+    fn entries(&self, count: Option<usize>) -> Vec<AclLogEntry> {
+        let limit = count.unwrap_or(self.entries.len());
+        self.entries.iter().take(limit).cloned().collect()
+    }
+
+    /// Clears all entries from the ACL security log.
+    fn reset(&mut self) {
+        self.entries.clear();
+    }
 }
 
 impl AclState {
@@ -630,10 +716,7 @@ impl AclState {
         }
         let mut users = HashMap::new();
         users.insert("default".into(), default);
-        Self {
-            users,
-            log: VecDeque::new(),
-        }
+        Self { users }
     }
 
     /// Parses all `user <name> <rule> ...` lines from an ACL file into a fresh
@@ -696,59 +779,6 @@ impl AclState {
         }
         self.users = new_users;
         Ok(())
-    }
-
-    /// Records a security denial in the bounded ring buffer (max [`ACL_LOG_MAX_ENTRIES`]).
-    ///
-    /// Coalesces consecutive or repeated denials with identical
-    /// `(reason, context, object, username, client_info)` by incrementing
-    /// `count`, refreshing `last_seen`, and moving the entry to the front.
-    pub fn record_log(
-        &mut self,
-        reason: AclDenialReason,
-        context: &str,
-        object: String,
-        username: String,
-        client_info: String,
-    ) {
-        let now = Instant::now();
-        if let Some(pos) = self.log.iter().position(|e| {
-            e.reason == reason
-                && e.context == context
-                && e.object == object
-                && e.username == username
-                && e.client_info == client_info
-        }) {
-            if let Some(mut entry) = self.log.remove(pos) {
-                entry.count = entry.count.saturating_add(1);
-                entry.last_seen = now;
-                self.log.push_front(entry);
-                return;
-            }
-        }
-        if self.log.len() >= ACL_LOG_MAX_ENTRIES {
-            self.log.pop_back();
-        }
-        self.log.push_front(AclLogEntry {
-            count: 1,
-            reason,
-            context: context.to_owned(),
-            object,
-            username,
-            last_seen: now,
-            client_info,
-        });
-    }
-
-    /// Returns up to `count` (or all) security log entries, newest first.
-    pub fn log_entries(&self, count: Option<usize>) -> Vec<AclLogEntry> {
-        let limit = count.unwrap_or(self.log.len());
-        self.log.iter().take(limit).cloned().collect()
-    }
-
-    /// Clears all entries from the ACL security log.
-    pub fn reset_log(&mut self) {
-        self.log.clear();
     }
 
     /// Returns a reference to a user by name.
@@ -942,6 +972,7 @@ fn format_commands(user: &AclUser) -> String {
 #[derive(Debug)]
 pub struct Acl {
     users: RwLock<AclState>,
+    log: Mutex<AclLog>,
     generation: AtomicU64,
 }
 
@@ -949,6 +980,7 @@ impl Acl {
     pub fn new(users: AclState) -> Self {
         Self {
             users: RwLock::new(users),
+            log: Mutex::new(AclLog::default()),
             generation: AtomicU64::new(0),
         }
     }
@@ -971,8 +1003,11 @@ impl Acl {
         Some(result)
     }
 
-    /// Records a security denial in the ACL log without bumping the user
-    /// generation (so logging a denial never triggers session refreshes).
+    /// Records a security denial in the bounded ACL log without acquiring the
+    /// `users` lock or bumping the user generation.
+    ///
+    /// Truncates oversized `object`, `username`, `client_info`, and `context`
+    /// fields on valid UTF-8 boundaries before storing them.
     pub fn record_log(
         &self,
         reason: AclDenialReason,
@@ -981,15 +1016,33 @@ impl Acl {
         username: String,
         client_info: String,
     ) {
-        if let Ok(mut state) = self.users.write() {
-            state.record_log(reason, context, object, username, client_info);
+        let context = truncate_utf8(context.to_owned(), ACL_LOG_MAX_CONTEXT_LEN);
+        let object = truncate_utf8(object, ACL_LOG_MAX_FIELD_LEN);
+        let username = truncate_utf8(username, ACL_LOG_MAX_FIELD_LEN);
+        let client_info = truncate_utf8(client_info, ACL_LOG_MAX_FIELD_LEN);
+        if let Ok(mut log) = self.log.lock() {
+            log.record(reason, context, object, username, client_info);
         }
     }
 
-    /// Clears the ACL security log without bumping the user generation.
+    /// Returns up to `count` (or all) security log entries, newest first, or
+    /// `None` if the log mutex is poisoned.
+    fn try_log_entries(&self, count: Option<usize>) -> Option<Vec<AclLogEntry>> {
+        self.log.lock().ok().map(|log| log.entries(count))
+    }
+
+    /// Returns up to `count` (or all) security log entries, newest first,
+    /// without touching the `users` lock.
+    #[cfg(test)]
+    pub fn log_entries(&self, count: Option<usize>) -> Vec<AclLogEntry> {
+        self.try_log_entries(count).unwrap_or_default()
+    }
+
+    /// Clears the ACL security log without acquiring the `users` lock or
+    /// bumping the user generation.
     pub fn reset_log(&self) -> bool {
-        if let Ok(mut state) = self.users.write() {
-            state.reset_log();
+        if let Ok(mut log) = self.log.lock() {
+            log.reset();
             true
         } else {
             false
@@ -1064,8 +1117,7 @@ pub fn run_admin_command(acl: &Acl, cmd: ember_protocol::Command) -> Frame {
             if reset {
                 acl.reset_log().then(|| Frame::Simple("OK".into()))
             } else {
-                acl.read().ok().map(|state| {
-                    let entries = state.log_entries(count);
+                acl.try_log_entries(count).map(|entries| {
                     Frame::Array(entries.into_iter().map(format_log_entry).collect())
                 })
             }
@@ -1929,7 +1981,7 @@ mod tests {
         // Logging denials must NOT bump ACL user generation.
         assert_eq!(acl.generation(), gen0);
 
-        let entries = acl.read().unwrap().log_entries(None);
+        let entries = acl.log_entries(None);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].count, 2);
         assert_eq!(entries[0].reason, AclDenialReason::Auth);
@@ -1945,16 +1997,97 @@ mod tests {
                 "id=2 addr=127.0.0.1:2".into(),
             );
         }
-        let all = acl.read().unwrap().log_entries(None);
+        let all = acl.log_entries(None);
         assert_eq!(all.len(), ACL_LOG_MAX_ENTRIES);
         assert_eq!(all[0].object, "secret:139");
 
-        let top5 = acl.read().unwrap().log_entries(Some(5));
+        let top5 = acl.log_entries(Some(5));
         assert_eq!(top5.len(), 5);
 
         assert!(acl.reset_log());
         assert_eq!(acl.generation(), gen0);
-        assert!(acl.read().unwrap().log_entries(None).is_empty());
+        assert!(acl.log_entries(None).is_empty());
+    }
+
+    #[test]
+    fn acl_log_truncates_oversized_fields_utf8_safely_and_releases_capacity() {
+        let acl = Acl::new(AclState::new(None));
+
+        // Build oversized strings with multi-byte UTF-8 (4-byte emoji and 3-byte CJK)
+        // straddling the 256-byte boundary.
+        let mut big_object = "k".repeat(ACL_LOG_MAX_FIELD_LEN - 2);
+        big_object.push_str("🔥".repeat(1024).as_str());
+        let mut big_username = "u".repeat(ACL_LOG_MAX_FIELD_LEN - 1);
+        big_username.push_str("漢".repeat(1024).as_str());
+        let mut big_client_info = String::with_capacity(64 * 1024);
+        big_client_info.push_str(&"c".repeat(ACL_LOG_MAX_FIELD_LEN - 2));
+        big_client_info.push_str(&"é".repeat(4096));
+
+        acl.record_log(
+            AclDenialReason::Key,
+            "toplevel",
+            big_object.clone(),
+            big_username.clone(),
+            big_client_info.clone(),
+        );
+        // A second denial with a different tail beyond the truncation cap must coalesce.
+        let mut big_object_same_prefix = "k".repeat(ACL_LOG_MAX_FIELD_LEN - 2);
+        big_object_same_prefix.push_str("🔥tail2");
+        acl.record_log(
+            AclDenialReason::Key,
+            "toplevel",
+            big_object_same_prefix,
+            big_username,
+            big_client_info,
+        );
+
+        let entries = acl.log_entries(None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].count, 2);
+        assert!(entries[0].object.len() <= ACL_LOG_MAX_FIELD_LEN);
+        assert!(entries[0].object.capacity() <= ACL_LOG_MAX_FIELD_LEN);
+        assert_eq!(entries[0].object.len(), ACL_LOG_MAX_FIELD_LEN - 2);
+        assert!(entries[0].username.len() <= ACL_LOG_MAX_FIELD_LEN);
+        assert!(entries[0].username.capacity() <= ACL_LOG_MAX_FIELD_LEN);
+        assert_eq!(entries[0].username.len(), ACL_LOG_MAX_FIELD_LEN - 1);
+        assert!(entries[0].client_info.len() <= ACL_LOG_MAX_FIELD_LEN);
+        assert!(entries[0].client_info.capacity() <= ACL_LOG_MAX_FIELD_LEN);
+        assert_eq!(entries[0].client_info.len(), ACL_LOG_MAX_FIELD_LEN);
+
+        // Short string backed by an oversized buffer must also release excess capacity.
+        let mut oversized_short = String::with_capacity(64 * 1024);
+        oversized_short.push_str("short");
+        acl.record_log(
+            AclDenialReason::Auth,
+            "toplevel",
+            oversized_short,
+            "alice".into(),
+            "id=1".into(),
+        );
+        let newest = &acl.log_entries(Some(1))[0];
+        assert_eq!(newest.object, "short");
+        assert!(newest.object.capacity() <= ACL_LOG_MAX_FIELD_LEN);
+    }
+
+    #[test]
+    fn acl_log_operations_do_not_acquire_users_write_lock() {
+        let acl = Acl::new(AclState::new(None));
+
+        // Hold a shared read guard on `users` on this thread. If any log method
+        // attempted to take `users.write()`, this would immediately deadlock.
+        let _users_read = acl.read().unwrap();
+        acl.record_log(
+            AclDenialReason::Auth,
+            "toplevel",
+            "AUTH".into(),
+            "mallory".into(),
+            "id=9 addr=127.0.0.1:9999".into(),
+        );
+        let entries = acl.log_entries(None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].username, "mallory");
+        assert!(acl.reset_log());
+        assert!(acl.log_entries(None).is_empty());
     }
 
     #[test]

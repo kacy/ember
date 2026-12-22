@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ember_persistence::aof::{AofRecord, AofWriter, FsyncPolicy};
+use ember_persistence::aof::{AofRecord, AofRewriteTarget, AofWriter, FsyncPolicy, StagedAof};
 use ember_persistence::format::FormatError;
 use ember_protocol::command::BitOpKind;
 use smallvec::SmallVec;
@@ -227,9 +227,10 @@ pub fn from_aof_record(record: AofRecord) -> Option<ShardRequest> {
 pub(super) trait AofBackend {
     fn needs_rewrite(&self) -> bool;
     fn needs_rekey(&self) -> bool;
-    fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError>;
+    fn write_records(&mut self, records: &[AofRecord]) -> Result<(), FormatError>;
     fn flush(&mut self) -> Result<(), FormatError>;
     fn sync(&mut self) -> Result<(), FormatError>;
+    fn sync_all(&mut self) -> Result<(), FormatError>;
     fn truncate_with_records(
         &mut self,
         snapshot_id: u64,
@@ -246,8 +247,8 @@ impl AofBackend for AofWriter {
         AofWriter::needs_rekey(self)
     }
 
-    fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {
-        AofWriter::write_record(self, record)
+    fn write_records(&mut self, records: &[AofRecord]) -> Result<(), FormatError> {
+        AofWriter::write_records(self, records)
     }
 
     fn flush(&mut self) -> Result<(), FormatError> {
@@ -256,6 +257,10 @@ impl AofBackend for AofWriter {
 
     fn sync(&mut self) -> Result<(), FormatError> {
         AofWriter::sync(self)
+    }
+
+    fn sync_all(&mut self) -> Result<(), FormatError> {
+        AofWriter::sync_all(self)
     }
 
     fn truncate_with_records(
@@ -296,6 +301,12 @@ pub(super) struct AofLog<W = AofWriter> {
     /// Latched on any `sync()` failure (Linux fsyncgate). Cleared only by a
     /// successful [`reset_after_snapshot`](Self::reset_after_snapshot).
     sync_failed_latched: bool,
+    /// Test-only hook to deterministically fail the next `flush()` call once.
+    #[cfg(test)]
+    pub(super) fail_next_flush: bool,
+    /// Test-only hook to deterministically fail every `flush()` call.
+    #[cfg(test)]
+    pub(super) fail_all_flushes: bool,
 }
 
 impl<W: AofBackend> AofLog<W> {
@@ -308,12 +319,27 @@ impl<W: AofBackend> AofLog<W> {
             write_errors: 0,
             sync_errors: 0,
             sync_failed_latched: false,
+            #[cfg(test)]
+            fail_next_flush: false,
+            #[cfg(test)]
+            fail_all_flushes: false,
         }
     }
 
     /// Whether any write or sync failure is active. Writes are rejected while true.
     pub(super) fn failing(&self) -> bool {
         self.write_errors > 0 || self.sync_errors > 0 || self.sync_failed_latched
+    }
+
+    /// Whether records are buffered in the writer awaiting a flush to the OS.
+    pub(super) fn has_pending(&self) -> bool {
+        self.has_pending
+    }
+
+    /// Whether an earlier `sync()` failure is latched (Linux fsyncgate),
+    /// blocking all writes until the AOF file is atomically replaced.
+    pub(super) fn is_sync_failed_latched(&self) -> bool {
+        self.sync_failed_latched
     }
 
     /// Whether the underlying AOF file requires a snapshot rewrite before appending.
@@ -336,13 +362,11 @@ impl<W: AofBackend> AofLog<W> {
         if self.sync_failed_latched {
             return false;
         }
-        for record in records {
-            if let Err(e) = self.writer.write_record(record) {
-                self.record_write_error(&e);
-                return false;
-            }
-            self.has_pending = true;
+        if let Err(e) = self.writer.write_records(records) {
+            self.record_write_error(&e);
+            return false;
         }
+        self.has_pending = true;
         if self.policy == FsyncPolicy::Always {
             if let Err(e) = self.writer.flush() {
                 self.record_write_error(&e);
@@ -361,6 +385,55 @@ impl<W: AofBackend> AofLog<W> {
         !self.failing()
     }
 
+    /// Durably anchors the live AOF at T0 of a forkless background snapshot by
+    /// writing `[Checkpoint(snapshot_id), ...schema_records]`, flushing, and
+    /// calling `sync_all()`.
+    ///
+    /// Running this before any post-T0 writes and before `.snap.tmp` is renamed
+    /// guarantees that a crash or failed AOF compaction after `.snap` rename
+    /// still recovers every post-T0 write and schema from the live AOF.
+    pub(super) fn anchor_bg_save(
+        &mut self,
+        snapshot_id: u64,
+        schema_records: &[AofRecord],
+    ) -> Result<(), FormatError> {
+        if self.sync_failed_latched {
+            return Err(FormatError::Io(std::io::Error::other(
+                "aof sync failure latched",
+            )));
+        }
+        let mut records = Vec::with_capacity(1 + schema_records.len());
+        records.push(AofRecord::Checkpoint { snapshot_id });
+        records.extend_from_slice(schema_records);
+
+        if let Err(e) = self.writer.write_records(&records) {
+            self.record_write_error(&e);
+            return Err(e);
+        }
+        self.has_pending = true;
+
+        #[cfg(test)]
+        if self.fail_all_flushes || std::mem::take(&mut self.fail_next_flush) {
+            let e = FormatError::Io(std::io::Error::other("simulated aof flush failure"));
+            self.record_write_error(&e);
+            return Err(e);
+        }
+
+        if let Err(e) = self.writer.flush() {
+            self.record_write_error(&e);
+            return Err(e);
+        }
+        self.has_pending = false;
+        self.clear_write_errors();
+
+        if let Err(e) = self.writer.sync_all() {
+            self.record_sync_error(&e);
+            return Err(e);
+        }
+        self.clear_sync_errors();
+        Ok(())
+    }
+
     /// Writes pending buffered records to the OS.
     ///
     /// When nothing is pending, this is a no-op that leaves error state intact
@@ -368,6 +441,12 @@ impl<W: AofBackend> AofLog<W> {
     pub(super) fn flush(&mut self) -> bool {
         if !self.has_pending {
             return !self.failing();
+        }
+        #[cfg(test)]
+        if self.fail_all_flushes || std::mem::take(&mut self.fail_next_flush) {
+            let e = FormatError::Io(std::io::Error::other("simulated aof flush failure"));
+            self.record_write_error(&e);
+            return false;
         }
         match self.writer.flush() {
             Ok(()) => {
@@ -438,18 +517,35 @@ impl<W: AofBackend> AofLog<W> {
             .writer
             .truncate_with_records(snapshot_id, post_truncate)
         {
-            let checkpoint = AofRecord::Checkpoint { snapshot_id };
-            let fallback = self.writer.write_record(&checkpoint).and_then(|()| {
-                for record in post_truncate {
-                    self.writer.write_record(record)?;
-                }
-                self.writer.sync()
-            });
-            if let Err(cp_err) = fallback {
+            let mut fallback_records = Vec::with_capacity(1 + post_truncate.len());
+            fallback_records.push(AofRecord::Checkpoint { snapshot_id });
+            fallback_records.extend_from_slice(post_truncate);
+
+            if let Err(cp_err) = self.writer.write_records(&fallback_records) {
                 warn!(
                     shard_id = self.shard_id,
                     "aof checkpoint after snapshot failed: {cp_err}"
                 );
+            } else {
+                self.has_pending = true;
+                match self.writer.flush() {
+                    Ok(()) => {
+                        self.has_pending = false;
+                        if let Err(sync_err) = self.writer.sync_all() {
+                            warn!(
+                                shard_id = self.shard_id,
+                                "aof checkpoint sync after snapshot failed: {sync_err}"
+                            );
+                            self.record_sync_error(&sync_err);
+                        }
+                    }
+                    Err(flush_err) => {
+                        warn!(
+                            shard_id = self.shard_id,
+                            "aof checkpoint flush after snapshot failed: {flush_err}"
+                        );
+                    }
+                }
             }
             self.record_write_error(&e);
             return Err(e);
@@ -524,6 +620,32 @@ impl<W: AofBackend> AofLog<W> {
     }
 }
 
+impl AofLog<AofWriter> {
+    /// Returns a sendable target for staging a compacted replacement AOF off
+    /// the shard thread in `spawn_blocking`.
+    pub(super) fn rewrite_target(&self) -> AofRewriteTarget {
+        self.writer.rewrite_target()
+    }
+
+    /// Atomically installs a pre-staged `.aof.tmp` replacement file (appending
+    /// any final `tail_records` that arrived while staging ran off-thread).
+    ///
+    /// On success, clears all pending write/sync errors including
+    /// `sync_failed_latched`. On failure, leaves the live AOF untouched (which
+    /// is already anchored at T0 for background snapshots).
+    pub(super) fn install_staged(
+        &mut self,
+        staged: StagedAof,
+        tail_records: &[AofRecord],
+    ) -> Result<(), FormatError> {
+        self.writer.install_staged(staged, tail_records)?;
+        self.has_pending = false;
+        self.sync_failed_latched = false;
+        self.clear_all_errors();
+        Ok(())
+    }
+}
+
 /// Collects a shard's replication records during a burst and publishes them to
 /// replicas as a single [`ReplicationEvent`] at the end of the burst.
 pub(super) struct ReplicationLog {
@@ -555,6 +677,11 @@ impl ReplicationLog {
     /// Returns the offset of the last record pushed.
     pub(super) fn offset(&self) -> u64 {
         self.local_offset
+    }
+
+    /// Returns whether any replication records are buffered for the current burst.
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     /// Appends records from one mutation, advancing the published offset once.
@@ -612,6 +739,7 @@ mod tests {
     #[derive(Default)]
     struct MockBackend {
         fail_write: bool,
+        fail_write_after: Option<usize>,
         fail_flush: bool,
         fail_sync: bool,
         fail_truncate: bool,
@@ -619,6 +747,7 @@ mod tests {
         write_calls: usize,
         flush_calls: usize,
         sync_calls: usize,
+        sync_all_calls: usize,
         truncate_calls: usize,
         last_snapshot_id: Option<u64>,
         records: Vec<AofRecord>,
@@ -637,12 +766,19 @@ mod tests {
             self.rekey_needed
         }
 
-        fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {
-            self.write_calls += 1;
-            if self.fail_write {
-                return Err(io_err());
+        fn write_records(&mut self, records: &[AofRecord]) -> Result<(), FormatError> {
+            let orig_len = self.records.len();
+            for record in records {
+                self.write_calls += 1;
+                let limit_hit = self
+                    .fail_write_after
+                    .is_some_and(|limit| self.write_calls > limit);
+                if self.fail_write || limit_hit {
+                    self.records.truncate(orig_len);
+                    return Err(io_err());
+                }
+                self.records.push(record.clone());
             }
-            self.records.push(record.clone());
             Ok(())
         }
 
@@ -656,6 +792,14 @@ mod tests {
 
         fn sync(&mut self) -> Result<(), FormatError> {
             self.sync_calls += 1;
+            if self.fail_flush || self.fail_sync {
+                return Err(io_err());
+            }
+            Ok(())
+        }
+
+        fn sync_all(&mut self) -> Result<(), FormatError> {
+            self.sync_all_calls += 1;
             if self.fail_flush || self.fail_sync {
                 return Err(io_err());
             }
@@ -942,5 +1086,61 @@ mod tests {
         let event2 = rx2.try_recv().unwrap();
         assert_eq!(event2.offset, 4);
         assert_eq!(event2.records.len(), 2);
+    }
+
+    #[test]
+    fn aof_log_sync_fallback_rolls_back_on_mid_loop_write_failure() {
+        let backend = MockBackend {
+            fail_truncate: true,
+            // Allow only the first record (Checkpoint) of the fallback batch to
+            // succeed; fail on the second record so rollback must trigger.
+            fail_write_after: Some(1),
+            ..MockBackend::default()
+        };
+        let mut log = AofLog::new(backend, FsyncPolicy::Always, 0);
+        log.writer.records.push(sample_del());
+
+        let err = log
+            .reset_after_snapshot(
+                999,
+                &[
+                    AofRecord::Del { key: "s1".into() },
+                    AofRecord::Del { key: "s2".into() },
+                ],
+            )
+            .unwrap_err();
+        assert!(matches!(err, FormatError::Io(_)));
+        assert!(log.failing());
+        // Mid-loop rollback must leave no partial fallback suffix in records.
+        assert_eq!(log.writer.records, vec![sample_del()]);
+        assert!(!log.has_pending);
+    }
+
+    #[test]
+    fn aof_log_anchor_bg_save_syncs_all_and_rolls_back_on_write_error() {
+        let mut log = AofLog::new(MockBackend::default(), FsyncPolicy::EverySec, 0);
+        let schema = AofRecord::Del {
+            key: "schema_marker".into(),
+        };
+        log.anchor_bg_save(777, std::slice::from_ref(&schema))
+            .unwrap();
+        assert_eq!(
+            log.writer.records,
+            vec![AofRecord::Checkpoint { snapshot_id: 777 }, schema.clone()]
+        );
+        assert_eq!(log.writer.flush_calls, 1);
+        assert_eq!(log.writer.sync_all_calls, 1);
+        assert!(!log.has_pending);
+        assert!(!log.failing());
+
+        // Mid-batch write failure during anchor_bg_save rolls back cleanly.
+        log.writer.fail_write_after = Some(log.writer.write_calls + 1);
+        let before_len = log.writer.records.len();
+        assert!(log
+            .anchor_bg_save(888, std::slice::from_ref(&schema))
+            .is_err());
+        assert_eq!(log.writer.records.len(), before_len);
+        assert!(!log.has_pending);
+        assert!(log.failing());
     }
 }

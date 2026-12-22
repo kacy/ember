@@ -31,8 +31,12 @@ VOLUME /data
 
 USER ember
 
+# Clients reach the container over Docker's bridge network (non-loopback),
+# matching docker-compose.yml and helm/ember/values.yaml. Set EMBER_REQUIREPASS
+# (or EMBER_REQUIREPASS_FILE / EMBER_ACLFILE) before exposing in production.
 ENV EMBER_HOST=0.0.0.0 \
-    EMBER_DATA_DIR=/data
+    EMBER_DATA_DIR=/data \
+    EMBER_PROTECTED_MODE=no
 
 EXPOSE 6379
 EXPOSE 6380

@@ -699,6 +699,7 @@ fn stale_role_changed_ignored() {
             repl_offset: 0,
         },
     );
+    g.role_incarnations.insert(remote, 10);
 
     let msg = GossipMessage::Ping {
         seq: 1,
@@ -1710,7 +1711,9 @@ fn role_changed_rejects_self_stale_and_implausible_incarnations() {
     let primary = NodeId::new();
     g.add_seed(remote, test_addr(7001));
 
-    // Self-addressed RoleChanged must never modify local_role, emit events, or relay.
+    // Forged self-addressed RoleChanged must never modify local_role, emit
+    // events, or relay the forged role; instead it refutes by bumping
+    // incarnation past the claim and queueing authoritative local updates.
     let before_inc = g.local_incarnation();
     g.apply_updates(vec![NodeUpdate::RoleChanged {
         node: local,
@@ -1718,7 +1721,32 @@ fn role_changed_rejects_self_stale_and_implausible_incarnations() {
         role: PeerRole::Replica(Some(primary)),
     }]);
     assert_eq!(g.local_role, PeerRole::Primary);
-    assert_eq!(g.local_incarnation(), before_inc);
+    assert_eq!(g.local_incarnation(), before_inc + 2);
+    assert!(g.take_events().is_empty());
+    let refutation = g.collect_updates();
+    assert!(refutation.contains(&NodeUpdate::Alive {
+        node: local,
+        addr: test_addr(7000),
+        incarnation: before_inc + 2,
+    }));
+    assert!(refutation.contains(&NodeUpdate::RoleChanged {
+        node: local,
+        incarnation: before_inc + 2,
+        role: PeerRole::Primary,
+    }));
+    assert!(!refutation
+        .iter()
+        .any(|u| matches!(u, NodeUpdate::RoleChanged { role, .. } if !role.is_primary())));
+    while !g.collect_updates().is_empty() {}
+
+    // A matching self-addressed RoleChanged at <= local_incarnation is a no-op.
+    let current_inc = g.local_incarnation();
+    g.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: local,
+        incarnation: current_inc,
+        role: PeerRole::Primary,
+    }]);
+    assert_eq!(g.local_incarnation(), current_inc);
     assert!(g.take_events().is_empty());
     assert!(g.collect_updates().is_empty());
 
@@ -2010,4 +2038,779 @@ fn empty_or_equal_incarnation_slots_changed_cannot_flip_replica_to_primary() {
         role: PeerRole::Replica(Some(primary)),
     }]);
     assert_eq!(p.members[&node].role, PeerRole::Replica(Some(primary)));
+}
+
+#[test]
+fn honest_stale_welcome_and_slots_changed_cannot_flip_replica_to_primary() {
+    let mut p = engine(7000);
+    let mut b = engine(7001);
+    let mut c = engine(7002);
+    let mut d = engine(7003);
+    let (p_id, b_id, c_id, d_id) = (p.local_id(), b.local_id(), c.local_id(), d.local_id());
+    let other_primary = NodeId::new();
+    let old_slots = vec![SlotRange::new(0, 5460)];
+
+    // 1. P starts as Primary owning [0..=5460] at inc=1, epoch=2; B learns it.
+    b.add_seed(p_id, test_addr(7000));
+    b.apply_updates(vec![NodeUpdate::SlotsChanged {
+        node: p_id,
+        incarnation: 1,
+        config_epoch: 2,
+        slots: old_slots.clone(),
+    }]);
+    assert_eq!(b.members[&p_id].role, PeerRole::Primary);
+    assert_eq!(b.members[&p_id].config_epoch, 2);
+    assert_eq!(b.role_incarnations.get(&p_id).copied(), Some(1));
+
+    // 2. P relinquishes its slots and becomes Replica(other_primary) at inc=2.
+    //    D learns P's replica role while still having config_epoch=0 for P;
+    //    B misses this transition and remains stale.
+    let rep_inc = p.bump_incarnation();
+    assert_eq!(rep_inc, 2);
+    p.queue_role_update(p_id, rep_inc, PeerRole::Replica(Some(other_primary)));
+
+    d.add_seed(p_id, test_addr(7000));
+    d.add_seed(b_id, test_addr(7001));
+    d.add_seed(c_id, test_addr(7002));
+    d.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: p_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(other_primary)),
+    }]);
+    assert_eq!(
+        d.members[&p_id].role,
+        PeerRole::Replica(Some(other_primary))
+    );
+    assert_eq!(d.members[&p_id].config_epoch, 0);
+    d.take_events();
+    while !d.collect_updates().is_empty() {}
+
+    // 3. P refutes a suspicion -> Alive(P, inc=3). C receives Alive(P, 3) first,
+    //    then joins stale B and processes B's Welcome advertising P as Primary at
+    //    inc=1, epoch=2, slots=[0..=5460].
+    p.handle_message(
+        GossipMessage::Ping {
+            seq: 1,
+            sender: c_id,
+            repl_offset: 0,
+            updates: vec![NodeUpdate::Dead {
+                node: p_id,
+                incarnation: rep_inc,
+            }],
+        },
+        test_addr(7002),
+    );
+    let alive_inc = p.local_incarnation();
+    assert_eq!(alive_inc, 3);
+
+    c.add_seed(p_id, test_addr(7000));
+    c.add_seed(b_id, test_addr(7001));
+    c.apply_updates(vec![NodeUpdate::Alive {
+        node: p_id,
+        addr: test_addr(7000),
+        incarnation: alive_inc,
+    }]);
+    while !c.collect_updates().is_empty() {}
+
+    let welcomes_for_c = b.handle_message(c.create_join_message(), test_addr(7002));
+    for (_, welcome) in welcomes_for_c {
+        c.handle_message(welcome, test_addr(7001));
+    }
+
+    // C must NEVER stamp a relayed SlotsChanged for P with member.incarnation (3),
+    // and when info.incarnation (1) < member.incarnation (3) must not relay it.
+    let c_queued = c.collect_updates();
+    assert!(
+        !c_queued
+            .iter()
+            .any(|u| matches!(u, NodeUpdate::SlotsChanged { node, .. } if *node == p_id)),
+        "stale Welcome behind liveness incarnation must not relay SlotsChanged: {c_queued:?}"
+    );
+    d.apply_updates(c_queued);
+    assert_eq!(
+        d.members[&p_id].role,
+        PeerRole::Replica(Some(other_primary))
+    );
+    assert!(d.members[&p_id].slots.is_empty());
+    assert!(d.take_events().is_empty());
+
+    // 4. Even when a fresh peer C2 has NOT seen Alive(P, 3) and relays SlotsChanged
+    //    from B's Welcome, it must stamp info.incarnation (1), so D rejects it.
+    let mut c2 = engine(7004);
+    c2.add_seed(p_id, test_addr(7000));
+    c2.add_seed(b_id, test_addr(7001));
+    let welcomes_for_c2 = b.handle_message(c2.create_join_message(), test_addr(7004));
+    for (_, welcome) in welcomes_for_c2 {
+        c2.handle_message(welcome, test_addr(7001));
+    }
+    let c2_queued = c2.collect_updates();
+    assert!(c2_queued.contains(&NodeUpdate::SlotsChanged {
+        node: p_id,
+        incarnation: 1,
+        config_epoch: 2,
+        slots: old_slots.clone(),
+    }));
+    d.apply_updates(c2_queued);
+    assert_eq!(
+        d.members[&p_id].role,
+        PeerRole::Replica(Some(other_primary))
+    );
+    assert!(d.members[&p_id].slots.is_empty());
+    assert!(d.take_events().is_empty());
+
+    // 5. Direct SlotsChanged at equal role_inc (2) with a strictly higher stale
+    //    config_epoch (5 > 0) must NOT flip D's known replica back to Primary.
+    d.apply_updates(vec![NodeUpdate::SlotsChanged {
+        node: p_id,
+        incarnation: rep_inc,
+        config_epoch: 5,
+        slots: old_slots.clone(),
+    }]);
+    assert_eq!(
+        d.members[&p_id].role,
+        PeerRole::Replica(Some(other_primary))
+    );
+    assert!(d.members[&p_id].slots.is_empty());
+    assert_eq!(d.members[&p_id].config_epoch, 0);
+    assert!(d.take_events().is_empty());
+    assert!(d.collect_updates().is_empty());
+
+    // 6. Stale Welcome delivered directly from B to D must not emit SlotsChanged
+    //    or RoleChanged for P (which would flip P to Primary in ClusterState) or
+    //    mutate D's slots.
+    let welcomes_for_d = b.handle_message(d.create_join_message(), test_addr(7003));
+    for (_, welcome) in welcomes_for_d {
+        d.handle_message(welcome, test_addr(7001));
+    }
+    assert_eq!(
+        d.members[&p_id].role,
+        PeerRole::Replica(Some(other_primary))
+    );
+    assert!(d.members[&p_id].slots.is_empty());
+    assert_eq!(d.members[&p_id].config_epoch, 0);
+    let d_events = d.take_events();
+    assert!(
+        !d_events.iter().any(|e| matches!(
+            e,
+            GossipEvent::SlotsChanged { node, .. } | GossipEvent::RoleChanged { node, .. }
+                if *node == p_id
+        )),
+        "stale Welcome must not emit SlotsChanged or RoleChanged for P: {d_events:?}"
+    );
+    let d_queued = d.collect_updates();
+    assert!(
+        !d_queued.iter().any(|u| matches!(
+            u,
+            NodeUpdate::SlotsChanged { node, .. } | NodeUpdate::RoleChanged { node, .. }
+                if *node == p_id
+        )),
+        "stale Welcome must not relay SlotsChanged or RoleChanged for P: {d_queued:?}"
+    );
+
+    // Suppress unused variable warning for d_id.
+    let _ = d_id;
+}
+
+#[test]
+fn alive_refutation_before_role_changed_or_welcome_still_converges_to_replica() {
+    let mut r = engine(7000);
+    let mut seed = engine(7001);
+    let mut peer_a = engine(7002);
+    let mut peer_b = engine(7003);
+    let (r_id, seed_id, a_id, b_id) = (
+        r.local_id(),
+        seed.local_id(),
+        peer_a.local_id(),
+        peer_b.local_id(),
+    );
+    let primary_id = NodeId::new();
+
+    seed.add_seed(r_id, test_addr(7000));
+    peer_a.add_seed(r_id, test_addr(7000));
+    peer_b.add_seed(r_id, test_addr(7000));
+    peer_b.add_seed(seed_id, test_addr(7001));
+
+    // R transitions to Replica at inc=2; seed learns it.
+    let rep_inc = r.bump_incarnation();
+    assert_eq!(rep_inc, 2);
+    r.queue_role_update(r_id, rep_inc, PeerRole::Replica(Some(primary_id)));
+    seed.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(primary_id)),
+    }]);
+    assert_eq!(seed.role_incarnations.get(&r_id).copied(), Some(2));
+
+    // R refutes a suspicion -> Alive(R, inc=3) arrives at seed, peer_a, and peer_b
+    // BEFORE peer_a or peer_b learns RoleChanged(R, inc=2, Replica).
+    r.handle_message(
+        GossipMessage::Ping {
+            seq: 1,
+            sender: a_id,
+            repl_offset: 0,
+            updates: vec![NodeUpdate::Suspect {
+                node: r_id,
+                incarnation: rep_inc,
+            }],
+        },
+        test_addr(7002),
+    );
+    let alive_inc = r.local_incarnation();
+    assert_eq!(alive_inc, 3);
+
+    let alive = NodeUpdate::Alive {
+        node: r_id,
+        addr: test_addr(7000),
+        incarnation: alive_inc,
+    };
+    seed.apply_updates(vec![alive.clone()]);
+    peer_a.apply_updates(vec![alive.clone()]);
+    peer_b.apply_updates(vec![alive]);
+    assert_eq!(peer_a.members[&r_id].incarnation, 3);
+    assert_eq!(peer_b.members[&r_id].incarnation, 3);
+    while !peer_a.collect_updates().is_empty() {}
+    while !peer_b.collect_updates().is_empty() {}
+
+    // 1. RoleChanged(R, inc=2, Replica) arriving after Alive(R, inc=3) converges peer_a
+    //    to Replica without lowering liveness incarnation.
+    peer_a.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(primary_id)),
+    }]);
+    assert_eq!(
+        peer_a.members[&r_id].role,
+        PeerRole::Replica(Some(primary_id))
+    );
+    assert_eq!(peer_a.members[&r_id].incarnation, 3);
+    assert_eq!(peer_a.role_incarnations.get(&r_id).copied(), Some(2));
+    assert!(peer_a.take_events().contains(&GossipEvent::RoleChanged {
+        node: r_id,
+        role: PeerRole::Replica(Some(primary_id)),
+    }));
+    assert!(peer_a.collect_updates().contains(&NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(primary_id)),
+    }));
+
+    // 2. Welcome from seed (which advertises R's role_inc=2 despite liveness inc=3)
+    //    arriving after Alive(R, inc=3) converges peer_b to Replica without lowering
+    //    liveness incarnation.
+    let welcomes = seed.handle_message(peer_b.create_join_message(), test_addr(7003));
+    for (_, welcome) in welcomes {
+        peer_b.handle_message(welcome, test_addr(7001));
+    }
+    assert_eq!(
+        peer_b.members[&r_id].role,
+        PeerRole::Replica(Some(primary_id))
+    );
+    assert_eq!(peer_b.members[&r_id].incarnation, 3);
+    assert_eq!(peer_b.role_incarnations.get(&r_id).copied(), Some(2));
+    assert!(peer_b.take_events().contains(&GossipEvent::RoleChanged {
+        node: r_id,
+        role: PeerRole::Replica(Some(primary_id)),
+    }));
+    assert!(peer_b.collect_updates().contains(&NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(primary_id)),
+    }));
+
+    // 3. Stale or equal-role_inc conflicting RoleChanged cannot revert either peer.
+    peer_a.take_events();
+    while !peer_a.collect_updates().is_empty() {}
+    for stale_inc in [1, rep_inc] {
+        peer_a.apply_updates(vec![NodeUpdate::RoleChanged {
+            node: r_id,
+            incarnation: stale_inc,
+            role: PeerRole::Primary,
+        }]);
+        assert_eq!(
+            peer_a.members[&r_id].role,
+            PeerRole::Replica(Some(primary_id))
+        );
+        assert!(peer_a.take_events().is_empty());
+        assert!(peer_a.collect_updates().is_empty());
+    }
+
+    let _ = b_id;
+}
+
+#[test]
+fn add_known_node_after_restart_advertises_and_relays_persisted_roles() {
+    let mut restarted = engine(7000);
+    let mut joiner = engine(7001);
+    let mut peer = engine(7002);
+    let mut existing = engine(7003);
+
+    let restarted_id = restarted.local_id();
+    let primary_id = NodeId::new();
+    let replica_id = NodeId::new();
+
+    // Simulate restart restoring persisted primary and replica via add_known_node.
+    restarted.add_known_node(
+        primary_id,
+        test_addr(7010),
+        PeerRole::Primary,
+        vec![SlotRange::new(0, 5460)],
+        2,
+    );
+    restarted.add_known_node(
+        replica_id,
+        test_addr(7011),
+        PeerRole::Replica(Some(primary_id)),
+        vec![],
+        0,
+    );
+    assert!(
+        restarted
+            .role_incarnations
+            .get(&replica_id)
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        restarted
+            .role_incarnations
+            .get(&primary_id)
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    // 1. Fresh joiner receives Welcome with non-zero incarnation for the persisted
+    //    replica and relays RoleChanged to other peers.
+    joiner.add_seed(restarted_id, test_addr(7000));
+    let welcomes = restarted.handle_message(joiner.create_join_message(), test_addr(7001));
+    let GossipMessage::Welcome { members, .. } = &welcomes[0].1 else {
+        panic!("expected Welcome");
+    };
+    let replica_info = members
+        .iter()
+        .find(|m| m.id == replica_id)
+        .expect("persisted replica must be present in Welcome");
+    let replica_welcome_inc = replica_info.incarnation;
+    assert!(replica_welcome_inc >= 1);
+    assert_eq!(replica_info.role, PeerRole::Replica(Some(primary_id)));
+
+    for (_, welcome) in welcomes {
+        joiner.handle_message(welcome, test_addr(7000));
+    }
+    assert_eq!(
+        joiner.members[&replica_id].role,
+        PeerRole::Replica(Some(primary_id))
+    );
+    assert!(
+        joiner
+            .role_incarnations
+            .get(&replica_id)
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+    let relayed = joiner.collect_updates();
+    assert!(relayed.contains(&NodeUpdate::RoleChanged {
+        node: replica_id,
+        incarnation: replica_welcome_inc,
+        role: PeerRole::Replica(Some(primary_id)),
+    }));
+
+    // 2. Peer that already saw Alive(replica, inc=3) converges from joiner's relay.
+    peer.add_seed(replica_id, test_addr(7011));
+    peer.apply_updates(vec![NodeUpdate::Alive {
+        node: replica_id,
+        addr: test_addr(7011),
+        incarnation: 3,
+    }]);
+    peer.apply_updates(relayed);
+    assert_eq!(
+        peer.members[&replica_id].role,
+        PeerRole::Replica(Some(primary_id))
+    );
+    assert_eq!(peer.members[&replica_id].incarnation, 3);
+
+    // 3. Peer that already had replica_id as default Primary (role_inc=0) converges
+    //    directly from restarted's Welcome and relays RoleChanged.
+    existing.add_seed(restarted_id, test_addr(7000));
+    existing.add_seed(replica_id, test_addr(7011));
+    let welcomes = restarted.handle_message(existing.create_join_message(), test_addr(7003));
+    for (_, welcome) in welcomes {
+        existing.handle_message(welcome, test_addr(7000));
+    }
+    assert_eq!(
+        existing.members[&replica_id].role,
+        PeerRole::Replica(Some(primary_id))
+    );
+    assert!(existing.collect_updates().iter().any(|u| matches!(
+        u,
+        NodeUpdate::RoleChanged { node, role, .. }
+            if *node == replica_id && *role == PeerRole::Replica(Some(primary_id))
+    )));
+
+    // 4. A subsequent legitimate promotion of replica_id at inc=2 overrides the
+    //    restored role_inc=1 cleanly on restarted and joiner.
+    let promo = NodeUpdate::SlotsChanged {
+        node: replica_id,
+        incarnation: 2,
+        config_epoch: 3,
+        slots: vec![SlotRange::new(0, 5460)],
+    };
+    restarted.apply_updates(vec![promo.clone()]);
+    joiner.apply_updates(vec![promo]);
+    assert_eq!(restarted.members[&replica_id].role, PeerRole::Primary);
+    assert_eq!(joiner.members[&replica_id].role, PeerRole::Primary);
+}
+
+#[test]
+fn forged_self_role_alive_and_slots_updates_trigger_refutation_and_heal_peers() {
+    let mut victim = engine(7000);
+    let mut peer = engine(7001);
+    let (victim_id, peer_id) = (victim.local_id(), peer.local_id());
+    let slots = vec![SlotRange::new(0, 5460)];
+
+    victim.set_local_slots(slots.clone(), 2);
+    victim.add_seed(peer_id, test_addr(7001));
+    peer.add_seed(victim_id, test_addr(7000));
+    peer.apply_updates(vec![NodeUpdate::SlotsChanged {
+        node: victim_id,
+        incarnation: 1,
+        config_epoch: 2,
+        slots: slots.clone(),
+    }]);
+    peer.take_events();
+    while !peer.collect_updates().is_empty() {}
+
+    // 1. Forged RoleChanged at the MAX_INCARNATION_JUMP boundary demotes victim
+    //    on honest peer; victim refutes and restores peer to Primary + slots.
+    let forged_role_inc = victim.local_incarnation() + MAX_INCARNATION_JUMP;
+    let forged_role = NodeUpdate::RoleChanged {
+        node: victim_id,
+        incarnation: forged_role_inc,
+        role: PeerRole::Replica(None),
+    };
+    peer.apply_updates(vec![forged_role.clone()]);
+    assert_eq!(peer.members[&victim_id].role, PeerRole::Replica(None));
+    assert_eq!(peer.members[&victim_id].incarnation, forged_role_inc);
+    peer.take_events();
+    while !peer.collect_updates().is_empty() {}
+
+    victim.apply_updates(vec![forged_role]);
+    let expected_inc = forged_role_inc + 1;
+    assert_eq!(victim.local_role, PeerRole::Primary);
+    assert_eq!(victim.local_incarnation(), expected_inc);
+    assert!(victim.take_events().is_empty());
+    let refutation = victim.collect_updates();
+    assert!(refutation.contains(&NodeUpdate::Alive {
+        node: victim_id,
+        addr: test_addr(7000),
+        incarnation: expected_inc,
+    }));
+    assert!(refutation.contains(&NodeUpdate::RoleChanged {
+        node: victim_id,
+        incarnation: expected_inc,
+        role: PeerRole::Primary,
+    }));
+    assert!(refutation.contains(&NodeUpdate::SlotsChanged {
+        node: victim_id,
+        incarnation: expected_inc,
+        config_epoch: 2,
+        slots: slots.clone(),
+    }));
+
+    peer.apply_updates(refutation);
+    assert_eq!(peer.members[&victim_id].role, PeerRole::Primary);
+    assert_eq!(peer.members[&victim_id].incarnation, expected_inc);
+    assert_eq!(peer.members[&victim_id].slots, slots);
+    assert_eq!(peer.members[&victim_id].config_epoch, 2);
+
+    // 2. Forged Alive targeting victim with higher incarnation and spoofed addr
+    //    triggers refutation with victim's true address and role.
+    while !victim.collect_updates().is_empty() {}
+    let forged_alive_inc = victim.local_incarnation() + 50;
+    let forged_alive = NodeUpdate::Alive {
+        node: victim_id,
+        addr: test_addr(9999),
+        incarnation: forged_alive_inc,
+    };
+    peer.apply_updates(vec![forged_alive.clone()]);
+    assert_eq!(peer.members[&victim_id].incarnation, forged_alive_inc);
+    assert_eq!(peer.members[&victim_id].addr, test_addr(7000));
+
+    victim.apply_updates(vec![forged_alive]);
+    let after_alive_inc = forged_alive_inc + 1;
+    assert_eq!(victim.local_incarnation(), after_alive_inc);
+    let alive_refutation = victim.collect_updates();
+    assert!(alive_refutation.contains(&NodeUpdate::Alive {
+        node: victim_id,
+        addr: test_addr(7000),
+        incarnation: after_alive_inc,
+    }));
+    assert!(alive_refutation.contains(&NodeUpdate::RoleChanged {
+        node: victim_id,
+        incarnation: after_alive_inc,
+        role: PeerRole::Primary,
+    }));
+    peer.apply_updates(alive_refutation);
+    assert_eq!(peer.members[&victim_id].incarnation, after_alive_inc);
+    assert_eq!(peer.members[&victim_id].addr, test_addr(7000));
+    assert_eq!(peer.members[&victim_id].role, PeerRole::Primary);
+
+    // 3. Forged SlotsChanged with higher incarnation, inflated config_epoch, and
+    //    empty slots wipes victim's slots on peer; victim refutes WITHOUT
+    //    corrupting its local_config_epoch and restores peer even if Alive
+    //    arrives before SlotsChanged.
+    while !victim.collect_updates().is_empty() {}
+    let forged_slots_inc = victim.local_incarnation() + 25;
+    let forged_slots = NodeUpdate::SlotsChanged {
+        node: victim_id,
+        incarnation: forged_slots_inc,
+        config_epoch: 500,
+        slots: vec![],
+    };
+    peer.apply_updates(vec![forged_slots.clone()]);
+    assert!(peer.members[&victim_id].slots.is_empty());
+    assert_eq!(peer.members[&victim_id].config_epoch, 500);
+
+    victim.apply_updates(vec![forged_slots]);
+    let after_slots_inc = forged_slots_inc + 1;
+    assert_eq!(victim.local_incarnation(), after_slots_inc);
+    assert_eq!(
+        victim.local_config_epoch, 2,
+        "forged SlotsChanged must not corrupt local_config_epoch"
+    );
+    let slots_refutation = victim.collect_updates();
+    // Deliver Alive and RoleChanged BEFORE SlotsChanged to verify ordering independence.
+    let mut ordered = Vec::new();
+    for u in &slots_refutation {
+        if matches!(u, NodeUpdate::Alive { .. } | NodeUpdate::RoleChanged { .. }) {
+            ordered.push(u.clone());
+        }
+    }
+    for u in &slots_refutation {
+        if matches!(u, NodeUpdate::SlotsChanged { .. }) {
+            ordered.push(u.clone());
+        }
+    }
+    peer.apply_updates(ordered);
+    assert_eq!(peer.members[&victim_id].role, PeerRole::Primary);
+    assert_eq!(peer.members[&victim_id].incarnation, after_slots_inc);
+    assert_eq!(peer.members[&victim_id].slots, slots);
+    assert_eq!(peer.members[&victim_id].config_epoch, 2);
+
+    // 4. Forged SlotsChanged claiming non-empty slots for a Replica victim
+    //    refutes with Alive + RoleChanged(Replica) and NEVER queues SlotsChanged.
+    let mut rep_victim = engine(7010);
+    let mut rep_peer = engine(7011);
+    let rep_id = rep_victim.local_id();
+    let master_id = NodeId::new();
+    let rep_inc = rep_victim.bump_incarnation();
+    rep_victim.queue_role_update(rep_id, rep_inc, PeerRole::Replica(Some(master_id)));
+    while !rep_victim.collect_updates().is_empty() {}
+    rep_peer.add_seed(rep_id, test_addr(7010));
+    rep_peer.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: rep_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(master_id)),
+    }]);
+
+    let forged_promo = NodeUpdate::SlotsChanged {
+        node: rep_id,
+        incarnation: rep_inc + 10,
+        config_epoch: 10,
+        slots: slots.clone(),
+    };
+    rep_peer.apply_updates(vec![forged_promo.clone()]);
+    assert_eq!(rep_peer.members[&rep_id].role, PeerRole::Primary);
+
+    rep_victim.apply_updates(vec![forged_promo]);
+    assert_eq!(rep_victim.local_role, PeerRole::Replica(Some(master_id)));
+    assert_eq!(rep_victim.local_incarnation(), rep_inc + 11);
+    let rep_refute = rep_victim.collect_updates();
+    assert!(!rep_refute
+        .iter()
+        .any(|u| matches!(u, NodeUpdate::SlotsChanged { node, .. } if *node == rep_id)));
+    rep_peer.apply_updates(rep_refute);
+    assert_eq!(
+        rep_peer.members[&rep_id].role,
+        PeerRole::Replica(Some(master_id))
+    );
+    assert!(rep_peer.members[&rep_id].slots.is_empty());
+
+    // 5. Post-packet-loss recovery: if forged RoleChanged only reached peer2 and
+    //    its dissemination burst was dropped, victim's next routine Ping gets a
+    //    refutation hint in Ack and heals peer2 on the following exchange.
+    let mut peer2 = engine(7012);
+    // Register a CLUSTER MEET placeholder seed so Welcome introduces victim_id fresh.
+    peer2.add_seed(NodeId::new(), test_addr(7000));
+    let welcomes = victim.handle_message(peer2.create_join_message(), test_addr(7012));
+    for (_, welcome) in welcomes {
+        peer2.handle_message(welcome, test_addr(7000));
+    }
+    assert_eq!(peer2.members[&victim_id].role, PeerRole::Primary);
+    assert_eq!(peer2.members[&victim_id].slots, slots);
+    let silent_forged_inc = victim.local_incarnation() + 20;
+    peer2.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: victim_id,
+        incarnation: silent_forged_inc,
+        role: PeerRole::Replica(None),
+    }]);
+    while !peer2.collect_updates().is_empty() {}
+    while !victim.collect_updates().is_empty() {}
+    assert_eq!(peer2.members[&victim_id].role, PeerRole::Replica(None));
+
+    let ping_updates = victim.updates_for(peer2.local_id());
+    let acks = peer2.handle_message(
+        GossipMessage::Ping {
+            seq: 10,
+            sender: victim_id,
+            repl_offset: 0,
+            updates: ping_updates,
+        },
+        test_addr(7000),
+    );
+    for (_, ack) in acks {
+        victim.handle_message(ack, test_addr(7012));
+    }
+    assert_eq!(victim.local_incarnation(), silent_forged_inc + 1);
+    let heal_updates = victim.updates_for(peer2.local_id());
+    peer2.handle_message(
+        GossipMessage::Ping {
+            seq: 11,
+            sender: victim_id,
+            repl_offset: 0,
+            updates: heal_updates,
+        },
+        test_addr(7000),
+    );
+    assert_eq!(peer2.members[&victim_id].role, PeerRole::Primary);
+    assert_eq!(peer2.members[&victim_id].slots, slots);
+    assert_eq!(peer2.members[&victim_id].incarnation, silent_forged_inc + 1);
+
+    // 6. Implausible self-targeted forged updates past MAX_INCARNATION_JUMP are
+    //    rejected without raising local_incarnation.
+    while !victim.collect_updates().is_empty() {}
+    let before = victim.local_incarnation();
+    let too_far = before + MAX_INCARNATION_JUMP + 1;
+    victim.apply_updates(vec![
+        NodeUpdate::RoleChanged {
+            node: victim_id,
+            incarnation: too_far,
+            role: PeerRole::Replica(None),
+        },
+        NodeUpdate::Alive {
+            node: victim_id,
+            addr: test_addr(9999),
+            incarnation: too_far,
+        },
+        NodeUpdate::SlotsChanged {
+            node: victim_id,
+            incarnation: too_far,
+            config_epoch: 999,
+            slots: vec![],
+        },
+    ]);
+    assert_eq!(victim.local_incarnation(), before);
+    assert!(victim.collect_updates().is_empty());
+}
+
+#[test]
+fn legitimate_failover_promotion_converges_across_cluster_and_resists_stale_updates() {
+    let mut replica = engine(7000);
+    let mut voter1 = engine(7001);
+    let mut voter2 = engine(7002);
+    let replica_id = replica.local_id();
+    let primary_id = NodeId::new();
+    let promoted_slots = vec![SlotRange::new(0, 5460)];
+
+    voter1.add_seed(replica_id, test_addr(7000));
+    voter2.add_seed(replica_id, test_addr(7000));
+
+    // Replica starts as Replica(primary_id) at inc=2 on both voters.
+    let rep_inc = replica.bump_incarnation();
+    assert_eq!(rep_inc, 2);
+    replica.queue_role_update(replica_id, rep_inc, PeerRole::Replica(Some(primary_id)));
+    let rep_update = NodeUpdate::RoleChanged {
+        node: replica_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(primary_id)),
+    };
+    voter1.apply_updates(vec![rep_update.clone()]);
+    voter2.apply_updates(vec![rep_update.clone()]);
+
+    // Intervening Alive refutation raises replica to inc=3 on voter1.
+    replica.handle_message(
+        GossipMessage::Ping {
+            seq: 1,
+            sender: voter1.local_id(),
+            repl_offset: 0,
+            updates: vec![NodeUpdate::Suspect {
+                node: replica_id,
+                incarnation: rep_inc,
+            }],
+        },
+        test_addr(7001),
+    );
+    let alive_inc = replica.local_incarnation();
+    assert_eq!(alive_inc, 3);
+    voter1.apply_updates(vec![NodeUpdate::Alive {
+        node: replica_id,
+        addr: test_addr(7000),
+        incarnation: alive_inc,
+    }]);
+    voter1.take_events();
+    voter2.take_events();
+
+    // Legitimate failover promotion (mirrors failover.rs::announce_promotion):
+    // bump incarnation first, queue RoleChanged(Primary), then set_local_slots
+    // and send SlotsAnnounce at the bumped incarnation.
+    let promo_inc = replica.bump_incarnation();
+    assert_eq!(promo_inc, 4);
+    replica.queue_role_update(replica_id, promo_inc, PeerRole::Primary);
+    replica.set_local_slots(promoted_slots.clone(), 3);
+
+    let slots_announce = GossipMessage::SlotsAnnounce {
+        sender: replica_id,
+        incarnation: promo_inc,
+        config_epoch: 3,
+        slots: promoted_slots.clone(),
+    };
+    let role_promo = NodeUpdate::RoleChanged {
+        node: replica_id,
+        incarnation: promo_inc,
+        role: PeerRole::Primary,
+    };
+
+    // Voter 1 receives SlotsAnnounce BEFORE RoleChanged (even after Alive(3)).
+    voter1.handle_message(slots_announce.clone(), test_addr(7000));
+    assert_eq!(voter1.members[&replica_id].role, PeerRole::Primary);
+    assert_eq!(voter1.members[&replica_id].slots, promoted_slots);
+    assert_eq!(voter1.members[&replica_id].config_epoch, 3);
+    assert_eq!(voter1.members[&replica_id].incarnation, promo_inc);
+    assert!(voter1.take_events().contains(&GossipEvent::SlotsChanged {
+        node: replica_id,
+        slots: promoted_slots.clone(),
+        config_epoch: 3,
+    }));
+    voter1.apply_updates(vec![role_promo.clone()]);
+    assert_eq!(voter1.members[&replica_id].role, PeerRole::Primary);
+
+    // Voter 2 receives RoleChanged BEFORE SlotsAnnounce.
+    voter2.apply_updates(vec![role_promo]);
+    assert_eq!(voter2.members[&replica_id].role, PeerRole::Primary);
+    voter2.handle_message(slots_announce, test_addr(7000));
+    assert_eq!(voter2.members[&replica_id].role, PeerRole::Primary);
+    assert_eq!(voter2.members[&replica_id].slots, promoted_slots);
+    assert_eq!(voter2.members[&replica_id].config_epoch, 3);
+
+    // Delayed old RoleChanged(Replica, inc=2) cannot demote either voter.
+    voter1.take_events();
+    voter2.take_events();
+    voter1.apply_updates(vec![rep_update.clone()]);
+    voter2.apply_updates(vec![rep_update]);
+    assert_eq!(voter1.members[&replica_id].role, PeerRole::Primary);
+    assert_eq!(voter2.members[&replica_id].role, PeerRole::Primary);
+    assert!(voter1.take_events().is_empty());
+    assert!(voter2.take_events().is_empty());
 }
