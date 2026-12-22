@@ -134,8 +134,9 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
         Command::Subscribe { channels }
         | Command::Unsubscribe { channels }
         | Command::PubSubNumSub { channels } => channels.iter().find_map(|ch| check_channel(ch)),
-        Command::PSubscribe { patterns } => patterns.iter().find_map(|pat| check_pattern(pat)),
-        Command::PUnsubscribe { patterns } => patterns.iter().find_map(|pat| check_channel(pat)),
+        Command::PSubscribe { patterns } | Command::PUnsubscribe { patterns } => {
+            patterns.iter().find_map(|pat| check_pattern(pat))
+        }
         Command::Set { value, .. }
         | Command::Append { value, .. }
         | Command::GetSet { value, .. }
@@ -179,10 +180,29 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
             check_total,
         ),
         Command::PfAdd { elements, .. } => check_bulk_items(
-            elements.iter().map(|e| (e.len(), e.len())),
+            elements.iter().map(|e| {
+                (
+                    e.len(),
+                    e.len().saturating_add(std::mem::size_of::<bytes::Bytes>()),
+                )
+            }),
             check_val,
             check_total,
         ),
+        Command::PfCount { keys } => {
+            let total = keys.iter().fold(0usize, |acc, k| {
+                acc.saturating_add(k.len().saturating_add(std::mem::size_of::<String>()))
+            });
+            check_total(total)
+        }
+        Command::PfMerge { dest, sources } => {
+            let total = std::iter::once(dest)
+                .chain(sources.iter())
+                .fold(0usize, |acc, k| {
+                    acc.saturating_add(k.len().saturating_add(std::mem::size_of::<String>()))
+                });
+            check_total(total)
+        }
         Command::ZAdd { members, .. } => check_bulk_items(
             members.iter().map(|(_, m)| (m.len(), m.len())),
             check_val,
@@ -480,6 +500,9 @@ mod tests {
                 pattern: Some(long_pat.clone()),
             },
             Command::PSubscribe {
+                patterns: vec![long_pat.clone()],
+            },
+            Command::PUnsubscribe {
                 patterns: vec![long_pat],
             },
         ];
@@ -503,9 +526,6 @@ mod tests {
             },
             Command::Unsubscribe {
                 channels: vec![long_ch.clone()],
-            },
-            Command::PUnsubscribe {
-                patterns: vec![long_ch.clone()],
             },
             Command::Publish {
                 channel: long_ch,
@@ -616,5 +636,73 @@ mod tests {
         };
         let err = validate_command_sizes(&over_limit, &limits).unwrap();
         assert!(matches!(err, Frame::Error(ref msg) if msg.contains("client name length")));
+    }
+
+    #[test]
+    fn punsubscribe_enforces_pattern_limit_not_channel_limit() {
+        let mut limits = default_limits();
+        limits.max_pattern_len = 64;
+        // Shorter than MAX_CHANNEL_LEN (4096) but longer than max_pattern_len (64).
+        let cmd = Command::PUnsubscribe {
+            patterns: vec!["p".repeat(65)],
+        };
+        let err = validate_command_sizes(&cmd, &limits).unwrap();
+        assert!(matches!(err, Frame::Error(ref msg) if msg.contains("pattern length")));
+
+        let ok_cmd = Command::PUnsubscribe {
+            patterns: vec!["p".repeat(64)],
+        };
+        assert!(validate_command_sizes(&ok_cmd, &limits).is_none());
+    }
+
+    #[test]
+    fn pfadd_charges_per_element_overhead_for_empty_elements() {
+        let limits = test_limits(DEFAULT_MAX_KEY_LEN, 1024, 1024);
+        let elem_overhead = std::mem::size_of::<Bytes>();
+        let max_empty = 1024 / elem_overhead;
+
+        let ok_cmd = Command::PfAdd {
+            key: "hll".into(),
+            elements: vec![Bytes::new(); max_empty],
+        };
+        assert!(validate_command_sizes(&ok_cmd, &limits).is_none());
+
+        let spam_cmd = Command::PfAdd {
+            key: "hll".into(),
+            elements: vec![Bytes::new(); max_empty + 1],
+        };
+        let err = validate_command_sizes(&spam_cmd, &limits).unwrap();
+        assert!(matches!(err, Frame::Error(ref msg) if msg.contains("command payload")));
+    }
+
+    #[test]
+    fn pfcount_and_pfmerge_enforce_cumulative_key_memory_limit() {
+        let limits = test_limits(128, 1024, 256);
+
+        // Each individual key is <= max_key_len (128), but their combined size
+        // exceeds max_command_memory (256).
+        let pfcount_ok = Command::PfCount {
+            keys: vec!["a".repeat(32), "b".repeat(32)],
+        };
+        assert!(validate_command_sizes(&pfcount_ok, &limits).is_none());
+
+        let pfcount_over = Command::PfCount {
+            keys: vec!["k".repeat(100); 3],
+        };
+        let err = validate_command_sizes(&pfcount_over, &limits).unwrap();
+        assert!(matches!(err, Frame::Error(ref msg) if msg.contains("command payload")));
+
+        let pfmerge_ok = Command::PfMerge {
+            dest: "d".repeat(32),
+            sources: vec!["s".repeat(32)],
+        };
+        assert!(validate_command_sizes(&pfmerge_ok, &limits).is_none());
+
+        let pfmerge_over = Command::PfMerge {
+            dest: "d".repeat(100),
+            sources: vec!["s".repeat(100), "t".repeat(100)],
+        };
+        let err = validate_command_sizes(&pfmerge_over, &limits).unwrap();
+        assert!(matches!(err, Frame::Error(ref msg) if msg.contains("command payload")));
     }
 }

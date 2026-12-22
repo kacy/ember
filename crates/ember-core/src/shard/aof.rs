@@ -172,11 +172,10 @@ pub fn from_aof_record(record: AofRecord) -> Option<ShardRequest> {
         }),
         AofRecord::FlushAll => Some(ShardRequest::FlushDb),
         AofRecord::Checkpoint { .. } => None,
-        AofRecord::Restore { key, ttl_ms, data } => Some(ShardRequest::RestoreKey {
+        AofRecord::Restore { key, ttl_ms, data } => Some(ShardRequest::ReplicateRestoreKey {
             key,
-            ttl_ms,
+            ttl: (ttl_ms > 0).then(|| Duration::from_millis(ttl_ms)),
             data,
-            replace: true,
         }),
         #[cfg(feature = "vector")]
         AofRecord::VAdd {
@@ -227,6 +226,7 @@ pub fn from_aof_record(record: AofRecord) -> Option<ShardRequest> {
 pub(super) trait AofBackend {
     fn needs_rewrite(&self) -> bool;
     fn needs_rekey(&self) -> bool;
+    fn is_frame_limit_reached(&self) -> bool;
     fn write_records(&mut self, records: &[AofRecord]) -> Result<(), FormatError>;
     fn flush(&mut self) -> Result<(), FormatError>;
     fn sync(&mut self) -> Result<(), FormatError>;
@@ -245,6 +245,10 @@ impl AofBackend for AofWriter {
 
     fn needs_rekey(&self) -> bool {
         AofWriter::needs_rekey(self)
+    }
+
+    fn is_frame_limit_reached(&self) -> bool {
+        AofWriter::is_frame_limit_reached(self)
     }
 
     fn write_records(&mut self, records: &[AofRecord]) -> Result<(), FormatError> {
@@ -307,6 +311,9 @@ pub(super) struct AofLog<W = AofWriter> {
     /// Test-only hook to deterministically fail every `flush()` call.
     #[cfg(test)]
     pub(super) fail_all_flushes: bool,
+    /// Test-only hook to simulate an encrypted AOF that hit `MAX_ENCRYPTED_FRAMES`.
+    #[cfg(test)]
+    pub(super) force_frame_limit_reached: bool,
 }
 
 impl<W: AofBackend> AofLog<W> {
@@ -323,12 +330,15 @@ impl<W: AofBackend> AofLog<W> {
             fail_next_flush: false,
             #[cfg(test)]
             fail_all_flushes: false,
+            #[cfg(test)]
+            force_frame_limit_reached: false,
         }
     }
 
-    /// Whether any write or sync failure is active. Writes are rejected while true.
+    /// Whether any write, sync, or encrypted frame-limit failure is active.
+    /// Writes are rejected while true.
     pub(super) fn failing(&self) -> bool {
-        self.write_errors > 0 || self.sync_errors > 0 || self.sync_failed_latched
+        self.write_errors > 0 || self.sync_errors > 0 || self.cannot_append()
     }
 
     /// Whether records are buffered in the writer awaiting a flush to the OS.
@@ -340,6 +350,23 @@ impl<W: AofBackend> AofLog<W> {
     /// blocking all writes until the AOF file is atomically replaced.
     pub(super) fn is_sync_failed_latched(&self) -> bool {
         self.sync_failed_latched
+    }
+
+    /// Whether the underlying encrypted AOF has reached `MAX_ENCRYPTED_FRAMES`
+    /// and cannot accept further writes until atomically replaced.
+    pub(super) fn is_frame_limit_reached(&self) -> bool {
+        #[cfg(test)]
+        if self.force_frame_limit_reached {
+            return true;
+        }
+        self.writer.is_frame_limit_reached()
+    }
+
+    /// Whether appending to the live AOF fd is permanently impossible until
+    /// atomic replacement via snapshot + compaction (either a latched `sync()`
+    /// failure or an exhausted encrypted frame counter).
+    pub(super) fn cannot_append(&self) -> bool {
+        self.sync_failed_latched || self.is_frame_limit_reached()
     }
 
     /// Whether the underlying AOF file requires a snapshot rewrite before appending.
@@ -359,7 +386,7 @@ impl<W: AofBackend> AofLog<W> {
         if records.is_empty() {
             return true;
         }
-        if self.sync_failed_latched {
+        if self.cannot_append() {
             return false;
         }
         if let Err(e) = self.writer.write_records(records) {
@@ -382,7 +409,10 @@ impl<W: AofBackend> AofLog<W> {
             self.clear_sync_errors();
             return true;
         }
-        !self.failing()
+        // If `write_records` just wrote the final allowed encrypted frame, this
+        // write itself succeeded and must flush cleanly; subsequent writes will
+        // observe `failing() == true` and be rejected before mutating memory.
+        self.write_errors == 0 && self.sync_errors == 0 && !self.sync_failed_latched
     }
 
     /// Durably anchors the live AOF at T0 of a forkless background snapshot by
@@ -397,9 +427,13 @@ impl<W: AofBackend> AofLog<W> {
         snapshot_id: u64,
         schema_records: &[AofRecord],
     ) -> Result<(), FormatError> {
-        if self.sync_failed_latched {
+        if self.cannot_append() {
             return Err(FormatError::Io(std::io::Error::other(
-                "aof sync failure latched",
+                if self.sync_failed_latched {
+                    "aof sync failure latched"
+                } else {
+                    "encrypted aof frame limit reached"
+                },
             )));
         }
         let mut records = Vec::with_capacity(1 + schema_records.len());
@@ -440,7 +474,7 @@ impl<W: AofBackend> AofLog<W> {
     /// (preventing a read-only burst from clearing a prior sync failure).
     pub(super) fn flush(&mut self) -> bool {
         if !self.has_pending {
-            return !self.failing();
+            return self.write_errors == 0 && self.sync_errors == 0 && !self.sync_failed_latched;
         }
         #[cfg(test)]
         if self.fail_all_flushes || std::mem::take(&mut self.fail_next_flush) {
@@ -452,7 +486,7 @@ impl<W: AofBackend> AofLog<W> {
             Ok(()) => {
                 self.has_pending = false;
                 self.clear_write_errors();
-                !self.failing()
+                self.write_errors == 0 && self.sync_errors == 0 && !self.sync_failed_latched
             }
             Err(e) => {
                 // Pending bytes remain buffered in the writer for retry.
@@ -553,6 +587,10 @@ impl<W: AofBackend> AofLog<W> {
 
         self.has_pending = false;
         self.sync_failed_latched = false;
+        #[cfg(test)]
+        {
+            self.force_frame_limit_reached = false;
+        }
         self.clear_all_errors();
         Ok(())
     }
@@ -641,6 +679,10 @@ impl AofLog<AofWriter> {
         self.writer.install_staged(staged, tail_records)?;
         self.has_pending = false;
         self.sync_failed_latched = false;
+        #[cfg(test)]
+        {
+            self.force_frame_limit_reached = false;
+        }
         self.clear_all_errors();
         Ok(())
     }
@@ -744,6 +786,7 @@ mod tests {
         fail_sync: bool,
         fail_truncate: bool,
         rekey_needed: bool,
+        frame_limit_reached: bool,
         write_calls: usize,
         flush_calls: usize,
         sync_calls: usize,
@@ -764,6 +807,10 @@ mod tests {
 
         fn needs_rekey(&self) -> bool {
             self.rekey_needed
+        }
+
+        fn is_frame_limit_reached(&self) -> bool {
+            self.frame_limit_reached
         }
 
         fn write_records(&mut self, records: &[AofRecord]) -> Result<(), FormatError> {
@@ -819,6 +866,7 @@ mod tests {
             self.records.clear();
             self.records.extend(initial_records.iter().cloned());
             self.rekey_needed = false;
+            self.frame_limit_reached = false;
             Ok(())
         }
     }
@@ -1142,5 +1190,61 @@ mod tests {
         assert_eq!(log.writer.records.len(), before_len);
         assert!(!log.has_pending);
         assert!(log.failing());
+    }
+
+    #[test]
+    fn aof_log_frame_limit_reached_blocks_appends_until_snapshot_replacement() {
+        let backend = MockBackend {
+            frame_limit_reached: true,
+            ..MockBackend::default()
+        };
+        let mut log = AofLog::new(backend, FsyncPolicy::EverySec, 0);
+
+        assert!(log.is_frame_limit_reached());
+        assert!(log.cannot_append());
+        assert!(log.failing());
+        assert!(!log.append(&[sample_del()]));
+        assert!(log.anchor_bg_save(10, &[]).is_err());
+
+        // Atomic snapshot replacement clears the exhausted frame counter.
+        log.reset_after_snapshot(11, &[]).unwrap();
+        assert!(!log.is_frame_limit_reached());
+        assert!(!log.cannot_append());
+        assert!(!log.failing());
+        assert!(log.append(&[sample_del()]));
+        assert!(log.flush());
+    }
+
+    #[test]
+    fn from_aof_record_restore_uses_replicate_restore_key() {
+        let req = from_aof_record(AofRecord::Restore {
+            key: "rk".into(),
+            ttl_ms: 500,
+            data: Bytes::from_static(b"payload"),
+        })
+        .expect("Restore should map to ShardRequest");
+        assert!(matches!(
+            req,
+            ShardRequest::ReplicateRestoreKey {
+                ref key,
+                ttl: Some(ttl),
+                ..
+            } if key == "rk" && ttl == Duration::from_millis(500)
+        ));
+
+        let no_ttl = from_aof_record(AofRecord::Restore {
+            key: "rk2".into(),
+            ttl_ms: 0,
+            data: Bytes::from_static(b"payload"),
+        })
+        .unwrap();
+        assert!(matches!(
+            no_ttl,
+            ShardRequest::ReplicateRestoreKey {
+                ref key,
+                ttl: None,
+                ..
+            } if key == "rk2"
+        ));
     }
 }

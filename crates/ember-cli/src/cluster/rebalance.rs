@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use colored::Colorize;
 use ember_client::TlsClientConfig;
 
+use crate::connect::AuthCredentials;
+
 use super::parse::{find_node, truncate_id, NodeInfo};
 use super::reshard::migrate_slots;
 use super::{fetch_cluster_nodes, SLOT_COUNT};
@@ -17,10 +19,10 @@ use super::{fetch_cluster_nodes, SLOT_COUNT};
 /// primaries, and executes each `(from, to)` batch via [`migrate_slots`].
 pub(super) async fn run_cluster_rebalance(
     addr: &str,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let all_nodes = match fetch_cluster_nodes(addr, password, tls).await {
+    let all_nodes = match fetch_cluster_nodes(addr, auth, tls).await {
         Ok(nodes) => nodes,
         Err(code) => return code,
     };
@@ -75,7 +77,7 @@ pub(super) async fn run_cluster_rebalance(
             return ExitCode::FAILURE;
         };
 
-        let result = migrate_slots(&all_nodes, source, target, slots, password, tls).await;
+        let result = migrate_slots(&all_nodes, source, target, slots, auth, tls).await;
         if result != ExitCode::SUCCESS {
             return result;
         }

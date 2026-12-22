@@ -84,6 +84,7 @@ pub(in crate::connection) async fn config_set(param: &str, value: &str, cx: &Exe
             cx.ctx
                 .max_memory_limit
                 .store(limit.unwrap_or(0) as u64, Ordering::Relaxed);
+            crate::metrics::record_context_gauges(cx.ctx);
         }
         "notify-keyspace-events" => {
             let flags = crate::keyspace_notifications::parse_keyspace_event_flags(value);
@@ -190,6 +191,9 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
     if !cx.ctx.persistence_enabled {
         return Frame::Error("ERR persistence not configured".into());
     }
+    if kind == BgOpKind::BgRewriteAof && !cx.ctx.aof_enabled {
+        return Frame::Error("ERR AOF persistence is not enabled".into());
+    }
 
     let bg = &cx.ctx.bg_persistence;
     if !bg.try_claim(kind) {
@@ -210,34 +214,43 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
         }
     };
 
+    let bg_for_metrics = Arc::clone(bg);
     match Arc::clone(&bg.op_lock).try_lock_owned() {
-        Ok(permit) => match cx.engine.start_background_snapshot().await {
-            Ok(done_rxs) => {
-                tokio::spawn(async move {
-                    let ok = match Engine::wait_background_snapshots(done_rxs).await {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!(?kind, "background persistence failed: {e}");
-                            false
-                        }
-                    };
-                    complete_bg_op(guard, permit, kind, ok);
-                });
-                ok_reply
-            }
-            Err((err, started_rxs)) => {
-                if started_rxs.is_empty() {
-                    drop(permit);
-                    drop(guard);
-                } else {
+        Ok(permit) => {
+            let start_res = match kind {
+                BgOpKind::BgSave => cx.engine.start_background_snapshot().await,
+                BgOpKind::BgRewriteAof => cx.engine.start_background_aof_rewrite().await,
+            };
+            match start_res {
+                Ok(done_rxs) => {
                     tokio::spawn(async move {
-                        let _ = Engine::wait_background_snapshots(started_rxs).await;
-                        complete_bg_op(guard, permit, kind, false);
+                        let ok = match Engine::wait_background_snapshots(done_rxs).await {
+                            Ok(()) => true,
+                            Err(e) => {
+                                warn!(?kind, "background persistence failed: {e}");
+                                false
+                            }
+                        };
+                        complete_bg_op(guard, permit, kind, ok);
+                        crate::metrics::record_persistence_gauges(&bg_for_metrics);
                     });
+                    ok_reply
                 }
-                broadcast_error(err)
+                Err((err, started_rxs)) => {
+                    if started_rxs.is_empty() {
+                        drop(permit);
+                        drop(guard);
+                    } else {
+                        tokio::spawn(async move {
+                            let _ = Engine::wait_background_snapshots(started_rxs).await;
+                            complete_bg_op(guard, permit, kind, false);
+                            crate::metrics::record_persistence_gauges(&bg_for_metrics);
+                        });
+                    }
+                    broadcast_error(err)
+                }
             }
-        },
+        }
         Err(_) => {
             // The complementary background operation (e.g. BGSAVE while BGREWRITEAOF
             // was requested) currently holds `op_lock`. Serialize cleanly behind it
@@ -256,7 +269,19 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
                     drop(permit);
                     return;
                 }
-                let ok = match run_bg_snapshot(&engine).await {
+                let run_res = match kind {
+                    BgOpKind::BgSave => run_bg_snapshot(&engine).await,
+                    BgOpKind::BgRewriteAof => match engine.start_background_aof_rewrite().await {
+                        Ok(done_rxs) => Engine::wait_background_snapshots(done_rxs).await,
+                        Err((err, started_rxs)) => {
+                            if !started_rxs.is_empty() {
+                                let _ = Engine::wait_background_snapshots(started_rxs).await;
+                            }
+                            Err(err.to_string())
+                        }
+                    },
+                };
+                let ok = match run_res {
                     Ok(()) => true,
                     Err(e) => {
                         warn!(?kind, "queued background persistence failed: {e}");
@@ -264,6 +289,7 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
                     }
                 };
                 complete_bg_op(guard, permit, kind, ok);
+                crate::metrics::record_persistence_gauges(&bg_for_metrics);
             });
             ok_reply
         }
@@ -433,8 +459,8 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
     let want_all = section_upper.is_none();
     let want = |name: &str| want_all || section_upper.as_deref() == Some(name);
 
-    // Only broadcast to shards if we need keyspace/memory/stats sections.
-    let stats = if want("KEYSPACE") || want("MEMORY") || want("STATS") {
+    // Only broadcast to shards if we need keyspace/memory/stats/persistence sections.
+    let stats = if want("KEYSPACE") || want("MEMORY") || want("STATS") || want("PERSISTENCE") {
         match engine.broadcast(|| ShardRequest::Stats).await {
             Ok(responses) => Some(crate::metrics::aggregate_keyspace_stats(&responses)),
             Err(e) => return Frame::Error(format!("ERR {e}")),
@@ -457,7 +483,7 @@ async fn render_info(engine: &Engine, ctx: &ServerContext, section: Option<&str>
         }
     }
     if want("PERSISTENCE") {
-        write_persistence_section(&mut out, ctx);
+        write_persistence_section(&mut out, ctx, stats.as_ref());
     }
     if want("STATS") {
         write_stats_section(&mut out, ctx, stats.as_ref());
@@ -560,7 +586,7 @@ fn write_memory_section(out: &mut String, ctx: &ServerContext, stats: &KeyspaceS
     out.push_str("\r\n");
 }
 
-fn write_persistence_section(out: &mut String, ctx: &ServerContext) {
+fn write_persistence_section(out: &mut String, ctx: &ServerContext, stats: Option<&KeyspaceStats>) {
     let bg = &ctx.bg_persistence;
     let rdb_in_progress = bg.in_progress(BgOpKind::BgSave);
     let aof_in_progress = bg.in_progress(BgOpKind::BgRewriteAof);
@@ -575,11 +601,15 @@ fn write_persistence_section(out: &mut String, ctx: &ServerContext) {
     } else {
         "err"
     };
+    let aof_failing = stats.is_some_and(|s| s.aof_failing);
+    let aof_sync_failed = stats.is_some_and(|s| s.aof_sync_failed);
     let _ = write!(
         out,
         "# Persistence\r\n\
          persistence_enabled:{}\r\n\
          aof_enabled:{}\r\n\
+         aof_failing:{}\r\n\
+         aof_sync_failed:{}\r\n\
          aof_rewrite_in_progress:{}\r\n\
          aof_last_bgrewrite_status:{aof_status}\r\n\
          rdb_bgsave_in_progress:{}\r\n\
@@ -587,6 +617,8 @@ fn write_persistence_section(out: &mut String, ctx: &ServerContext) {
          rdb_last_bgsave_status:{rdb_status}\r\n\r\n",
         u8::from(ctx.persistence_enabled),
         u8::from(ctx.aof_enabled),
+        u8::from(aof_failing),
+        u8::from(aof_sync_failed),
         u8::from(aof_in_progress),
         u8::from(rdb_in_progress),
     );
@@ -674,8 +706,19 @@ fn write_replication_section(out: &mut String, ctx: &ServerContext) {
 
 #[cfg(test)]
 mod tests {
-    use super::{wait_deadline, MAX_WAIT_TIMEOUT_MS};
+    use super::{bgrewriteaof, bgsave, wait_deadline, ExecCtx, MAX_WAIT_TIMEOUT_MS};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    use ember_core::{Engine, EngineConfig, ShardPersistenceConfig};
+    use ember_persistence::aof::FsyncPolicy;
+    use ember_protocol::Frame;
+
+    use crate::acl::{Acl, AclState};
+    use crate::pubsub::PubSubManager;
+    use crate::server::{BgOpKind, ServerContext};
+    use crate::session::Session;
+    use crate::slowlog::{SlowLog, SlowLogConfig};
 
     #[tokio::test]
     async fn wait_deadline_caps_zero_and_huge_timeouts() {
@@ -684,5 +727,65 @@ mod tests {
         assert_eq!(wait_deadline(now, 0), now + max_dur);
         assert_eq!(wait_deadline(now, u64::MAX), now + max_dur);
         assert_eq!(wait_deadline(now, 1500), now + Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn bgrewriteaof_rejects_snapshot_only_config_while_bgsave_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: false,
+            fsync_policy: FsyncPolicy::No,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let engine = Engine::with_config(
+            2,
+            EngineConfig {
+                persistence: Some(pcfg),
+                ..EngineConfig::default()
+            },
+        );
+        engine.wait_ready().await.unwrap();
+
+        let acl = Arc::new(Acl::new(AclState::new(None)));
+        let mut ctx = Arc::try_unwrap(ServerContext::test_default(acl)).unwrap();
+        ctx.persistence_enabled = true;
+        ctx.aof_enabled = false;
+        let pubsub = PubSubManager::new();
+        let slow_log = SlowLog::new(SlowLogConfig::default());
+        let session = Session::new(&ctx);
+        let cx = ExecCtx {
+            engine: &engine,
+            ctx: &ctx,
+            pubsub: &pubsub,
+            slow_log: &slow_log,
+            session: &session,
+        };
+
+        // BGREWRITEAOF must fail cleanly when AOF is disabled.
+        let frame = bgrewriteaof(&cx).await;
+        assert!(
+            matches!(frame, Frame::Error(ref msg) if msg.contains("AOF")),
+            "expected AOF error, got {frame:?}"
+        );
+        assert!(!ctx.bg_persistence.in_progress(BgOpKind::BgRewriteAof));
+        assert!(ctx.bg_persistence.last_ok(BgOpKind::BgRewriteAof));
+
+        // BGSAVE succeeds cleanly in snapshot-only mode and preserves last_bgsave_ok.
+        let frame = bgsave(&cx).await;
+        assert_eq!(frame, Frame::Simple("Background saving started".into()));
+        while ctx.bg_persistence.in_progress(BgOpKind::BgSave) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(ctx.bg_persistence.last_ok(BgOpKind::BgSave));
+
+        // INFO persistence includes aof_failing and aof_sync_failed fields.
+        let Frame::Bulk(info_bytes) = super::info(&cx, Some("persistence")).await else {
+            panic!("expected bulk INFO reply");
+        };
+        let info_str = String::from_utf8(info_bytes.to_vec()).unwrap();
+        assert!(info_str.contains("aof_failing:0\r\n"), "{info_str}");
+        assert!(info_str.contains("aof_sync_failed:0\r\n"), "{info_str}");
     }
 }

@@ -523,6 +523,10 @@ pub struct KeyspaceStats {
     pub keyspace_hits: u64,
     /// Cumulative count of key lookups that found no key (expired or absent).
     pub keyspace_misses: u64,
+    /// Whether this shard's AOF writer is currently rejecting writes due to errors or frame limit.
+    pub aof_failing: bool,
+    /// Whether this shard's AOF writer has latched a durable `sync()` failure (fsyncgate).
+    pub aof_sync_failed: bool,
 }
 
 /// Number of random keys to sample when looking for an eviction candidate.
@@ -946,6 +950,12 @@ impl Keyspace {
         self.defer_drop(value);
     }
 
+    /// Returns whether any keys have expired since the last [`take_expired`](Self::take_expired).
+    #[inline]
+    pub(crate) fn has_expired(&self) -> bool {
+        !self.expired.is_empty()
+    }
+
     /// Returns the keys that expired since the last call, found on access
     /// or by the background sweep.
     pub(crate) fn take_expired(&mut self) -> Vec<String> {
@@ -1304,6 +1314,8 @@ impl Keyspace {
             oom_rejections: self.oom_rejections,
             keyspace_hits: self.keyspace_hits,
             keyspace_misses: self.keyspace_misses,
+            aof_failing: false,
+            aof_sync_failed: false,
         }
     }
 

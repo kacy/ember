@@ -426,6 +426,23 @@ impl Pipeline {
         ))
     }
 
+    // --- hyperloglog ---
+
+    /// Queues a `PFADD key [element [element ...]]` command.
+    pub fn pfadd<V: AsRef<[u8]>>(self, key: &str, elements: &[V]) -> Self {
+        self.push(frame_builder::cmd_key_args(b"PFADD", key, elements))
+    }
+
+    /// Queues a `PFCOUNT key [key ...]` command.
+    pub fn pfcount(self, keys: &[&str]) -> Self {
+        self.push(frame_builder::cmd_args(b"PFCOUNT", keys))
+    }
+
+    /// Queues a `PFMERGE dest [source ...]` command.
+    pub fn pfmerge(self, dest: &str, sources: &[&str]) -> Self {
+        self.push(frame_builder::cmd_key_args(b"PFMERGE", dest, sources))
+    }
+
     // --- server & pub/sub ---
 
     /// Queues a `PING` command.
@@ -577,6 +594,33 @@ mod tests {
         assert_eq!(
             pipe.cmds[7],
             Frame::Array(vec![bulk(b"INFO"), bulk(b"server")])
+        );
+    }
+
+    #[test]
+    fn hyperloglog_pipeline_builders_encode_expected_frames() {
+        let pipe = Pipeline::new()
+            .pfadd("hll1", &["a", "b"])
+            .pfcount(&["hll1", "hll2"])
+            .pfmerge("merged", &["hll1", "hll2"]);
+
+        assert_eq!(pipe.len(), 3);
+        assert_eq!(
+            pipe.cmds[0],
+            Frame::Array(vec![bulk(b"PFADD"), bulk(b"hll1"), bulk(b"a"), bulk(b"b")])
+        );
+        assert_eq!(
+            pipe.cmds[1],
+            Frame::Array(vec![bulk(b"PFCOUNT"), bulk(b"hll1"), bulk(b"hll2")])
+        );
+        assert_eq!(
+            pipe.cmds[2],
+            Frame::Array(vec![
+                bulk(b"PFMERGE"),
+                bulk(b"merged"),
+                bulk(b"hll1"),
+                bulk(b"hll2"),
+            ])
         );
     }
 }

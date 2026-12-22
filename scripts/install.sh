@@ -22,8 +22,12 @@ CLI_ONLY=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --prefix)    INSTALL_PREFIX="$2"; shift 2 ;;
-        --version)   VERSION="$2"; shift 2 ;;
+        --prefix)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --prefix requires a directory argument" >&2; exit 1; }
+            INSTALL_PREFIX="$2"; shift 2 ;;
+        --version)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "error: --version requires a tag argument" >&2; exit 1; }
+            VERSION="$2"; shift 2 ;;
         --server-only) SERVER_ONLY=true; shift ;;
         --cli-only)    CLI_ONLY=true; shift ;;
         *)           echo "unknown option: $1" >&2; exit 1 ;;
@@ -139,13 +143,22 @@ download_and_verify() {
 install_binary() {
     local src="$1"
     local dest="$2"
+    local dir
+    dir="$(dirname "$dest")"
 
     chmod +x "$src"
 
-    if [[ -w "$(dirname "$dest")" ]]; then
+    if [[ ! -d "$dir" ]]; then
+        if ! mkdir -p "$dir" 2>/dev/null; then
+            info "requesting sudo to create ${dir}..."
+            sudo mkdir -p "$dir"
+        fi
+    fi
+
+    if [[ -w "$dir" ]]; then
         mv "$src" "$dest"
     else
-        info "requesting sudo to write to $(dirname "$dest")..."
+        info "requesting sudo to write to ${dir}..."
         sudo mv "$src" "$dest"
     fi
 

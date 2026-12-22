@@ -62,3 +62,18 @@ test('EmberPool close is idempotent, closes all clients, and rejects subsequent 
 
   assert.throws(() => pool.client(), /EmberPool is closed/);
 });
+
+test('EmberPool forwards timeoutMs and validates mTLS options', () => {
+  assert.throws(
+    () => new EmberPool('localhost:0', { size: 2, clientCert: Buffer.from('CERT') }),
+    /clientCert and clientKey must both be provided/,
+  );
+
+  const pool = new EmberPool('localhost:0', { size: 2, timeoutMs: 1500 });
+  try {
+    assert.equal(pool.client().timeoutMs, 1500);
+    assert.equal(pool.client().timeoutMs, 1500);
+  } finally {
+    pool.close();
+  }
+});

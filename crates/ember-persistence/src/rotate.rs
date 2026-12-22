@@ -24,7 +24,7 @@
 //!    idempotently finishes all remaining swaps.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -348,8 +348,17 @@ fn resume_rotation(
     for entry in &entries {
         let tmp_path = data_dir.join(&entry.tmp_name);
         let target_path = data_dir.join(&entry.target_name);
-        let tmp_exists = match fs::metadata(&tmp_path) {
+        let tmp_exists = match fs::symlink_metadata(&tmp_path) {
             Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(RotationError::Journal {
+                        path: journal_path.to_path_buf(),
+                        reason: format!(
+                            "staged path {} must not be a symbolic link",
+                            tmp_path.display()
+                        ),
+                    });
+                }
                 if !meta.is_file() {
                     return Err(RotationError::Journal {
                         path: journal_path.to_path_buf(),
@@ -366,6 +375,36 @@ fn resume_rotation(
                 });
             }
         };
+
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(RotationError::Journal {
+                        path: journal_path.to_path_buf(),
+                        reason: format!(
+                            "target path {} must not be a symbolic link",
+                            target_path.display()
+                        ),
+                    });
+                }
+                if !meta.is_file() {
+                    return Err(RotationError::Journal {
+                        path: journal_path.to_path_buf(),
+                        reason: format!(
+                            "target path {} is not a regular file",
+                            target_path.display()
+                        ),
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && tmp_exists => {}
+            Err(source) => {
+                return Err(RotationError::DataDir {
+                    path: target_path,
+                    source,
+                });
+            }
+        }
 
         let path_to_verify = if tmp_exists { &tmp_path } else { &target_path };
 
@@ -477,10 +516,15 @@ fn read_commit_journal(journal_path: &Path) -> Result<Vec<JournalEntry>, Rotatio
         reason,
     };
 
-    let meta = fs::metadata(journal_path).map_err(|source| RotationError::DataDir {
+    let meta = fs::symlink_metadata(journal_path).map_err(|source| RotationError::DataDir {
         path: journal_path.to_path_buf(),
         source,
     })?;
+    if meta.file_type().is_symlink() {
+        return Err(journal_err(
+            "commit journal must not be a symbolic link".into(),
+        ));
+    }
     if !meta.is_file() {
         return Err(journal_err("commit journal is not a regular file".into()));
     }
@@ -611,10 +655,19 @@ fn parse_journal_shard_id(id_str: &str, journal_path: &Path) -> Result<u16, Rota
 }
 
 fn ensure_data_dir(data_dir: &Path) -> Result<(), RotationError> {
-    let meta = fs::metadata(data_dir).map_err(|source| RotationError::DataDir {
+    let meta = fs::symlink_metadata(data_dir).map_err(|source| RotationError::DataDir {
         path: data_dir.to_path_buf(),
         source,
     })?;
+    if meta.file_type().is_symlink() {
+        return Err(RotationError::DataDir {
+            path: data_dir.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "data directory must not be a symbolic link",
+            ),
+        });
+    }
     if !meta.is_dir() {
         return Err(RotationError::DataDir {
             path: data_dir.to_path_buf(),
@@ -673,10 +726,16 @@ fn discover_files(data_dir: &Path) -> Result<DiscoveredFiles, RotationError> {
         let id_str = &name["shard-".len()..name.len() - suffix.len()];
         let shard_id = parse_canonical_shard_id(id_str, &path)?;
 
-        let file_meta = fs::metadata(&path).map_err(|source| RotationError::DataDir {
+        let file_meta = fs::symlink_metadata(&path).map_err(|source| RotationError::DataDir {
             path: path.clone(),
             source,
         })?;
+        if file_meta.file_type().is_symlink() {
+            return Err(RotationError::InvalidFileName {
+                path,
+                reason: "refusing to follow symbolic link".into(),
+            });
+        }
         if !file_meta.is_file() {
             return Err(RotationError::InvalidFileName {
                 path,
@@ -723,6 +782,28 @@ fn validate_manifest(
     aofs: &[(u16, PathBuf)],
 ) -> Result<(), RotationError> {
     let manifest_path = data_dir.join(MANIFEST_FILE);
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(RotationError::Manifest {
+                path: manifest_path,
+                reason: "manifest must not be a symbolic link".into(),
+            });
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(RotationError::Manifest {
+                path: manifest_path,
+                reason: "manifest is not a regular file".into(),
+            });
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(RotationError::Manifest {
+                path: manifest_path,
+                reason: format!("failed to inspect manifest: {e}"),
+            });
+        }
+    }
     let contents = match fs::read_to_string(&manifest_path) {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -859,10 +940,7 @@ fn stage_snapshot(
         )));
     }
 
-    let tmp_file = format::open_private_file(
-        tmp_path,
-        OpenOptions::new().write(true).create(true).truncate(true),
-    )?;
+    let tmp_file = format::create_private_temp_file(tmp_path)?;
     let mut writer = BufWriter::new(tmp_file);
 
     let mut new_header = Vec::with_capacity(frame::ENCRYPTED_HEADER_LEN + 2);
@@ -1022,10 +1100,7 @@ fn stage_aof(
     let src_file = File::open(src_path)?;
     let file_len = src_file.metadata()?.len();
 
-    let tmp_file = format::open_private_file(
-        tmp_path,
-        OpenOptions::new().write(true).create(true).truncate(true),
-    )?;
+    let tmp_file = format::create_private_temp_file(tmp_path)?;
     let mut writer = BufWriter::new(tmp_file);
 
     let mut new_header = Vec::with_capacity(frame::SHARD_BOUND_ENCRYPTED_HEADER_LEN);
@@ -1597,7 +1672,7 @@ mod tests {
             }],
         );
         let aof1_path = aof::aof_path(dir.path(), 1);
-        OpenOptions::new()
+        fs::OpenOptions::new()
             .append(true)
             .open(&aof1_path)
             .unwrap()
@@ -1698,7 +1773,7 @@ mod tests {
         // Valid encrypted v7 header with 0 records, followed by partial torn bytes.
         write_encrypted_v7_aof(dir.path(), 0, &old, &[]);
         let aof0_path = aof::aof_path(dir.path(), 0);
-        OpenOptions::new()
+        fs::OpenOptions::new()
             .append(true)
             .open(&aof0_path)
             .unwrap()
@@ -2031,5 +2106,166 @@ mod tests {
             assert_eq!(fs::read(&snap_path).unwrap(), snap_before);
             assert!(journal_path.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_persistence_files_data_dir_and_resume_paths() {
+        use std::os::unix::fs::symlink;
+
+        let old = old_key();
+        let new = new_key();
+
+        // 1. Symlinked shard-0.snap in data_dir is rejected without modifying target.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            write_encrypted_snapshot(outside.path(), 0, &old, &[]);
+            let external_snap = snapshot::snapshot_path(outside.path(), 0);
+            let external_before = fs::read(&external_snap).unwrap();
+            symlink(&external_snap, snapshot::snapshot_path(dir.path(), 0)).unwrap();
+
+            let err = rotate_data_dir(dir.path(), &old, &new).unwrap_err();
+            assert!(
+                matches!(err, RotationError::InvalidFileName { ref reason, .. } if reason.contains("symbolic link")),
+                "expected symlink rejection for snapshot, got {err:?}"
+            );
+            assert_eq!(fs::read(&external_snap).unwrap(), external_before);
+        }
+
+        // 2. Symlinked shard-0.aof in data_dir is rejected without modifying target.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            write_encrypted_v7_aof(outside.path(), 0, &old, &[]);
+            let external_aof = aof::aof_path(outside.path(), 0);
+            let external_before = fs::read(&external_aof).unwrap();
+            symlink(&external_aof, aof::aof_path(dir.path(), 0)).unwrap();
+
+            let err = rotate_data_dir(dir.path(), &old, &new).unwrap_err();
+            assert!(
+                matches!(err, RotationError::InvalidFileName { ref reason, .. } if reason.contains("symbolic link")),
+                "expected symlink rejection for aof, got {err:?}"
+            );
+            assert_eq!(fs::read(&external_aof).unwrap(), external_before);
+        }
+
+        // 3. Symlinked data_dir itself is rejected.
+        {
+            let parent = tempfile::tempdir().unwrap();
+            let real_dir = parent.path().join("real");
+            let link_dir = parent.path().join("link");
+            fs::create_dir(&real_dir).unwrap();
+            symlink(&real_dir, &link_dir).unwrap();
+
+            let err = rotate_data_dir(&link_dir, &old, &new).unwrap_err();
+            assert!(matches!(err, RotationError::DataDir { .. }), "{err:?}");
+        }
+
+        // 4. Symlinked commit journal and symlinked staged `.rotate.tmp` during
+        //    resume are rejected without modifying files.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let fake_journal = outside.path().join("journal");
+            fs::write(&fake_journal, "garbage\n").unwrap();
+            symlink(&fake_journal, dir.path().join(ROTATE_JOURNAL_FILE)).unwrap();
+
+            let err = rotate_data_dir(dir.path(), &old, &new).unwrap_err();
+            assert!(
+                matches!(err, RotationError::Journal { ref reason, .. } if reason.contains("symbolic link")),
+                "expected symlink journal rejection, got {err:?}"
+            );
+        }
+
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let snap_id = write_encrypted_snapshot(outside.path(), 0, &new, &[]);
+            let external_snap = snapshot::snapshot_path(outside.path(), 0);
+
+            write_encrypted_snapshot(dir.path(), 0, &old, &[]);
+            let tmp_path = rotate_tmp_path(&snapshot::snapshot_path(dir.path(), 0));
+            symlink(&external_snap, &tmp_path).unwrap();
+
+            let journal_path = dir.path().join(ROTATE_JOURNAL_FILE);
+            write_commit_journal(
+                dir.path(),
+                &journal_path,
+                &[JournalEntry {
+                    shard_id: 0,
+                    tmp_name: format!("shard-0.snap{ROTATE_TMP_SUFFIX}"),
+                    target_name: "shard-0.snap".into(),
+                    kind: JournalEntryKind::Snapshot {
+                        entry_count: 0,
+                        snapshot_id: snap_id,
+                    },
+                }],
+            )
+            .unwrap();
+
+            let err = rotate_data_dir(dir.path(), &old, &new).unwrap_err();
+            assert!(
+                matches!(err, RotationError::Journal { ref reason, .. } if reason.contains("symbolic link")),
+                "expected symlink staged tmp rejection, got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotate_tmp_replaces_preexisting_0644_file_and_symlink_with_0600_regular_file() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = old_key();
+        let new = new_key();
+
+        let snap_id = write_encrypted_snapshot(
+            dir.path(),
+            0,
+            &old,
+            &[SnapEntry {
+                key: "k".into(),
+                value: SnapValue::String(Bytes::from("v")),
+                expires_at_ms: 0,
+            }],
+        );
+        write_encrypted_v7_aof(
+            dir.path(),
+            0,
+            &old,
+            &[AofRecord::Checkpoint {
+                snapshot_id: snap_id,
+            }],
+        );
+
+        let snap_path = snapshot::snapshot_path(dir.path(), 0);
+        let aof_path = aof::aof_path(dir.path(), 0);
+        let snap_tmp = rotate_tmp_path(&snap_path);
+        let aof_tmp = rotate_tmp_path(&aof_path);
+
+        // Pre-existing 0o644 `.rotate.tmp` for snapshot and pre-existing symlink
+        // `.rotate.tmp` for AOF pointing at an outside victim file.
+        fs::write(&snap_tmp, b"world-readable-stale").unwrap();
+        fs::set_permissions(&snap_tmp, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"preserve-me").unwrap();
+        symlink(&victim, &aof_tmp).unwrap();
+
+        let report = rotate_data_dir(dir.path(), &old, &new).unwrap();
+        assert_eq!(report.snapshots_rotated, 1);
+        assert_eq!(report.aofs_rotated, 1);
+
+        // Victim file untouched; rotated snapshot and AOF are 0o600 regular files.
+        assert_eq!(fs::read(&victim).unwrap(), b"preserve-me");
+        let snap_meta = fs::symlink_metadata(&snap_path).unwrap();
+        assert!(snap_meta.is_file() && !snap_meta.file_type().is_symlink());
+        assert_eq!(snap_meta.permissions().mode() & 0o777, 0o600);
+
+        let aof_meta = fs::symlink_metadata(&aof_path).unwrap();
+        assert!(aof_meta.is_file() && !aof_meta.file_type().is_symlink());
+        assert_eq!(aof_meta.permissions().mode() & 0o777, 0o600);
     }
 }

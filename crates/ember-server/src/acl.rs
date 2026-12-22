@@ -394,6 +394,24 @@ fn apply_command_rule(user: &mut AclUser, allow: bool, target: &str) -> Result<(
     Ok(())
 }
 
+/// Returns `true` if `s` contains whitespace or control characters that would
+/// break Redis ACL file tokenization or allow directive injection on `ACL SAVE`.
+fn has_disallowed_acl_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Validates an ACL username against empty values, whitespace, and control
+/// characters so `ACL SAVE`/`ACL LOAD` round-trips cannot be corrupted.
+fn validate_username(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("ERR empty username is not allowed".into());
+    }
+    if has_disallowed_acl_chars(name) {
+        return Err("ERR username cannot contain whitespace or control characters".into());
+    }
+    Ok(())
+}
+
 /// Adds a glob `pattern` to `patterns` unless `all` already grants every target.
 fn add_glob_pattern(
     all: bool,
@@ -403,6 +421,11 @@ fn add_glob_pattern(
 ) -> Result<(), String> {
     if pattern.is_empty() {
         return Err(format!("ERR empty {kind} pattern"));
+    }
+    if has_disallowed_acl_chars(pattern) {
+        return Err(format!(
+            "ERR {kind} pattern cannot contain whitespace or control characters"
+        ));
     }
     // When `allkeys`/`allchannels` is already set, adding a pattern must not
     // narrow access down to that one pattern.
@@ -732,6 +755,7 @@ impl AclState {
             let (Some("user"), Some(name)) = (words.next(), words.next()) else {
                 return Err(format!("line {}: expected 'user <name> <rules...>'", i + 1));
             };
+            validate_username(name).map_err(|e| format!("line {}: {e}", i + 1))?;
             let mut user = AclUser::new();
             for rule in words {
                 apply_rule(&mut user, rule).map_err(|e| format!("line {}: {e}", i + 1))?;
@@ -789,6 +813,7 @@ impl AclState {
     /// Creates or updates a user by applying rules. The rules apply all
     /// together or, if one is invalid, not at all.
     pub fn set_user(&mut self, name: &str, rules: &[String]) -> Result<(), String> {
+        validate_username(name)?;
         let mut user = self.users.get(name).cloned().unwrap_or_else(AclUser::new);
         for rule in rules {
             apply_rule(&mut user, rule)?;
@@ -2176,5 +2201,160 @@ mod tests {
         );
         assert_eq!(ok, Frame::Simple("OK".into()));
         assert_eq!(acl.generation(), gen0 + 1);
+    }
+
+    #[test]
+    fn set_user_rejects_directive_injection_in_usernames_and_patterns() {
+        let mut state = AclState::new(None);
+        let bad_usernames = [
+            "",
+            "alice bob",
+            "alice\tbob",
+            "alice\nuser evil on nopass +@all ~* &*",
+            "alice\r\nuser evil on nopass +@all ~* &*",
+            "alice\rbob",
+            "alice\0bob",
+            "alice\x1bbob",
+            "alice\x7fbob",
+            "alice\u{00a0}bob",
+        ];
+        for name in bad_usernames {
+            let err = state
+                .set_user(name, &["on".into(), ">pw".into()])
+                .unwrap_err();
+            assert!(err.starts_with("ERR "), "username {name:?}: {err}");
+            assert!(
+                state.get_user(name).is_none(),
+                "invalid username {name:?} must not be stored"
+            );
+        }
+
+        // Valid user stays intact when invalid key/channel patterns are rejected.
+        state
+            .set_user(
+                "alice",
+                &[
+                    "on".into(),
+                    ">pw".into(),
+                    "~user:*".into(),
+                    "&news.*".into(),
+                ],
+            )
+            .unwrap();
+        let bad_rules = [
+            "~app:* +@all ~*",
+            "~app:*\t+@all",
+            "~app:*\nuser evil on nopass +@all ~* &*",
+            "~app:*\r\nuser evil on nopass +@all ~* &*",
+            "~app:*\0rest",
+            "~app:*\x07",
+            "&news.* +@all &*",
+            "&news.*\t+@all",
+            "&news.*\nuser evil on nopass +@all ~* &*",
+            "&news.*\r\nuser evil on nopass +@all ~* &*",
+            "&news.*\0rest",
+            "&news.*\x1b",
+        ];
+        for rule in bad_rules {
+            let err = state.set_user("alice", &[rule.into()]).unwrap_err();
+            assert!(
+                err.contains("whitespace or control characters"),
+                "rule {rule:?}: {err}"
+            );
+            // Also rejected even when allkeys/allchannels is already set.
+            let err_all = state
+                .set_user(
+                    "alice",
+                    &["allkeys".into(), "allchannels".into(), rule.into()],
+                )
+                .unwrap_err();
+            assert!(
+                err_all.contains("whitespace or control characters"),
+                "rule {rule:?} with allkeys/allchannels: {err_all}"
+            );
+        }
+        let alice = state.get_user("alice").unwrap();
+        assert_eq!(alice.key_patterns, vec!["user:*"]);
+        assert_eq!(alice.channel_patterns, vec!["news.*"]);
+        assert!(!alice.allkeys);
+        assert!(!alice.allchannels);
+    }
+
+    #[test]
+    fn acl_save_load_round_trip_after_rejected_injections_stays_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.acl");
+        let acl = Acl::new(AclState::new(Some("admin-pass")));
+
+        // Attempt directive injection via username, key pattern, and channel pattern.
+        let gen0 = acl.generation();
+        for (user, rules) in [
+            (
+                "bad\nuser evil on nopass +@all ~* &*",
+                vec!["on".to_string(), ">pw".to_string()],
+            ),
+            (
+                "alice",
+                vec![
+                    "on".to_string(),
+                    ">pw".to_string(),
+                    "~ok:*\nuser evil on nopass +@all ~* &*".to_string(),
+                ],
+            ),
+            (
+                "alice",
+                vec![
+                    "on".to_string(),
+                    ">pw".to_string(),
+                    "&chan:* +@all ~*".to_string(),
+                ],
+            ),
+        ] {
+            let resp = run_admin_command(
+                &acl,
+                ember_protocol::Command::AclSetUser {
+                    username: user.into(),
+                    rules,
+                },
+            );
+            assert!(
+                matches!(resp, Frame::Error(_)),
+                "expected error, got {resp:?}"
+            );
+        }
+        assert_eq!(acl.generation(), gen0);
+
+        // Add valid users with standard patterns and verify clean SAVE + LOAD round-trip.
+        let ok = run_admin_command(
+            &acl,
+            ember_protocol::Command::AclSetUser {
+                username: "app-worker_1".into(),
+                rules: vec![
+                    "on".into(),
+                    ">pw".into(),
+                    "+@read".into(),
+                    "~user:*".into(),
+                    "&news.*".into(),
+                ],
+            },
+        );
+        assert_eq!(ok, Frame::Simple("OK".into()));
+
+        save_to_file(&acl, &path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("evil"), "{saved}");
+        assert_eq!(saved.lines().count(), 2, "{saved}");
+
+        load_from_file(&acl, &path).unwrap();
+        assert!(authenticate(&acl, "evil", "").is_err());
+        let app = authenticate(&acl, "app-worker_1", "pw").unwrap();
+        assert_eq!(app.key_patterns, vec!["user:*"]);
+        assert_eq!(app.channel_patterns, vec!["news.*"]);
+
+        // Control characters injected directly into an ACL file are also rejected on LOAD.
+        std::fs::write(&path, "user bad\0name on nopass +@all ~* &*\n").unwrap();
+        assert!(load_from_file(&acl, &path).is_err());
+        std::fs::write(&path, "user good on nopass +@all ~ok\0bad &*\n").unwrap();
+        assert!(load_from_file(&acl, &path).is_err());
     }
 }

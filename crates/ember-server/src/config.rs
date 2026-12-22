@@ -341,6 +341,7 @@ pub struct ClusterConfig {
     pub port_offset: u16,
     /// Ignored. Raft was removed; the key is still accepted so older
     /// config files load.
+    #[serde(skip_serializing)]
     pub raft_port_offset: u16,
     pub node_timeout_ms: u64,
     pub auth_pass: String,
@@ -1273,5 +1274,23 @@ mod tests {
 
         let reloaded = EmberConfig::from_file(&path).unwrap();
         assert_eq!(reloaded.maxmemory, "256M");
+    }
+
+    #[test]
+    fn raft_port_offset_is_accepted_on_load_but_omitted_when_serialized() {
+        let default_toml = EmberConfig::default().to_toml().unwrap();
+        assert!(
+            !default_toml.contains("raft-port-offset"),
+            "default config template must not emit removed raft-port-offset:\n{default_toml}"
+        );
+
+        let legacy = "[cluster]\nport-offset = 10000\nraft-port-offset = 12345\n";
+        let parsed: EmberConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(parsed.cluster.raft_port_offset, 12345);
+        let reserialized = parsed.to_toml().unwrap();
+        assert!(
+            !reserialized.contains("raft-port-offset"),
+            "reserialized config must omit raft-port-offset:\n{reserialized}"
+        );
     }
 }

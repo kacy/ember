@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use colored::Colorize;
 use ember_client::{Client, ClientConfig, ClientError, TlsClientConfig};
+use ember_protocol::Frame;
 
 /// Builds a multi-threaded Tokio runtime, printing an error on failure.
 pub(crate) fn create_runtime() -> Result<tokio::runtime::Runtime, ExitCode> {
@@ -32,16 +33,26 @@ where
 
 /// Builds and prepares a [`TlsClientConfig`] from CLI flags.
 ///
-/// Setting `--tls-ca-cert` or `--tls-insecure` implies `--tls` so credentials
-/// are never silently sent over plaintext when TLS flags were supplied.
+/// Setting any `--tls-*` flag (`--tls-ca-cert`, `--tls-cert`, `--tls-key`,
+/// `--tls-domain`, or `--tls-insecure`) implies `--tls` so credentials are
+/// never silently sent over plaintext when TLS flags were supplied.
 /// Calls [`TlsClientConfig::prepare`] once so the resulting config can be
 /// cheaply cloned across benchmark workers or cluster connections.
 pub(crate) fn build_tls_config(
     tls: bool,
     ca_cert: Option<&Path>,
+    client_cert: Option<&Path>,
+    client_key: Option<&Path>,
+    domain_name: Option<&str>,
     insecure: bool,
 ) -> Result<Option<TlsClientConfig>, ExitCode> {
-    if !(tls || ca_cert.is_some() || insecure) {
+    if !(tls
+        || ca_cert.is_some()
+        || client_cert.is_some()
+        || client_key.is_some()
+        || domain_name.is_some()
+        || insecure)
+    {
         return Ok(None);
     }
 
@@ -55,6 +66,15 @@ pub(crate) fn build_tls_config(
     let mut config = TlsClientConfig::new().with_insecure(insecure);
     if let Some(path) = ca_cert {
         config = config.with_ca_cert(path);
+    }
+    if let Some(path) = client_cert {
+        config = config.with_client_cert(path);
+    }
+    if let Some(path) = client_key {
+        config = config.with_client_key(path);
+    }
+    if let Some(domain) = domain_name {
+        config = config.with_domain_name(domain);
     }
 
     config.prepare().map(Some).map_err(|e| {
@@ -144,19 +164,6 @@ async fn connect_and_authenticate(
     Ok(conn)
 }
 
-/// Connects using `config` and authenticates if `password` is provided.
-///
-/// Disconnects cleanly if authentication fails so callers never leak a
-/// half-initialized socket.
-pub(crate) async fn connect_raw(
-    host: &str,
-    port: u16,
-    password: Option<&str>,
-    config: &ClientConfig,
-) -> Result<Client, ClientError> {
-    connect_and_authenticate(host, port, None, password, config).await
-}
-
 /// Connects using `config` and authenticates with `auth` if provided.
 ///
 /// Uses `AUTH <password>` for password-only credentials and
@@ -179,11 +186,11 @@ pub(crate) async fn connect_raw_with_auth(
 pub(crate) async fn connect_and_auth(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> Result<Client, ExitCode> {
     let config = client_config(tls);
-    connect_raw(host, port, password, &config)
+    connect_raw_with_auth(host, port, auth, &config)
         .await
         .map_err(|e| {
             let msg = match e {
@@ -198,19 +205,26 @@ pub(crate) async fn connect_and_auth(
 }
 
 /// Connects, sends one command, prints the formatted response, and disconnects.
+///
+/// Prints server-level `Frame::Error` replies to stderr and returns
+/// [`ExitCode::FAILURE`] so shell scripts and CI pipelines observe failures.
 pub(crate) async fn exec_oneshot(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
     command: &[String],
 ) -> ExitCode {
-    let mut conn = match connect_and_auth(host, port, password, tls).await {
+    let mut conn = match connect_and_auth(host, port, auth, tls).await {
         Ok(c) => c,
         Err(code) => return code,
     };
 
     let exit_code = match conn.send(command).await {
+        Ok(frame @ Frame::Error(_)) => {
+            eprintln!("{}", crate::format::format_response(&frame));
+            ExitCode::FAILURE
+        }
         Ok(frame) => {
             println!("{}", crate::format::format_response(&frame));
             ExitCode::SUCCESS
@@ -228,34 +242,54 @@ pub(crate) async fn exec_oneshot(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::process::ExitCode;
 
     use ember_client::ClientError;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{build_tls_config, client_config, connect_raw_with_auth, AuthCredentials};
+    use super::{
+        build_tls_config, client_config, connect_raw_with_auth, exec_oneshot, AuthCredentials,
+    };
 
     #[test]
     fn build_tls_config_disabled_returns_none() {
-        assert!(build_tls_config(false, None, false).unwrap().is_none());
+        assert!(build_tls_config(false, None, None, None, None, false)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
-    fn build_tls_config_insecure_implies_tls() {
-        let cfg = build_tls_config(false, None, true).unwrap().unwrap();
+    fn build_tls_config_insecure_and_domain_imply_tls() {
+        let cfg = build_tls_config(false, None, None, None, None, true)
+            .unwrap()
+            .unwrap();
         assert!(cfg.is_insecure());
+
+        let with_domain = build_tls_config(false, None, None, None, Some("cache.internal"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_domain.domain_name.as_deref(), Some("cache.internal"));
     }
 
     #[test]
-    fn build_tls_config_missing_ca_returns_err() {
+    fn build_tls_config_missing_ca_or_unpaired_client_cert_returns_err() {
         let missing = Path::new("/nonexistent/ember-cli-test-ca.pem");
-        assert!(build_tls_config(true, Some(missing), false).is_err());
+        assert!(build_tls_config(true, Some(missing), None, None, None, false).is_err());
+
+        // Passing only --tls-cert or only --tls-key implies TLS and fails validation.
+        let cert = Path::new("/tmp/client.pem");
+        let key = Path::new("/tmp/client.key");
+        assert!(build_tls_config(false, None, Some(cert), None, None, true).is_err());
+        assert!(build_tls_config(false, None, None, Some(key), None, true).is_err());
     }
 
     #[test]
     fn client_config_attaches_tls() {
         assert!(client_config(None).tls.is_none());
-        let tls = build_tls_config(false, None, true).unwrap().unwrap();
+        let tls = build_tls_config(false, None, None, None, None, true)
+            .unwrap()
+            .unwrap();
         assert!(client_config(Some(&tls)).tls.is_some());
     }
 
@@ -333,5 +367,34 @@ mod tests {
             .unwrap_err();
         server.await.unwrap();
         assert!(matches!(err, ClientError::AuthFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn exec_oneshot_returns_failure_on_server_error_and_success_on_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            // 1. Success reply
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"+PONG\r\n").await.unwrap();
+
+            // 2. Server error frame -> must exit non-zero
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"-ERR unknown command 'BOGUS'\r\n")
+                .await
+                .unwrap();
+        });
+
+        let ok = exec_oneshot("127.0.0.1", port, None, None, &["PING".into()]).await;
+        assert_eq!(ok, ExitCode::SUCCESS);
+
+        let err = exec_oneshot("127.0.0.1", port, None, None, &["BOGUS".into()]).await;
+        assert_eq!(err, ExitCode::FAILURE);
+
+        server.await.unwrap();
     }
 }

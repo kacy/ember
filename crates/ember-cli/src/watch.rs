@@ -12,7 +12,7 @@ use colored::Colorize;
 use ember_client::TlsClientConfig;
 use tokio::time::MissedTickBehavior;
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 use crate::format::format_response;
 
 /// Polls `key` every `interval_ms` milliseconds and prints its value when
@@ -20,23 +20,23 @@ use crate::format::format_response;
 pub(crate) fn run_watch(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
     key: &str,
     interval_ms: u64,
 ) -> ExitCode {
-    connect::run_with_runtime(run_watch_async(host, port, password, tls, key, interval_ms))
+    connect::run_with_runtime(run_watch_async(host, port, auth, tls, key, interval_ms))
 }
 
 async fn run_watch_async(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
     key: &str,
     interval_ms: u64,
 ) -> ExitCode {
-    let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
+    let mut conn = match connect::connect_and_auth(host, port, auth, tls).await {
         Ok(c) => c,
         Err(code) => return code,
     };

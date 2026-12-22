@@ -5,12 +5,16 @@ use crate::message::{ElectionMessage, GossipMessage, MemberInfo, NodeUpdate, Pee
 use crate::{NodeId, SlotRange};
 
 use super::dissemination::MAX_PIGGYBACK_BYTES;
-use super::failure_detector::{RelayEntry, MAX_RELAYS};
+use super::failure_detector::{PendingProbe, ProbeMode, RelayEntry, MAX_RELAYS};
 use super::{
-    GossipConfig, GossipEngine, GossipEvent, MemberState, MemberStatus, MAX_ELECTIONS_PER_SEC,
-    MAX_INCARNATION, MAX_INCARNATION_JUMP, MAX_JOINS_PER_SEC, MAX_PINGS_PER_SEC,
+    GossipConfig, GossipEngine, GossipEvent, MemberState, MemberStatus, MAX_ACKS_PER_SEC,
+    MAX_ELECTIONS_PER_SEC, MAX_INCARNATION, MAX_INCARNATION_JUMP, MAX_JOINS_PER_SEC,
+    MAX_PINGS_PER_SEC, MAX_PING_REQS_PER_SEC, MAX_SLOTS_ANNOUNCE_PER_SEC,
 };
-use crate::{MAX_CLUSTER_NODES, MAX_CONFIG_EPOCH};
+use crate::{
+    ClusterNode, ClusterState, NodeRole, DEFAULT_BUS_PORT_OFFSET, MAX_CLUSTER_NODES,
+    MAX_CONFIG_EPOCH,
+};
 
 fn test_addr(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port))
@@ -22,6 +26,17 @@ fn engine(port: u16) -> GossipEngine {
 
 fn engine_with_config(port: u16, config: GossipConfig) -> GossipEngine {
     GossipEngine::new(NodeId::new(), test_addr(port), config)
+}
+
+fn register_direct_probe(g: &mut GossipEngine, seq: u64, target: NodeId, target_addr: SocketAddr) {
+    g.pending_probes.insert(
+        seq,
+        PendingProbe {
+            target,
+            sent_at: Instant::now(),
+            mode: ProbeMode::Direct { target_addr },
+        },
+    );
 }
 
 #[test]
@@ -280,6 +295,7 @@ fn a_welcome_updates_a_known_member_with_newer_role_and_slots() {
         node: b_id,
         slots: vec![SlotRange::new(0, 9)],
         config_epoch: 5,
+        authoritative_refutation: false,
     }));
 }
 
@@ -289,15 +305,31 @@ fn ping_reqs_past_the_relay_cap_are_dropped() {
     let requester = NodeId::new();
     let target = NodeId::new();
     a.add_seed(target, test_addr(7009));
+
+    // Pre-populate relay_pending to MAX_RELAYS - 1 so this test exercises the
+    // in-flight relay cap independently of MAX_PING_REQS_PER_SEC.
+    let now = Instant::now();
+    for seq in 0..(MAX_RELAYS as u64 - 1) {
+        a.relay_pending.insert(
+            seq + 10_000,
+            RelayEntry {
+                requester: test_addr(7001),
+                target,
+                target_addr: test_addr(7009),
+                original_seq: seq,
+                sent_at: now,
+            },
+        );
+    }
+
     let ping_req = |seq| GossipMessage::PingReq {
         seq,
         sender: requester,
         target,
         target_addr: test_addr(7009),
     };
-    for seq in 0..MAX_RELAYS as u64 {
-        assert_eq!(a.handle_message(ping_req(seq), test_addr(7001)).len(), 1);
-    }
+    assert_eq!(a.handle_message(ping_req(1), test_addr(7001)).len(), 1);
+    assert_eq!(a.relay_pending.len(), MAX_RELAYS);
     assert!(a.handle_message(ping_req(9999), test_addr(7001)).is_empty());
 }
 
@@ -424,6 +456,7 @@ fn apply_slots_changed_updates_member() {
             node: remote,
             slots,
             config_epoch: 1,
+            authoritative_refutation: false,
         }]
     );
 }
@@ -623,7 +656,7 @@ fn pingreq_handler_forwards_and_relays_ack() {
     let ack = GossipMessage::Ack {
         seq: relay_seq,
         repl_offset: 0,
-        sender: NodeId::new(),
+        sender: target,
         updates: vec![],
     };
     let forwarded = g.handle_message(ack, target_addr);
@@ -644,6 +677,8 @@ fn stale_relay_entries_cleaned_up() {
         999,
         RelayEntry {
             requester: test_addr(6380),
+            target: NodeId::new(),
+            target_addr: test_addr(6381),
             original_seq: 1,
             sent_at: Instant::now() - Duration::from_secs(10),
         },
@@ -871,8 +906,25 @@ fn ensure_member_emits_member_joined_across_all_handlers_without_duplicates() {
     );
     assert!(g.take_events().is_empty());
 
-    // 2. Ack from an unknown sender emits MemberJoined.
+    // 2. Unsolicited Ack from an unknown sender is ignored, while a solicited
+    //    Ack answering a pending probe to a handshake-placeholder seed emits
+    //    MemberJoined once.
     let p2 = NodeId::new();
+    g.handle_message(
+        GossipMessage::Ack {
+            seq: 99,
+            sender: p2,
+            repl_offset: 0,
+            updates: vec![],
+        },
+        test_addr(7002),
+    );
+    assert!(g.take_events().is_empty());
+    assert!(!g.members.contains_key(&p2));
+
+    let placeholder = NodeId::new();
+    g.add_seed(placeholder, test_addr(7002));
+    register_direct_probe(&mut g, 1, placeholder, test_addr(7002));
     g.handle_message(
         GossipMessage::Ack {
             seq: 1,
@@ -892,7 +944,7 @@ fn ensure_member_emits_member_joined_across_all_handlers_without_duplicates() {
         }]
     );
 
-    // 3. SlotsAnnounce from an unknown sender emits MemberJoined BEFORE SlotsChanged.
+    // 3. SlotsAnnounce from an unknown sender is rejected (does not insert or emit).
     let p3 = NodeId::new();
     let slots = vec![SlotRange::new(0, 99)];
     g.handle_message(
@@ -900,26 +952,12 @@ fn ensure_member_emits_member_joined_across_all_handlers_without_duplicates() {
             sender: p3,
             incarnation: 1,
             config_epoch: 2,
-            slots: slots.clone(),
+            slots,
         },
         test_addr(7003),
     );
-    assert_eq!(
-        g.take_events(),
-        vec![
-            GossipEvent::MemberJoined {
-                node: p3,
-                addr: test_addr(7003),
-                slots: vec![],
-                config_epoch: 0,
-            },
-            GossipEvent::SlotsChanged {
-                node: p3,
-                slots,
-                config_epoch: 2,
-            },
-        ]
-    );
+    assert!(g.take_events().is_empty());
+    assert!(!g.members.contains_key(&p3));
 
     // 4. PingReq from an unknown sender targeting a known member emits MemberJoined.
     let p4 = NodeId::new();
@@ -1157,6 +1195,7 @@ fn welcome_and_slots_changed_enforce_incarnation_and_clamp_epochs() {
             node: existing,
             slots: vec![SlotRange::new(0, 5)],
             config_epoch: MAX_CONFIG_EPOCH,
+            authoritative_refutation: false,
         }]
     );
 }
@@ -1398,6 +1437,7 @@ fn role_changed_is_relayed_multi_hop_and_terminates_without_storm() {
     }));
 
     // A relays C's RoleChanged to B on a subsequent Ping/Ack exchange.
+    register_direct_probe(&mut b, 2, a_id, test_addr(7000));
     let replies = a.handle_message(
         GossipMessage::Ping {
             seq: 2,
@@ -1486,6 +1526,7 @@ fn slots_changed_is_relayed_multi_hop_without_anti_entropy_storm() {
         node: c_id,
         slots: slots.clone(),
         config_epoch: 1,
+        authoritative_refutation: false,
     }));
 
     let a_to_b = a.updates_for(b_id);
@@ -1511,6 +1552,7 @@ fn slots_changed_is_relayed_multi_hop_without_anti_entropy_storm() {
         node: c_id,
         slots,
         config_epoch: 1,
+        authoritative_refutation: false,
     }));
 
     // Repeated identical anti-entropy from C must not re-emit or re-queue on A.
@@ -1612,6 +1654,7 @@ fn role_changed_converges_after_packet_loss_without_stale_rollback() {
     assert_eq!(a.members[&r_id].role, PeerRole::Primary);
 
     // 1. Subsequent Ping/Ack anti-entropy from R still delivers its replica role to A.
+    register_direct_probe(&mut a, 1, r_id, test_addr(7002));
     let replies = r.handle_message(
         GossipMessage::Ping {
             seq: 1,
@@ -1656,6 +1699,7 @@ fn role_changed_converges_after_packet_loss_without_stale_rollback() {
     assert_eq!(b.members[&r_id].incarnation, refuted_inc);
     assert_eq!(b.members[&r_id].role, PeerRole::Primary);
 
+    register_direct_probe(&mut b, 3, r_id, test_addr(7002));
     let replies = r.handle_message(
         GossipMessage::Ping {
             seq: 3,
@@ -2660,6 +2704,7 @@ fn forged_self_role_alive_and_slots_updates_trigger_refutation_and_heal_peers() 
     while !victim.collect_updates().is_empty() {}
     assert_eq!(peer2.members[&victim_id].role, PeerRole::Replica(None));
 
+    register_direct_probe(&mut victim, 10, peer2.local_id(), test_addr(7012));
     let ping_updates = victim.updates_for(peer2.local_id());
     let acks = peer2.handle_message(
         GossipMessage::Ping {
@@ -2788,10 +2833,16 @@ fn legitimate_failover_promotion_converges_across_cluster_and_resists_stale_upda
     assert_eq!(voter1.members[&replica_id].slots, promoted_slots);
     assert_eq!(voter1.members[&replica_id].config_epoch, 3);
     assert_eq!(voter1.members[&replica_id].incarnation, promo_inc);
-    assert!(voter1.take_events().contains(&GossipEvent::SlotsChanged {
+    let voter1_events = voter1.take_events();
+    assert!(voter1_events.contains(&GossipEvent::RoleChanged {
+        node: replica_id,
+        role: PeerRole::Primary,
+    }));
+    assert!(voter1_events.contains(&GossipEvent::SlotsChanged {
         node: replica_id,
         slots: promoted_slots.clone(),
         config_epoch: 3,
+        authoritative_refutation: false,
     }));
     voter1.apply_updates(vec![role_promo.clone()]);
     assert_eq!(voter1.members[&replica_id].role, PeerRole::Primary);
@@ -2813,4 +2864,883 @@ fn legitimate_failover_promotion_converges_across_cluster_and_resists_stale_upda
     assert_eq!(voter2.members[&replica_id].role, PeerRole::Primary);
     assert!(voter1.take_events().is_empty());
     assert!(voter2.take_events().is_empty());
+}
+
+#[test]
+fn unsolicited_and_mismatched_acks_are_rejected_while_indirect_relays_succeed() {
+    let mut g = engine(7000);
+    let known = NodeId::new();
+    let known_addr = test_addr(7001);
+    g.add_known_node(known, known_addr, PeerRole::Primary, vec![], 0);
+    g.take_events();
+
+    // 1. Unsolicited Ack from an unknown sender must not insert the sender,
+    //    apply piggybacked updates, or emit events.
+    let rogue = NodeId::new();
+    let injected = NodeId::new();
+    let res = g.handle_message(
+        GossipMessage::Ack {
+            seq: 42,
+            sender: rogue,
+            repl_offset: 999,
+            updates: vec![NodeUpdate::Alive {
+                node: injected,
+                addr: test_addr(7099),
+                incarnation: 1,
+            }],
+        },
+        test_addr(7098),
+    );
+    assert!(res.is_empty());
+    assert!(!g.members.contains_key(&rogue));
+    assert!(!g.members.contains_key(&injected));
+    assert!(g.take_events().is_empty());
+
+    // 2. Unsolicited Ack from a known member with no pending probe must not
+    //    apply updates or overwrite repl_offset.
+    g.handle_message(
+        GossipMessage::Ack {
+            seq: 42,
+            sender: known,
+            repl_offset: 777,
+            updates: vec![NodeUpdate::Alive {
+                node: injected,
+                addr: test_addr(7099),
+                incarnation: 1,
+            }],
+        },
+        known_addr,
+    );
+    assert_eq!(g.members[&known].repl_offset, 0);
+    assert!(!g.members.contains_key(&injected));
+    assert!(g.take_events().is_empty());
+
+    // 3. Direct pending probe rejects wrong source addr AND wrong sender ID
+    //    for an established (non-pending-join) member without consuming the probe.
+    register_direct_probe(&mut g, 7, known, known_addr);
+    g.handle_message(
+        GossipMessage::Ack {
+            seq: 7,
+            sender: known,
+            repl_offset: 111,
+            updates: vec![],
+        },
+        test_addr(7999),
+    );
+    assert!(g.pending_probes.contains_key(&7));
+    assert_eq!(g.members[&known].repl_offset, 0);
+
+    g.handle_message(
+        GossipMessage::Ack {
+            seq: 7,
+            sender: rogue,
+            repl_offset: 222,
+            updates: vec![],
+        },
+        known_addr,
+    );
+    assert!(g.pending_probes.contains_key(&7));
+    assert!(!g.members.contains_key(&rogue));
+
+    // Matching Ack completes and consumes the probe; duplicate replay is dropped.
+    g.handle_message(
+        GossipMessage::Ack {
+            seq: 7,
+            sender: known,
+            repl_offset: 333,
+            updates: vec![],
+        },
+        known_addr,
+    );
+    assert!(!g.pending_probes.contains_key(&7));
+    assert_eq!(g.members[&known].repl_offset, 333);
+
+    g.handle_message(
+        GossipMessage::Ack {
+            seq: 7,
+            sender: known,
+            repl_offset: 444,
+            updates: vec![],
+        },
+        known_addr,
+    );
+    assert_eq!(g.members[&known].repl_offset, 333);
+
+    // 4. Full 3-node indirect PingReq -> Ping -> Ack -> relayed Ack succeeds,
+    //    while mismatched relay Acks are rejected without consuming pending state.
+    let cfg = GossipConfig {
+        probe_timeout: Duration::from_millis(0),
+        indirect_probes: 1,
+        ..GossipConfig::default()
+    };
+    let mut requester = engine_with_config(7100, cfg);
+    let mut relay = engine(7101);
+    let mut target = engine(7102);
+    let (req_id, relay_id, target_id) = (requester.local_id(), relay.local_id(), target.local_id());
+    let (req_addr, relay_addr, target_addr) = (test_addr(7100), test_addr(7101), test_addr(7102));
+
+    requester.add_known_node(relay_id, relay_addr, PeerRole::Primary, vec![], 0);
+    requester.add_known_node(target_id, target_addr, PeerRole::Primary, vec![], 0);
+    relay.add_known_node(req_id, req_addr, PeerRole::Primary, vec![], 0);
+    relay.add_known_node(target_id, target_addr, PeerRole::Primary, vec![], 0);
+    target.add_known_node(relay_id, relay_addr, PeerRole::Primary, vec![], 0);
+
+    // Simulate a timed-out direct probe to target on requester.
+    requester.pending_probes.insert(
+        100,
+        PendingProbe {
+            target: target_id,
+            sent_at: Instant::now() - Duration::from_secs(1),
+            mode: ProbeMode::Direct { target_addr },
+        },
+    );
+    let out = requester.check_probe_timeouts(Instant::now());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, relay_addr);
+    let GossipMessage::PingReq {
+        seq: indirect_seq, ..
+    } = out[0].1
+    else {
+        panic!("expected PingReq");
+    };
+
+    // Relay forwards a Ping to target.
+    let relayed_pings = relay.handle_message(out[0].1.clone(), req_addr);
+    assert_eq!(relayed_pings.len(), 1);
+    assert_eq!(relayed_pings[0].0, target_addr);
+    let GossipMessage::Ping { seq: relay_seq, .. } = relayed_pings[0].1 else {
+        panic!("expected Ping");
+    };
+
+    // Spoofed Ack to relay with wrong sender or wrong addr is rejected and keeps relay entry.
+    assert!(relay
+        .handle_message(
+            GossipMessage::Ack {
+                seq: relay_seq,
+                sender: rogue,
+                repl_offset: 0,
+                updates: vec![],
+            },
+            target_addr,
+        )
+        .is_empty());
+    assert!(relay
+        .handle_message(
+            GossipMessage::Ack {
+                seq: relay_seq,
+                sender: target_id,
+                repl_offset: 0,
+                updates: vec![],
+            },
+            test_addr(7999),
+        )
+        .is_empty());
+    assert!(relay.relay_pending.contains_key(&relay_seq));
+
+    // Genuine Ack from target triggers relay forwarding to requester.
+    let target_acks = target.handle_message(relayed_pings[0].1.clone(), relay_addr);
+    assert_eq!(target_acks.len(), 1);
+    let forwarded = relay.handle_message(target_acks[0].1.clone(), target_addr);
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(forwarded[0].0, req_addr);
+    assert!(relay.relay_pending.is_empty());
+
+    // Spoofed indirect Ack to requester from wrong addr or non-relay sender is rejected.
+    requester.handle_message(
+        GossipMessage::Ack {
+            seq: indirect_seq,
+            sender: target_id,
+            repl_offset: 0,
+            updates: vec![],
+        },
+        target_addr,
+    );
+    requester.handle_message(
+        GossipMessage::Ack {
+            seq: indirect_seq,
+            sender: relay_id,
+            repl_offset: 0,
+            updates: vec![],
+        },
+        test_addr(7999),
+    );
+    assert!(requester.pending_probes.contains_key(&indirect_seq));
+
+    // Legitimate relayed Ack from relay completes the indirect probe.
+    requester.handle_message(forwarded[0].1.clone(), relay_addr);
+    assert!(!requester.pending_probes.contains_key(&indirect_seq));
+    assert_eq!(requester.members[&target_id].state, MemberStatus::Alive);
+}
+
+#[test]
+fn acks_past_the_rate_limit_are_dropped() {
+    let mut g = engine(7000);
+    let peer = NodeId::new();
+    let peer_addr = test_addr(7001);
+    g.add_known_node(peer, peer_addr, PeerRole::Primary, vec![], 0);
+
+    let total = u64::from(MAX_ACKS_PER_SEC) + 1;
+    for seq in 1..=total {
+        register_direct_probe(&mut g, seq, peer, peer_addr);
+    }
+
+    for seq in 1..=u64::from(MAX_ACKS_PER_SEC) {
+        g.handle_message(
+            GossipMessage::Ack {
+                seq,
+                sender: peer,
+                repl_offset: seq,
+                updates: vec![],
+            },
+            peer_addr,
+        );
+        assert!(!g.pending_probes.contains_key(&seq));
+    }
+    assert_eq!(g.members[&peer].repl_offset, u64::from(MAX_ACKS_PER_SEC));
+
+    // Next Ack exceeds MAX_ACKS_PER_SEC and is dropped without mutating state.
+    g.handle_message(
+        GossipMessage::Ack {
+            seq: total,
+            sender: peer,
+            repl_offset: total,
+            updates: vec![],
+        },
+        peer_addr,
+    );
+    assert!(g.pending_probes.contains_key(&total));
+    assert_eq!(g.members[&peer].repl_offset, u64::from(MAX_ACKS_PER_SEC));
+}
+
+#[test]
+fn ping_reqs_past_the_rate_limit_are_dropped() {
+    let mut g = engine(7000);
+    let requester = NodeId::new();
+    let target = NodeId::new();
+    g.add_seed(target, test_addr(7009));
+
+    let ping_req = |seq, sender| GossipMessage::PingReq {
+        seq,
+        sender,
+        target,
+        target_addr: test_addr(7009),
+    };
+
+    for seq in 0..u64::from(MAX_PING_REQS_PER_SEC) {
+        assert_eq!(
+            g.handle_message(ping_req(seq, requester), test_addr(7001))
+                .len(),
+            1
+        );
+    }
+
+    // Excess PingReq is dropped and must not insert an unknown sender.
+    let late_sender = NodeId::new();
+    assert!(g
+        .handle_message(ping_req(9999, late_sender), test_addr(7002))
+        .is_empty());
+    assert!(!g.members.contains_key(&late_sender));
+    assert_eq!(g.relay_pending.len(), MAX_PING_REQS_PER_SEC as usize);
+}
+
+#[test]
+fn slots_announce_past_the_rate_limit_are_dropped() {
+    let mut g = engine(7000);
+    let peer = NodeId::new();
+    let peer_addr = test_addr(7001);
+    g.add_known_node(peer, peer_addr, PeerRole::Primary, vec![], 0);
+    g.take_events();
+
+    for i in 1..=u64::from(MAX_SLOTS_ANNOUNCE_PER_SEC) {
+        g.handle_message(
+            GossipMessage::SlotsAnnounce {
+                sender: peer,
+                incarnation: i,
+                config_epoch: i,
+                slots: vec![SlotRange::single(i as u16)],
+            },
+            peer_addr,
+        );
+    }
+    assert_eq!(g.take_events().len(), MAX_SLOTS_ANNOUNCE_PER_SEC as usize);
+    assert_eq!(
+        g.members[&peer].config_epoch,
+        u64::from(MAX_SLOTS_ANNOUNCE_PER_SEC)
+    );
+
+    let extra = u64::from(MAX_SLOTS_ANNOUNCE_PER_SEC) + 1;
+    g.handle_message(
+        GossipMessage::SlotsAnnounce {
+            sender: peer,
+            incarnation: extra,
+            config_epoch: extra,
+            slots: vec![SlotRange::single(extra as u16)],
+        },
+        peer_addr,
+    );
+    assert!(g.take_events().is_empty());
+    assert_eq!(
+        g.members[&peer].config_epoch,
+        u64::from(MAX_SLOTS_ANNOUNCE_PER_SEC)
+    );
+}
+
+#[test]
+fn slots_announce_rejects_unknown_and_spoofed_senders() {
+    let mut g = engine(7000);
+    let local = g.local_id();
+    let peer = NodeId::new();
+    let peer_addr = test_addr(7001);
+    g.add_known_node(peer, peer_addr, PeerRole::Primary, vec![], 0);
+    g.take_events();
+
+    // 1. Unknown sender is rejected without inserting into members.
+    let unknown = NodeId::new();
+    g.handle_message(
+        GossipMessage::SlotsAnnounce {
+            sender: unknown,
+            incarnation: 1,
+            config_epoch: 5,
+            slots: vec![SlotRange::new(0, 99)],
+        },
+        test_addr(7002),
+    );
+    assert!(!g.members.contains_key(&unknown));
+    assert!(g.take_events().is_empty());
+
+    // 2. Spoofed SlotsAnnounce naming a known peer from a mismatched address is rejected.
+    g.handle_message(
+        GossipMessage::SlotsAnnounce {
+            sender: peer,
+            incarnation: 2,
+            config_epoch: 10,
+            slots: vec![SlotRange::new(0, 99)],
+        },
+        test_addr(7999),
+    );
+    assert!(g.members[&peer].slots.is_empty());
+    assert_eq!(g.members[&peer].config_epoch, 0);
+    assert!(g.take_events().is_empty());
+
+    // 3. Spoofed SlotsAnnounce naming local_id is rejected without bumping incarnation.
+    let local_inc_before = g.local_incarnation();
+    g.handle_message(
+        GossipMessage::SlotsAnnounce {
+            sender: local,
+            incarnation: local_inc_before + 5,
+            config_epoch: 99,
+            slots: vec![SlotRange::new(0, 99)],
+        },
+        test_addr(7999),
+    );
+    assert_eq!(g.local_incarnation(), local_inc_before);
+    assert!(g.take_events().is_empty());
+
+    // 4. Legitimate SlotsAnnounce from the peer's verified address is accepted.
+    let slots = vec![SlotRange::new(0, 99)];
+    g.handle_message(
+        GossipMessage::SlotsAnnounce {
+            sender: peer,
+            incarnation: 2,
+            config_epoch: 10,
+            slots: slots.clone(),
+        },
+        peer_addr,
+    );
+    assert_eq!(g.members[&peer].slots, slots);
+    assert_eq!(g.members[&peer].config_epoch, 10);
+    assert_eq!(
+        g.take_events(),
+        vec![GossipEvent::SlotsChanged {
+            node: peer,
+            slots,
+            config_epoch: 10,
+            authoritative_refutation: false,
+        }]
+    );
+}
+
+#[test]
+fn routine_alive_refutation_does_not_amplify_role_changed() {
+    let mut primary = engine(7000);
+    let mut replica = engine(7001);
+    let mut observer = engine(7002);
+    let (p_id, r_id, o_id) = (primary.local_id(), replica.local_id(), observer.local_id());
+
+    primary.add_known_node(o_id, test_addr(7002), PeerRole::Primary, vec![], 0);
+    replica.add_known_node(o_id, test_addr(7002), PeerRole::Primary, vec![], 0);
+    observer.add_known_node(p_id, test_addr(7000), PeerRole::Primary, vec![], 0);
+    observer.add_known_node(r_id, test_addr(7001), PeerRole::Primary, vec![], 0);
+
+    // Establish replica's role at inc=2 on observer (genuine change -> relayed once).
+    let rep_inc = replica.bump_incarnation();
+    replica.queue_role_update(r_id, rep_inc, PeerRole::Replica(Some(p_id)));
+    observer.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: rep_inc,
+        role: PeerRole::Replica(Some(p_id)),
+    }]);
+    assert_eq!(observer.members[&r_id].role, PeerRole::Replica(Some(p_id)));
+    assert!(observer
+        .collect_updates()
+        .contains(&NodeUpdate::RoleChanged {
+            node: r_id,
+            incarnation: rep_inc,
+            role: PeerRole::Replica(Some(p_id)),
+        }));
+    while !observer.collect_updates().is_empty() {}
+    observer.take_events();
+
+    // 1. Primary refutes suspicion multiple times (inc 1 -> 2 -> 3): observer
+    //    advances role_incarnations but must NOT relay RoleChanged waves.
+    for expected_inc in 2..=3 {
+        let sus_inc = primary.local_incarnation();
+        primary.apply_updates(vec![NodeUpdate::Suspect {
+            node: p_id,
+            incarnation: sus_inc,
+        }]);
+        assert_eq!(primary.local_incarnation(), expected_inc);
+        let updates = primary.updates_for(o_id);
+        assert!(updates.contains(&NodeUpdate::RoleChanged {
+            node: p_id,
+            incarnation: expected_inc,
+            role: PeerRole::Primary,
+        }));
+        observer.apply_updates(updates);
+        assert_eq!(
+            observer.role_incarnations.get(&p_id).copied(),
+            Some(expected_inc)
+        );
+        let relayed = observer.collect_updates();
+        assert!(
+            !relayed
+                .iter()
+                .any(|u| matches!(u, NodeUpdate::RoleChanged { node, .. } if *node == p_id)),
+            "routine Primary Alive refutation must not relay RoleChanged: {relayed:?}"
+        );
+        while !observer.collect_updates().is_empty() {}
+        assert!(observer.take_events().is_empty());
+    }
+
+    // 2. Replica refutes suspicion multiple times (inc 2 -> 3 -> 4): observer
+    //    already knows Replica(Some(p_id)), so it must NOT relay RoleChanged.
+    for expected_inc in 3..=4 {
+        let sus_inc = replica.local_incarnation();
+        replica.apply_updates(vec![NodeUpdate::Suspect {
+            node: r_id,
+            incarnation: sus_inc,
+        }]);
+        assert_eq!(replica.local_incarnation(), expected_inc);
+        let updates = replica.updates_for(o_id);
+        assert!(updates.contains(&NodeUpdate::RoleChanged {
+            node: r_id,
+            incarnation: expected_inc,
+            role: PeerRole::Replica(Some(p_id)),
+        }));
+        observer.apply_updates(updates);
+        assert_eq!(
+            observer.role_incarnations.get(&r_id).copied(),
+            Some(expected_inc)
+        );
+        let relayed = observer.collect_updates();
+        assert!(
+            !relayed
+                .iter()
+                .any(|u| matches!(u, NodeUpdate::RoleChanged { node, .. } if *node == r_id)),
+            "routine Replica Alive refutation must not relay RoleChanged: {relayed:?}"
+        );
+        while !observer.collect_updates().is_empty() {}
+        assert!(observer.take_events().is_empty());
+    }
+
+    // 3. First certified observation of a non-primary role previously learned
+    //    with incarnation=0 via Welcome relays once, then stops on refutation.
+    let mut joiner = engine(7003);
+    let seed = NodeId::new();
+    joiner.add_seed(seed, test_addr(7010));
+    joiner.handle_message(
+        GossipMessage::Welcome {
+            sender: seed,
+            members: vec![MemberInfo {
+                id: r_id,
+                addr: test_addr(7001),
+                incarnation: 0,
+                role: PeerRole::Replica(Some(p_id)),
+                config_epoch: 0,
+                slots: vec![],
+            }],
+        },
+        test_addr(7010),
+    );
+    while !joiner.collect_updates().is_empty() {}
+    joiner.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: 1,
+        role: PeerRole::Replica(Some(p_id)),
+    }]);
+    assert!(joiner.collect_updates().contains(&NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: 1,
+        role: PeerRole::Replica(Some(p_id)),
+    }));
+    while !joiner.collect_updates().is_empty() {}
+    joiner.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: r_id,
+        incarnation: 2,
+        role: PeerRole::Replica(Some(p_id)),
+    }]);
+    assert!(joiner.collect_updates().is_empty());
+}
+
+#[test]
+fn slots_announce_before_role_changed_promotes_cluster_state_even_when_slots_superseded() {
+    let mut observer = engine(7000);
+    let local_id = observer.local_id();
+    let failed_primary = NodeId::new();
+    let promoted = NodeId::new();
+    let newer_winner = NodeId::new();
+    let promoted_addr = test_addr(7002);
+    let slots = vec![SlotRange::new(0, 5460)];
+
+    observer.add_known_node(
+        promoted,
+        promoted_addr,
+        PeerRole::Replica(Some(failed_primary)),
+        vec![],
+        1,
+    );
+    observer.take_events();
+
+    // Build a matching ClusterState where `newer_winner` ALREADY owns the
+    // slots at higher config_epoch=10, while `promoted` is still a Replica.
+    let mut state = ClusterState::new(local_id);
+    let mut local_node = ClusterNode::new_primary(local_id, test_addr(6379));
+    local_node.set_myself();
+    state.add_node(local_node);
+    state.add_node(ClusterNode::new_primary(failed_primary, test_addr(6380)));
+    state.add_node(ClusterNode::new_replica(
+        promoted,
+        test_addr(6381),
+        failed_primary,
+        DEFAULT_BUS_PORT_OFFSET,
+    ));
+    state.add_node(ClusterNode::new_primary(newer_winner, test_addr(6382)));
+    let winner_res = state.apply_slot_claim(newer_winner, &slots, 10);
+    assert!(winner_res.changed);
+    assert_eq!(state.nodes[&promoted].role, NodeRole::Replica);
+
+    // Promoted replica sends SlotsAnnounce at inc=4, epoch=5 BEFORE RoleChanged(4, Primary).
+    observer.handle_message(
+        GossipMessage::SlotsAnnounce {
+            sender: promoted,
+            incarnation: 4,
+            config_epoch: 5,
+            slots: slots.clone(),
+        },
+        promoted_addr,
+    );
+    let events = observer.take_events();
+    assert_eq!(
+        events,
+        vec![
+            GossipEvent::RoleChanged {
+                node: promoted,
+                role: PeerRole::Primary,
+            },
+            GossipEvent::SlotsChanged {
+                node: promoted,
+                slots: slots.clone(),
+                config_epoch: 5,
+                authoritative_refutation: false,
+            },
+        ]
+    );
+
+    // Apply all emitted events to ClusterState (mirroring ClusterCoordinator).
+    let mut saw_slot_change = false;
+    for event in events {
+        match event {
+            GossipEvent::RoleChanged { node, role } => {
+                if let Some(n) = state.nodes.get_mut(&node) {
+                    n.role = role.node_role();
+                    n.replicates = role.replicates();
+                }
+            }
+            GossipEvent::SlotsChanged {
+                node,
+                slots,
+                config_epoch,
+                authoritative_refutation,
+            } => {
+                let res = state.apply_slot_claim_with_refutation(
+                    node,
+                    &slots,
+                    config_epoch,
+                    authoritative_refutation,
+                );
+                saw_slot_change |= res.changed;
+            }
+            _ => {}
+        }
+    }
+
+    // Even though the slot claim lost to epoch 10 (`res.changed == false`),
+    // ClusterState and GossipEngine both agree `promoted` is now a Primary.
+    assert!(!saw_slot_change);
+    assert_eq!(state.slot_map.owner(0), Some(newer_winner));
+    assert_eq!(state.nodes[&promoted].role, NodeRole::Primary);
+    assert_eq!(state.nodes[&promoted].replicates, None);
+    assert!(state.nodes[&promoted].slots.is_empty());
+
+    // Subsequent RoleChanged(Primary, inc=4) is deduplicated cleanly.
+    observer.apply_updates(vec![NodeUpdate::RoleChanged {
+        node: promoted,
+        incarnation: 4,
+        role: PeerRole::Primary,
+    }]);
+    assert!(observer.take_events().is_empty());
+    assert_eq!(observer.members[&promoted].role, PeerRole::Primary);
+
+    // Verify idempotency when a replica's SlotsAnnounce DOES win slots (epoch 12 > 10):
+    let promoted2 = NodeId::new();
+    let promoted2_addr = test_addr(7003);
+    observer.add_known_node(
+        promoted2,
+        promoted2_addr,
+        PeerRole::Replica(Some(failed_primary)),
+        vec![],
+        1,
+    );
+    state.add_node(ClusterNode::new_replica(
+        promoted2,
+        test_addr(6383),
+        failed_primary,
+        DEFAULT_BUS_PORT_OFFSET,
+    ));
+    observer.take_events();
+
+    observer.handle_message(
+        GossipMessage::SlotsAnnounce {
+            sender: promoted2,
+            incarnation: 4,
+            config_epoch: 12,
+            slots: slots.clone(),
+        },
+        promoted2_addr,
+    );
+    let win_events = observer.take_events();
+    assert_eq!(
+        win_events,
+        vec![
+            GossipEvent::RoleChanged {
+                node: promoted2,
+                role: PeerRole::Primary,
+            },
+            GossipEvent::SlotsChanged {
+                node: promoted2,
+                slots: slots.clone(),
+                config_epoch: 12,
+                authoritative_refutation: false,
+            },
+        ]
+    );
+    for event in win_events {
+        match event {
+            GossipEvent::RoleChanged { node, role } => {
+                if let Some(n) = state.nodes.get_mut(&node) {
+                    n.role = role.node_role();
+                    n.replicates = role.replicates();
+                }
+            }
+            GossipEvent::SlotsChanged {
+                node,
+                slots,
+                config_epoch,
+                authoritative_refutation,
+            } => {
+                let res = state.apply_slot_claim_with_refutation(
+                    node,
+                    &slots,
+                    config_epoch,
+                    authoritative_refutation,
+                );
+                assert!(res.changed);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(state.nodes[&promoted2].role, NodeRole::Primary);
+    assert_eq!(state.nodes[&promoted2].replicates, None);
+    assert_eq!(state.nodes[&promoted2].slots, slots);
+    assert_eq!(state.slot_map.owner(0), Some(promoted2));
+}
+
+#[test]
+fn ping_from_spoofed_address_does_not_overwrite_repl_offset() {
+    let mut g = engine(7000);
+    let replica = NodeId::new();
+    g.add_seed(replica, test_addr(7001));
+
+    // Legitimate ping from replica's real address updates repl_offset.
+    g.handle_message(
+        GossipMessage::Ping {
+            seq: 1,
+            sender: replica,
+            repl_offset: 500,
+            updates: vec![],
+        },
+        test_addr(7001),
+    );
+    assert_eq!(g.members[&replica].repl_offset, 500);
+
+    // Spoofed ping claiming to be `replica` from an attacker address must NOT alter repl_offset.
+    g.handle_message(
+        GossipMessage::Ping {
+            seq: 2,
+            sender: replica,
+            repl_offset: 999_999,
+            updates: vec![],
+        },
+        test_addr(7999),
+    );
+    assert_eq!(g.members[&replica].repl_offset, 500);
+}
+
+#[test]
+fn welcome_with_poisoned_local_slots_or_epoch_triggers_self_refutation() {
+    let mut empty_primary = engine(7000);
+    let local_id = empty_primary.local_id();
+    let seed_id = NodeId::new();
+    empty_primary.add_seed(seed_id, test_addr(7001));
+
+    // Seed sends a Welcome claiming this empty-slot primary owns slots [0..=99] at epoch 50.
+    empty_primary.handle_message(
+        GossipMessage::Welcome {
+            sender: seed_id,
+            members: vec![MemberInfo {
+                id: local_id,
+                addr: test_addr(7000),
+                incarnation: 1,
+                role: PeerRole::Primary,
+                config_epoch: 50,
+                slots: vec![SlotRange::new(0, 99)],
+            }],
+        },
+        test_addr(7001),
+    );
+
+    assert_eq!(empty_primary.local_incarnation(), 2);
+    let queued = empty_primary.collect_updates();
+    assert!(queued.contains(&NodeUpdate::SlotsChanged {
+        node: local_id,
+        incarnation: 2,
+        config_epoch: 0,
+        slots: vec![],
+    }));
+}
+
+#[test]
+fn empty_slot_primary_clears_poisoned_slots_and_cluster_state_converges() {
+    let mut victim = engine(7000);
+    let mut peer = engine(7001);
+    let victim_id = victim.local_id();
+    let peer_id = peer.local_id();
+    victim.add_seed(peer_id, test_addr(7001));
+    peer.add_seed(victim_id, test_addr(7000));
+
+    let mut peer_state = ClusterState::new(peer_id);
+    let mut local_node = ClusterNode::new_primary(peer_id, test_addr(6380));
+    local_node.set_myself();
+    peer_state.add_node(local_node);
+    peer_state.add_node(ClusterNode::new_primary(victim_id, test_addr(6379)));
+
+    // Attacker poisons `peer` with forged slots + inflated epoch for empty-slot primary `victim`.
+    peer.apply_updates(vec![NodeUpdate::SlotsChanged {
+        node: victim_id,
+        incarnation: 5,
+        config_epoch: 999,
+        slots: vec![SlotRange::new(0, 100)],
+    }]);
+    for event in peer.take_events() {
+        if let GossipEvent::SlotsChanged {
+            node,
+            slots,
+            config_epoch,
+            authoritative_refutation,
+        } = event
+        {
+            peer_state.apply_slot_claim_with_refutation(
+                node,
+                &slots,
+                config_epoch,
+                authoritative_refutation,
+            );
+        }
+    }
+    assert_eq!(peer.members[&victim_id].config_epoch, 999);
+    assert_eq!(peer_state.nodes[&victim_id].config_epoch, 999);
+    assert_eq!(peer_state.slot_map.owner(50), Some(victim_id));
+
+    // Empty-slot primary `victim` probes `peer` via anti-entropy Ping (which now carries
+    // empty SlotsChanged); `peer` returns a unicast refutation hint in its Ack.
+    let ping_updates = victim.updates_for(peer_id);
+    assert!(ping_updates.iter().any(|u| matches!(
+        u,
+        NodeUpdate::SlotsChanged { node, slots, .. } if *node == victim_id && slots.is_empty()
+    )));
+    register_direct_probe(&mut victim, 42, peer_id, test_addr(7001));
+    let replies = peer.handle_message(
+        GossipMessage::Ping {
+            seq: 42,
+            sender: victim_id,
+            repl_offset: 0,
+            updates: ping_updates,
+        },
+        test_addr(7000),
+    );
+    assert_eq!(replies.len(), 1);
+
+    // `victim` handles Ack, refutes at incarnation 6 with empty slots & epoch 0.
+    victim.handle_message(replies[0].1.clone(), test_addr(7001));
+    assert_eq!(victim.local_incarnation(), 6);
+    let refutation = victim.collect_updates();
+    assert!(refutation.contains(&NodeUpdate::SlotsChanged {
+        node: victim_id,
+        incarnation: 6,
+        config_epoch: 0,
+        slots: vec![],
+    }));
+
+    // Deliver refutation to `peer`; `GossipEngine` emits authoritative_refutation: true
+    // so `ClusterState` resets `victim`'s config_epoch and unassigns poisoned slots too.
+    peer.apply_updates(refutation);
+    assert_eq!(peer.members[&victim_id].config_epoch, 0);
+    assert!(peer.members[&victim_id].slots.is_empty());
+    let events = peer.take_events();
+    assert!(events.contains(&GossipEvent::SlotsChanged {
+        node: victim_id,
+        slots: vec![],
+        config_epoch: 0,
+        authoritative_refutation: true,
+    }));
+    for event in events {
+        if let GossipEvent::SlotsChanged {
+            node,
+            slots,
+            config_epoch,
+            authoritative_refutation,
+        } = event
+        {
+            let res = peer_state.apply_slot_claim_with_refutation(
+                node,
+                &slots,
+                config_epoch,
+                authoritative_refutation,
+            );
+            assert!(res.changed);
+        }
+    }
+    assert_eq!(peer_state.nodes[&victim_id].config_epoch, 0);
+    assert!(peer_state.nodes[&victim_id].slots.is_empty());
+    assert_eq!(peer_state.slot_map.owner(50), None);
 }

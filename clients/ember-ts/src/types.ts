@@ -3,12 +3,24 @@ import type * as grpc from '@grpc/grpc-js';
 export interface ClientOptions {
   /** Sent as the `authorization` metadata header. */
   password?: string;
-  /** ACL user for `password` (`username` header). Defaults to the default user. */
+  /**
+   * ACL user sent as the `username` metadata header whenever non-empty,
+   * including for passwordless (`nopass`) ACL users.
+   */
   username?: string;
   /** Connect over TLS (required when the server sets `tls-port`). */
   tls?: boolean;
   /** PEM CA certificates to trust instead of the system CAs; implies `tls: true`. */
   rootCerts?: Buffer;
+  /** PEM client certificate chain for mutual TLS (mTLS); requires `clientKey` and implies `tls: true`. */
+  clientCert?: Buffer;
+  /** PEM client private key for mutual TLS (mTLS); requires `clientCert` and implies `tls: true`. */
+  clientKey?: Buffer;
+  /**
+   * Default per-RPC timeout in milliseconds for unary and pipeline calls.
+   * Not applied to long-lived `subscribe` streams unless explicitly passed.
+   */
+  timeoutMs?: number;
   /** Optional low-level gRPC channel arguments forwarded to `@grpc/grpc-js`. */
   channelOptions?: grpc.ChannelOptions;
 }
@@ -169,6 +181,14 @@ export interface VInfoResult {
   info: Record<string, string>;
 }
 
+export interface SubscribeOptions {
+  /**
+   * Optional timeout in milliseconds for the subscription stream.
+   * Long-lived subscriptions do not inherit the client's default `timeoutMs`.
+   */
+  timeoutMs?: number;
+}
+
 export interface PipelineExecOptions {
   /**
    * When `true` (default), `exec()` rejects with the first `PipelineError` if
@@ -176,4 +196,6 @@ export interface PipelineExecOptions {
    * are returned inline in the results array.
    */
   throwOnError?: boolean;
+  /** Per-batch timeout in milliseconds; overrides the client's default `timeoutMs`. */
+  timeoutMs?: number;
 }

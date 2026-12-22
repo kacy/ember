@@ -83,11 +83,10 @@ def _classify_status(code: grpc.StatusCode | None, details: str) -> type[EmberEr
         # (MOVED, ASK, READONLY, CROSSSLOT). Only WRONGTYPE maps to WrongTypeError.
         return WrongTypeError if _has_word_prefix(details, "WRONGTYPE") else EmberError
     if code == grpc.StatusCode.RESOURCE_EXHAUSTED:
-        # AuthInterceptor uses ResourceExhausted for auth failure lockouts; do not
-        # misclassify those as OOM.
-        if details.lower().startswith("too many authentication failures"):
-            return EmberError
-        return OutOfMemoryError
+        # ResourceExhausted is shared by server OOM replies, auth failure lockouts,
+        # and gRPC transport limits (e.g. max message size). Only OOM maps to
+        # OutOfMemoryError.
+        return OutOfMemoryError if _has_word_prefix(details, "OOM") else EmberError
     return _STATUS_TO_ERROR.get(code, EmberError)
 
 

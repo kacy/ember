@@ -462,16 +462,46 @@ impl ClusterState {
         slots: &[SlotRange],
         config_epoch: u64,
     ) -> SlotClaimResult {
+        self.apply_slot_claim_with_refutation(node, slots, config_epoch, false)
+    }
+
+    /// Like [`apply_slot_claim`](Self::apply_slot_claim), with `authoritative_refutation`
+    /// set to `true` when `GossipEngine` accepted a lower `config_epoch` at a strictly
+    /// higher incarnation (a primary self-refuting a forged inflated epoch).
+    ///
+    /// When `authoritative_refutation` is `true`, `node`'s `config_epoch` is reset
+    /// downward, any poisoned slots it no longer claims are unassigned, and the
+    /// cluster's `config_epoch` is recomputed if it had been inflated solely by
+    /// `node`'s forged epoch.
+    pub fn apply_slot_claim_with_refutation(
+        &mut self,
+        node: NodeId,
+        slots: &[SlotRange],
+        config_epoch: u64,
+        authoritative_refutation: bool,
+    ) -> SlotClaimResult {
         // Cap forged epochs so local increments cannot overflow.
         let config_epoch = config_epoch.min(MAX_CONFIG_EPOCH);
         let Some(claimant) = self.nodes.get_mut(&node) else {
             return SlotClaimResult::default();
         };
-        if config_epoch < claimant.config_epoch {
+        let prev_claimant_epoch = claimant.config_epoch;
+        if config_epoch < prev_claimant_epoch && !authoritative_refutation {
             return SlotClaimResult::default();
         }
+        let lowered_epoch = authoritative_refutation && config_epoch < prev_claimant_epoch;
         claimant.config_epoch = config_epoch;
-        self.config_epoch = self.config_epoch.max(config_epoch);
+        if lowered_epoch && prev_claimant_epoch == self.config_epoch {
+            self.config_epoch = self
+                .nodes
+                .values()
+                .map(|n| n.config_epoch)
+                .max()
+                .unwrap_or(0)
+                .max(self.last_vote_epoch);
+        } else {
+            self.config_epoch = self.config_epoch.max(config_epoch);
+        }
 
         let mut claimed = [0u64; SLOT_BITSET_WORDS];
         for range in slots {
@@ -481,7 +511,10 @@ impl ClusterState {
             }
         }
 
-        let mut result = SlotClaimResult::default();
+        let mut result = SlotClaimResult {
+            changed: lowered_epoch,
+            local_lost: false,
+        };
         let mut cached_owner: Option<(NodeId, u64)> = None;
 
         for slot in 0..SLOT_COUNT {
@@ -1095,5 +1128,43 @@ mod tests {
         state.add_node(updated);
         assert_eq!(state.nodes.len(), MAX_CLUSTER_NODES);
         assert_eq!(state.nodes[&local_id].addr, test_addr(6380));
+    }
+
+    #[test]
+    fn authoritative_refutation_resets_forged_epoch_and_unassigns_poisoned_slots() {
+        let (mut state, other) = claim_state();
+
+        // Attacker injects a forged high-epoch slot claim stealing slots 0..=99.
+        let forged = state.apply_slot_claim(other, &[SlotRange::new(0, 99)], MAX_CONFIG_EPOCH);
+        assert!(forged.changed && forged.local_lost);
+        assert_eq!(state.nodes[&other].config_epoch, MAX_CONFIG_EPOCH);
+        assert_eq!(state.config_epoch, MAX_CONFIG_EPOCH);
+        assert_eq!(state.slot_map.owner(50), Some(other));
+
+        // Non-refutation lower-epoch claim is still ignored.
+        let ignored = state.apply_slot_claim(other, &[SlotRange::new(0, 9)], 2);
+        assert!(!ignored.changed);
+        assert_eq!(state.nodes[&other].config_epoch, MAX_CONFIG_EPOCH);
+
+        // Authoritative higher-incarnation self-refutation resets claimant's
+        // config_epoch, restores cluster config_epoch, and unassigns poisoned slots.
+        let repaired =
+            state.apply_slot_claim_with_refutation(other, &[SlotRange::new(0, 9)], 2, true);
+        assert!(repaired.changed);
+        assert!(!repaired.local_lost);
+        assert_eq!(state.nodes[&other].config_epoch, 2);
+        assert_eq!(state.config_epoch, 2);
+        assert_eq!(state.nodes[&other].slots, vec![SlotRange::new(0, 9)]);
+        assert_eq!(state.slot_map.owner(9), Some(other));
+        assert_eq!(state.slot_map.owner(10), None);
+        assert_eq!(state.slot_map.owner(99), None);
+
+        // Empty-slot primary refuting poisoned slots clears all of them and resets to epoch 0.
+        let cleared = state.apply_slot_claim_with_refutation(other, &[], 0, true);
+        assert!(cleared.changed);
+        assert_eq!(state.nodes[&other].config_epoch, 0);
+        assert_eq!(state.config_epoch, 1); // local node still at epoch 1
+        assert!(state.nodes[&other].slots.is_empty());
+        assert_eq!(state.slot_map.owner(0), None);
     }
 }

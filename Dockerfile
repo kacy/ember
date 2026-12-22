@@ -1,16 +1,22 @@
 FROM rust:1.93-slim AS builder
 
+ARG TARGETARCH
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
-    libssl-dev \
     make \
+    g++ \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /usr/src/ember
 COPY . .
 
-RUN cargo build --release --bin ember-server --features grpc
+RUN if [ "$TARGETARCH" = "arm64" ] || [ "$(uname -m)" = "aarch64" ]; then \
+      export JEMALLOC_SYS_WITH_LG_PAGE=16; \
+    fi && \
+    cargo build --release --bin ember-server --features grpc,encryption,protobuf,vector && \
+    cargo build --release --bin ember-cli
 
 # ---
 
@@ -18,13 +24,14 @@ FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libssl3 \
+    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 65532 ember && \
     useradd -u 65532 -g ember -s /sbin/nologin -M ember
 
 COPY --from=builder /usr/src/ember/target/release/ember-server /usr/local/bin/ember-server
+COPY --from=builder /usr/src/ember/target/release/ember-cli /usr/local/bin/ember-cli
 
 RUN mkdir -p /data && chown ember:ember /data
 VOLUME /data

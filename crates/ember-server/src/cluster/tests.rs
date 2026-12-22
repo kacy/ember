@@ -991,6 +991,7 @@ fn losing_last_slots_emits_follow_new_owner() {
         node: replacement,
         slots: vec![SlotRange::new(0, 16383)],
         config_epoch: 10,
+        authoritative_refutation: false,
     });
     assert!(outcome.needs_save);
     assert_eq!(outcome.post_action, PostAction::FollowNewOwner(replacement));
@@ -1142,6 +1143,7 @@ fn sibling_replica_follows_new_primary_when_old_primary_loses_all_slots() {
         node: winner,
         slots: vec![SlotRange::new(0, 16383)],
         config_epoch: 10,
+        authoritative_refutation: false,
     });
     assert!(outcome.needs_save);
     assert_eq!(outcome.post_action, PostAction::FollowNewOwner(winner));
@@ -1176,6 +1178,7 @@ fn sibling_replica_does_not_repoint_on_partial_slot_migration() {
         node: other_primary,
         slots: vec![SlotRange::single(0)],
         config_epoch: 5,
+        authoritative_refutation: false,
     });
     assert!(outcome.needs_save);
     assert_eq!(outcome.post_action, PostAction::None);
@@ -1504,4 +1507,115 @@ fn cluster_replicas_lists_replicas_and_validates_target() {
     assert!(lines.iter().any(|l| l.starts_with(&r2.to_string())
         && l.contains(" slave ")
         && l.contains(&local_id.to_string())));
+}
+
+#[test]
+fn slots_changed_authoritative_refutation_resets_forged_epoch_and_poisoned_slots() {
+    let coord = test_coordinator();
+    let peer = NodeId::new();
+    {
+        let mut state = coord.write_state();
+        state.add_node(ClusterNode::new_primary(
+            peer,
+            "127.0.0.1:6380".parse().unwrap(),
+        ));
+    }
+
+    // Forged claim gives `peer` slots 0..=99 at inflated epoch 500.
+    let poisoned = coord.apply_gossip_event(GossipEvent::SlotsChanged {
+        node: peer,
+        slots: vec![SlotRange::new(0, 99)],
+        config_epoch: 500,
+        authoritative_refutation: false,
+    });
+    assert!(poisoned.needs_save);
+    assert_eq!(coord.read_state().nodes[&peer].config_epoch, 500);
+    assert_eq!(coord.read_state().slot_map.owner(0), Some(peer));
+
+    // Peer's authoritative higher-incarnation refutation with lower true epoch 2 and empty slots.
+    let refuted = coord.apply_gossip_event(GossipEvent::SlotsChanged {
+        node: peer,
+        slots: Vec::new(),
+        config_epoch: 2,
+        authoritative_refutation: true,
+    });
+    assert!(refuted.needs_save);
+    let state = coord.read_state();
+    assert_eq!(state.nodes[&peer].config_epoch, 2);
+    assert_eq!(state.config_epoch, 2);
+    assert_eq!(state.slot_map.owner(0), None);
+    assert!(state.nodes[&peer].slots.is_empty());
+}
+
+#[test]
+fn role_changed_to_replica_unassigns_slots_so_routing_never_moves_to_demoted_node() {
+    let coord = test_coordinator();
+    let peer = NodeId::new();
+    let new_primary = NodeId::new();
+    {
+        let mut state = coord.write_state();
+        let mut peer_node = ClusterNode::new_primary(peer, "127.0.0.1:6380".parse().unwrap());
+        peer_node.slots = vec![SlotRange::new(0, 100)];
+        state.add_node(peer_node);
+        state.slot_map.assign_range(SlotRange::new(0, 100), peer);
+        state.add_node(ClusterNode::new_primary(
+            new_primary,
+            "127.0.0.1:6381".parse().unwrap(),
+        ));
+    }
+
+    let outcome = coord.apply_gossip_event(GossipEvent::RoleChanged {
+        node: peer,
+        role: PeerRole::Replica(Some(new_primary)),
+    });
+    assert!(outcome.needs_save);
+    let state = coord.read_state();
+    assert_eq!(state.nodes[&peer].role, NodeRole::Replica);
+    assert_eq!(state.nodes[&peer].replicates, Some(new_primary));
+    assert!(state.nodes[&peer].slots.is_empty());
+    assert_eq!(state.slot_map.owner(0), None);
+    assert_eq!(state.slot_map.owner(100), None);
+}
+
+#[tokio::test]
+async fn cluster_failover_rejects_default_and_force_while_syncing_but_allows_takeover() {
+    let primary_id = NodeId::new();
+    let replica_id = NodeId::new();
+    let coord = ClusterCoordinator::new(
+        replica_id,
+        "127.0.0.1:6380".parse().unwrap(),
+        GossipConfig::default(),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    {
+        let mut state = coord.write_state();
+        let mut primary = ClusterNode::new_primary(primary_id, "127.0.0.1:6379".parse().unwrap());
+        primary.slots = vec![SlotRange::new(0, 16383)];
+        state.add_node(primary);
+        if let Some(local) = state.nodes.get_mut(&replica_id) {
+            local.role = NodeRole::Replica;
+            local.replicates = Some(primary_id);
+        }
+        state
+            .slot_map
+            .assign_range(SlotRange::new(0, 16383), primary_id);
+    }
+    coord.repl_syncing.store(true, Ordering::Release);
+
+    for mode in [FailoverMode::Default, FailoverMode::Force] {
+        let resp = coord.cluster_failover(mode).await;
+        assert!(
+            matches!(resp, Frame::Error(ref msg) if msg.contains("syncing")),
+            "expected syncing rejection for {mode:?}, got {resp:?}"
+        );
+        assert!(coord.is_replica());
+    }
+
+    // Explicit TAKEOVER override still promotes.
+    let resp = coord.cluster_failover(FailoverMode::Takeover).await;
+    assert_eq!(resp, Frame::Simple("OK".into()));
+    assert!(!coord.is_replica());
 }

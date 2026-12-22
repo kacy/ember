@@ -399,10 +399,24 @@ impl ClusterCoordinator {
             }
         };
 
+        // Reject non-TAKEOVER failover while a full resync is in progress or
+        // ended mid-way so an empty/partial replica cannot be promoted unless
+        // the operator explicitly requests TAKEOVER.
+        if mode != FailoverMode::Takeover && self.is_syncing() {
+            return Frame::Error(
+                "ERR Cannot failover while replica is syncing; use TAKEOVER to force".into(),
+            );
+        }
+
         if mode == FailoverMode::Default {
             // Give the replication stream a brief window to deliver any
             // in-flight records before cutting over.
             tokio::time::sleep(Duration::from_millis(FAILOVER_GRACE_MS)).await;
+            if self.is_syncing() {
+                return Frame::Error(
+                    "ERR Cannot failover while replica is syncing; use TAKEOVER to force".into(),
+                );
+            }
         }
 
         if let Err(e) = self.promote_self(None).await {

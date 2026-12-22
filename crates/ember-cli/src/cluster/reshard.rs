@@ -6,7 +6,7 @@ use colored::Colorize;
 use ember_client::{Client, TlsClientConfig};
 use ember_protocol::Frame;
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 
 use super::parse::{
     find_node, frame_to_string, frame_to_string_list, parse_host_port, truncate_id, NodeInfo,
@@ -22,10 +22,10 @@ pub(super) async fn run_cluster_reshard(
     slot_count: u16,
     from_id: &str,
     to_id: &str,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let all_nodes = match fetch_cluster_nodes(addr, password, tls).await {
+    let all_nodes = match fetch_cluster_nodes(addr, auth, tls).await {
         Ok(nodes) => nodes,
         Err(code) => return code,
     };
@@ -97,7 +97,7 @@ pub(super) async fn run_cluster_reshard(
         );
     }
 
-    migrate_slots(&all_nodes, source, target, &slots_to_move, password, tls).await
+    migrate_slots(&all_nodes, source, target, &slots_to_move, auth, tls).await
 }
 
 struct MigrationClients<'a> {
@@ -122,7 +122,7 @@ async fn connect_migration_clients<'a>(
     all_nodes: &'a [NodeInfo],
     source: &'a NodeInfo,
     target: &'a NodeInfo,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> Result<MigrationClients<'a>, ExitCode> {
     let (source_host, source_port) = parse_host_port(&source.addr).map_err(|e| {
@@ -140,10 +140,8 @@ async fn connect_migration_clients<'a>(
         ExitCode::FAILURE
     })?;
 
-    let mut source_conn =
-        connect::connect_and_auth(source_host, source_port, password, tls).await?;
-    let target_conn = match connect::connect_and_auth(target_host, target_port, password, tls).await
-    {
+    let mut source_conn = connect::connect_and_auth(source_host, source_port, auth, tls).await?;
+    let target_conn = match connect::connect_and_auth(target_host, target_port, auth, tls).await {
         Ok(c) => c,
         Err(code) => {
             source_conn.disconnect().await;
@@ -173,7 +171,7 @@ async fn connect_migration_clients<'a>(
                 return Err(ExitCode::FAILURE);
             }
         };
-        match connect::connect_and_auth(h, p, password, tls).await {
+        match connect::connect_and_auth(h, p, auth, tls).await {
             Ok(c) => clients.others.push((node.addr.as_str(), c)),
             Err(code) => {
                 clients.disconnect().await;
@@ -190,7 +188,7 @@ async fn migrate_one_slot(
     source: &NodeInfo,
     target: &NodeInfo,
     slot: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
 ) -> bool {
     let slot_s = slot.to_string();
 
@@ -235,7 +233,7 @@ async fn migrate_one_slot(
         &slot_s,
         clients.target_host,
         &clients.target_port_s,
-        password,
+        auth,
     )
     .await
     {
@@ -273,7 +271,7 @@ pub(super) async fn migrate_slots(
     source: &NodeInfo,
     target: &NodeInfo,
     slots_to_move: &[u16],
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
     println!(
@@ -283,15 +281,14 @@ pub(super) async fn migrate_slots(
         truncate_id(&target.id, 8)
     );
 
-    let mut clients =
-        match connect_migration_clients(all_nodes, source, target, password, tls).await {
-            Ok(c) => c,
-            Err(code) => return code,
-        };
+    let mut clients = match connect_migration_clients(all_nodes, source, target, auth, tls).await {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
 
     let mut moved = 0usize;
     for &slot in slots_to_move {
-        if !migrate_one_slot(&mut clients, source, target, slot, password).await {
+        if !migrate_one_slot(&mut clients, source, target, slot, auth).await {
             break;
         }
         moved += 1;
@@ -329,7 +326,7 @@ async fn migrate_slot_keys(
     slot_s: &str,
     target_host: &str,
     target_port_s: &str,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
 ) -> bool {
     loop {
         let keys_frame = match source_conn
@@ -370,8 +367,11 @@ async fn migrate_slot_keys(
                 "5000",
                 "REPLACE",
             ];
-            if let Some(pw) = password {
-                args.extend(["AUTH", pw]);
+            if let Some(creds) = auth {
+                match creds.username() {
+                    Some(user) => args.extend(["AUTH2", user, creds.password()]),
+                    None => args.extend(["AUTH", creds.password()]),
+                }
             }
             match source_conn.send(&args).await {
                 // NOKEY means the key expired or was deleted after GETKEYSINSLOT.
@@ -461,8 +461,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{broadcast_setslot_node, other_healthy_primaries};
+    use super::{broadcast_setslot_node, migrate_slot_keys, other_healthy_primaries};
     use crate::cluster::parse::parse_nodes_output;
+    use crate::connect::AuthCredentials;
 
     #[test]
     fn other_healthy_primaries_excludes_unhealthy_and_endpoints() {
@@ -617,5 +618,47 @@ rep777 127.0.0.1:7007@17007 slave ok3333 0 0 3 connected\n";
 
         let labels: Vec<&'static str> = log.lock().unwrap().iter().map(|(l, _)| *l).collect();
         assert_eq!(labels, vec!["target", "source", "peer"]);
+    }
+
+    #[tokio::test]
+    async fn migrate_slot_keys_uses_auth_for_password_only_and_auth2_for_acl_user() {
+        async fn capture_migrate(auth: Option<&AuthCredentials>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                // 1. GETKEYSINSLOT -> ["k1"]
+                let _ = sock.read(&mut buf).await.unwrap();
+                sock.write_all(b"*1\r\n$2\r\nk1\r\n").await.unwrap();
+                // 2. MIGRATE ...
+                let n = sock.read(&mut buf).await.unwrap();
+                let migrate_wire = String::from_utf8_lossy(&buf[..n]).into_owned();
+                sock.write_all(b"+OK\r\n").await.unwrap();
+                // 3. GETKEYSINSLOT -> []
+                let _ = sock.read(&mut buf).await.unwrap();
+                sock.write_all(b"*0\r\n").await.unwrap();
+                migrate_wire
+            });
+
+            let mut conn = Client::connect("127.0.0.1", port).await.unwrap();
+            assert!(migrate_slot_keys(&mut conn, 42, "42", "127.0.0.1", "7002", auth).await);
+            conn.disconnect().await;
+            server.await.unwrap()
+        }
+
+        let pw_wire = capture_migrate(Some(&AuthCredentials::password_only("s3cr3t"))).await;
+        assert!(
+            pw_wire.contains("$4\r\nAUTH\r\n$6\r\ns3cr3t\r\n"),
+            "{pw_wire}"
+        );
+        assert!(!pw_wire.contains("AUTH2"), "{pw_wire}");
+
+        let acl_wire =
+            capture_migrate(Some(&AuthCredentials::user_and_password("alice", "s3cr3t"))).await;
+        assert!(
+            acl_wire.contains("$5\r\nAUTH2\r\n$5\r\nalice\r\n$6\r\ns3cr3t\r\n"),
+            "{acl_wire}"
+        );
     }
 }

@@ -25,6 +25,9 @@ class EmberPool:
         username: str | None = None,
         tls: bool = False,
         root_certificates: bytes | None = None,
+        client_cert: bytes | None = None,
+        client_key: bytes | None = None,
+        timeout: float | None = None,
         channel_options: Sequence[tuple[str, Any]] | None = None,
     ) -> None:
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:
@@ -54,6 +57,9 @@ class EmberPool:
                         username=username,
                         tls=tls,
                         root_certificates=root_certificates,
+                        client_cert=client_cert,
+                        client_key=client_key,
+                        timeout=timeout,
                         channel_options=effective_options,
                     )
                 )

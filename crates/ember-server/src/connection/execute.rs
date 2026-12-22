@@ -267,17 +267,20 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
             Frame::Array(frames)
         }
         Command::PubSubNumPat => Frame::Integer(cx.pubsub.active_patterns() as i64),
-        Command::Subscribe { .. }
+
+        // -- connection-scoped / mode-transition commands --
+        // AUTH is intercepted by `execute_auth_batch` / `execute_serial_batch`,
+        // QUIT by `parse_batch`, ACL WHOAMI by `dispatch::pre_check`, and
+        // MONITOR / (P)(UN)SUBSCRIBE by `handle_mode_frame` (and rejected at
+        // queue time inside MULTI).
+        Command::Auth { .. }
+        | Command::AclWhoAmI
+        | Command::Quit
+        | Command::Monitor
+        | Command::Subscribe { .. }
         | Command::Unsubscribe { .. }
         | Command::PSubscribe { .. }
         | Command::PUnsubscribe { .. } => {
-            Frame::Error("ERR subscribe commands should not reach execute".into())
-        }
-
-        // -- ACL / AUTH commands --
-        // AUTH is intercepted by `execute_auth_batch`, QUIT by `parse_batch`,
-        // and ACL WHOAMI by `dispatch::pre_check`.
-        Command::Auth { .. } | Command::AclWhoAmI | Command::Quit => {
             debug_assert!(
                 false,
                 "connection-scoped command '{}' reached execute_other",
@@ -367,9 +370,7 @@ pub(super) async fn execute_other(cmd: Command, cx: &ExecCtx<'_>, client_id: u64
         }
 
         // -- connection / transaction control --
-        Command::Asking | Command::Monitor | Command::Watch { .. } | Command::Unwatch => {
-            Frame::Simple("OK".into())
-        }
+        Command::Asking | Command::Watch { .. } | Command::Unwatch => Frame::Simple("OK".into()),
         Command::Multi => Frame::Error("ERR MULTI calls can not be nested".into()),
         Command::Exec => Frame::Error("ERR EXEC without MULTI".into()),
         Command::Discard => Frame::Error("ERR DISCARD without MULTI".into()),

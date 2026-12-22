@@ -30,8 +30,13 @@ func main() {
 
 	ctx := context.Background()
 
-	client.Set(ctx, "greeting", []byte("hello world"))
-	value, _ := client.Get(ctx, "greeting")
+	if _, err := client.Set(ctx, "greeting", []byte("hello world")); err != nil {
+		log.Fatal(err)
+	}
+	value, err := client.Get(ctx, "greeting")
+	if err != nil {
+		log.Fatal(err)
+	}
 	fmt.Println(string(value)) // hello world
 }
 ```

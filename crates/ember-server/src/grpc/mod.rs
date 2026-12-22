@@ -149,6 +149,26 @@ impl EmberService {
     }
 }
 
+/// Maximum time a streaming RPC waits to enqueue its shutdown status when the
+/// outbound channel is full before closing the stream.
+const SHUTDOWN_STATUS_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Attempts to deliver `Status::unavailable("server shutting down")` on a
+/// streaming RPC's outbound channel, bounded by both phase-2 shard shutdown
+/// and [`SHUTDOWN_STATUS_SEND_TIMEOUT`] so slow or wedged clients cannot stall
+/// graceful shutdown.
+pub(super) async fn send_shutdown_status<T>(
+    tx: &tokio::sync::mpsc::Sender<Result<T, Status>>,
+    ctx: &ServerContext,
+) {
+    let send = tx.send(Err(Status::unavailable("server shutting down")));
+    tokio::select! {
+        biased;
+        _ = ctx.wait_shard_shutdown() => {}
+        _ = tokio::time::timeout(SHUTDOWN_STATUS_SEND_TIMEOUT, send) => {}
+    }
+}
+
 /// Window over which per-peer gRPC auth failures are counted.
 const GRPC_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -230,8 +250,8 @@ impl AuthFailureTracker {
 /// connection, and stores the [`Session`] in the request's extensions for
 /// [`EmberService::run`]. The `authorization` metadata header carries the
 /// password, and the optional `username` header names the user (`default`
-/// when absent). When `default` needs no password, a request without a
-/// `username` header runs as `default`.
+/// when absent). When `default` needs no password, a request without
+/// `username` or `authorization` headers runs as `default`.
 #[derive(Clone)]
 pub struct AuthInterceptor {
     ctx: Arc<ServerContext>,
@@ -270,22 +290,22 @@ impl tonic::service::Interceptor for AuthInterceptor {
         };
         let header = |name| req.metadata().get(name).and_then(|v| v.to_str().ok());
         let auth_result = match (header("username"), header("authorization")) {
-            (None, password) => {
-                // Only check open default-user access when no username header was given.
+            (None, None) => {
+                // Only check open default-user access when no auth headers were sent.
                 let open = Session::new(&self.ctx);
                 if open.is_authenticated() {
                     Ok(open)
-                } else if let Some(password) = password {
-                    Session::login_audited("default", password, audit)
-                        .map_err(Status::unauthenticated)
                 } else {
                     Err(Status::unauthenticated("authentication required"))
                 }
             }
-            (Some(username), Some(password)) => {
-                Session::login_audited(username, password, audit).map_err(Status::unauthenticated)
+            (None, Some(password)) => {
+                Session::login_audited("default", password, audit).map_err(Status::unauthenticated)
             }
-            (Some(_), None) => Err(Status::unauthenticated("authentication required")),
+            (Some(username), password) => {
+                Session::login_audited(username, password.unwrap_or(""), audit)
+                    .map_err(Status::unauthenticated)
+            }
         };
 
         let session = match auth_result {
@@ -619,5 +639,86 @@ mod tests {
             "expected peer addr in ACL LOG client_info, got: {}",
             entries[0].client_info
         );
+    }
+
+    #[test]
+    fn auth_interceptor_matches_resp_nopass_and_default_password_semantics() {
+        use tonic::service::Interceptor;
+
+        let mut acl_state = crate::acl::AclState::new(None);
+        acl_state
+            .set_user(
+                "nopass_user",
+                &["on".into(), "nopass".into(), "+get".into(), "~pub:*".into()],
+            )
+            .unwrap();
+        acl_state
+            .set_user(
+                "pw_user",
+                &[
+                    "on".into(),
+                    ">secret".into(),
+                    "+@all".into(),
+                    "allkeys".into(),
+                ],
+            )
+            .unwrap();
+        let acl = Arc::new(crate::acl::Acl::new(acl_state));
+        let ctx = ServerContext::test_default(Arc::clone(&acl));
+        let mut interceptor = AuthInterceptor::new(Arc::clone(&ctx));
+
+        let make_req = |user: Option<&str>, pass: Option<&str>| {
+            let mut req = Request::new(());
+            if let Some(u) = user {
+                req.metadata_mut().insert("username", u.parse().unwrap());
+            }
+            if let Some(p) = pass {
+                req.metadata_mut()
+                    .insert("authorization", p.parse().unwrap());
+            }
+            req
+        };
+
+        // 1. (None, None) on open default succeeds as default.
+        let req = interceptor.call(make_req(None, None)).unwrap();
+        assert_eq!(session_of(&req).username(), "default");
+
+        // 2. (Some("nopass_user"), None) authenticates as nopass_user.
+        let req = interceptor
+            .call(make_req(Some("nopass_user"), None))
+            .unwrap();
+        let session = session_of(&req);
+        assert_eq!(session.username(), "nopass_user");
+        assert!(session.allows_key("pub:1"));
+        assert!(!session.allows_key("priv:1"));
+
+        // 3. (Some("pw_user"), None) fails cleanly with Unauthenticated.
+        let err = interceptor
+            .call(make_req(Some("pw_user"), None))
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert!(err.message().starts_with("WRONGPASS"), "{err:?}");
+
+        // 4. (None, Some("wrong")) against nopass default is rejected (not silently accepted).
+        let err = interceptor.call(make_req(None, Some("wrong"))).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert!(err.message().contains("no password is set"), "{err:?}");
+
+        // 5. Even after giving default a password, (Some("nopass_user"), None) still succeeds.
+        crate::acl::run_admin_command(
+            &acl,
+            Command::AclSetUser {
+                username: "default".into(),
+                rules: vec![">admin-pw".into()],
+            },
+        );
+        let req = interceptor
+            .call(make_req(Some("nopass_user"), None))
+            .unwrap();
+        assert_eq!(session_of(&req).username(), "nopass_user");
+        let err = interceptor.call(make_req(None, Some("wrong"))).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        let req = interceptor.call(make_req(None, Some("admin-pw"))).unwrap();
+        assert_eq!(session_of(&req).username(), "default");
     }
 }

@@ -23,6 +23,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 
+use crate::connect::AuthCredentials;
+
 /// Interactive CLI client for ember.
 #[derive(Parser)]
 #[command(name = "ember-cli", version, about)]
@@ -34,6 +36,10 @@ struct Args {
     /// Server port.
     #[arg(short, long, default_value_t = 6379)]
     port: u16,
+
+    /// Username for ACL AUTH (`AUTH <user> <password>`).
+    #[arg(short = 'u', long, env = "EMBER_USER")]
+    user: Option<String>,
 
     /// Password for AUTH. Prefer EMBER_PASSWORD or --password-file to avoid
     /// exposing credentials in process arguments.
@@ -50,9 +56,24 @@ struct Args {
     tls: bool,
 
     /// Path to a CA certificate (PEM) for verifying the server.
-    /// Defaults to the system trust store when not set.
+    /// Defaults to the system trust store when not set. Implies --tls.
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
+
+    /// Path to a client certificate chain (PEM) for mutual TLS (mTLS).
+    /// Must be paired with --tls-key. Implies --tls.
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to a client private key (PEM) for mutual TLS (mTLS).
+    /// Must be paired with --tls-cert. Implies --tls.
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Override the TLS server name (SNI) used for certificate verification.
+    /// Implies --tls.
+    #[arg(long)]
+    tls_domain: Option<String>,
 
     /// Skip TLS certificate verification (insecure, for development only).
     #[arg(long)]
@@ -95,39 +116,45 @@ enum Mode {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let password = match resolve_password(args.password, args.password_file.as_deref()) {
-        Ok(pw) => pw,
+    let auth = match resolve_auth(args.user, args.password, args.password_file.as_deref()) {
+        Ok(auth) => auth,
         Err(msg) => {
             eprintln!("{}", format!("error: {msg}").red());
             return ExitCode::FAILURE;
         }
     };
-    let tls =
-        match connect::build_tls_config(args.tls, args.tls_ca_cert.as_deref(), args.tls_insecure) {
-            Ok(tls) => tls,
-            Err(code) => return code,
-        };
+    let tls = match connect::build_tls_config(
+        args.tls,
+        args.tls_ca_cert.as_deref(),
+        args.tls_cert.as_deref(),
+        args.tls_key.as_deref(),
+        args.tls_domain.as_deref(),
+        args.tls_insecure,
+    ) {
+        Ok(tls) => tls,
+        Err(code) => return code,
+    };
 
     let host = &args.host;
     let port = args.port;
-    let password = password.as_deref();
+    let auth_ref = auth.as_ref();
     let tls_ref = tls.as_ref();
 
     match args.mode {
         None => {
             if std::io::stdin().is_terminal() {
-                repl::run_repl(host, port, password, tls_ref)
+                repl::run_repl(host, port, auth_ref, tls_ref)
             } else {
-                batch::run_batch(host, port, password, tls_ref)
+                batch::run_batch(host, port, auth_ref, tls_ref)
             }
         }
-        Some(Mode::Doctor) => doctor::run_doctor(host, port, password, tls_ref),
+        Some(Mode::Doctor) => doctor::run_doctor(host, port, auth_ref, tls_ref),
         Some(Mode::Watch { key, interval_ms }) => {
-            watch::run_watch(host, port, password, tls_ref, &key, interval_ms)
+            watch::run_watch(host, port, auth_ref, tls_ref, &key, interval_ms)
         }
-        Some(Mode::Cluster { cmd }) => cluster::run_cluster(&cmd, host, port, password, tls_ref),
+        Some(Mode::Cluster { cmd }) => cluster::run_cluster(&cmd, host, port, auth_ref, tls_ref),
         Some(Mode::Benchmark(bench_args)) => {
-            benchmark::run_benchmark(&bench_args, host, port, password, tls_ref)
+            benchmark::run_benchmark(&bench_args, host, port, auth_ref, tls_ref)
         }
         Some(Mode::Raw(raw)) => {
             let tokens: Vec<String> = raw
@@ -135,10 +162,29 @@ fn main() -> ExitCode {
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
             connect::run_with_runtime(connect::exec_oneshot(
-                host, port, password, tls_ref, &tokens,
+                host, port, auth_ref, tls_ref, &tokens,
             ))
         }
     }
+}
+
+/// Resolves ACL username and password into [`AuthCredentials`].
+///
+/// When `--user` is set without a password, produces `AUTH <user> ""` so
+/// passwordless (`nopass`) ACL users authenticate explicitly rather than
+/// silently falling back to the `default` user.
+fn resolve_auth(
+    user: Option<String>,
+    password: Option<String>,
+    password_file: Option<&Path>,
+) -> Result<Option<AuthCredentials>, String> {
+    let password = resolve_password(password, password_file)?;
+    Ok(match (user, password) {
+        (Some(u), Some(pw)) => Some(AuthCredentials::user_and_password(u, pw)),
+        (Some(u), None) => Some(AuthCredentials::user_and_password(u, "")),
+        (None, Some(pw)) => Some(AuthCredentials::password_only(pw)),
+        (None, None) => None,
+    })
 }
 
 /// Resolves the AUTH password from `--password` / `EMBER_PASSWORD` or
@@ -178,7 +224,8 @@ mod tests {
 
     use clap::{CommandFactory, Parser};
 
-    use super::{resolve_password, Args};
+    use super::{resolve_auth, resolve_password, Args};
+    use crate::connect::AuthCredentials;
 
     struct TempFile {
         path: PathBuf,
@@ -217,17 +264,59 @@ mod tests {
             .unwrap();
         assert_eq!(file_arg.get_env(), Some(OsStr::new("EMBER_PASSWORD_FILE")));
 
+        let user_arg = cmd.get_arguments().find(|a| a.get_id() == "user").unwrap();
+        assert_eq!(user_arg.get_env(), Some(OsStr::new("EMBER_USER")));
+
         let parsed = Args::try_parse_from(["ember-cli", "--password-file", "/tmp/secret"]).unwrap();
         assert_eq!(
             parsed.password_file.as_deref(),
             Some(Path::new("/tmp/secret"))
         );
 
-        let parsed_pw = Args::try_parse_from(["ember-cli", "-a", "hunter2"]).unwrap();
+        let parsed_pw =
+            Args::try_parse_from(["ember-cli", "-u", "alice", "-a", "hunter2"]).unwrap();
+        assert_eq!(parsed_pw.user.as_deref(), Some("alice"));
         assert_eq!(parsed_pw.password.as_deref(), Some("hunter2"));
+
+        let parsed_tls = Args::try_parse_from([
+            "ember-cli",
+            "--tls-cert",
+            "/tmp/client.pem",
+            "--tls-key",
+            "/tmp/client.key",
+            "--tls-domain",
+            "cache.internal",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed_tls.tls_cert.as_deref(),
+            Some(Path::new("/tmp/client.pem"))
+        );
+        assert_eq!(
+            parsed_tls.tls_key.as_deref(),
+            Some(Path::new("/tmp/client.key"))
+        );
+        assert_eq!(parsed_tls.tls_domain.as_deref(), Some("cache.internal"));
 
         let parsed_doctor = Args::try_parse_from(["ember-cli", "doctor"]).unwrap();
         assert!(matches!(parsed_doctor.mode, Some(super::Mode::Doctor)));
+    }
+
+    #[test]
+    fn resolve_auth_handles_all_credential_combinations() {
+        assert_eq!(resolve_auth(None, None, None).unwrap(), None);
+        assert_eq!(
+            resolve_auth(None, Some("pw".into()), None).unwrap(),
+            Some(AuthCredentials::password_only("pw"))
+        );
+        assert_eq!(
+            resolve_auth(Some("alice".into()), Some("pw".into()), None).unwrap(),
+            Some(AuthCredentials::user_and_password("alice", "pw"))
+        );
+        assert_eq!(
+            resolve_auth(Some("readonly".into()), None, None).unwrap(),
+            Some(AuthCredentials::user_and_password("readonly", ""))
+        );
     }
 
     #[test]

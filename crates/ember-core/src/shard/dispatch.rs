@@ -374,6 +374,15 @@ pub(super) fn dispatch(
             #[cfg(feature = "protobuf")]
             schema_registry,
         ),
+        ShardRequest::ReplicateRestoreKey { key, ttl, data } => dispatch_replicate_restore(
+            ks,
+            key,
+            ttl,
+            data,
+            aof,
+            #[cfg(feature = "protobuf")]
+            schema_registry,
+        ),
 
         // List operations
         ShardRequest::LPush { key, values } => respond(ks.lpush(&key, &values), |len| {
@@ -914,7 +923,10 @@ pub(super) fn dispatch(
         // Admin and blocking requests are handled in ShardState::process_single before dispatch.
         ShardRequest::Snapshot
         | ShardRequest::StartBackgroundSnapshot { .. }
+        | ShardRequest::StartBackgroundAofRewrite { .. }
         | ShardRequest::SerializeSnapshot
+        | ShardRequest::StreamSnapshot
+        | ShardRequest::SetExpiryHold { .. }
         | ShardRequest::RewriteAof
         | ShardRequest::UpdateMemoryConfig { .. }
         | ShardRequest::DropBlockedWaiters
@@ -1076,7 +1088,9 @@ fn estimate_snap_value_size(snap: &SnapValue) -> usize {
             .len()
             .saturating_add(data.len())
             .saturating_add(48),
-        SnapValue::HyperLogLog(_) => crate::types::hyperloglog::HyperLogLog::MAX_MEMORY_USAGE,
+        SnapValue::HyperLogLog(data) => {
+            crate::types::hyperloglog::HyperLogLog::estimated_memory_from_dense_bytes(data)
+        }
     }
 }
 
@@ -1176,6 +1190,55 @@ fn dispatch_restore(
         });
         if let Some(k) = expire_key {
             records.push(aof::expire_at(k, Duration::from_millis(ttl_ms)));
+        }
+    }
+    ShardResponse::Ok
+}
+
+fn dispatch_replicate_restore(
+    ks: &mut Keyspace,
+    key: String,
+    ttl: Option<Duration>,
+    data: Bytes,
+    aof: Option<&mut aof::AofBatch>,
+    #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
+) -> ShardResponse {
+    let snap = match snapshot::deserialize_snap_value(&data) {
+        Ok(s) => s,
+        Err(e) => return ShardResponse::Err(format!("ERR DUMP payload corrupted: {e}")),
+    };
+    if let Err(msg) = validate_snap_for_restore(
+        &snap,
+        #[cfg(feature = "protobuf")]
+        schema_registry,
+    ) {
+        return ShardResponse::Err(msg);
+    }
+    let value = match persistence::snap_to_value(snap) {
+        Ok(v) => v,
+        Err(e) => return ShardResponse::Err(format!("ERR DUMP payload corrupted: {e}")),
+    };
+    let aof_key = aof.as_ref().map(|_| key.clone());
+    // Replication restores bypass max_memory and LRU eviction so replicas with
+    // the same memory limit as their primary never OOM-loop or evict sibling
+    // keys while syncing.
+    ks.restore(key, value, ttl);
+    if let (Some(records), Some(key)) = (aof, aof_key) {
+        let expire_key = ttl.map(|_| key.clone());
+        records.push(AofRecord::Restore {
+            key,
+            ttl_ms: 0,
+            data,
+        });
+        if let (Some(k), Some(ttl)) = (expire_key, ttl) {
+            if ttl.is_zero() {
+                records.push(AofRecord::Pexpireat {
+                    key: k,
+                    timestamp_ms: 1,
+                });
+            } else {
+                records.push(aof::expire_at(k, ttl));
+            }
         }
     }
     ShardResponse::Ok
@@ -2551,5 +2614,71 @@ mod tests {
         );
         assert!(matches!(resp, ShardResponse::OutOfMemory));
         assert!(!ks.exists("v"));
+    }
+
+    #[test]
+    fn sparse_hll_estimate_matches_actual_footprint_and_fits_tight_memory_limit() {
+        let mut hll = crate::types::hyperloglog::HyperLogLog::new();
+        hll.add(b"alpha");
+        hll.add(b"beta");
+        let dense = hll.to_dense_bytes();
+        let snap = SnapValue::HyperLogLog(dense.clone());
+        let estimated = estimate_snap_value_size(&snap);
+        assert_eq!(estimated, hll.memory_usage());
+        assert!(
+            estimated < 1024,
+            "sparse HLL estimate should be tiny, got {estimated}"
+        );
+
+        // With max_memory = 2048 (well below dense 12 KiB), RESTORE of a sparse
+        // HLL must succeed rather than rejecting with OOM.
+        let mut ks = Keyspace::with_config(ShardConfig {
+            max_memory: Some(2048),
+            eviction_policy: EvictionPolicy::NoEviction,
+            ..ShardConfig::default()
+        });
+        let payload = snapshot::serialize_snap_value(&snap).unwrap();
+        let resp = test_dispatch(
+            &mut ks,
+            ShardRequest::RestoreKey {
+                key: "hll".into(),
+                ttl_ms: 0,
+                data: Bytes::from(payload),
+                replace: false,
+            },
+        );
+        assert!(matches!(resp, ShardResponse::Ok), "got {resp:?}");
+        assert_eq!(ks.pfcount("hll").unwrap(), 2);
+    }
+
+    #[test]
+    fn replicate_restore_key_bypasses_max_memory_and_eviction() {
+        let payload =
+            snapshot::serialize_snap_value(&SnapValue::String(Bytes::from(vec![b'x'; 2048])))
+                .unwrap();
+
+        for policy in [EvictionPolicy::NoEviction, EvictionPolicy::AllKeysLru] {
+            let mut ks = Keyspace::with_config(ShardConfig {
+                max_memory: Some(512),
+                eviction_policy: policy,
+                ..ShardConfig::default()
+            });
+            // Pre-populate a small key to verify ReplicateRestoreKey does not evict it.
+            ks.restore("existing".into(), Value::String(Bytes::from("keep")), None);
+            let resp = test_dispatch(
+                &mut ks,
+                ShardRequest::ReplicateRestoreKey {
+                    key: "big".into(),
+                    ttl: Some(Duration::from_secs(60)),
+                    data: Bytes::from(payload.clone()),
+                },
+            );
+            assert!(matches!(resp, ShardResponse::Ok), "policy={policy:?}");
+            assert!(ks.exists("existing"), "must not evict under {policy:?}");
+            assert!(
+                ks.exists("big"),
+                "big key must be restored under {policy:?}"
+            );
+        }
     }
 }

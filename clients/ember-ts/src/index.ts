@@ -32,6 +32,7 @@ export type {
   VSimResult,
   SlowLogEntry,
   SubscribeEvent,
+  SubscribeOptions,
   ScanPage,
   HScanPage,
   ZScanPage,

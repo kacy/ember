@@ -2,7 +2,8 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/kacy/ember
-  tag: latest
+  # defaults to the chart appVersion when empty
+  tag: ""
   pullPolicy: IfNotPresent
 
 service:
@@ -12,6 +13,9 @@ service:
 ember:
   port: 6379
   metricsPort: 9100
+  # number of shards (worker threads). empty uses available CPU cores;
+  # set explicitly in Kubernetes to match your pod CPU limit.
+  shards: ""
   maxMemory: ""
   evictionPolicy: noeviction
   appendonly: false
@@ -28,6 +32,28 @@ ember:
   # network, so it would refuse them all; the cluster network is the
   # boundary here. set "yes" to turn it back on, along with a password.
   protectedMode: "no"
+
+# additional environment variables passed to the ember container.
+extraEnv: []
+  # - name: EMBER_GRPC_PORT
+  #   value: "6380"
+
+# pod security context. the container image runs as uid/gid 65532 (ember);
+# fsGroup ensures mounted PVCs are writable by the ember user.
+podSecurityContext:
+  fsGroup: 65532
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+
+# startup probe gives large AOF/snapshot recoveries time to finish before
+# livenessProbe starts checking the container (default: up to 5 minutes).
+startupProbe:
+  enabled: true
+  initialDelaySeconds: 2
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 60
 
 resources: {}
   # limits:

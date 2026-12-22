@@ -1096,3 +1096,45 @@ async fn pool_authenticates_against_password_protected_server() {
         Some(b"yes" as &[u8])
     );
 }
+
+// --- hyperloglog ---
+
+#[tokio::test]
+async fn hyperloglog_typed_and_pipeline_roundtrip() {
+    let (_server, mut client) = connect().await;
+
+    assert!(client.pfadd("hll:a", &["e1", "e2", "e3"]).await.unwrap());
+    assert!(!client.pfadd("hll:a", &["e1", "e2"]).await.unwrap());
+    assert_eq!(client.pfcount(&["hll:a"]).await.unwrap(), 3);
+
+    // Empty PFADD creates an empty HyperLogLog if the key does not exist.
+    assert!(client.pfadd::<&str>("hll:empty", &[]).await.unwrap());
+    assert_eq!(client.pfcount(&["hll:empty"]).await.unwrap(), 0);
+
+    // Multi-key PFCOUNT and PFMERGE.
+    assert!(client.pfadd("hll:b", &["e3", "e4", "e5"]).await.unwrap());
+    assert_eq!(client.pfcount(&["hll:a", "hll:b"]).await.unwrap(), 5);
+
+    client
+        .pfmerge("hll:merged", &["hll:a", "hll:b"])
+        .await
+        .unwrap();
+    assert_eq!(client.pfcount(&["hll:merged"]).await.unwrap(), 5);
+
+    // Pipeline HyperLogLog commands.
+    let frames = client
+        .execute_pipeline(
+            Pipeline::new()
+                .pfadd("hll:pipe1", &["x", "y"])
+                .pfadd("hll:pipe2", &["y", "z"])
+                .pfmerge("hll:pipe_merged", &["hll:pipe1", "hll:pipe2"])
+                .pfcount(&["hll:pipe_merged"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0], ember_client::Frame::Integer(1));
+    assert_eq!(frames[1], ember_client::Frame::Integer(1));
+    assert_eq!(frames[2], ember_client::Frame::Simple("OK".into()));
+    assert_eq!(frames[3], ember_client::Frame::Integer(3));
+}

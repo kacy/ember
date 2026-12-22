@@ -13,16 +13,16 @@ use colored::{ColoredString, Colorize};
 use ember_client::{Client, ClientError, TlsClientConfig};
 use ember_protocol::Frame;
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 
 /// Runs `ember-cli doctor` against `host:port` inside a Tokio runtime.
 pub(crate) fn run_doctor(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    connect::run_with_runtime(run_doctor_async(host, port, password, tls))
+    connect::run_with_runtime(run_doctor_async(host, port, auth, tls))
 }
 
 /// Optional cluster state probed via `CLUSTER INFO`.
@@ -51,10 +51,10 @@ struct DoctorSnapshot {
 async fn run_doctor_async(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
+    let mut conn = match connect::connect_and_auth(host, port, auth, tls).await {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -71,10 +71,30 @@ async fn run_doctor_async(
     let warnings = evaluate_warnings(&snapshot);
     print!("{}", render_report(&snapshot, &warnings, color));
 
-    ExitCode::SUCCESS
+    if warnings.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
-/// Evaluates a non-critical diagnostic probe: aborts if the connection broke,
+/// Returns `true` if a server error message indicates missing authentication
+/// (`NOAUTH`) or insufficient ACL permissions (`NOPERM`).
+fn is_auth_or_perm_error(msg: &str) -> bool {
+    let code = msg.split_whitespace().next().unwrap_or("");
+    code == "NOAUTH" || code == "NOPERM"
+}
+
+fn is_client_auth_or_perm_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::AuthFailed(_) => true,
+        ClientError::Server(msg) => is_auth_or_perm_error(msg),
+        _ => false,
+    }
+}
+
+/// Evaluates a non-critical diagnostic probe: aborts if the connection broke
+/// or the server returned an auth/permission error (`NOAUTH`/`NOPERM`),
 /// otherwise degrades gracefully to `None`.
 fn check_probe<T>(
     res: Result<T, ClientError>,
@@ -85,7 +105,7 @@ fn check_probe<T>(
 ) -> Result<Option<T>, ExitCode> {
     match res {
         Ok(val) => Ok(Some(val)),
-        Err(e) if conn.is_broken() => {
+        Err(e) if conn.is_broken() || is_client_auth_or_perm_error(&e) => {
             eprintln!("{}", format!("{cmd} failed on {target}: {e}").red());
             Err(ExitCode::FAILURE)
         }
@@ -112,8 +132,13 @@ async fn collect_snapshot(
     }
     let ping_latency = ping_start.elapsed();
 
-    let info_raw =
-        check_probe(conn.info(None).await, conn, "INFO", &target, true)?.unwrap_or_default();
+    let info_raw = match conn.info(None).await {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!("{}", format!("INFO failed on {target}: {e}").red());
+            return Err(ExitCode::FAILURE);
+        }
+    };
     let dbsize = check_probe(conn.dbsize().await, conn, "DBSIZE", &target, false)?;
     let slowlog_len = check_probe(
         conn.slowlog_len().await,
@@ -126,7 +151,16 @@ async fn collect_snapshot(
     let cluster = match conn.send(&["CLUSTER", "INFO"]).await {
         Ok(Frame::Bulk(b)) => parse_cluster_snapshot(&String::from_utf8_lossy(&b)),
         Ok(Frame::Simple(s)) => parse_cluster_snapshot(&s),
-        Ok(_) | Err(_) => ClusterSnapshot::Unavailable,
+        Ok(Frame::Error(e)) if is_auth_or_perm_error(&e) => {
+            eprintln!("{}", format!("CLUSTER INFO failed on {target}: {e}").red());
+            return Err(ExitCode::FAILURE);
+        }
+        Ok(_) => ClusterSnapshot::Unavailable,
+        Err(e) if conn.is_broken() || is_client_auth_or_perm_error(&e) => {
+            eprintln!("{}", format!("CLUSTER INFO failed on {target}: {e}").red());
+            return Err(ExitCode::FAILURE);
+        }
+        Err(_) => ClusterSnapshot::Unavailable,
     };
 
     Ok(DoctorSnapshot {
@@ -567,5 +601,112 @@ role:primary\r\n";
         // Unreachable port returns non-zero ExitCode::FAILURE.
         let fail = run_doctor_async("127.0.0.1", 1, None, None).await;
         assert_eq!(fail, ExitCode::FAILURE);
+    }
+
+    async fn run_mock_doctor(replies: Vec<Vec<u8>>) -> ExitCode {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            for reply in replies {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                sock.write_all(&reply).await.unwrap();
+            }
+        });
+
+        let code = run_doctor_async("127.0.0.1", port, None, None).await;
+        server.await.unwrap();
+        code
+    }
+
+    #[tokio::test]
+    async fn run_doctor_async_fails_on_noauth_noperm_and_info_errors() {
+        // NOAUTH on INFO must fail rather than degrading to OK.
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            b"-NOAUTH Authentication required.\r\n".to_vec(),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // NOPERM on INFO must fail.
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            b"-NOPERM this user has no permissions to run 'info'\r\n".to_vec(),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // Generic server error on INFO must fail.
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            b"-ERR info probe failed\r\n".to_vec(),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // NOPERM on DBSIZE must fail.
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            bulk(SAMPLE_INFO),
+            b"-NOPERM no permission for dbsize\r\n".to_vec(),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // NOPERM on CLUSTER INFO must fail.
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            bulk(SAMPLE_INFO),
+            b":0\r\n".to_vec(),
+            b":0\r\n".to_vec(),
+            b"-NOPERM no permission for cluster|info\r\n".to_vec(),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[tokio::test]
+    async fn run_doctor_async_returns_failure_when_warnings_are_present() {
+        // Unhealthy BGSAVE status triggers a warning -> ExitCode::FAILURE.
+        let bad_bgsave =
+            SAMPLE_INFO.replace("rdb_last_bgsave_status:ok", "rdb_last_bgsave_status:err");
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            bulk(&bad_bgsave),
+            b":10\r\n".to_vec(),
+            b":0\r\n".to_vec(),
+            bulk("cluster_enabled:0\r\n"),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // OOM rejections trigger a warning -> ExitCode::FAILURE.
+        let oom_info = SAMPLE_INFO.replace("oom_rejections:0", "oom_rejections:3");
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            bulk(&oom_info),
+            b":10\r\n".to_vec(),
+            b":0\r\n".to_vec(),
+            bulk("cluster_enabled:0\r\n"),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // Degraded cluster state triggers a warning -> ExitCode::FAILURE.
+        let code = run_mock_doctor(vec![
+            b"+PONG\r\n".to_vec(),
+            bulk(SAMPLE_INFO),
+            b":10\r\n".to_vec(),
+            b":0\r\n".to_vec(),
+            bulk("cluster_state:fail\r\ncluster_slots_assigned:8192\r\ncluster_known_nodes:2\r\n"),
+        ])
+        .await;
+        assert_eq!(code, ExitCode::FAILURE);
     }
 }

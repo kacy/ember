@@ -65,7 +65,7 @@ func main() {
 	defer client.Close()
 
 	ctx := context.Background()
-	if err := client.Set(ctx, "hello", []byte("world")); err != nil {
+	if _, err := client.Set(ctx, "hello", []byte("world")); err != nil {
 		log.Fatal(err)
 	}
 	val, err := client.Get(ctx, "hello")

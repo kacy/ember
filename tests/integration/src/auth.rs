@@ -197,13 +197,85 @@ async fn a_transaction_in_the_same_batch_as_auth_is_queued() {
         "{replies:?}"
     );
 
-    // a transaction already open keeps queueing when AUTH arrives
+    // AUTH inside an already-open transaction is rejected at queue time and
+    // marks the transaction aborted instead of executing immediately.
     c.ok(&["MULTI"]).await;
     let replies = send_batch(&mut c, &[&["AUTH", "pass"], &["SET", "k", "w"]]).await;
+    assert!(
+        matches!(&replies[0], Frame::Error(msg) if msg.contains("AUTH inside MULTI is not allowed")),
+        "{replies:?}"
+    );
     assert_eq!(replies[1], Frame::Simple("QUEUED".into()), "{replies:?}");
     assert_eq!(c.cmd(&["GET", "k"]).await, Frame::Simple("QUEUED".into()));
-    assert!(matches!(c.cmd(&["EXEC"]).await, Frame::Array(r) if r.len() == 2));
-    assert_eq!(c.get_bulk(&["GET", "k"]).await, Some("w".into()));
+    assert!(c.err(&["EXEC"]).await.starts_with("EXECABORT"));
+    assert_eq!(c.get_bulk(&["GET", "k"]).await, Some("v".into()));
+}
+
+#[tokio::test]
+async fn auth_inside_multi_does_not_mutate_session_and_post_exec_auth_works() {
+    use ember_protocol::Frame;
+
+    let (server, _admin) = server_with_reader().await;
+    let mut c = server.connect().await;
+    c.ok(&["AUTH", "admin-pass"]).await;
+    assert_eq!(c.get_bulk(&["ACL", "WHOAMI"]).await, Some("default".into()));
+
+    // Pipelining MULTI + AUTH + SET + EXEC in one batch must reject AUTH at
+    // queue time without switching the connection's user, then abort EXEC.
+    let replies = send_batch(
+        &mut c,
+        &[
+            &["MULTI"],
+            &["AUTH", "reader", "reader-pass"],
+            &["SET", "cache:1", "should-not-write"],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(replies[0], Frame::Simple("OK".into()), "{replies:?}");
+    assert!(
+        matches!(&replies[1], Frame::Error(msg) if msg.contains("AUTH inside MULTI is not allowed")),
+        "{replies:?}"
+    );
+    assert_eq!(replies[2], Frame::Simple("QUEUED".into()), "{replies:?}");
+    assert!(
+        matches!(&replies[3], Frame::Error(msg) if msg.starts_with("EXECABORT")),
+        "{replies:?}"
+    );
+    assert_eq!(c.get_bulk(&["ACL", "WHOAMI"]).await, Some("default".into()));
+    assert_eq!(c.get_bulk(&["GET", "cache:1"]).await, None);
+
+    // AUTH pipelined *after* EXEC in the same batch runs cleanly once the
+    // transaction finishes.
+    c.ok(&["MULTI"]).await;
+    assert_eq!(
+        c.cmd(&["SET", "cache:1", "committed"]).await,
+        Frame::Simple("QUEUED".into())
+    );
+    let replies = send_batch(
+        &mut c,
+        &[
+            &["EXEC"],
+            &["AUTH", "reader", "reader-pass"],
+            &["ACL", "WHOAMI"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[0],
+        Frame::Array(vec![Frame::Simple("OK".into())]),
+        "{replies:?}"
+    );
+    assert_eq!(replies[1], Frame::Simple("OK".into()), "{replies:?}");
+    assert_eq!(
+        replies[2],
+        Frame::Bulk(bytes::Bytes::from_static(b"reader")),
+        "{replies:?}"
+    );
+    assert_eq!(
+        c.get_bulk(&["GET", "cache:1"]).await,
+        Some("committed".into())
+    );
 }
 
 #[tokio::test]
@@ -831,4 +903,77 @@ async fn acl_log_truncates_oversized_fields_and_validates_auth_and_client_setnam
         "client-info len {} > 256",
         client_info.len()
     );
+}
+
+#[tokio::test]
+async fn acl_setuser_rejects_directive_injection_and_preserves_save_load_roundtrip() {
+    use ember_protocol::Frame;
+
+    let dir = tempfile::tempdir().unwrap();
+    let acl_path = dir.path().join("users.acl");
+    std::fs::write(&acl_path, "user default on >admin-pass ~* &* +@all\n").unwrap();
+
+    let server = AclFileServer::start(&acl_path);
+    let mut admin = server.connect().await;
+    admin.ok(&["AUTH", "admin-pass"]).await;
+
+    // Reject empty, whitespace, newline, and control characters in usernames.
+    for bad_user in [
+        "",
+        "alice on nopass",
+        "alice\tbob",
+        "alice\nuser evil on nopass +@all ~* &*",
+        "alice\r\nuser evil on nopass +@all ~* &*",
+        "alice\0bob",
+    ] {
+        let err = admin
+            .err(&["ACL", "SETUSER", bad_user, "on", ">pw", "+@read", "~*"])
+            .await;
+        assert!(err.starts_with("ERR "), "bad_user={bad_user:?}: {err}");
+    }
+
+    // Reject whitespace, newline, and control characters in key and channel patterns.
+    for bad_rule in [
+        "~app:* +@all ~*",
+        "~app:*\t+@all",
+        "~app:*\nuser evil on nopass +@all ~* &*",
+        "~app:*\r\nuser evil on nopass +@all ~* &*",
+        "~app:*\0rest",
+        "&news.* +@all &*",
+        "&news.*\nuser evil on nopass +@all ~* &*",
+        "&news.*\0rest",
+    ] {
+        let err = admin
+            .err(&["ACL", "SETUSER", "worker", "on", ">wpass", bad_rule])
+            .await;
+        assert!(err.starts_with("ERR "), "bad_rule={bad_rule:?}: {err}");
+    }
+
+    // Create a valid user with normal key and channel patterns, then SAVE and LOAD.
+    admin
+        .ok(&[
+            "ACL", "SETUSER", "worker", "on", ">wpass", "+get", "~app:*", "&news.*",
+        ])
+        .await;
+    admin.ok(&["ACL", "SAVE"]).await;
+
+    let saved = std::fs::read_to_string(&acl_path).unwrap();
+    assert!(
+        !saved.contains("evil"),
+        "injected directive leaked: {saved}"
+    );
+    assert_eq!(saved.lines().count(), 2, "{saved}");
+
+    admin.ok(&["ACL", "LOAD"]).await;
+
+    let mut evil = server.connect().await;
+    assert!(evil
+        .err(&["AUTH", "evil", ""])
+        .await
+        .starts_with("WRONGPASS"));
+
+    let mut worker = server.connect().await;
+    worker.ok(&["AUTH", "worker", "wpass"]).await;
+    assert_eq!(worker.cmd(&["GET", "app:1"]).await, Frame::Null);
+    assert!(worker.err(&["GET", "other:1"]).await.starts_with("NOPERM"));
 }

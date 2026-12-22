@@ -427,7 +427,7 @@ pub(super) fn handle_blocking_pop(
         state.respond(reply, ShardResponse::Err(AOF_REJECTING_WRITES.into()));
         return;
     }
-    if state.bg_save.is_some() {
+    if state.needs_cow() {
         state.cow_capture_key(&key);
     }
 
@@ -436,6 +436,9 @@ pub(super) fn handle_blocking_pop(
         permit = waiter.try_claim_permit();
         permit.is_some()
     });
+    if state.keyspace.has_expired() {
+        state.propagate_expired_keys();
+    }
 
     match outcome {
         Err(WrongType) => state.respond(reply, ShardResponse::WrongType),
@@ -497,6 +500,9 @@ pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
             permit = waiter.try_claim_permit();
             permit.is_some()
         });
+        if state.keyspace.has_expired() {
+            state.propagate_expired_keys();
+        }
 
         match outcome {
             Ok(PopIfOutcome::Popped {
@@ -539,7 +545,7 @@ pub(super) fn handle_blocking_zpop(
         state.respond(reply, ShardResponse::Err(AOF_REJECTING_WRITES.into()));
         return;
     }
-    if state.bg_save.is_some() {
+    if state.needs_cow() {
         state.cow_capture_key(&key);
     }
 
@@ -549,6 +555,9 @@ pub(super) fn handle_blocking_zpop(
         permit = waiter.try_claim_permit();
         permit.is_some()
     });
+    if state.keyspace.has_expired() {
+        state.propagate_expired_keys();
+    }
 
     match outcome {
         Err(WrongType) => state.respond(reply, ShardResponse::WrongType),
@@ -610,6 +619,9 @@ pub(super) fn wake_blocked_zset_waiters(key: &str, state: &mut ShardState) {
             permit = waiter.try_claim_permit();
             permit.is_some()
         });
+        if state.keyspace.has_expired() {
+            state.propagate_expired_keys();
+        }
 
         match outcome {
             Ok(PopIfOutcome::Popped {

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use colored::Colorize;
 use ember_client::TlsClientConfig;
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 
 use super::parse::{
     find_uncovered_ranges, format_slot_ranges, parse_cluster_info_field, parse_host_port,
@@ -17,7 +17,7 @@ use super::{send_string, SLOT_COUNT};
 /// verifies full 16384-slot coverage with no FAIL/PFAIL nodes.
 pub(super) async fn run_cluster_check(
     addr: &str,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
     let (host, port) = match parse_host_port(addr) {
@@ -28,7 +28,7 @@ pub(super) async fn run_cluster_check(
         }
     };
 
-    let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
+    let mut conn = match connect::connect_and_auth(host, port, auth, tls).await {
         Ok(c) => c,
         Err(code) => return code,
     };

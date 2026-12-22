@@ -36,7 +36,7 @@
 #[cfg(feature = "encryption")]
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -765,10 +765,7 @@ impl SnapshotWriter {
             ));
         }
         let tmp_path = final_path.with_extension("snap.tmp");
-        let file = format::open_private_file(
-            &tmp_path,
-            OpenOptions::new().write(true).create(true).truncate(true),
-        )?;
+        let file = format::create_private_temp_file(&tmp_path)?;
         let tmp = TempGuard::new(tmp_path);
         let encoder = Encoder::new_with_id(BufWriter::new(file), shard_id, key, snapshot_id)?;
         Ok(Self {
@@ -1826,6 +1823,63 @@ mod tests {
             assert_eq!(reader.verify_footer()?, id);
         }
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_tmp_replaces_preexisting_0644_file_and_symlink_with_0600_regular_file() -> Result {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = temp_dir();
+        let path = dir.path().join("shard-0.snap");
+        let tmp_path = path.with_extension("snap.tmp");
+
+        // Pre-existing 0o644 temp file must be replaced with a fresh 0o600 file.
+        fs::write(&tmp_path, b"stale-tmp")?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
+
+        {
+            let mut writer = SnapshotWriter::create(&path, 0)?;
+            let tmp_meta = fs::symlink_metadata(&tmp_path)?;
+            assert!(tmp_meta.is_file());
+            assert_eq!(tmp_meta.permissions().mode() & 0o777, 0o600);
+            writer.write_entry(&SnapEntry {
+                key: "k".into(),
+                value: SnapValue::String(Bytes::from("v1")),
+                expires_at_ms: 0,
+            })?;
+            writer.finish()?;
+        }
+        let snap_meta = fs::symlink_metadata(&path)?;
+        assert!(snap_meta.is_file());
+        assert_eq!(snap_meta.permissions().mode() & 0o777, 0o600);
+
+        // Pre-existing symlink at `.snap.tmp` must be unlinked without modifying
+        // the symlink target.
+        let target = dir.path().join("external.txt");
+        fs::write(&target, b"keep-me")?;
+        symlink(&target, &tmp_path)?;
+
+        {
+            let mut writer = SnapshotWriter::create(&path, 0)?;
+            let tmp_meta = fs::symlink_metadata(&tmp_path)?;
+            assert!(tmp_meta.is_file());
+            assert!(!tmp_meta.file_type().is_symlink());
+            assert_eq!(tmp_meta.permissions().mode() & 0o777, 0o600);
+            writer.write_entry(&SnapEntry {
+                key: "k".into(),
+                value: SnapValue::String(Bytes::from("v2")),
+                expires_at_ms: 0,
+            })?;
+            writer.finish()?;
+        }
+
+        assert_eq!(fs::read(&target)?, b"keep-me");
+        let final_meta = fs::symlink_metadata(&path)?;
+        assert!(final_meta.is_file());
+        assert!(!final_meta.file_type().is_symlink());
+        assert_eq!(final_meta.permissions().mode() & 0o777, 0o600);
         Ok(())
     }
 }

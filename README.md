@@ -490,7 +490,7 @@ Summary from the local benchmark suite:
 ./bench/bench-all.sh         # run everything
 ```
 
-183 top-level commands (223 with subcommands), 2,297 workspace tests. See [bench/README.md](bench/README.md) for full methodology and results.
+183 top-level commands (223 with subcommands), 2,443 workspace tests. See [bench/README.md](bench/README.md) for full methodology and results.
 
 ## Architecture
 

@@ -19,6 +19,7 @@ tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 hmac = "0.12"
 sha2 = { workspace = true }
+zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

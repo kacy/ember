@@ -3,7 +3,9 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ember import EmberClient, PipelineError
+import grpc
+
+from ember import EmberClient, PipelineError, UnavailableError
 from ember.proto.ember.v1 import ember_pb2
 
 
@@ -43,7 +45,11 @@ class TestConstructionAndTransport(unittest.TestCase):
             "grpc.secure_channel", return_value=MagicMock()
         ) as mock_sec, patch("grpc.insecure_channel") as mock_insec:
             client = EmberClient("cache.internal:6380", tls=True)
-            mock_creds.assert_called_once_with(None)
+            mock_creds.assert_called_once_with(
+                root_certificates=None,
+                private_key=None,
+                certificate_chain=None,
+            )
             mock_sec.assert_called_once_with("cache.internal:6380", creds)
             mock_insec.assert_not_called()
             client.close()
@@ -55,10 +61,59 @@ class TestConstructionAndTransport(unittest.TestCase):
             "grpc.secure_channel", return_value=MagicMock()
         ) as mock_sec, patch("grpc.insecure_channel") as mock_insec:
             client = EmberClient("cache.internal:6380", root_certificates=ca_pem)
-            mock_creds.assert_called_once_with(ca_pem)
+            mock_creds.assert_called_once_with(
+                root_certificates=ca_pem,
+                private_key=None,
+                certificate_chain=None,
+            )
             mock_sec.assert_called_once_with("cache.internal:6380", creds)
             mock_insec.assert_not_called()
             client.close()
+
+    def test_mtls_client_cert_and_key_enable_tls_and_require_both(self):
+        creds = MagicMock()
+        ca_pem = b"CA-PEM"
+        cert_pem = b"CLIENT-CERT-PEM"
+        key_pem = b"CLIENT-KEY-PEM"
+        with patch("grpc.ssl_channel_credentials", return_value=creds) as mock_creds, patch(
+            "grpc.secure_channel", return_value=MagicMock()
+        ) as mock_sec, patch("grpc.insecure_channel") as mock_insec:
+            client = EmberClient(
+                "cache.internal:6380",
+                root_certificates=ca_pem,
+                client_cert=cert_pem,
+                client_key=key_pem,
+            )
+            mock_creds.assert_called_once_with(
+                root_certificates=ca_pem,
+                private_key=key_pem,
+                certificate_chain=cert_pem,
+            )
+            mock_sec.assert_called_once_with("cache.internal:6380", creds)
+            mock_insec.assert_not_called()
+            client.close()
+
+        # Client cert + key without root_certificates still enables TLS.
+        with patch("grpc.ssl_channel_credentials", return_value=creds) as mock_creds, patch(
+            "grpc.secure_channel", return_value=MagicMock()
+        ) as mock_sec:
+            client = EmberClient(
+                "cache.internal:6380",
+                client_cert=cert_pem,
+                client_key=key_pem,
+            )
+            mock_creds.assert_called_once_with(
+                root_certificates=None,
+                private_key=key_pem,
+                certificate_chain=cert_pem,
+            )
+            mock_sec.assert_called_once_with("cache.internal:6380", creds)
+            client.close()
+
+        with self.assertRaises(ValueError):
+            EmberClient("cache.internal:6380", client_cert=cert_pem)
+        with self.assertRaises(ValueError):
+            EmberClient("cache.internal:6380", client_key=key_pem)
 
 
 class TestAuthMetadata(unittest.TestCase):
@@ -66,9 +121,15 @@ class TestAuthMetadata(unittest.TestCase):
         client, _ = _make_client()
         self.assertEqual(client._metadata(), [])
 
-    def test_username_without_password_metadata_empty(self):
-        client, _ = _make_client(username="alice")
-        self.assertEqual(client._metadata(), [])
+    def test_username_without_password_sends_username_metadata(self):
+        for pw in (None, ""):
+            with self.subTest(password=pw):
+                client, stub = _make_client(username="alice", password=pw)
+                self.assertEqual(client._metadata(), [("username", "alice")])
+                stub.Ping.return_value = ember_pb2.PingResponse(message="PONG")
+                self.assertEqual(client.ping(), "PONG")
+                _, kwargs = stub.Ping.call_args
+                self.assertEqual(kwargs["metadata"], [("username", "alice")])
 
     def test_password_only_metadata(self):
         client, stub = _make_client(password="secret")
@@ -86,6 +147,60 @@ class TestAuthMetadata(unittest.TestCase):
             kwargs["metadata"],
             [("username", "alice"), ("authorization", "secret")],
         )
+
+
+class TestTimeouts(unittest.TestCase):
+    def test_invalid_timeout_rejected(self):
+        for bad in (0, -1.0, float("nan"), float("inf"), True, False, "5"):
+            with self.subTest(timeout=bad):
+                with self.assertRaises(ValueError):
+                    _make_client(timeout=bad)  # type: ignore[arg-type]
+
+    def test_default_timeout_propagates_to_unary_and_pipeline_but_not_subscribe(self):
+        client, stub = _make_client(timeout=2.5)
+        self.assertEqual(client.timeout, 2.5)
+
+        stub.Ping.return_value = ember_pb2.PingResponse(message="PONG")
+        client.ping()
+        self.assertEqual(stub.Ping.call_args.kwargs["timeout"], 2.5)
+
+        # Pipeline inherits client default timeout and supports per-call override.
+        stub.Pipeline.side_effect = lambda req_iter, **kw: (
+            list(req_iter),
+            iter([ember_pb2.PipelineResponse(id=1, ping=ember_pb2.PingResponse(message="PONG"))]),
+        )[1]
+        client.pipeline().ping().execute()
+        self.assertEqual(stub.Pipeline.call_args.kwargs["timeout"], 2.5)
+
+        client.pipeline().ping().execute(timeout=0.75)
+        self.assertEqual(stub.Pipeline.call_args.kwargs["timeout"], 0.75)
+
+        # Long-lived subscribe does NOT inherit client default timeout unless explicitly passed.
+        stub.Subscribe.return_value = iter([])
+        list(client.subscribe(channels=["news"]))
+        self.assertNotIn("timeout", stub.Subscribe.call_args.kwargs)
+
+        stub.Subscribe.return_value = iter([])
+        list(client.subscribe(channels=["news"], timeout=10.0))
+        self.assertEqual(stub.Subscribe.call_args.kwargs["timeout"], 10.0)
+
+    def test_with_timeout_overrides_or_clears_without_closing_parent_channel(self):
+        client, stub = _make_client(timeout=5.0)
+        stub.Ping.return_value = ember_pb2.PingResponse(message="PONG")
+
+        fast = client.with_timeout(0.5)
+        fast.ping()
+        self.assertEqual(stub.Ping.call_args.kwargs["timeout"], 0.5)
+
+        unbounded = client.with_timeout(None)
+        unbounded.ping()
+        self.assertNotIn("timeout", stub.Ping.call_args.kwargs)
+
+        # Closing a derived view must not close the parent's channel.
+        fast.close()
+        client._channel.close.assert_not_called()
+        client.close()
+        client._channel.close.assert_called_once()
 
 
 class TestVectorCommands(unittest.TestCase):
@@ -417,6 +532,96 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(results[0], b"ok")
         self.assertIsInstance(results[1], PipelineError)
         self.assertEqual(results[1].kind, ember_pb2.ERROR_KIND_WRONG_TYPE)
+
+    def test_pipeline_cancels_stream_on_iteration_errors_only(self):
+        class _FakeRpcError(grpc.RpcError):
+            def __init__(self, code: grpc.StatusCode, details: str) -> None:
+                super().__init__(details)
+                self._code = code
+                self._details = details
+
+            def code(self) -> grpc.StatusCode:
+                return self._code
+
+            def details(self) -> str:
+                return self._details
+
+        class _CancellablePipelineStream:
+            def __init__(self, items, raise_after: Exception | None = None) -> None:
+                self._it = iter(items)
+                self._raise_after = raise_after
+                self.cancelled = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    if self._raise_after is not None:
+                        err = self._raise_after
+                        self._raise_after = None
+                        raise err
+                    raise
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        # 1. Unexpected response id cancels the stream.
+        client, stub = _make_client()
+        bad_id_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=99, get=ember_pb2.GetResponse(value=b"bad")
+                ),
+            ]
+        )
+        stub.Pipeline.return_value = bad_id_stream
+        with self.assertRaisesRegex(RuntimeError, "unexpected response id 99"):
+            client.pipeline().get("k").execute()
+        self.assertTrue(bad_id_stream.cancelled)
+
+        # 2. Mid-iteration RpcError cancels the stream and wraps the error.
+        rpc_err = _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "stream broken")
+        err_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=1, get=ember_pb2.GetResponse(value=b"ok")
+                ),
+            ],
+            raise_after=rpc_err,
+        )
+        stub.Pipeline.return_value = err_stream
+        with self.assertRaises(UnavailableError) as ctx:
+            client.pipeline().get("k1").get("k2").execute()
+        self.assertIs(ctx.exception.cause, rpc_err)
+        self.assertTrue(err_stream.cancelled)
+
+        # 3. Decoder mismatch error cancels the stream.
+        bad_decode_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=1, int_val=ember_pb2.IntResponse(value=42)
+                ),
+            ]
+        )
+        stub.Pipeline.return_value = bad_decode_stream
+        with self.assertRaisesRegex(RuntimeError, "expected 'get' response"):
+            client.pipeline().get("k").execute()
+        self.assertTrue(bad_decode_stream.cancelled)
+
+        # 4. Normal completion does not cancel the stream.
+        ok_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=1, get=ember_pb2.GetResponse(value=b"ok")
+                ),
+            ]
+        )
+        stub.Pipeline.return_value = ok_stream
+        self.assertEqual(client.pipeline().get("k").execute(), [b"ok"])
+        self.assertFalse(ok_stream.cancelled)
 
 
 if __name__ == "__main__":

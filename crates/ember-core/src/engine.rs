@@ -250,6 +250,26 @@ impl Engine {
     pub async fn start_background_snapshot(
         &self,
     ) -> Result<Vec<BgSaveReceiver>, (BroadcastError, Vec<BgSaveReceiver>)> {
+        self.start_background_persistence(false).await
+    }
+
+    /// Starts a non-blocking point-in-time background AOF rewrite (`BGREWRITEAOF`)
+    /// on every shard.
+    ///
+    /// Unlike [`start_background_snapshot`](Self::start_background_snapshot),
+    /// each shard reports an error on its completion receiver if AOF compaction
+    /// had to be skipped due to post-snapshot or tail AOF delta memory caps, so
+    /// `INFO persistence` never falsely reports `aof_last_bgrewrite_status:ok`.
+    pub async fn start_background_aof_rewrite(
+        &self,
+    ) -> Result<Vec<BgSaveReceiver>, (BroadcastError, Vec<BgSaveReceiver>)> {
+        self.start_background_persistence(true).await
+    }
+
+    async fn start_background_persistence(
+        &self,
+        require_aof_compaction: bool,
+    ) -> Result<Vec<BgSaveReceiver>, (BroadcastError, Vec<BgSaveReceiver>)> {
         let shard_count = self.shards.len();
         let mut reply_rxs = Vec::with_capacity(shard_count);
         let mut done_rxs = Vec::with_capacity(shard_count);
@@ -257,12 +277,16 @@ impl Engine {
 
         for shard in self.shards.iter() {
             let (done_tx, done_rx) = oneshot::channel();
-            match shard
-                .dispatch(ShardRequest::StartBackgroundSnapshot {
+            let req = if require_aof_compaction {
+                ShardRequest::StartBackgroundAofRewrite {
                     done: Some(done_tx),
-                })
-                .await
-            {
+                }
+            } else {
+                ShardRequest::StartBackgroundSnapshot {
+                    done: Some(done_tx),
+                }
+            };
+            match shard.dispatch(req).await {
                 Ok(reply_rx) => {
                     reply_rxs.push(reply_rx);
                     done_rxs.push(done_rx);

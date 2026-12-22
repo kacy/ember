@@ -25,8 +25,16 @@
 //! // primary → replica: [status: 1B] (0 = ok, 2 = authentication failed)
 //!
 //! // For each shard (if status = 0):
-//! [MSG_SHARD_SYNC: 1B][shard_id: 2B][snapshot_len: 4B][snapshot_bytes]
-//! [MSG_SHARD_OFFSET: 1B][shard_id: 2B][offset: 8B]
+//! [MSG_SHARD_SYNC_START: 1B][shard_id: 2B][snapshot_offset: 8B]
+//!   0..N chunks, each capped at ~4 MiB (or a single oversized entry):
+//!   [MSG_SHARD_SYNC_CHUNK: 1B][shard_id: 2B][chunk_len: 4B][chunk_bytes]
+//! [MSG_SHARD_SYNC_END: 1B][shard_id: 2B]
+//!
+//! // After all shards finish streaming, the primary sends per-shard catch-up
+//! // offsets covering every event already queued during full sync so the
+//! // replica can hold expiry on expired snapshot entries until post-T0
+//! // `PERSIST`/`EXPIRE`/`RENAME` records replay:
+//! [MSG_FULL_SYNC_END: 1B][shard_count: 2B][catchup_offset_0: 8B]..[catchup_offset_N-1: 8B]
 //!
 //! // Incremental records (unbounded stream):
 //! [MSG_RECORD: 1B][shard_id: 2B][offset: 8B][record_len: 4B][record_bytes]
@@ -75,15 +83,15 @@ use crate::write_timeout::IdleTimeout;
 // -- protocol constants --
 
 /// Version 3 authenticates both sides and adds heartbeats. Version 4 sends
-/// the protobuf schemas at the start of a full sync.
-const REPL_VERSION: u8 = 4;
+/// protobuf schemas at the start of a full sync. Version 5 streams full-sync
+/// snapshots in bounded chunks and coordinates catch-up offsets for expired
+/// snapshot entries.
+const REPL_VERSION: u8 = 5;
 const STATUS_OK: u8 = 0;
 const STATUS_SHARD_MISMATCH: u8 = 1;
 const STATUS_AUTH_FAILED: u8 = 2;
 const NONCE_LEN: usize = 16;
 
-const MSG_SHARD_SYNC: u8 = 2;
-const MSG_SHARD_OFFSET: u8 = 3;
 const MSG_RECORD: u8 = 4;
 const MSG_RESYNC: u8 = 5;
 const MSG_ACK: u8 = 6;
@@ -91,6 +99,19 @@ const MSG_PING: u8 = 7;
 /// A protobuf schema, sent before the snapshots of a full sync:
 /// `[name_len: u32][name][descriptor_len: u32][descriptor]`.
 const MSG_SCHEMA: u8 = 8;
+/// Begins a chunked shard snapshot stream: `[shard_id: u16][offset: u64]`.
+const MSG_SHARD_SYNC_START: u8 = 9;
+/// One encoded snapshot chunk for `shard_id`: `[shard_id: u16][len: u32][bytes]`.
+const MSG_SHARD_SYNC_CHUNK: u8 = 10;
+/// Marks the end of chunks for `shard_id`: `[shard_id: u16]`.
+const MSG_SHARD_SYNC_END: u8 = 11;
+/// Marks the end of full sync and carries per-shard catch-up offsets:
+/// `[shard_count: u16][catchup_offset_0: u64]...`.
+const MSG_FULL_SYNC_END: u8 = 12;
+
+/// Target serialized entry payload per full-sync snapshot chunk (4 MiB), well
+/// below [`MAX_REPL_BODY_BYTES`] so shards of arbitrary size sync cleanly.
+const REPL_SYNC_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Each side signs the other's nonce after a label for its own role, so
 /// the answer one side gives can't be passed off as the other's.
@@ -388,6 +409,8 @@ pub struct ReplicationServer {
     tracker: Arc<ReplicaTracker>,
     /// Replicas must prove they hold this secret before receiving data.
     secret: Option<Arc<ClusterSecret>>,
+    /// Target uncompressed entry bytes per full-sync chunk frame.
+    chunk_bytes: usize,
 }
 
 impl ReplicationServer {
@@ -403,7 +426,28 @@ impl ReplicationServer {
         addr: SocketAddr,
         tracker: Arc<ReplicaTracker>,
         secret: Option<Arc<ClusterSecret>>,
+        shutdown: watch::Receiver<bool>,
+    ) -> io::Result<SocketAddr> {
+        Self::start_with_chunk_bytes(
+            engine,
+            primary_id,
+            addr,
+            tracker,
+            secret,
+            shutdown,
+            REPL_SYNC_CHUNK_BYTES,
+        )
+        .await
+    }
+
+    async fn start_with_chunk_bytes(
+        engine: Arc<Engine>,
+        primary_id: String,
+        addr: SocketAddr,
+        tracker: Arc<ReplicaTracker>,
+        secret: Option<Arc<ClusterSecret>>,
         mut shutdown: watch::Receiver<bool>,
+        chunk_bytes: usize,
     ) -> io::Result<SocketAddr> {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
@@ -414,6 +458,7 @@ impl ReplicationServer {
             primary_id,
             tracker,
             secret,
+            chunk_bytes: chunk_bytes.max(1),
         });
 
         let active_replicas = Arc::new(Semaphore::new(MAX_ACTIVE_REPLICAS));
@@ -489,11 +534,16 @@ impl ReplicationServer {
         // full sync under write load
         let (queue_tx, mut queue) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
+        let latest_queued: Arc<[AtomicU64]> = (0..self.engine.shard_count())
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into();
         // aborted on every return, including an error during the full sync
         let mut forwarder = AbortOnDrop(tokio::spawn(forward_events(
             rx,
             queue_tx,
             Arc::clone(&queued),
+            Arc::clone(&latest_queued),
         )));
 
         // --- full sync ---
@@ -511,7 +561,7 @@ impl ReplicationServer {
                     "replication queue overflowed during full sync; triggering resync",
                 ));
             }
-            res = self.send_full_sync(&mut stream) => res,
+            res = self.send_full_sync(&mut stream, &latest_queued) => res,
         };
         full_sync_res?;
         info!("full sync complete, starting incremental stream");
@@ -555,9 +605,14 @@ impl ReplicationServer {
         result
     }
 
-    /// Streams registered protobuf schemas followed by every shard's snapshot
-    /// and starting replication offset, then flushes the write buffer.
-    async fn send_full_sync(&self, stream: &mut BufWriter<Conn>) -> io::Result<()> {
+    /// Streams registered protobuf schemas followed by every shard's chunked
+    /// point-in-time CoW snapshot and per-shard catch-up offsets, then flushes
+    /// the write buffer.
+    async fn send_full_sync(
+        &self,
+        stream: &mut BufWriter<Conn>,
+        latest_queued: &[AtomicU64],
+    ) -> io::Result<()> {
         // Send schemas first: snapshots may hold PROTO values of their types,
         // and later PROTO commands need them on the replica too.
         for (name, descriptor) in self.schemas() {
@@ -572,39 +627,112 @@ impl ReplicationServer {
             stream.write_u32_le(desc_len).await?;
             stream.write_all(&descriptor).await?;
         }
-        for shard_idx in 0..self.engine.shard_count() {
+
+        let shard_count = self.engine.shard_count();
+        let mut snapshot_offsets = vec![0u64; shard_count];
+
+        for (shard_idx, snap_offset_slot) in snapshot_offsets.iter_mut().enumerate() {
             let resp = self
                 .engine
-                .send_to_shard(shard_idx, ShardRequest::SerializeSnapshot)
+                .send_to_shard(shard_idx, ShardRequest::StreamSnapshot)
                 .await
                 .map_err(|e| {
-                    io::Error::other(format!("shard {shard_idx} serialize failed: {e:?}"))
+                    io::Error::other(format!("shard {shard_idx} snapshot stream failed: {e:?}"))
                 })?;
 
-            let (shard_id, offset, data) = match resp {
-                ShardResponse::SnapshotData {
+            let (shard_id, offset, mut stream_rx) = match resp {
+                ShardResponse::SnapshotStream {
                     shard_id,
                     offset,
-                    data,
-                } => (shard_id, offset, data),
+                    rx,
+                } => (shard_id, offset, rx),
                 other => {
                     return Err(io::Error::other(format!(
                         "unexpected shard response: {other:?}"
                     )));
                 }
             };
+            *snap_offset_slot = offset;
 
-            let data_len = u32::try_from(data.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot too large"))?;
-
-            stream.write_u8(MSG_SHARD_SYNC).await?;
-            stream.write_u16_le(shard_id).await?;
-            stream.write_u32_le(data_len).await?;
-            stream.write_all(&data).await?;
-
-            stream.write_u8(MSG_SHARD_OFFSET).await?;
+            stream.write_u8(MSG_SHARD_SYNC_START).await?;
             stream.write_u16_le(shard_id).await?;
             stream.write_u64_le(offset).await?;
+
+            let mut chunk: Vec<snapshot::SnapEntry> = Vec::new();
+            let mut chunk_est_bytes: usize = 0;
+            let mut saw_eof = false;
+
+            while let Some(item) = stream_rx.recv().await {
+                let batch = match item {
+                    Ok(Some(batch)) => batch,
+                    Ok(None) => {
+                        saw_eof = true;
+                        break;
+                    }
+                    Err(msg) => {
+                        return Err(io::Error::other(format!(
+                            "shard {shard_id} snapshot stream aborted: {msg}"
+                        )));
+                    }
+                };
+                for entry in batch {
+                    let entry_est = entry.estimated_size();
+                    if !chunk.is_empty()
+                        && chunk_est_bytes.saturating_add(entry_est) > self.chunk_bytes
+                    {
+                        write_snapshot_chunk(stream, shard_id, &chunk).await?;
+                        chunk.clear();
+                        chunk_est_bytes = 0;
+                    }
+                    chunk.push(entry);
+                    chunk_est_bytes = chunk_est_bytes.saturating_add(entry_est);
+                    if chunk_est_bytes >= self.chunk_bytes {
+                        write_snapshot_chunk(stream, shard_id, &chunk).await?;
+                        chunk.clear();
+                        chunk_est_bytes = 0;
+                    }
+                }
+            }
+
+            if !saw_eof {
+                return Err(io::Error::other(format!(
+                    "shard {shard_id} snapshot stream ended unexpectedly before EOF"
+                )));
+            }
+            if !chunk.is_empty() {
+                write_snapshot_chunk(stream, shard_id, &chunk).await?;
+            }
+
+            stream.write_u8(MSG_SHARD_SYNC_END).await?;
+            stream.write_u16_le(shard_id).await?;
+        }
+
+        // Briefly allow `forward_events` to drain any events already broadcast
+        // by shards during full sync so catch-up offsets cover post-T0
+        // `PERSIST`/`EXPIRE` mutations without ever advertising an uncommitted
+        // or discarded offset.
+        let targets = self.engine.replication_offsets();
+        for _ in 0..5 {
+            let caught_up = targets.iter().enumerate().all(|(i, &t)| {
+                latest_queued
+                    .get(i)
+                    .is_none_or(|q| q.load(Ordering::Acquire) >= t)
+            });
+            if caught_up {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let shard_count_u16 = u16::try_from(shard_count)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shard count exceeds u16"))?;
+        stream.write_u8(MSG_FULL_SYNC_END).await?;
+        stream.write_u16_le(shard_count_u16).await?;
+        for (i, &snap_off) in snapshot_offsets.iter().enumerate() {
+            let queued_off = latest_queued
+                .get(i)
+                .map_or(0, |q| q.load(Ordering::Acquire));
+            stream.write_u64_le(queued_off.max(snap_off)).await?;
         }
 
         stream.flush().await
@@ -707,6 +835,30 @@ async fn run_ack_reader(
     }
 }
 
+/// Encodes one chunk of [`snapshot::SnapEntry`]s into a `MSG_SHARD_SYNC_CHUNK`
+/// frame and writes it to `stream`.
+async fn write_snapshot_chunk(
+    stream: &mut BufWriter<Conn>,
+    shard_id: u16,
+    entries: &[snapshot::SnapEntry],
+) -> io::Result<()> {
+    let data = snapshot::write_snapshot_bytes(shard_id, entries)
+        .map_err(|e| io::Error::other(format!("snapshot chunk encode failed: {e}")))?;
+    let data_len = u32::try_from(data.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot chunk too large"))?;
+    if data_len > MAX_REPL_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot chunk length {data_len} exceeds maximum {MAX_REPL_BODY_BYTES}"),
+        ));
+    }
+    stream.write_u8(MSG_SHARD_SYNC_CHUNK).await?;
+    stream.write_u16_le(shard_id).await?;
+    stream.write_u32_le(data_len).await?;
+    stream.write_all(&data).await?;
+    Ok(())
+}
+
 /// Encodes the records of each replication event as MSG_RECORD frames and
 /// queues them for one replica. Stops, closing the queue, when the replica
 /// falls more than [`REPLICA_QUEUE_LIMIT`] bytes behind or the broadcast
@@ -715,6 +867,7 @@ async fn forward_events(
     mut rx: broadcast::Receiver<ember_core::ReplicationEvent>,
     queue: mpsc::UnboundedSender<Bytes>,
     queued: Arc<AtomicUsize>,
+    latest_queued: Arc<[AtomicU64]>,
 ) {
     loop {
         let event = match rx.recv().await {
@@ -751,8 +904,16 @@ async fn forward_events(
             warn!("replica is over {REPLICA_QUEUE_LIMIT} bytes behind; triggering resync");
             return;
         }
+        let last_offset = event
+            .offset
+            .saturating_add(event.records.len().saturating_sub(1) as u64);
         if queue.send(frames.freeze()).is_err() {
             return;
+        }
+        if !event.records.is_empty() {
+            if let Some(slot) = latest_queued.get(usize::from(event.shard_id)) {
+                slot.fetch_max(last_offset, Ordering::Release);
+            }
         }
     }
 }
@@ -887,21 +1048,31 @@ impl ReplicationClient {
         info!(primary_id = %primary_id, "handshake ok, loading full sync");
         *backoff = INITIAL_BACKOFF;
 
-        let snapshot_offsets = self.run_full_sync(&mut stream, primary_shards).await?;
+        let mut expiry_hold =
+            ExpiryHoldGuard::new(Arc::clone(&self.engine), usize::from(primary_shards));
+        let (snapshot_offsets, catchup_offsets) = self
+            .run_full_sync(&mut stream, primary_shards, &mut expiry_hold)
+            .await?;
         info!("full sync applied, starting incremental replay");
 
-        self.run_incremental_replay(&mut stream, &snapshot_offsets)
-            .await
+        self.run_incremental_replay(
+            &mut stream,
+            &snapshot_offsets,
+            &catchup_offsets,
+            &mut expiry_hold,
+        )
+        .await
     }
 
-    /// Flushes local state, loads schemas and per-shard snapshots from the
-    /// primary, acknowledges their offsets, and returns the per-shard snapshot
-    /// offsets.
+    /// Flushes local state, holds shard expiry while loading schemas and
+    /// chunked per-shard snapshots from the primary, acknowledges snapshot
+    /// offsets, and returns `(snapshot_offsets, catchup_offsets)`.
     async fn run_full_sync(
         &self,
         stream: &mut BufReader<Conn>,
         primary_shards: u16,
-    ) -> io::Result<Vec<u64>> {
+        expiry_hold: &mut ExpiryHoldGuard,
+    ) -> io::Result<(Vec<u64>, Vec<u64>)> {
         // Mark syncing and zero the advertised offset BEFORE flushing local
         // data so a mid-sync failure or failover election never treats an
         // empty/partial replica as caught up.
@@ -915,11 +1086,16 @@ impl ReplicationClient {
             .await
             .map_err(|e| io::Error::other(format!("flush before sync failed: {e}")))?;
 
+        // Hold shard expiration across snapshot loading and initial catch-up
+        // replay so snapshot keys whose TTL elapsed in transit can still be
+        // revived by post-T0 `PERSIST`/`EXPIRE`/`RENAME` records.
+        expiry_hold.enable_all().await?;
+
         let shard_count = usize::from(primary_shards);
         let mut batch = Batch::new(shard_count);
         let mut snapshot_offsets = vec![0u64; shard_count];
-        // the snapshot buffer holds the largest shard's snapshot, so it is
-        // freed once the full sync is in, not kept for the whole stream
+        let mut seen_shards = vec![false; shard_count];
+        // Holds at most one chunk (4 MiB nominal) at a time.
         let mut snap_buf = Vec::new();
 
         let mut tag = self.read_full_sync_schemas(stream, &mut snap_buf).await?;
@@ -928,12 +1104,52 @@ impl ReplicationClient {
                 tag = stream.read_u8().await?;
             }
             let (shard_id, offset) = self
-                .read_and_apply_shard_snapshot(stream, tag, shard_count, &mut snap_buf, &mut batch)
+                .read_and_apply_shard_stream(
+                    stream,
+                    tag,
+                    shard_count,
+                    &mut seen_shards,
+                    &mut snap_buf,
+                    &mut batch,
+                )
                 .await?;
             snapshot_offsets[usize::from(shard_id)] = offset;
         }
         drop(snap_buf);
+
+        // Read `MSG_FULL_SYNC_END` carrying per-shard catch-up offsets.
+        if primary_shards > 0 {
+            expect_tag(stream, MSG_FULL_SYNC_END, "MSG_FULL_SYNC_END").await?;
+        } else if tag != MSG_FULL_SYNC_END {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected MSG_FULL_SYNC_END ({MSG_FULL_SYNC_END}), got {tag}"),
+            ));
+        }
+        let end_shards = stream.read_u16_le().await?;
+        if end_shards != primary_shards {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("MSG_FULL_SYNC_END shard count mismatch: expected {primary_shards}, got {end_shards}"),
+            ));
+        }
+        let mut catchup_offsets = Vec::with_capacity(shard_count);
+        for &snap_off in &snapshot_offsets {
+            let catchup = stream.read_u64_le().await?;
+            catchup_offsets.push(catchup.max(snap_off));
+        }
+
         batch.apply(&self.engine).await?;
+
+        // Any shard that had no queued post-T0 events can purge expired
+        // snapshot keys immediately without waiting for incremental records.
+        for (shard_idx, (&snap_off, &catchup_off)) in
+            snapshot_offsets.iter().zip(&catchup_offsets).enumerate()
+        {
+            if catchup_off <= snap_off {
+                expiry_hold.release_shard(shard_idx).await?;
+            }
+        }
 
         let mut acks = Vec::with_capacity(shard_count.saturating_mul(ACK_FRAME_LEN));
         for (shard, &offset) in snapshot_offsets.iter().enumerate() {
@@ -948,7 +1164,7 @@ impl ReplicationClient {
             .store(total_applied(&snapshot_offsets), Ordering::Release);
         self.syncing.store(false, Ordering::Release);
 
-        Ok(snapshot_offsets)
+        Ok((snapshot_offsets, catchup_offsets))
     }
 
     /// Reads leading `MSG_SCHEMA` messages until the first non-schema tag.
@@ -973,51 +1189,93 @@ impl ReplicationClient {
         Ok(tag)
     }
 
-    /// Reads one `MSG_SHARD_SYNC` + `MSG_SHARD_OFFSET` pair, queues its entries
-    /// into `batch`, and returns `(shard_id, offset)`.
-    async fn read_and_apply_shard_snapshot(
+    /// Reads one `MSG_SHARD_SYNC_START`, zero or more `MSG_SHARD_SYNC_CHUNK`
+    /// frames, and the terminating `MSG_SHARD_SYNC_END`, applying each chunk
+    /// incrementally into `batch`. Returns `(shard_id, snapshot_offset)`.
+    async fn read_and_apply_shard_stream(
         &self,
         stream: &mut BufReader<Conn>,
         tag: u8,
         shard_count: usize,
+        seen_shards: &mut [bool],
         snap_buf: &mut Vec<u8>,
         batch: &mut Batch,
     ) -> io::Result<(u16, u64)> {
-        if tag != MSG_SHARD_SYNC {
+        if tag != MSG_SHARD_SYNC_START {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("expected MSG_SHARD_SYNC ({MSG_SHARD_SYNC}), got {tag}"),
+                format!("expected MSG_SHARD_SYNC_START ({MSG_SHARD_SYNC_START}), got {tag}"),
             ));
         }
         let shard_id = stream.read_u16_le().await?;
-        if usize::from(shard_id) >= shard_count {
+        let shard_idx = usize::from(shard_id);
+        if shard_idx >= shard_count {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("snapshot shard_id {shard_id} out of range (shards={shard_count})"),
             ));
         }
-        let snap_len = stream.read_u32_le().await?;
-        read_body(stream, snap_len, snap_buf).await?;
-        self.apply_snapshot(batch, shard_id, snap_buf).await?;
-
-        expect_tag(stream, MSG_SHARD_OFFSET, "MSG_SHARD_OFFSET").await?;
-        let offset_shard = stream.read_u16_le().await?;
-        if offset_shard != shard_id {
+        if seen_shards[shard_idx] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("snapshot offset shard mismatch: expected {shard_id}, got {offset_shard}"),
+                format!("duplicate snapshot stream for shard {shard_id}"),
             ));
         }
+        seen_shards[shard_idx] = true;
         let offset = stream.read_u64_le().await?;
+
+        loop {
+            match stream.read_u8().await? {
+                MSG_SHARD_SYNC_CHUNK => {
+                    let chunk_shard = stream.read_u16_le().await?;
+                    if chunk_shard != shard_id {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "snapshot chunk shard mismatch: expected {shard_id}, got {chunk_shard}"
+                            ),
+                        ));
+                    }
+                    let chunk_len = stream.read_u32_le().await?;
+                    read_body(stream, chunk_len, snap_buf).await?;
+                    self.apply_snapshot_chunk(batch, shard_id, snap_buf).await?;
+                }
+                MSG_SHARD_SYNC_END => {
+                    let end_shard = stream.read_u16_le().await?;
+                    if end_shard != shard_id {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "snapshot end shard mismatch: expected {shard_id}, got {end_shard}"
+                            ),
+                        ));
+                    }
+                    break;
+                }
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "expected MSG_SHARD_SYNC_CHUNK ({MSG_SHARD_SYNC_CHUNK}) or \
+                             MSG_SHARD_SYNC_END ({MSG_SHARD_SYNC_END}), got {other}"
+                        ),
+                    ));
+                }
+            }
+        }
+
         Ok((shard_id, offset))
     }
 
-    /// Replays incremental `MSG_RECORD` frames, responds to heartbeats, and
+    /// Replays incremental `MSG_RECORD` frames, responds to heartbeats,
+    /// releases per-shard expiry holds once catch-up offsets are reached, and
     /// acknowledges applied batches until resync or disconnect.
     async fn run_incremental_replay(
         &self,
         stream: &mut BufReader<Conn>,
         snapshot_offsets: &[u64],
+        catchup_offsets: &[u64],
+        expiry_hold: &mut ExpiryHoldGuard,
     ) -> io::Result<()> {
         let mut state = ReplayState::new(snapshot_offsets);
 
@@ -1040,7 +1298,8 @@ impl ReplicationClient {
             // acknowledge once the records are applied, so WAIT can count
             // this replica. skip empty batches (e.g. after MSG_PING).
             if !state.batch.is_empty() && (stream.buffer().is_empty() || state.batch.is_full()) {
-                self.apply_and_ack_batch(stream, &mut state).await?;
+                self.apply_and_ack_batch(stream, &mut state, catchup_offsets, expiry_hold)
+                    .await?;
             }
         }
     }
@@ -1130,18 +1389,25 @@ impl ReplicationClient {
         Ok(())
     }
 
-    /// Applies the queued replay batch to local shards and writes `MSG_ACK`
+    /// Applies the queued replay batch to local shards, releases any shard's
+    /// expiry hold once it reaches its catch-up offset, and writes `MSG_ACK`
     /// frames back to the primary.
     async fn apply_and_ack_batch(
         &self,
         stream: &mut BufReader<Conn>,
         state: &mut ReplayState<'_>,
+        catchup_offsets: &[u64],
+        expiry_hold: &mut ExpiryHoldGuard,
     ) -> io::Result<()> {
         state.acks.clear();
         for (shard, offset) in state.batch.apply(&self.engine).await? {
             encode_ack(&mut state.acks, shard, offset);
-            if let Some(slot) = state.applied.get_mut(usize::from(shard)) {
+            let shard_idx = usize::from(shard);
+            if let Some(slot) = state.applied.get_mut(shard_idx) {
                 *slot = (*slot).max(offset);
+                if catchup_offsets.get(shard_idx).is_some_and(|&c| *slot >= c) {
+                    expiry_hold.release_shard(shard_idx).await?;
+                }
             }
         }
         if !state.acks.is_empty() {
@@ -1237,8 +1503,9 @@ impl ReplicationClient {
         Ok((primary_id, primary_shards))
     }
 
-    /// Reads one MSG_SCHEMA body and registers the schema, unless it is
-    /// already registered. `buf` is scratch space.
+    /// Reads one MSG_SCHEMA body, registers it in the schema registry, and
+    /// persists a `ProtoRegister` record to shard 0's AOF so replica restarts
+    /// preserve all full-sync schemas. `buf` is scratch space.
     async fn load_schema(
         &self,
         stream: &mut (impl AsyncRead + Unpin),
@@ -1252,8 +1519,34 @@ impl ReplicationClient {
         read_body(stream, descriptor_len, buf).await?;
         #[cfg(feature = "protobuf")]
         if let Some(registry) = self.engine.schema_registry() {
-            if let Ok(mut registry) = registry.write() {
-                registry.restore(name, Bytes::copy_from_slice(buf));
+            let descriptor = Bytes::copy_from_slice(buf);
+            if self.engine.shard_count() > 0 {
+                // `ProtoRegisterAof` both restores into `schema_registry` and
+                // logs `AofRecord::ProtoRegister` into shard 0's AOF.
+                match self
+                    .engine
+                    .send_to_shard(0, ShardRequest::ProtoRegisterAof { name, descriptor })
+                    .await
+                {
+                    Ok(ShardResponse::Ok) => {}
+                    Ok(ShardResponse::Err(e)) => {
+                        return Err(io::Error::other(format!(
+                            "failed to persist replicated schema: {e}"
+                        )));
+                    }
+                    Ok(other) => {
+                        return Err(io::Error::other(format!(
+                            "unexpected response persisting replicated schema: {other:?}"
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(io::Error::other(format!(
+                            "failed to persist replicated schema: {e:?}"
+                        )));
+                    }
+                }
+            } else if let Ok(mut registry) = registry.write() {
+                registry.restore(name, descriptor);
             }
         }
         #[cfg(not(feature = "protobuf"))]
@@ -1261,40 +1554,47 @@ impl ReplicationClient {
         Ok(())
     }
 
-    /// Loads a snapshot blob into the given shard.
+    /// Loads one snapshot chunk into `shard_id`.
     ///
-    /// Each entry goes in through RESTORE, which replaces the key with the
-    /// snapshot's value as is, for every value type.
-    async fn apply_snapshot(
+    /// Each entry is applied via [`ShardRequest::ReplicateRestoreKey`], which
+    /// replaces the key and bypasses `max_memory`/LRU eviction. Already-expired
+    /// entries are restored with `Some(Duration::ZERO)` while the shard's
+    /// expiry hold is active so post-T0 `PERSIST`/`EXPIRE`/`RENAME` records can
+    /// revive them before final cleanup.
+    async fn apply_snapshot_chunk(
         &self,
         batch: &mut Batch,
         shard_id: u16,
         data: &[u8],
     ) -> io::Result<()> {
-        let (_, entries) = snapshot::read_snapshot_from_bytes(data).map_err(|e| {
+        let (chunk_shard_id, entries) = snapshot::read_snapshot_from_bytes(data).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("snapshot parse error: {e}"),
             )
         })?;
+        if chunk_shard_id != shard_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "snapshot payload shard mismatch: expected {shard_id}, got {chunk_shard_id}"
+                ),
+            ));
+        }
 
         for entry in entries {
-            // the time the key expires at, or 0 for no expiry. RESTORE
-            // takes the time left, with 0 for none
-            let ttl_ms = match entry.expires_at_ms {
-                0 => 0,
-                at => match ember_persistence::aof::ms_until(at) {
-                    Some(ms) => ms,
-                    None => continue, // expired while the snapshot was in flight
-                },
+            let ttl = match entry.expires_at_ms {
+                0 => None,
+                at => Some(Duration::from_millis(
+                    ember_persistence::aof::ms_until(at).unwrap_or(0),
+                )),
             };
             let data = snapshot::serialize_snap_value(&entry.value)
                 .map_err(|e| io::Error::other(format!("snapshot value encode failed: {e}")))?;
-            let request = ShardRequest::RestoreKey {
+            let request = ShardRequest::ReplicateRestoreKey {
                 key: entry.key,
-                ttl_ms,
+                ttl,
                 data: Bytes::from(data),
-                replace: true,
             };
             batch.push(shard_id, Some(request), None);
             if batch.is_full() {
@@ -1302,6 +1602,70 @@ impl ReplicationClient {
             }
         }
         Ok(())
+    }
+}
+
+/// Ensures per-shard expiry holds are released even if a full sync or catch-up
+/// replay terminates early due to an error, resync, or task cancellation.
+struct ExpiryHoldGuard {
+    engine: Arc<Engine>,
+    held: Vec<bool>,
+}
+
+impl ExpiryHoldGuard {
+    fn new(engine: Arc<Engine>, shard_count: usize) -> Self {
+        Self {
+            engine,
+            held: vec![false; shard_count],
+        }
+    }
+
+    async fn enable_all(&mut self) -> io::Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        self.engine
+            .broadcast_ok(|| ShardRequest::SetExpiryHold { hold: true })
+            .await
+            .map_err(|e| io::Error::other(format!("enable expiry hold failed: {e}")))?;
+        self.held.fill(true);
+        Ok(())
+    }
+
+    async fn release_shard(&mut self, shard_idx: usize) -> io::Result<()> {
+        if self.held.get(shard_idx).copied().unwrap_or(false) {
+            self.engine
+                .send_to_shard(shard_idx, ShardRequest::SetExpiryHold { hold: false })
+                .await
+                .map_err(|e| {
+                    io::Error::other(format!(
+                        "release expiry hold on shard {shard_idx} failed: {e:?}"
+                    ))
+                })?;
+            self.held[shard_idx] = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExpiryHoldGuard {
+    fn drop(&mut self) {
+        let remaining: Vec<usize> = self
+            .held
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &h)| h.then_some(i))
+            .collect();
+        if !remaining.is_empty() {
+            let engine = Arc::clone(&self.engine);
+            tokio::spawn(async move {
+                for shard_idx in remaining {
+                    let _ = engine
+                        .send_to_shard(shard_idx, ShardRequest::SetExpiryHold { hold: false })
+                        .await;
+                }
+            });
+        }
     }
 }
 
@@ -1738,16 +2102,17 @@ mod tests {
         stream.write_all(&[STATUS_OK]).await.unwrap();
     }
 
-    /// Helper: writes an empty shard 0 snapshot + offset `snap_offset`, and
-    /// reads the replica's snapshot ACK.
+    /// Helper: writes an empty shard 0 v5 full sync at offset `snap_offset`
+    /// (with catch-up offset equal to `snap_offset`), and reads the replica's
+    /// snapshot ACK.
     async fn mock_empty_full_sync(stream: &mut TcpStream, snap_offset: u64) {
-        let snap = snapshot::write_snapshot_bytes(0, &[]).unwrap();
-        stream.write_u8(MSG_SHARD_SYNC).await.unwrap();
+        stream.write_u8(MSG_SHARD_SYNC_START).await.unwrap();
         stream.write_u16_le(0).await.unwrap();
-        stream.write_u32_le(snap.len() as u32).await.unwrap();
-        stream.write_all(&snap).await.unwrap();
-        stream.write_u8(MSG_SHARD_OFFSET).await.unwrap();
+        stream.write_u64_le(snap_offset).await.unwrap();
+        stream.write_u8(MSG_SHARD_SYNC_END).await.unwrap();
         stream.write_u16_le(0).await.unwrap();
+        stream.write_u8(MSG_FULL_SYNC_END).await.unwrap();
+        stream.write_u16_le(1).await.unwrap();
         stream.write_u64_le(snap_offset).await.unwrap();
 
         let mut ack = [0u8; ACK_FRAME_LEN];
@@ -1787,8 +2152,11 @@ mod tests {
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             mock_handshake(&mut stream, "primary", 1).await;
-            // Start a shard sync frame and abruptly disconnect mid-body.
-            stream.write_u8(MSG_SHARD_SYNC).await.unwrap();
+            // Start a shard sync chunk frame and abruptly disconnect mid-body.
+            stream.write_u8(MSG_SHARD_SYNC_START).await.unwrap();
+            stream.write_u16_le(0).await.unwrap();
+            stream.write_u64_le(1).await.unwrap();
+            stream.write_u8(MSG_SHARD_SYNC_CHUNK).await.unwrap();
             stream.write_u16_le(0).await.unwrap();
             stream.write_u32_le(64).await.unwrap();
             stream.write_all(&[1, 2, 3]).await.unwrap();
@@ -2060,5 +2428,510 @@ mod tests {
         );
 
         session.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_full_sync_streams_multiple_chunks_and_concurrent_writes() {
+        let (tx, _) = broadcast::channel(64);
+        let engine = Arc::new(Engine::with_config(
+            2,
+            EngineConfig {
+                replication_tx: Some(tx),
+                ..Default::default()
+            },
+        ));
+        for i in 0..40 {
+            engine
+                .route(
+                    &format!("chunk_key:{i}"),
+                    ShardRequest::Set {
+                        key: format!("chunk_key:{i}"),
+                        value: Bytes::from(vec![b'a' + (i % 26) as u8; 256]),
+                        expire: None,
+                        condition: ember_core::SetCondition::Always,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let tracker = Arc::new(ReplicaTracker::new());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        // Tiny chunk cap (512 bytes) forces dozens of MSG_SHARD_SYNC_CHUNK frames per shard.
+        let addr = ReplicationServer::start_with_chunk_bytes(
+            Arc::clone(&engine),
+            "primary".into(),
+            "127.0.0.1:0".parse().unwrap(),
+            tracker,
+            None,
+            shutdown_rx,
+            512,
+        )
+        .await
+        .unwrap();
+
+        let replica = Arc::new(ReplicationClient {
+            engine: Arc::new(Engine::new(2)),
+            primary_addr: addr,
+            expected_primary_id: None,
+            secret: None,
+            applied: Arc::default(),
+            syncing: Arc::new(AtomicBool::new(false)),
+        });
+        let session = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move {
+                let stream = TcpStream::connect(addr).await?;
+                let mut backoff = INITIAL_BACKOFF;
+                replica.sync(stream, &mut backoff).await
+            }
+        });
+
+        // Perform concurrent mutations while chunked full sync runs.
+        for i in 0..10 {
+            engine
+                .route(
+                    &format!("post_key:{i}"),
+                    ShardRequest::Set {
+                        key: format!("post_key:{i}"),
+                        value: Bytes::from(format!("post-{i}")),
+                        expire: None,
+                        condition: ember_core::SetCondition::Always,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut converged = false;
+        for _ in 0..200 {
+            let mut all_ok = true;
+            for i in 0..40 {
+                let key = format!("chunk_key:{i}");
+                match replica
+                    .engine
+                    .route(&key, ShardRequest::Get { key: key.clone() })
+                    .await
+                    .unwrap()
+                {
+                    ShardResponse::Value(Some(Value::String(v))) if v.len() == 256 => {}
+                    _ => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok {
+                for i in 0..10 {
+                    let key = format!("post_key:{i}");
+                    match replica
+                        .engine
+                        .route(&key, ShardRequest::Get { key: key.clone() })
+                        .await
+                        .unwrap()
+                    {
+                        ShardResponse::Value(Some(Value::String(v)))
+                            if v == format!("post-{i}") => {}
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if all_ok {
+                converged = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            converged,
+            "chunked full sync + concurrent writes did not converge"
+        );
+        session.abort();
+    }
+
+    #[tokio::test]
+    async fn replica_full_sync_bypasses_max_memory_limit() {
+        let (tx, _) = broadcast::channel(32);
+        let primary_engine = Arc::new(Engine::with_config(
+            1,
+            EngineConfig {
+                replication_tx: Some(tx),
+                ..Default::default()
+            },
+        ));
+        for i in 0..5 {
+            primary_engine
+                .send_to_shard(
+                    0,
+                    ShardRequest::Set {
+                        key: format!("big:{i}"),
+                        value: Bytes::from(vec![b'z'; 1024]),
+                        expire: None,
+                        condition: ember_core::SetCondition::Always,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let tracker = Arc::new(ReplicaTracker::new());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let addr = ReplicationServer::start(
+            Arc::clone(&primary_engine),
+            "primary".into(),
+            "127.0.0.1:0".parse().unwrap(),
+            tracker,
+            None,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // Replica has a tight max_memory well below the 5 KiB dataset under NoEviction.
+        let replica_engine = Arc::new(Engine::with_config(
+            1,
+            EngineConfig {
+                shard: ember_core::ShardConfig {
+                    max_memory: Some(1024),
+                    eviction_policy: ember_core::EvictionPolicy::NoEviction,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        let replica = Arc::new(ReplicationClient {
+            engine: Arc::clone(&replica_engine),
+            primary_addr: addr,
+            expected_primary_id: None,
+            secret: None,
+            applied: Arc::default(),
+            syncing: Arc::new(AtomicBool::new(false)),
+        });
+        let session = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move {
+                let stream = TcpStream::connect(addr).await?;
+                let mut backoff = INITIAL_BACKOFF;
+                replica.sync(stream, &mut backoff).await
+            }
+        });
+
+        let mut synced = false;
+        for _ in 0..200 {
+            let mut count = 0;
+            for i in 0..5 {
+                if get(&replica_engine, &format!("big:{i}")).await.is_some() {
+                    count += 1;
+                }
+            }
+            if count == 5 {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(synced, "replica full sync must bypass max_memory");
+        session.abort();
+    }
+
+    #[tokio::test]
+    async fn replica_replays_expired_snapshot_persist_and_expired_key_reuse_cleanly() {
+        // 1. Mock server sends a chunk with an already-expired snapshot entry
+        //    plus catchup_offset = 2, then incremental PERSIST at offset 2 ->
+        //    key must survive, while another expired entry without PERSIST is purged.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_handshake(&mut stream, "primary", 1).await;
+
+            let entries = vec![
+                snapshot::SnapEntry {
+                    key: "revived".into(),
+                    value: snapshot::SnapValue::String(Bytes::from_static(b"alive")),
+                    expires_at_ms: 1, // already expired in Unix ms
+                },
+                snapshot::SnapEntry {
+                    key: "dead".into(),
+                    value: snapshot::SnapValue::String(Bytes::from_static(b"gone")),
+                    expires_at_ms: 1, // already expired in Unix ms
+                },
+            ];
+            let chunk = snapshot::write_snapshot_bytes(0, &entries).unwrap();
+            stream.write_u8(MSG_SHARD_SYNC_START).await.unwrap();
+            stream.write_u16_le(0).await.unwrap();
+            stream.write_u64_le(1).await.unwrap();
+            stream.write_u8(MSG_SHARD_SYNC_CHUNK).await.unwrap();
+            stream.write_u16_le(0).await.unwrap();
+            stream.write_u32_le(chunk.len() as u32).await.unwrap();
+            stream.write_all(&chunk).await.unwrap();
+            stream.write_u8(MSG_SHARD_SYNC_END).await.unwrap();
+            stream.write_u16_le(0).await.unwrap();
+            stream.write_u8(MSG_FULL_SYNC_END).await.unwrap();
+            stream.write_u16_le(1).await.unwrap();
+            stream.write_u64_le(2).await.unwrap(); // catchup_offset = 2
+
+            let mut ack = [0u8; ACK_FRAME_LEN];
+            stream.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack[0], MSG_ACK);
+
+            write_record_frame(
+                &mut stream,
+                0,
+                2,
+                &AofRecord::Persist {
+                    key: "revived".into(),
+                },
+            )
+            .await;
+            stream.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack[0], MSG_ACK);
+            std::future::pending::<()>().await;
+        });
+
+        let replica = Arc::new(client(None));
+        let session = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move {
+                let stream = TcpStream::connect(addr).await?;
+                let mut backoff = INITIAL_BACKOFF;
+                replica.sync(stream, &mut backoff).await
+            }
+        });
+
+        let mut caught_up = false;
+        for _ in 0..200 {
+            if replica.applied.load(Ordering::Acquire) >= 2 {
+                caught_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(caught_up);
+        assert_eq!(
+            get(&replica.engine, "revived").await,
+            Some(Bytes::from_static(b"alive"))
+        );
+        assert_eq!(get(&replica.engine, "dead").await, None);
+        session.abort();
+
+        // 2. Live primary -> replica expired-key reuse: SET k "41" PX 30 -> expires -> INCR k / LPUSH.
+        let (primary, primary_engine, _shutdown) = start_primary(None).await;
+        let replica2 = Arc::new(client(None));
+        let session2 = tokio::spawn({
+            let replica2 = Arc::clone(&replica2);
+            async move {
+                let stream = TcpStream::connect(primary).await?;
+                let mut backoff = INITIAL_BACKOFF;
+                replica2.sync(stream, &mut backoff).await
+            }
+        });
+        // Wait for initial sync.
+        for _ in 0..100 {
+            if get(&replica2.engine, "greeting").await.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        primary_engine
+            .send_to_shard(
+                0,
+                ShardRequest::Set {
+                    key: "reuse_ctr".into(),
+                    value: Bytes::from_static(b"41"),
+                    expire: Some(Duration::from_millis(30)),
+                    condition: ember_core::SetCondition::Always,
+                },
+            )
+            .await
+            .unwrap();
+        primary_engine
+            .send_to_shard(
+                0,
+                ShardRequest::Set {
+                    key: "reuse_list".into(),
+                    value: Bytes::from_static(b"not_a_list"),
+                    expire: Some(Duration::from_millis(30)),
+                    condition: ember_core::SetCondition::Always,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        primary_engine
+            .send_to_shard(
+                0,
+                ShardRequest::Incr {
+                    key: "reuse_ctr".into(),
+                },
+            )
+            .await
+            .unwrap();
+        primary_engine
+            .send_to_shard(
+                0,
+                ShardRequest::LPush {
+                    key: "reuse_list".into(),
+                    values: vec![Bytes::from_static(b"fresh")],
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut reused = false;
+        for _ in 0..200 {
+            let ctr = get(&replica2.engine, "reuse_ctr").await;
+            let list = replica2
+                .engine
+                .send_to_shard(
+                    0,
+                    ShardRequest::LRange {
+                        key: "reuse_list".into(),
+                        start: 0,
+                        stop: -1,
+                    },
+                )
+                .await
+                .unwrap();
+            if ctr == Some(Bytes::from_static(b"1"))
+                && matches!(list, ShardResponse::Array(ref v) if v == &vec![Bytes::from_static(b"fresh")])
+            {
+                reused = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reused,
+            "expired-key reuse with INCR/LPUSH did not replicate cleanly"
+        );
+        session2.abort();
+    }
+
+    #[cfg(feature = "protobuf")]
+    #[tokio::test]
+    async fn full_sync_persists_protobuf_schemas_to_replica_aof_across_restart() {
+        // Minimal valid protobuf FileDescriptorSet:
+        // file[0] = FileDescriptorProto { name: "test.proto", package: "demo",
+        //   message_type[0] = DescriptorProto { name: "Ping" } }
+        let msg_proto: &[u8] = &[0x0a, 4, b'P', b'i', b'n', b'g'];
+        let mut file_proto = Vec::new();
+        file_proto.extend_from_slice(&[0x0a, 10]);
+        file_proto.extend_from_slice(b"test.proto");
+        file_proto.extend_from_slice(&[0x12, 4]);
+        file_proto.extend_from_slice(b"demo");
+        file_proto.extend_from_slice(&[0x22, msg_proto.len() as u8]);
+        file_proto.extend_from_slice(msg_proto);
+        let mut fds_bytes = Vec::with_capacity(2 + file_proto.len());
+        fds_bytes.extend_from_slice(&[0x0a, file_proto.len() as u8]);
+        fds_bytes.extend_from_slice(&file_proto);
+        let descriptor = Bytes::from(fds_bytes);
+
+        // Primary with registered schema.
+        let primary_registry = ember_core::schema::SchemaRegistry::shared();
+        primary_registry
+            .write()
+            .unwrap()
+            .register("demo_schema".into(), descriptor.clone())
+            .unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let primary_engine = Arc::new(Engine::with_config(
+            1,
+            EngineConfig {
+                replication_tx: Some(tx),
+                schema_registry: Some(Arc::clone(&primary_registry)),
+                ..Default::default()
+            },
+        ));
+        let tracker = Arc::new(ReplicaTracker::new());
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let addr = ReplicationServer::start(
+            Arc::clone(&primary_engine),
+            "primary".into(),
+            "127.0.0.1:0".parse().unwrap(),
+            tracker,
+            None,
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // Replica with AOF enabled on disk.
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ember_core::ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: ember_persistence::aof::FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let replica_registry = ember_core::schema::SchemaRegistry::shared();
+        let replica_engine = Arc::new(Engine::with_config(
+            1,
+            EngineConfig {
+                persistence: Some(pcfg.clone()),
+                schema_registry: Some(Arc::clone(&replica_registry)),
+                ..Default::default()
+            },
+        ));
+        replica_engine.wait_ready().await.unwrap();
+
+        let replica = Arc::new(ReplicationClient {
+            engine: Arc::clone(&replica_engine),
+            primary_addr: addr,
+            expected_primary_id: None,
+            secret: None,
+            applied: Arc::default(),
+            syncing: Arc::new(AtomicBool::new(false)),
+        });
+        let session = tokio::spawn({
+            let replica = Arc::clone(&replica);
+            async move {
+                let stream = TcpStream::connect(addr).await?;
+                let mut backoff = INITIAL_BACKOFF;
+                replica.sync(stream, &mut backoff).await
+            }
+        });
+
+        let mut loaded = false;
+        for _ in 0..200 {
+            if replica_registry
+                .read()
+                .unwrap()
+                .iter_schemas()
+                .any(|(name, _)| name == "demo_schema")
+            {
+                loaded = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(loaded, "full sync should load schema into replica registry");
+        session.abort();
+        drop(replica);
+        drop(replica_engine);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Restart replica from disk with a brand-new empty SchemaRegistry:
+        // shard 0's AOF replay must restore `demo_schema`!
+        let restarted_registry = ember_core::schema::SchemaRegistry::shared();
+        let restarted_engine = Engine::with_config(
+            1,
+            EngineConfig {
+                persistence: Some(pcfg),
+                schema_registry: Some(Arc::clone(&restarted_registry)),
+                ..Default::default()
+            },
+        );
+        restarted_engine.wait_ready().await.unwrap();
+        assert!(
+            restarted_registry
+                .read()
+                .unwrap()
+                .iter_schemas()
+                .any(|(name, bytes)| name == "demo_schema" && *bytes == descriptor),
+            "replicated schema must survive replica restart via shard 0 AOF"
+        );
     }
 }

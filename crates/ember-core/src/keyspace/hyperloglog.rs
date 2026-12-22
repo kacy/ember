@@ -1,6 +1,7 @@
 //! HyperLogLog operations on [`Keyspace`]: `PFADD`, `PFCOUNT`, `PFMERGE`,
 //! and register-level merge/replace helpers for cross-shard merges and AOF replay.
 
+use ahash::AHashSet;
 use bytes::Bytes;
 use compact_str::CompactString;
 use smallvec::SmallVec;
@@ -113,7 +114,7 @@ impl Keyspace {
         if keys.len() == 1 {
             return self.pfcount(&keys[0]);
         }
-        let indices = self.resolve_multi_present(keys, |v| v.as_hll().is_some())?;
+        let indices = self.resolve_unique_hll_indices(keys)?;
         match indices.as_slice() {
             [] => Ok(0),
             &[idx] => Ok(self.entries[idx]
@@ -137,7 +138,10 @@ impl Keyspace {
     /// `Err(WrongType)` if any key holds a non-HyperLogLog value. Used by
     /// cross-shard `PFCOUNT` and `PFMERGE`.
     pub fn pfmerge_read(&mut self, keys: &[String]) -> Result<Option<HyperLogLog>, WrongType> {
-        let indices = self.resolve_multi_present(keys, |v| v.as_hll().is_some())?;
+        if keys.len() == 1 {
+            return self.read_typed(&keys[0], Value::as_hll, Clone::clone);
+        }
+        let indices = self.resolve_unique_hll_indices(keys)?;
         match indices.as_slice() {
             [] => Ok(None),
             &[idx] => Ok(self.entries[idx].value.as_hll().cloned()),
@@ -159,9 +163,11 @@ impl Keyspace {
     /// Returns `Ok(true)` if `dest` was created or modified, `Ok(false)` if
     /// `dest` already existed and no register changed.
     pub fn pfmerge(&mut self, dest: &str, sources: &[String]) -> Result<bool, WriteError> {
-        self.remove_if_expired(dest);
-        for src in sources {
-            self.remove_if_expired(src);
+        if !self.expiring.is_empty() {
+            self.remove_if_expired(dest);
+            for src in sources {
+                self.remove_if_expired(src);
+            }
         }
 
         let dest_idx = match self.entries.get_full(dest) {
@@ -174,17 +180,7 @@ impl Keyspace {
             None => None,
         };
 
-        let mut src_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(sources.len());
-        for src in sources {
-            if let Some((idx, _, entry)) = self.entries.get_full(src.as_str()) {
-                if entry.value.as_hll().is_none() {
-                    return Err(WriteError::WrongType);
-                }
-                if Some(idx) != dest_idx {
-                    src_indices.push(idx);
-                }
-            }
-        }
+        let src_indices = self.collect_unique_hll_indices(sources, dest_idx)?;
 
         if self.track_access {
             if let Some(idx) = dest_idx {
@@ -268,6 +264,77 @@ impl Keyspace {
     pub(crate) fn hll_dense_bytes(&self, key: &str) -> Option<Bytes> {
         let (value, _) = self.get_live_entry_ref(key)?;
         value.as_hll().map(HyperLogLog::to_dense_bytes)
+    }
+
+    /// Expires and type-checks every key in `keys`, returning deduplicated
+    /// present entry indices in first-seen order and touching LRU timestamps.
+    fn resolve_unique_hll_indices(
+        &mut self,
+        keys: &[String],
+    ) -> Result<SmallVec<[usize; 8]>, WrongType> {
+        if keys.is_empty() {
+            return Ok(SmallVec::new());
+        }
+        if !self.expiring.is_empty() {
+            for key in keys {
+                self.remove_if_expired(key);
+            }
+        }
+        let indices = self.collect_unique_hll_indices(keys, None)?;
+        if self.track_access {
+            for &idx in &indices {
+                self.entries[idx].touch(true);
+            }
+        }
+        Ok(indices)
+    }
+
+    /// Type-checks every key in `keys` and collects unique present entry
+    /// indices in first-seen order, skipping `skip_idx` when set.
+    ///
+    /// Keeps the common small-key-count path (`<= 8` distinct present keys)
+    /// stack-allocated without allocating a hash set, and switches to an
+    /// `AHashSet<usize>` once more than 8 distinct live HLL keys are seen so
+    /// repeated keys cannot amplify register merges or allocate O(`keys.len()`).
+    fn collect_unique_hll_indices(
+        &self,
+        keys: &[String],
+        skip_idx: Option<usize>,
+    ) -> Result<SmallVec<[usize; 8]>, WrongType> {
+        let mut indices: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut seen: Option<AHashSet<usize>> = None;
+
+        for key in keys {
+            let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) else {
+                continue;
+            };
+            if entry.value.as_hll().is_none() {
+                return Err(WrongType);
+            }
+            if Some(idx) == skip_idx {
+                continue;
+            }
+            let is_new = match seen {
+                Some(ref mut set) => set.insert(idx),
+                None => {
+                    if indices.contains(&idx) {
+                        false
+                    } else {
+                        if indices.len() == indices.inline_size() {
+                            let mut set = AHashSet::with_capacity(indices.len() * 2);
+                            set.extend(indices.iter().copied());
+                            set.insert(idx);
+                            seen = Some(set);
+                        }
+                        true
+                    }
+                }
+            };
+            if is_new {
+                indices.push(idx);
+            }
+        }
+        Ok(indices)
     }
 
     /// Merges the HyperLogLogs at `indices` into `base`, returning `true` if
@@ -403,5 +470,66 @@ mod tests {
         assert!(ks.memory_usage("h").unwrap() >= crate::types::hyperloglog::HLL_DENSE_SIZE);
         ks.del("h");
         assert_eq!(ks.stats().used_bytes, 0);
+    }
+
+    #[test]
+    fn duplicate_dense_keys_deduplicated_in_pfcount_pfmerge_read_and_pfmerge() {
+        let mut ks = Keyspace::new();
+        let elems: Vec<Bytes> = (0..2_000).map(|i| Bytes::from(format!("e:{i}"))).collect();
+        ks.pfadd("dense", &elems).unwrap();
+        assert_eq!(ks.encoding("dense"), Some("dense"));
+        let expected = ks.pfcount("dense").unwrap();
+        assert!(expected > 1_900 && expected < 2_100, "count={expected}");
+
+        // 10,000 repeats of the same dense HLL key must deduplicate to a single
+        // entry and finish without O(N * 16384) register merges.
+        let repeated = vec!["dense".to_owned(); 10_000];
+        assert_eq!(ks.pfcount_multi(&repeated).unwrap(), expected);
+
+        let read_merged = ks.pfmerge_read(&repeated).unwrap().unwrap();
+        assert_eq!(read_merged.count(), expected);
+
+        assert!(ks.pfmerge("dst", &repeated).unwrap());
+        assert_eq!(ks.pfcount("dst").unwrap(), expected);
+        // Merging the repeated source again produces zero register changes.
+        assert!(!ks.pfmerge("dst", &repeated).unwrap());
+        // Merging dst into itself 10,000 times is a no-op.
+        let self_repeated = vec!["dst".to_owned(); 10_000];
+        assert!(!ks.pfmerge("dst", &self_repeated).unwrap());
+
+        // Exercise the >8 distinct keys hash-set spill path with heavy repeats.
+        let mut many_keys = Vec::with_capacity(10_000);
+        for i in 0..16 {
+            let k = format!("h:{i}");
+            ks.pfadd(&k, &[Bytes::from(format!("unique:{i}"))]).unwrap();
+        }
+        for round in 0..500 {
+            many_keys.push(format!("h:{}", round % 16));
+        }
+        let many_count = ks.pfcount_multi(&many_keys).unwrap();
+        assert_eq!(many_count, 16);
+        assert_eq!(
+            ks.pfmerge_read(&many_keys).unwrap().unwrap().count(),
+            many_count
+        );
+        assert!(ks.pfmerge("many_dst", &many_keys).unwrap());
+        assert_eq!(ks.pfcount("many_dst").unwrap(), many_count);
+
+        // WRONGTYPE must still be enforced when a non-HLL key is mixed into repeats.
+        ks.set(
+            "not_hll".into(),
+            Bytes::from("str"),
+            None,
+            SetCondition::Always,
+        );
+        let mut with_wrong = repeated;
+        with_wrong.push("not_hll".into());
+        assert_eq!(ks.pfcount_multi(&with_wrong), Err(WrongType));
+        assert_eq!(ks.pfmerge_read(&with_wrong), Err(WrongType));
+        assert_eq!(
+            ks.pfmerge("bad_dst", &with_wrong),
+            Err(WriteError::WrongType)
+        );
+        assert!(!ks.exists("bad_dst"));
     }
 }

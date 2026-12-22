@@ -156,13 +156,56 @@ pub(super) async fn hrandfield(
     request: Request<proto::HrandfieldRequest>,
 ) -> Result<Response<proto::ArrayResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::HRandField {
-            key: r.key,
-            count: r.has_count.then_some(i64::from(r.count)),
-            with_values: r.with_values,
+        .try_call(request, |r| {
+            if !r.has_count && r.with_values {
+                return Err(Status::invalid_argument(
+                    "WITHVALUES requires has_count to be set",
+                ));
+            }
+            Ok(Command::HRandField {
+                key: r.key,
+                count: r.has_count.then_some(i64::from(r.count)),
+                with_values: r.with_values,
+            })
         })
         .await?;
     Ok(Response::new(proto::ArrayResponse {
         values: reply::one_or_many(frame)?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ember_core::Engine;
+
+    use crate::acl::{Acl, AclState};
+    use crate::pubsub::PubSubManager;
+    use crate::server::ServerContext;
+    use crate::session::Session;
+    use crate::slowlog::{SlowLog, SlowLogConfig};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn hrandfield_rejects_with_values_without_count() {
+        let acl = Arc::new(Acl::new(AclState::new(None)));
+        let ctx = ServerContext::test_default(acl);
+        let svc = EmberService::new(
+            Engine::new(1),
+            Arc::clone(&ctx),
+            Arc::new(SlowLog::new(SlowLogConfig::default())),
+            Arc::new(PubSubManager::new()),
+        );
+        let mut req = Request::new(proto::HrandfieldRequest {
+            key: "h".into(),
+            has_count: false,
+            count: 0,
+            with_values: true,
+        });
+        req.extensions_mut().insert(Session::new(&ctx));
+        let err = hrandfield(&svc, req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
 }

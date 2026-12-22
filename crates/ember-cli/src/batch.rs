@@ -17,7 +17,7 @@ use colored::Colorize;
 use ember_client::TlsClientConfig;
 use ember_protocol::Frame;
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 use crate::format::format_response;
 use crate::repl::tokenize;
 
@@ -29,19 +29,19 @@ use crate::repl::tokenize;
 pub(crate) fn run_batch(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    connect::run_with_runtime(run_batch_async(host, port, password, tls))
+    connect::run_with_runtime(run_batch_async(host, port, auth, tls))
 }
 
 async fn run_batch_async(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let mut conn = match connect::connect_and_auth(host, port, password, tls).await {
+    let mut conn = match connect::connect_and_auth(host, port, auth, tls).await {
         Ok(c) => c,
         Err(code) => return code,
     };

@@ -39,12 +39,66 @@ const fn doc(
     }
 }
 
+/// Curated metadata for a specific multi-word subcommand (e.g. `CLIENT KILL`).
+pub(crate) struct SubcommandInfo {
+    /// Uppercase parent command name (e.g. `"CLIENT"`).
+    pub(crate) parent: &'static str,
+    /// Uppercase subcommand name (e.g. `"KILL"`).
+    pub(crate) name: &'static str,
+    /// Argument synopsis for the subcommand.
+    pub(crate) args: &'static str,
+    /// One-line summary.
+    pub(crate) summary: &'static str,
+}
+
+const fn subdoc(
+    parent: &'static str,
+    name: &'static str,
+    args: &'static str,
+    summary: &'static str,
+) -> SubcommandInfo {
+    SubcommandInfo {
+        parent,
+        name,
+        args,
+        summary,
+    }
+}
+
+/// Curated help metadata for multi-word subcommands.
+static SUBCOMMAND_DOCS: &[SubcommandInfo] = &[
+    subdoc(
+        "CLIENT",
+        "KILL",
+        "ip:port | [ID id] [ADDR ip:port] [TYPE type] [SKIPME yes|no]",
+        "close client connections matching the given filter",
+    ),
+    subdoc(
+        "ACL",
+        "LOAD",
+        "",
+        "reload ACL rules from the configured aclfile",
+    ),
+    subdoc(
+        "ACL",
+        "LOG",
+        "[count | RESET]",
+        "inspect or reset the ACL security event log",
+    ),
+    subdoc(
+        "ACL",
+        "SAVE",
+        "",
+        "persist the current ACL rules to the configured aclfile",
+    ),
+];
+
 /// Curated help metadata (argument synopses, groups, summaries) overlaid onto
 /// the authoritative command list derived from `ember_protocol::command::table`.
 static COMMAND_DOCS: &[CommandInfo] = &[
     // --- connection ---
     doc("AUTH", "[username] password", "connection", "authenticate to the server"),
-    doc("CLIENT", "ID | GETNAME | LIST | SETNAME name", "connection", "manage client connections"),
+    doc("CLIENT", "ID | GETNAME | KILL ... | LIST | SETNAME name", "connection", "manage client connections"),
     doc("COMMAND", "[COUNT | DOCS name [...] | GETKEYS | INFO name [...] | LIST]", "connection", "get an array of server command metadata"),
     doc("ECHO", "message", "connection", "echo the given string"),
     doc("PING", "[message]", "connection", "ping the server"),
@@ -173,7 +227,7 @@ static COMMAND_DOCS: &[CommandInfo] = &[
     doc("ZUNION", "numkeys key [key ...] [WITHSCORES]", "sorted_set", "add multiple sorted sets"),
     doc("ZUNIONSTORE", "destkey numkeys key [key ...]", "sorted_set", "add multiple sorted sets and store the result in a new key"),
     // --- server ---
-    doc("ACL", "CAT [category] | DELUSER username [...] | GETUSER username | LIST | SETUSER username [rule ...] | USERS | WHOAMI", "server", "manage access control lists"),
+    doc("ACL", "CAT [category] | DELUSER username [...] | GETUSER username | LIST | LOAD | LOG [count | RESET] | SAVE | SETUSER username [rule ...] | USERS | WHOAMI", "server", "manage access control lists"),
     doc("BGREWRITEAOF", "", "server", "asynchronously rewrite the append-only file"),
     doc("BGSAVE", "", "server", "asynchronously save the dataset to disk"),
     doc("CONFIG", "GET pattern | SET param value | REWRITE", "server", "get, set, or rewrite server configuration"),
@@ -206,6 +260,10 @@ static COMMAND_DOCS: &[CommandInfo] = &[
     doc("MULTI", "", "transactions", "mark the start of a transaction block"),
     doc("UNWATCH", "", "transactions", "forget about all watched keys"),
     doc("WATCH", "key [key ...]", "transactions", "watch keys for optimistic locking before MULTI/EXEC"),
+    // --- hyperloglog ---
+    doc("PFADD", "key [element [element ...]]", "hyperloglog", "add elements to a HyperLogLog"),
+    doc("PFCOUNT", "key [key ...]", "hyperloglog", "return the approximated cardinality of one or more HyperLogLogs"),
+    doc("PFMERGE", "destkey [sourcekey ...]", "hyperloglog", "merge multiple HyperLogLogs into a destination key"),
     // --- vector ---
     doc("VADD", "key element f32 [f32 ...] [METRIC COSINE|L2|IP] [QUANT F32|F16|I8] [M n] [EF n]", "vector", "add a vector element to a vector set"),
     doc("VADD_BATCH", "key DIM n [BINARY] element f32... [element f32...] [METRIC ...] [QUANT ...]", "vector", "add multiple vector elements in a single command"),
@@ -304,6 +362,7 @@ const CATEGORY_GROUPS: &[(u64, &str)] = &[
     (category::HASH, "hash"),
     (category::SET, "set"),
     (category::SORTEDSET, "sorted_set"),
+    (category::HYPERLOGLOG, "hyperloglog"),
     (category::PUBSUB, "pubsub"),
     (category::CLUSTER, "cluster"),
     (category::TRANSACTION, "transactions"),
@@ -335,6 +394,14 @@ pub(crate) fn command_names() -> impl Iterator<Item = &'static str> {
     catalog().commands.iter().map(|c| c.name)
 }
 
+/// Looks up curated help metadata for a specific multi-word subcommand
+/// (ASCII case-insensitive).
+pub(crate) fn find_subcommand_doc(parent: &str, sub: &str) -> Option<&'static SubcommandInfo> {
+    SUBCOMMAND_DOCS
+        .iter()
+        .find(|d| d.parent.eq_ignore_ascii_case(parent) && d.name.eq_ignore_ascii_case(sub))
+}
+
 /// Returns subcommand names for multi-word commands (ASCII case-insensitive).
 pub(crate) fn subcommands(parent: &str) -> &'static [&'static str] {
     catalog()
@@ -360,7 +427,8 @@ mod tests {
     use ember_protocol::command::table;
 
     use super::{
-        catalog, command_names, commands_by_group, find_command, subcommands, COMMAND_DOCS,
+        catalog, command_names, commands_by_group, find_command, find_subcommand_doc, infer_group,
+        subcommands, COMMAND_DOCS, SUBCOMMAND_DOCS,
     };
 
     #[test]
@@ -496,6 +564,43 @@ mod tests {
                     pair[1],
                 );
             }
+        }
+    }
+
+    #[test]
+    fn curated_subcommand_docs_match_protocol_and_cover_client_kill_and_acl_ops() {
+        for doc in SUBCOMMAND_DOCS {
+            assert!(
+                subcommands(doc.parent).contains(&doc.name),
+                "stale SUBCOMMAND_DOCS entry '{} {}' not in protocol subcommands",
+                doc.parent,
+                doc.name
+            );
+        }
+
+        assert!(find_subcommand_doc("client", "kill").is_some());
+        assert!(find_subcommand_doc("acl", "load").is_some());
+        assert!(find_subcommand_doc("acl", "log").is_some());
+        assert!(find_subcommand_doc("acl", "save").is_some());
+
+        let client = find_command("CLIENT").unwrap();
+        assert!(client.args.contains("KILL"), "{}", client.args);
+        let acl = find_command("ACL").unwrap();
+        assert!(acl.args.contains("LOAD"), "{}", acl.args);
+        assert!(acl.args.contains("LOG"), "{}", acl.args);
+        assert!(acl.args.contains("SAVE"), "{}", acl.args);
+    }
+
+    #[test]
+    fn hyperloglog_commands_map_to_hyperloglog_group() {
+        for (name, example) in [
+            ("PFADD", "PFADD hll a"),
+            ("PFCOUNT", "PFCOUNT hll"),
+            ("PFMERGE", "PFMERGE dst src"),
+        ] {
+            let parsed = table::parse_example(example).unwrap();
+            assert_eq!(infer_group(parsed), "hyperloglog");
+            assert_eq!(find_command(name).unwrap().group, "hyperloglog");
         }
     }
 }

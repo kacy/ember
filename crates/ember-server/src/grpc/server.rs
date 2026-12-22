@@ -171,12 +171,20 @@ pub(super) async fn last_save(
 /// Maps a tonic [`Status`] returned by a pipelined RPC into the proto
 /// [`proto::ErrorKind`] enum.
 fn status_to_error_kind(status: &Status) -> proto::ErrorKind {
+    let prefix = status
+        .message()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
     match status.code() {
-        Code::FailedPrecondition if status.message().starts_with("WRONGTYPE") => {
-            proto::ErrorKind::WrongType
-        }
-        Code::ResourceExhausted => proto::ErrorKind::OutOfMemory,
-        Code::InvalidArgument | Code::FailedPrecondition => proto::ErrorKind::InvalidArgument,
+        Code::FailedPrecondition if prefix == "WRONGTYPE" => proto::ErrorKind::WrongType,
+        Code::ResourceExhausted if prefix == "OOM" => proto::ErrorKind::OutOfMemory,
+        Code::InvalidArgument => proto::ErrorKind::InvalidArgument,
+        Code::FailedPrecondition
+        | Code::PermissionDenied
+        | Code::Unauthenticated
+        | Code::Unavailable
+        | Code::ResourceExhausted => proto::ErrorKind::Unspecified,
         _ => proto::ErrorKind::Internal,
     }
 }
@@ -197,7 +205,21 @@ pub(super) async fn pipeline(
 
     tokio::spawn(async move {
         let svc = EmberService::new(engine, ctx, slow_log, pubsub);
-        while let Ok(Some(req)) = stream.message().await {
+        let shutdown = svc.ctx.wait_shutdown();
+        tokio::pin!(shutdown);
+        loop {
+            let req = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                _ = &mut shutdown => {
+                    super::send_shutdown_status(&tx, &svc.ctx).await;
+                    break;
+                }
+                msg = stream.message() => match msg {
+                    Ok(Some(req)) => req,
+                    Ok(None) | Err(_) => break,
+                },
+            };
             let id = req.id;
             // A stream can outlive a change to its user, so each command
             // sees the user as it is now.
@@ -215,7 +237,15 @@ pub(super) async fn pipeline(
                     )),
                 },
             };
-            if tx.send(Ok(resp)).await.is_err() {
+            // Deliver the response for any command that was already dispatched
+            // before exiting on shutdown; phase-2 shard shutdown bounds a
+            // stalled receiver.
+            let sent = tokio::select! {
+                biased;
+                res = tx.send(Ok(resp)) => res.is_ok(),
+                _ = svc.ctx.wait_shard_shutdown() => false,
+            };
+            if !sent {
                 break;
             }
         }
@@ -439,4 +469,151 @@ async fn handle_pipeline_command(
         Zmpop       => zmpop       => Zmpop,
         Zrandmember => zrandmember => Array,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_to_error_kind_maps_every_status_accurately() {
+        // WRONGTYPE requires exact word prefix on FailedPrecondition.
+        assert_eq!(
+            status_to_error_kind(&Status::failed_precondition(
+                "WRONGTYPE Operation against a key holding the wrong kind of value"
+            )),
+            proto::ErrorKind::WrongType
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::failed_precondition("WRONGTYPE")),
+            proto::ErrorKind::WrongType
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::failed_precondition("WRONGTYPED custom")),
+            proto::ErrorKind::Unspecified
+        );
+
+        // Non-WRONGTYPE FailedPrecondition (cluster/replica redirects) stay Unspecified.
+        for msg in [
+            "MOVED 3999 127.0.0.1:6381",
+            "ASK 3999 127.0.0.1:6381",
+            "READONLY You can't write against a read only replica.",
+            "CROSSSLOT Keys in request don't hash to the same slot",
+        ] {
+            assert_eq!(
+                status_to_error_kind(&Status::failed_precondition(msg)),
+                proto::ErrorKind::Unspecified,
+                "FailedPrecondition({msg:?})"
+            );
+        }
+
+        // OOM requires exact word prefix on ResourceExhausted; auth lockouts stay Unspecified.
+        assert_eq!(
+            status_to_error_kind(&Status::resource_exhausted(
+                "OOM command not allowed when used memory > 'maxmemory'."
+            )),
+            proto::ErrorKind::OutOfMemory
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::resource_exhausted("OOM")),
+            proto::ErrorKind::OutOfMemory
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::resource_exhausted("OOMPH something else")),
+            proto::ErrorKind::Unspecified
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::resource_exhausted(
+                "too many authentication failures; try again later"
+            )),
+            proto::ErrorKind::Unspecified
+        );
+
+        // InvalidArgument maps to InvalidArgument.
+        assert_eq!(
+            status_to_error_kind(&Status::invalid_argument(
+                "ERR value is not an integer or out of range"
+            )),
+            proto::ErrorKind::InvalidArgument
+        );
+
+        // Auth, permission, and availability errors stay Unspecified (not Internal).
+        assert_eq!(
+            status_to_error_kind(&Status::permission_denied(
+                "NOPERM this user has no permissions to run the 'set' command"
+            )),
+            proto::ErrorKind::Unspecified
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::unauthenticated("NOAUTH Authentication required.")),
+            proto::ErrorKind::Unspecified
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::unavailable("CLUSTERDOWN The cluster is down")),
+            proto::ErrorKind::Unspecified
+        );
+
+        // Truly internal / unmapped status codes map to Internal.
+        assert_eq!(
+            status_to_error_kind(&Status::internal("unexpected reply")),
+            proto::ErrorKind::Internal
+        );
+        assert_eq!(
+            status_to_error_kind(&Status::unknown("something failed")),
+            proto::ErrorKind::Internal
+        );
+    }
+
+    #[tokio::test]
+    async fn send_shutdown_status_delivers_on_drain_and_unblocks_when_stalled() {
+        use std::time::Duration;
+        use tokio::sync::{mpsc, watch};
+
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx =
+            crate::server::ServerContext::test_with_shutdown(acl, shutdown_rx, shard_shutdown_rx);
+
+        // 1. Full channel that drains shortly after receives Status::unavailable.
+        let (tx, mut rx) = mpsc::channel::<Result<proto::PipelineResponse, Status>>(1);
+        tx.send(Ok(proto::PipelineResponse {
+            id: 1,
+            result: None,
+        }))
+        .await
+        .unwrap();
+        let sender = tokio::spawn({
+            let ctx = Arc::clone(&ctx);
+            async move {
+                super::super::send_shutdown_status(&tx, &ctx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(rx.recv().await.unwrap().is_ok());
+        let shutdown_err = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timed out waiting for shutdown status")
+            .expect("channel closed without delivering shutdown status")
+            .unwrap_err();
+        assert_eq!(shutdown_err.code(), Code::Unavailable);
+        assert!(shutdown_err.message().contains("shutting down"));
+        sender.await.unwrap();
+
+        // 2. Full channel with a stalled receiver unblocks immediately on phase-2 shutdown.
+        let (tx2, _rx2) = mpsc::channel::<Result<proto::PipelineResponse, Status>>(1);
+        tx2.send(Ok(proto::PipelineResponse {
+            id: 2,
+            result: None,
+        }))
+        .await
+        .unwrap();
+        shard_shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            super::super::send_shutdown_status(&tx2, &ctx),
+        )
+        .await
+        .expect("send_shutdown_status did not unblock on phase-2 shard shutdown");
+    }
 }

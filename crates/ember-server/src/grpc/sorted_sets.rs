@@ -352,10 +352,17 @@ pub(super) async fn zrandmember(
     request: Request<proto::ZrandmemberRequest>,
 ) -> Result<Response<proto::ArrayResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::ZRandMember {
-            key: r.key,
-            count: r.has_count.then_some(i64::from(r.count)),
-            with_scores: r.with_scores,
+        .try_call(request, |r| {
+            if !r.has_count && r.with_scores {
+                return Err(Status::invalid_argument(
+                    "WITHSCORES requires has_count to be set",
+                ));
+            }
+            Ok(Command::ZRandMember {
+                key: r.key,
+                count: r.has_count.then_some(i64::from(r.count)),
+                with_scores: r.with_scores,
+            })
         })
         .await?;
     Ok(Response::new(proto::ArrayResponse {
@@ -370,4 +377,40 @@ fn zrange_response(
     Ok(Response::new(proto::ZRangeResponse {
         members: reply::score_members(frame, with_scores)?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ember_core::Engine;
+
+    use crate::acl::{Acl, AclState};
+    use crate::pubsub::PubSubManager;
+    use crate::server::ServerContext;
+    use crate::session::Session;
+    use crate::slowlog::{SlowLog, SlowLogConfig};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn zrandmember_rejects_with_scores_without_count() {
+        let acl = Arc::new(Acl::new(AclState::new(None)));
+        let ctx = ServerContext::test_default(acl);
+        let svc = EmberService::new(
+            Engine::new(1),
+            Arc::clone(&ctx),
+            Arc::new(SlowLog::new(SlowLogConfig::default())),
+            Arc::new(PubSubManager::new()),
+        );
+        let mut req = Request::new(proto::ZrandmemberRequest {
+            key: "z".into(),
+            has_count: false,
+            count: 0,
+            with_scores: true,
+        });
+        req.extensions_mut().insert(Session::new(&ctx));
+        let err = zrandmember(&svc, req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
 }

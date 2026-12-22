@@ -54,14 +54,16 @@ fn cli_oneshot_error() {
     let server = plain_server();
     let output = run_cli(server.port, &["NOTAREALCOMMAND"]);
 
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit code on server error, got: {:?}",
+        output.status
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}{stderr}");
     assert!(
-        combined.contains("unknown command")
-            || combined.contains("error")
-            || combined.contains("ERR"),
-        "expected error output, got stdout={stdout} stderr={stderr}"
+        stderr.contains("unknown command") || stderr.contains("error") || stderr.contains("ERR"),
+        "expected error output on stderr, got stdout={stdout} stderr={stderr}"
     );
 }
 
@@ -92,6 +94,80 @@ fn cli_cluster_keyslot() {
     assert!(
         trimmed.contains("integer") || trimmed.parse::<u64>().is_ok(),
         "expected integer slot output, got: {trimmed}"
+    );
+}
+
+#[test]
+fn cli_cluster_replicas_succeeds_and_invalid_node_exits_nonzero() {
+    let server = cluster_server();
+    let myid_out = run_cli(server.port, &["cluster", "myid"]);
+    assert!(myid_out.status.success(), "myid failed: {:?}", myid_out);
+    let node_id = String::from_utf8_lossy(&myid_out.stdout)
+        .trim()
+        .trim_matches('"')
+        .to_string();
+
+    let replicas_out = run_cli(server.port, &["cluster", "replicas", &node_id]);
+    assert!(
+        replicas_out.status.success(),
+        "cluster replicas failed: {:?}\nstderr: {}",
+        replicas_out.status,
+        String::from_utf8_lossy(&replicas_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&replicas_out.stdout);
+    assert!(
+        stdout.contains("empty array"),
+        "expected empty array for standalone cluster primary, got: {stdout}"
+    );
+
+    // Invalid node ID returns Frame::Error -> must exit non-zero and write to stderr.
+    let bad_out = run_cli(server.port, &["cluster", "replicas", "not-a-uuid"]);
+    assert!(
+        !bad_out.status.success(),
+        "expected non-zero exit code for invalid node ID"
+    );
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        stderr.contains("ERR") || stderr.contains("Invalid node ID"),
+        "expected error in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_user_and_password_auth() {
+    let server = TestServer::start_with(ServerOptions {
+        requirepass: Some("cli-secret".into()),
+        ..Default::default()
+    });
+
+    // Without auth, doctor must fail cleanly (NOAUTH -> non-zero).
+    let noauth_doc = run_cli(server.port, &["doctor"]);
+    assert!(
+        !noauth_doc.status.success(),
+        "expected doctor to fail when server requires auth"
+    );
+
+    // Explicit -u default -a <pw> authenticates and succeeds.
+    let ok = run_cli(
+        server.port,
+        &["-u", "default", "-a", "cli-secret", "ACL", "WHOAMI"],
+    );
+    assert!(
+        ok.status.success(),
+        "expected -u/-a ACL WHOAMI to succeed: {:?}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(stdout.contains("default"), "stdout: {stdout}");
+
+    // Benchmark with unknown workload exits non-zero.
+    let bad_bench = run_cli(
+        server.port,
+        &["-a", "cli-secret", "benchmark", "-t", "bogus"],
+    );
+    assert!(
+        !bad_bench.status.success(),
+        "expected non-zero exit code for unknown benchmark workload"
     );
 }
 

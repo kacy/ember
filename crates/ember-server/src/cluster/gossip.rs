@@ -168,6 +168,10 @@ fn on_role_changed(state: &mut ClusterState, id: NodeId, role: PeerRole) -> Even
         node.role = role.node_role();
         node.replicates = role.replicates();
     }
+    if !role.is_primary() {
+        state.slot_map.unassign_node(id);
+        state.rebuild_slot_lists();
+    }
     state.update_health();
     EventOutcome::saved(true)
 }
@@ -420,7 +424,14 @@ impl ClusterCoordinator {
                 node,
                 slots,
                 config_epoch,
-            } => self.on_slots_changed(&mut state, node, &slots, config_epoch),
+                authoritative_refutation,
+            } => self.on_slots_changed(
+                &mut state,
+                node,
+                &slots,
+                config_epoch,
+                authoritative_refutation,
+            ),
             GossipEvent::RoleChanged { node, role } => on_role_changed(&mut state, node, role),
             GossipEvent::VoteRequested {
                 candidate,
@@ -471,7 +482,7 @@ impl ClusterCoordinator {
         state.add_node(node);
 
         let (_, post_action) =
-            self.apply_slot_claim_and_follow(state, id, slots, config_epoch, false);
+            self.apply_slot_claim_and_follow(state, id, slots, config_epoch, false, false);
         state.update_health();
 
         EventOutcome {
@@ -515,6 +526,7 @@ impl ClusterCoordinator {
         id: NodeId,
         slots: &[SlotRange],
         config_epoch: u64,
+        authoritative_refutation: bool,
     ) -> EventOutcome {
         // The local node is authoritative for its own slot ownership;
         // external gossip about it must never overwrite canonical state.
@@ -526,8 +538,14 @@ impl ClusterCoordinator {
             id.short(),
             slots.len()
         );
-        let (changed, post_action) =
-            self.apply_slot_claim_and_follow(state, id, slots, config_epoch, true);
+        let (changed, post_action) = self.apply_slot_claim_and_follow(
+            state,
+            id,
+            slots,
+            config_epoch,
+            true,
+            authoritative_refutation,
+        );
         state.update_health();
         EventOutcome {
             needs_save: changed,
@@ -546,9 +564,15 @@ impl ClusterCoordinator {
         slots: &[SlotRange],
         config_epoch: u64,
         log_local_loss: bool,
+        authoritative_refutation: bool,
     ) -> (bool, PostAction) {
         let tracked_primary = tracked_replica_primary(state, self.local_id, claimant);
-        let result = state.apply_slot_claim(claimant, slots, config_epoch);
+        let result = state.apply_slot_claim_with_refutation(
+            claimant,
+            slots,
+            config_epoch,
+            authoritative_refutation,
+        );
         let post_action = if result.local_lost {
             if log_local_loss {
                 warn!(
