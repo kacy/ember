@@ -8,6 +8,34 @@ use crate::config::ConnectionLimits;
 /// Maximum byte length allowed for a pub/sub channel name.
 pub(crate) const MAX_CHANNEL_LEN: usize = 4096;
 
+/// Maximum byte length allowed for an `AUTH` username.
+pub(crate) const MAX_AUTH_USERNAME_LEN: usize = 256;
+
+/// Maximum byte length allowed for an `AUTH` password.
+pub(crate) const MAX_AUTH_PASSWORD_LEN: usize = 4096;
+
+/// Maximum byte length allowed for a `CLIENT SETNAME` connection name.
+pub(crate) const MAX_CLIENT_NAME_LEN: usize = 256;
+
+/// Validates `AUTH` username and password lengths, returning an error message
+/// if either exceeds its cap.
+pub(crate) fn validate_auth_credentials(username: Option<&str>, password: &str) -> Option<String> {
+    if let Some(user) = username {
+        if user.len() > MAX_AUTH_USERNAME_LEN {
+            return Some(format!(
+                "ERR username length {} exceeds limit of {MAX_AUTH_USERNAME_LEN} bytes",
+                user.len()
+            ));
+        }
+    }
+    (password.len() > MAX_AUTH_PASSWORD_LEN).then(|| {
+        format!(
+            "ERR password length {} exceeds limit of {MAX_AUTH_PASSWORD_LEN} bytes",
+            password.len()
+        )
+    })
+}
+
 /// Checks each `(value_len, total_contribution)` pair against `check_val` and
 /// their saturating sum against `check_total`.
 fn check_bulk_items(
@@ -192,6 +220,15 @@ pub(crate) fn validate_command_sizes(cmd: &Command, limits: &ConnectionLimits) -
                 ))
             })
             .or_else(|| check_val(descriptor.len())),
+        Command::Auth { username, password } => {
+            validate_auth_credentials(username.as_deref(), password).map(Frame::Error)
+        }
+        Command::ClientSetName { name } => (name.len() > MAX_CLIENT_NAME_LEN).then(|| {
+            Frame::Error(format!(
+                "ERR client name length {} exceeds limit of {MAX_CLIENT_NAME_LEN} bytes",
+                name.len()
+            ))
+        }),
         _ => None,
     }
 }
@@ -527,5 +564,57 @@ mod tests {
         let limits = default_limits();
         assert!(validate_command_sizes(&Command::Ping(None), &limits).is_none());
         assert!(validate_command_sizes(&Command::DbSize, &limits).is_none());
+    }
+
+    #[test]
+    fn auth_username_and_password_length_limits() {
+        let limits = default_limits();
+
+        let ok_cmd = Command::Auth {
+            username: Some("u".repeat(MAX_AUTH_USERNAME_LEN)),
+            password: "p".repeat(MAX_AUTH_PASSWORD_LEN),
+        };
+        assert!(validate_command_sizes(&ok_cmd, &limits).is_none());
+
+        let legacy_ok = Command::Auth {
+            username: None,
+            password: "p".repeat(MAX_AUTH_PASSWORD_LEN),
+        };
+        assert!(validate_command_sizes(&legacy_ok, &limits).is_none());
+
+        let big_user = Command::Auth {
+            username: Some("u".repeat(MAX_AUTH_USERNAME_LEN + 1)),
+            password: "secret".into(),
+        };
+        let err = validate_command_sizes(&big_user, &limits).unwrap();
+        assert!(matches!(err, Frame::Error(ref msg) if msg.contains("username length")));
+
+        let big_pass = Command::Auth {
+            username: Some("alice".into()),
+            password: "p".repeat(MAX_AUTH_PASSWORD_LEN + 1),
+        };
+        let err = validate_command_sizes(&big_pass, &limits).unwrap();
+        assert!(matches!(err, Frame::Error(ref msg) if msg.contains("password length")));
+    }
+
+    #[test]
+    fn client_setname_length_limit() {
+        let limits = default_limits();
+
+        let empty = Command::ClientSetName {
+            name: String::new(),
+        };
+        assert!(validate_command_sizes(&empty, &limits).is_none());
+
+        let at_limit = Command::ClientSetName {
+            name: "n".repeat(MAX_CLIENT_NAME_LEN),
+        };
+        assert!(validate_command_sizes(&at_limit, &limits).is_none());
+
+        let over_limit = Command::ClientSetName {
+            name: "n".repeat(MAX_CLIENT_NAME_LEN + 1),
+        };
+        let err = validate_command_sizes(&over_limit, &limits).unwrap();
+        assert!(matches!(err, Frame::Error(ref msg) if msg.contains("client name length")));
     }
 }

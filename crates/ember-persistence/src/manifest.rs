@@ -40,6 +40,14 @@ pub enum ManifestError {
         #[source]
         source: io::Error,
     },
+
+    /// An offline key rotation was interrupted mid-swap and must be resumed
+    /// before starting the server.
+    #[error(
+        "interrupted key rotation detected (found {}); re-run `ember-server --rotate-key` to complete the rotation before starting the server",
+        path.display()
+    )]
+    InterruptedKeyRotation { path: PathBuf },
 }
 
 /// Checks that `data_dir` was written with `shard_count` shards, then
@@ -54,6 +62,10 @@ pub fn check_shard_count(data_dir: &Path, shard_count: usize) -> Result<(), Mani
         source,
     };
     fs::create_dir_all(data_dir).map_err(io_error)?;
+
+    if let Some(path) = format::pending_rotation_journal(data_dir).map_err(io_error)? {
+        return Err(ManifestError::InterruptedKeyRotation { path });
+    }
 
     let manifest = data_dir.join(MANIFEST_FILE);
     let (previous, has_manifest) = match fs::read_to_string(&manifest) {
@@ -174,5 +186,20 @@ mod tests {
         fs::write(dir.path().join(MANIFEST_FILE), "not-a-number\n").unwrap();
         let err = check_shard_count(dir.path(), 4).unwrap_err();
         assert!(matches!(err, ManifestError::InvalidManifest { .. }));
+    }
+
+    #[test]
+    fn rejects_startup_when_rotation_commit_journal_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        check_shard_count(dir.path(), 2).unwrap();
+        let journal = dir.path().join(format::ROTATE_JOURNAL_FILE);
+        fs::write(&journal, b"EMBER-ROTATE-JOURNAL-V1\n").unwrap();
+
+        let err = check_shard_count(dir.path(), 2).unwrap_err();
+        assert!(
+            matches!(err, ManifestError::InterruptedKeyRotation { ref path } if path == &journal),
+            "expected InterruptedKeyRotation, got {err:?}"
+        );
+        assert!(err.to_string().contains("--rotate-key"), "{err}");
     }
 }

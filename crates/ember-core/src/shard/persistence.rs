@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use compact_str::CompactString;
-use ember_persistence::aof::AofRecord;
+use ember_persistence::aof::{AofRecord, StagedAof};
 use ember_persistence::format::FormatError;
 use ember_persistence::recovery::{self, RecoveryError, RecoveryResult};
 use ember_persistence::snapshot::{self, SnapEntry, SnapValue, SnapshotWriter};
@@ -13,7 +13,7 @@ use indexmap::IndexSet;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
 
-use crate::keyspace::{EvictionPolicy, Keyspace};
+use crate::keyspace::{Entry, EntryMap, EvictionPolicy, Keyspace};
 use crate::types::Value;
 
 use super::{aof, dispatch, ShardPersistenceConfig, ShardResponse};
@@ -21,9 +21,74 @@ use super::{aof, dispatch, ShardPersistenceConfig, ShardResponse};
 /// Number of unemitted keys scanned per cooperative chunk during a background snapshot.
 const BG_SAVE_CHUNK_SIZE: usize = 256;
 
+/// Target batch byte size above which a CoW batch is flushed to the writer
+/// channel early instead of waiting for [`BG_SAVE_CHUNK_SIZE`] entries.
+const BG_SAVE_BATCH_TARGET_BYTES: usize = 256 * 1024;
+
 /// Bounded number of entry batches in flight between the shard task and the
 /// background `spawn_blocking` snapshot writer.
 const BG_SAVE_CHANNEL_CAPACITY: usize = 32;
+
+/// Default memory cap for post-T0 AOF records buffered during a background
+/// snapshot before skipping AOF compaction (safe because the live AOF is
+/// already anchored at `Checkpoint(S_new)`).
+const DEFAULT_MAX_POST_AOF_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default memory cap for queued CoW overflow batches when the disk writer
+/// cannot keep up with incoming mutations.
+const DEFAULT_MAX_READY_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default memory cap for T1->T2 tail AOF records buffered while `.aof.tmp`
+/// is staged off-thread in `spawn_blocking`.
+const DEFAULT_MAX_TAIL_AOF_BYTES: usize = 8 * 1024 * 1024;
+
+/// Minimum buffer cap applied when `max_memory` is configured to a small value.
+const MIN_BG_SAVE_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Minimum tail AOF cap applied when `max_memory` is configured to a small value.
+const MIN_TAIL_AOF_BYTES: usize = 512 * 1024;
+
+/// Memory bounds for an in-flight forkless background snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BgSaveLimits {
+    /// Maximum bytes buffered in `post_snapshot_aof` during snapshotting.
+    pub(super) max_post_aof_bytes: usize,
+    /// Maximum bytes buffered in `batch` + `ready_batches` during snapshotting.
+    pub(super) max_ready_batch_bytes: usize,
+    /// Maximum bytes buffered in `tail_aof` while `.aof.tmp` stages off-thread.
+    pub(super) max_tail_aof_bytes: usize,
+}
+
+impl BgSaveLimits {
+    /// Derives sensible memory caps from `keyspace`'s `max_memory` setting.
+    pub(super) fn for_keyspace(keyspace: &Keyspace) -> Self {
+        match keyspace.memory_config().0 {
+            Some(max_memory) => {
+                let quarter =
+                    (max_memory / 4).clamp(MIN_BG_SAVE_BUFFER_BYTES, DEFAULT_MAX_POST_AOF_BYTES);
+                Self {
+                    max_post_aof_bytes: quarter,
+                    max_ready_batch_bytes: quarter,
+                    max_tail_aof_bytes: (quarter / 8)
+                        .clamp(MIN_TAIL_AOF_BYTES, DEFAULT_MAX_TAIL_AOF_BYTES),
+                }
+            }
+            None => Self {
+                max_post_aof_bytes: DEFAULT_MAX_POST_AOF_BYTES,
+                max_ready_batch_bytes: DEFAULT_MAX_READY_BATCH_BYTES,
+                max_tail_aof_bytes: DEFAULT_MAX_TAIL_AOF_BYTES,
+            },
+        }
+    }
+}
+
+/// Estimates the in-memory footprint of a single queued [`SnapEntry`].
+#[inline]
+fn snap_entry_bytes(entry: &SnapEntry) -> usize {
+    entry
+        .estimated_size()
+        .saturating_add(std::mem::size_of::<SnapEntry>())
+}
 
 /// Loads the shard's snapshot and replays its AOF into `keyspace`, returning
 /// the recovery summary or the first fatal format/I/O error encountered.
@@ -249,33 +314,80 @@ enum SnapshotMsg {
     Finish,
 }
 
-/// Per-shard state for an in-flight forkless point-in-time background snapshot.
+/// Per-shard state for an in-flight forkless point-in-time background snapshot
+/// and its off-thread AOF compaction phase.
 ///
-/// At snapshot start (T0), every currently live key is inserted into
-/// `unemitted`. While the snapshot is active:
-/// - Any mutating/deleting command targeting a key still in `unemitted` captures
-///   the key's pre-mutation [`SnapEntry`] (and marks it emitted) before mutating
-///   the keyspace. `FLUSHDB` captures all remaining unemitted keys first.
-/// - Cooperative chunked draining in the shard's `select!` loop pops up to
-///   [`BG_SAVE_CHUNK_SIZE`] unemitted keys whenever the bounded writer channel
-///   has capacity, keeping normal commands responsive.
-/// - All encoding, AES-256-GCM encryption, CRC32, `sync_all`, atomic rename,
-///   and parent-directory fsync execute off the shard thread in `spawn_blocking`.
-/// - Live mutations still append to the active AOF AND are recorded in
-///   `post_snapshot_aof` so completing the snapshot atomically re-anchors the
-///   AOF with `[Checkpoint(snapshot_id), ...schema_records, ...post_snapshot_aof]`.
+/// # Crash-safety protocol
+/// 1. At T0 (on a clean burst boundary), a non-zero `snapshot_id` is generated
+///    upfront. When AOF is enabled and healthy, `[Checkpoint(snapshot_id),
+///    ...schema_records]` is appended and `sync_all()`'d into the live AOF
+///    BEFORE any post-T0 writes occur and BEFORE `.snap.tmp` is created.
+///    - If the snapshot later aborts before `.snap` rename, recovery treats the
+///      unmatched `Checkpoint(snapshot_id)` in the live AOF as a no-op.
+///    - If a crash or ENOSPC occurs after `.snap.tmp -> .snap(snapshot_id)`
+///      rename and before AOF compaction finishes, recovery finds
+///      `Checkpoint(snapshot_id)` in the live AOF and replays every post-T0
+///      write and schema with zero data loss.
+/// 2. While in [`BgSavePhase::Snapshotting`]:
+///    - Any mutating command targeting a key in `unemitted` CoW-captures its
+///      pre-mutation entry before mutating the keyspace.
+///    - `FLUSHDB` / `FLUSHDB ASYNC` moves the owned `EntryMap` out of
+///      `Keyspace` in O(1) without cloning, and cooperative draining emits
+///      remaining unemitted entries by value (zero 2x RAM spike).
+///    - `batch + ready_batches` is bounded by `max_ready_batch_bytes`; exceeding
+///      the cap cleanly aborts the snapshot without touching live `.snap`/`.aof`.
+///    - `post_snapshot_aof` is bounded by `max_post_aof_bytes`; exceeding the
+///      cap drops the delta buffer and skips AOF compaction (safe because the
+///      live AOF is already anchored at `snapshot_id`).
+/// 3. Once the snapshot writer finishes (`T1`), if AOF compaction is needed,
+///    the state transitions to [`BgSavePhase::CompactingAof`]: `.aof.tmp`
+///    streaming encoding and `sync_all()` run in `spawn_blocking` while
+///    concurrent T1->T2 mutations buffer into a bounded `tail_aof`. At `T2`,
+///    only the small tail (if any) + atomic rename execute on the shard thread.
 pub(super) struct BgSaveState {
+    phase: BgSavePhase,
+    /// Pre-assigned non-zero snapshot ID written into both the live AOF
+    /// checkpoint at T0 and the snapshot trailer.
+    snapshot_id: u64,
+    /// True if `Checkpoint(snapshot_id)` + `schema_records` were durably synced
+    /// into the live AOF at T0.
+    aof_pre_anchored: bool,
+    /// True if post-snapshot or tail AOF buffering exceeded its memory cap so
+    /// AOF compaction is skipped (safe whenever `aof_pre_anchored` is true).
+    compaction_skipped: bool,
+    /// Memory caps governing CoW and AOF delta buffers.
+    limits: BgSaveLimits,
+    /// Shard ID for diagnostic logging.
+    shard_id: u16,
+    /// Optional completion notifier supplied by `StartBackgroundSnapshot`.
+    done: Option<oneshot::Sender<Result<(), String>>>,
+}
+
+enum BgSavePhase {
+    Snapshotting(Box<SnapshottingState>),
+    CompactingAof(CompactingAofState),
+}
+
+struct SnapshottingState {
     /// Keys that existed at T0 and have not yet been captured.
     /// `IndexSet` gives O(1) `swap_remove` on CoW writes and O(1) `pop` during
     /// cooperative chunked draining with no duplicate key storage.
     unemitted: IndexSet<CompactString, ahash::RandomState>,
+    /// Owned `EntryMap` moved out of `Keyspace` on `FLUSHDB` / `FLUSHDB ASYNC`
+    /// so remaining unemitted entries drain incrementally by value without
+    /// cloning the entire keyspace.
+    flushed_entries: Option<EntryMap>,
     /// Current batch being accumulated before queuing for the writer.
     batch: Vec<SnapEntry>,
-    /// Overflow batches captured synchronously (e.g. during CoW bursts or
-    /// `FLUSHDB`) when the bounded channel was temporarily full.
-    ready_batches: VecDeque<Vec<SnapEntry>>,
+    /// Estimated in-memory bytes of entries currently in `batch`.
+    batch_bytes: usize,
+    /// Overflow batches captured synchronously when the bounded channel was
+    /// temporarily full, paired with each batch's estimated byte footprint.
+    ready_batches: VecDeque<(Vec<SnapEntry>, usize)>,
+    /// Total estimated in-memory bytes across `ready_batches`.
+    ready_batch_bytes: usize,
     /// Bounded channel to the `spawn_blocking` writer task. Dropped (`None`)
-    /// only after [`SnapshotMsg::Finish`] has been enqueued (or on error).
+    /// only after [`SnapshotMsg::Finish`] has been enqueued (or on abort/error).
     writer_tx: Option<mpsc::Sender<SnapshotMsg>>,
     /// True once all entries have been sent but [`SnapshotMsg::Finish`] hit a
     /// full channel and must be sent on the next `ReadyToFeed`.
@@ -285,48 +397,107 @@ pub(super) struct BgSaveState {
     writer_done: oneshot::Receiver<Result<(u32, u64), FormatError>>,
     /// Protobuf schema registration records captured at T0 (empty when no AOF).
     schema_records: Vec<AofRecord>,
-    /// All AOF mutation records applied between T0 and completion (T1).
+    /// All AOF mutation records applied between T0 and T1.
     post_snapshot_aof: Vec<AofRecord>,
-    /// Optional completion notifier supplied by `StartBackgroundSnapshot`.
-    done: Option<oneshot::Sender<Result<(), String>>>,
-    /// Set once the writer channel closes early due to an I/O error.
+    /// Estimated in-memory bytes across `post_snapshot_aof`.
+    post_snapshot_aof_bytes: usize,
+    /// Set once the writer channel closes early or this snapshot is aborted.
     writer_failed: bool,
+    /// Explicit error message when the shard aborts the snapshot (e.g. CoW cap).
+    aborted_reason: Option<String>,
+}
+
+struct CompactingAofState {
+    /// Number of entries written to the completed snapshot (for logging).
+    entry_count: u32,
+    /// Receives the staged `.aof.tmp` handle or I/O error from `spawn_blocking`.
+    compactor_done: oneshot::Receiver<Result<StagedAof, FormatError>>,
+    /// AOF records applied between T1 (compaction start) and T2 (atomic swap).
+    tail_aof: Vec<AofRecord>,
+    /// Estimated in-memory bytes across `tail_aof`.
+    tail_aof_bytes: usize,
 }
 
 /// Async event driven by the shard's `select!` loop while a background snapshot
-/// is in progress.
+/// or its AOF compaction is in progress.
 pub(super) enum BgSaveEvent {
     /// The bounded writer channel has capacity for the next chunk of entries.
     ReadyToFeed,
     /// The bounded writer channel closed early because the writer task exited.
     WriterChannelClosed,
-    /// The background writer task finished.
-    Completed(Result<Result<(u32, u64), FormatError>, oneshot::error::RecvError>),
+    /// The background snapshot writer task finished.
+    SnapshotCompleted(Result<Result<(u32, u64), FormatError>, oneshot::error::RecvError>),
+    /// The background `.aof.tmp` staging task finished.
+    AofCompactionCompleted(Result<Result<StagedAof, FormatError>, oneshot::error::RecvError>),
 }
 
 /// Starts a forkless point-in-time background snapshot on this shard.
 ///
-/// Captures the live key set (and protobuf schemas when AOF is active) and
-/// spawns the `spawn_blocking` writer task, returning immediately without
-/// performing any disk I/O or encryption on the shard thread.
+/// Generates `S_new` upfront, durably writes and fsyncs
+/// `[Checkpoint(S_new), ...schema_records]` into the live AOF when active and
+/// healthy, captures the live key set, and spawns the `spawn_blocking` writer
+/// task.
 pub(super) fn start_bg_save(
     keyspace: &Keyspace,
     persistence: Option<&ShardPersistenceConfig>,
-    has_aof: bool,
+    aof: Option<&mut aof::AofLog>,
     shard_id: u16,
     done: Option<oneshot::Sender<Result<(), String>>>,
+    #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
+) -> Result<BgSaveState, String> {
+    start_bg_save_with_limits(
+        keyspace,
+        persistence,
+        aof,
+        shard_id,
+        done,
+        BgSaveLimits::for_keyspace(keyspace),
+        #[cfg(feature = "protobuf")]
+        schema_registry,
+    )
+}
+
+pub(super) fn start_bg_save_with_limits(
+    keyspace: &Keyspace,
+    persistence: Option<&ShardPersistenceConfig>,
+    aof: Option<&mut aof::AofLog>,
+    shard_id: u16,
+    done: Option<oneshot::Sender<Result<(), String>>>,
+    limits: BgSaveLimits,
     #[cfg(feature = "protobuf")] schema_registry: Option<&crate::schema::SharedSchemaRegistry>,
 ) -> Result<BgSaveState, String> {
     let Some(pcfg) = persistence else {
         return Err("ERR persistence not configured".into());
     };
 
+    let has_aof = aof.is_some();
     let schema_records = collect_schema_records(
         has_aof,
         shard_id,
         #[cfg(feature = "protobuf")]
         schema_registry,
     )?;
+
+    let snapshot_id = snapshot::generate_snapshot_id();
+
+    // Anchor the live AOF at T0 BEFORE any post-T0 mutation and BEFORE spawning
+    // the snapshot writer so `.snap` can never become `snapshot_id` ahead of
+    // `Checkpoint(snapshot_id)` in the live AOF.
+    //
+    // When `sync_failed_latched` is already set (Linux fsyncgate), writes are
+    // latched rejected for the entire BGSAVE, so zero post-T0 writes can occur
+    // and we allow BGSAVE to proceed so compaction can replace the bad fd.
+    let aof_pre_anchored = if let Some(aof) = aof {
+        if aof.is_sync_failed_latched() {
+            false
+        } else {
+            aof.anchor_bg_save(snapshot_id, &schema_records)
+                .map_err(|e| format!("ERR aof checkpoint failed: {e}"))?;
+            true
+        }
+    } else {
+        false
+    };
 
     let mut unemitted =
         IndexSet::with_capacity_and_hasher(keyspace.len(), ahash::RandomState::default());
@@ -345,6 +516,7 @@ pub(super) fn start_bg_save(
         let result = run_snapshot_writer(
             &path,
             shard_id,
+            snapshot_id,
             #[cfg(feature = "encryption")]
             encryption_key.as_ref(),
             &mut writer_rx,
@@ -352,52 +524,70 @@ pub(super) fn start_bg_save(
         let _ = done_tx.send(result);
     });
 
-    let mut state = BgSaveState {
+    let mut snap = SnapshottingState {
         unemitted,
+        flushed_entries: None,
         batch: Vec::new(),
+        batch_bytes: 0,
         ready_batches: VecDeque::new(),
+        ready_batch_bytes: 0,
         writer_tx: Some(writer_tx),
         finish_pending: false,
         writer_done: done_rx,
         schema_records,
         post_snapshot_aof: Vec::new(),
-        done,
+        post_snapshot_aof_bytes: 0,
         writer_failed: false,
+        aborted_reason: None,
     };
     // Empty keyspace: enqueue Finish immediately so the writer finalizes.
-    state.finish_feeding_if_done();
-    Ok(state)
+    snap.finish_feeding_if_done();
+
+    Ok(BgSaveState {
+        phase: BgSavePhase::Snapshotting(Box::new(snap)),
+        snapshot_id,
+        aof_pre_anchored,
+        compaction_skipped: false,
+        limits,
+        shard_id,
+        done,
+    })
 }
 
-/// Creates an encrypted or plaintext [`SnapshotWriter`] based on configuration.
-fn create_snapshot_writer(
+/// Creates an encrypted or plaintext [`SnapshotWriter`] using a pre-assigned
+/// non-zero `snapshot_id`.
+fn create_snapshot_writer_with_id(
     path: &Path,
     shard_id: u16,
+    snapshot_id: u64,
     #[cfg(feature = "encryption")] encryption_key: Option<
         &ember_persistence::encryption::EncryptionKey,
     >,
 ) -> Result<SnapshotWriter, FormatError> {
     #[cfg(feature = "encryption")]
     if let Some(key) = encryption_key {
-        return SnapshotWriter::create_encrypted(path, shard_id, key);
+        return SnapshotWriter::create_encrypted_with_id(path, shard_id, key, snapshot_id);
     }
-    SnapshotWriter::create(path, shard_id)
+    SnapshotWriter::create_with_id(path, shard_id, snapshot_id)
 }
 
 /// Runs on Tokio's blocking thread pool: receives entry batches over `rx`,
-/// encodes/encrypts them into a temp snapshot file, and only fsyncs and
-/// atomically renames into `path` after receiving [`SnapshotMsg::Finish`].
+/// encodes/encrypts them into a temp snapshot file tagged with `snapshot_id`,
+/// and only fsyncs and atomically renames into `path` after receiving
+/// [`SnapshotMsg::Finish`].
 fn run_snapshot_writer(
     path: &Path,
     shard_id: u16,
+    snapshot_id: u64,
     #[cfg(feature = "encryption")] encryption_key: Option<
         &ember_persistence::encryption::EncryptionKey,
     >,
     rx: &mut mpsc::Receiver<SnapshotMsg>,
 ) -> Result<(u32, u64), FormatError> {
-    let mut writer = create_snapshot_writer(
+    let mut writer = create_snapshot_writer_with_id(
         path,
         shard_id,
+        snapshot_id,
         #[cfg(feature = "encryption")]
         encryption_key,
     )?;
@@ -422,200 +612,141 @@ fn run_snapshot_writer(
     }
 
     if !finished {
-        // Channel closed without an explicit Finish (shard cancelled or panicked).
-        // Dropping `writer` invokes `TempGuard` to remove `.snap.tmp` while
-        // preserving any existing live `.snap` file intact.
+        // Channel closed without an explicit Finish (shard aborted, cancelled,
+        // or panicked). Dropping `writer` invokes `TempGuard` to remove
+        // `.snap.tmp` while preserving any existing live `.snap` file intact.
         return Err(FormatError::Io(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "background snapshot aborted before completion",
         )));
     }
 
-    let snapshot_id = writer.finish()?;
-    Ok((count, snapshot_id))
+    let final_id = writer.finish()?;
+    Ok((count, final_id))
 }
 
-impl BgSaveState {
-    /// Pre-mutation CoW hook for a single key.
-    ///
-    /// If `key` was live at T0 and has not yet been emitted, removes it from
-    /// `unemitted` and captures its current (pre-mutation) live entry into the
-    /// outgoing batch. Always removes `key` from `unemitted` even if it expired
-    /// since T0 so a subsequent write recreating `key` can never leak into
-    /// the T0 snapshot.
-    #[inline]
-    pub(super) fn capture_key(&mut self, key: &str, keyspace: &Keyspace) {
-        if self.writer_failed || !self.unemitted.swap_remove(key) {
-            return;
+impl SnapshottingState {
+    fn take_next_batch(&mut self, keyspace: &Keyspace) -> Option<(Vec<SnapEntry>, usize)> {
+        if let Some((batch, bytes)) = self.ready_batches.pop_front() {
+            self.ready_batch_bytes = self.ready_batch_bytes.saturating_sub(bytes);
+            return Some((batch, bytes));
         }
-        if let Some((value, expires_at_ms)) = keyspace.get_live_entry_ref(key) {
-            self.push_entry(to_snap_entry(key, value, expires_at_ms));
-        }
-        self.finish_feeding_if_done();
-    }
 
-    /// Captures a detached entry that was just evicted by LRU during a write.
-    pub(super) fn capture_evicted_entry(&mut self, key: &str, value: &Value, expires_at_ms: u64) {
-        if self.writer_failed || !self.unemitted.swap_remove(key) {
-            return;
-        }
-        if !crate::time::is_expired(expires_at_ms) {
-            self.push_entry(to_snap_entry(key, value, expires_at_ms));
-        }
-    }
-
-    /// Captures every remaining unemitted key before a `FLUSHDB` / `FLUSHDB ASYNC`.
-    pub(super) fn capture_all(&mut self, keyspace: &Keyspace) {
-        if self.writer_failed || self.unemitted.is_empty() {
-            return;
-        }
-        let keys: Vec<CompactString> = self.unemitted.drain(..).collect();
-        for key in keys {
-            if self.writer_failed {
-                break;
-            }
-            if let Some((value, expires_at_ms)) = keyspace.get_live_entry_ref(key.as_str()) {
-                self.push_entry(to_snap_entry(key.as_str(), value, expires_at_ms));
-            }
-        }
-        self.flush_batch();
-        self.finish_feeding_if_done();
-    }
-
-    /// Cooperatively feeds one batch (up to [`BG_SAVE_CHUNK_SIZE`] entries) to
-    /// the background writer when the channel has capacity.
-    pub(super) fn feed_chunk(&mut self, keyspace: &Keyspace) {
-        if self.writer_failed {
-            return;
-        }
-        if self.finish_pending {
-            self.try_send_finish();
-            return;
-        }
-        if let Some(batch) = self.take_next_batch(keyspace) {
-            self.try_send_batch(batch, true);
-        }
-        self.finish_feeding_if_done();
-    }
-
-    /// Called when the writer channel closed early (writer exited with an error).
-    pub(super) fn on_writer_channel_closed(&mut self) {
-        self.writer_failed = true;
-        self.finish_pending = false;
-        self.writer_tx = None;
-        self.unemitted.clear();
-        self.batch.clear();
-        self.ready_batches.clear();
-    }
-
-    /// Appends a single AOF record to the post-T0 delta buffer and returns
-    /// its index (for rollback if a held blocking-pop delivery is cancelled).
-    pub(super) fn push_post_aof_record(&mut self, record: AofRecord) -> usize {
-        let idx = self.post_snapshot_aof.len();
-        self.post_snapshot_aof.push(record);
-        idx
-    }
-
-    /// Appends an iterator of AOF records to the post-T0 delta buffer.
-    pub(super) fn extend_post_aof(&mut self, records: impl IntoIterator<Item = AofRecord>) {
-        self.post_snapshot_aof.extend(records);
-    }
-
-    /// Removes a rolled-back post-snapshot AOF record by index (must be called
-    /// in strictly descending index order when cancelling held deliveries).
-    pub(super) fn remove_post_aof_at(&mut self, idx: usize) {
-        if idx < self.post_snapshot_aof.len() {
-            self.post_snapshot_aof.remove(idx);
-        }
-    }
-
-    /// Finishes feeding all remaining entries asynchronously during graceful
-    /// shard shutdown, sends [`SnapshotMsg::Finish`], and awaits the writer task.
-    pub(super) async fn finish_on_shutdown(
-        mut self,
-        keyspace: &Keyspace,
-        aof: Option<&mut aof::AofLog>,
-        shard_id: u16,
-    ) {
-        if !self.writer_failed {
-            if let Some(tx) = self.writer_tx.take() {
-                while !self.ready_batches.is_empty()
-                    || !self.unemitted.is_empty()
-                    || !self.batch.is_empty()
-                {
-                    if let Some(batch) = self.take_next_batch(keyspace) {
-                        if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
-                            self.on_writer_channel_closed();
-                            break;
-                        }
-                    }
-                }
-                if !self.writer_failed && tx.send(SnapshotMsg::Finish).await.is_err() {
-                    self.on_writer_channel_closed();
-                }
-                drop(tx);
-            }
-        }
-        let result = (&mut self.writer_done).await;
-        complete_bg_save(self, result, aof, shard_id);
-    }
-
-    /// Returns the next pending batch (queued overflow first, otherwise up to
-    /// one [`BG_SAVE_CHUNK_SIZE`] chunk drained from `unemitted`).
-    fn take_next_batch(&mut self, keyspace: &Keyspace) -> Option<Vec<SnapEntry>> {
-        if let Some(batch) = self.ready_batches.pop_front() {
-            return Some(batch);
-        }
         let limit = BG_SAVE_CHUNK_SIZE.saturating_sub(self.batch.len());
         for _ in 0..limit {
+            if self.batch_bytes >= BG_SAVE_BATCH_TARGET_BYTES {
+                break;
+            }
             let Some(key) = self.unemitted.pop() else {
                 break;
             };
-            if let Some((value, expires_at_ms)) = keyspace.get_live_entry_ref(key.as_str()) {
-                self.batch
-                    .push(to_snap_entry(key.as_str(), value, expires_at_ms));
+            if let Some(ref mut flushed) = self.flushed_entries {
+                if let Some(entry) = flushed.swap_remove(key.as_str()) {
+                    if !crate::time::is_expired(entry.expires_at_ms) {
+                        let snap = into_snap_entry(key.into(), entry, keyspace);
+                        let bytes = snap_entry_bytes(&snap);
+                        self.batch.push(snap);
+                        self.batch_bytes = self.batch_bytes.saturating_add(bytes);
+                    } else {
+                        keyspace.defer_drop_value(entry.value);
+                    }
+                }
+            } else if let Some((value, expires_at_ms)) = keyspace.get_live_entry_ref(key.as_str()) {
+                let snap = to_snap_entry(key.as_str(), value, expires_at_ms);
+                let bytes = snap_entry_bytes(&snap);
+                self.batch.push(snap);
+                self.batch_bytes = self.batch_bytes.saturating_add(bytes);
             }
         }
-        (!self.batch.is_empty()).then(|| std::mem::take(&mut self.batch))
-    }
 
-    fn push_entry(&mut self, entry: SnapEntry) {
-        self.batch.push(entry);
-        if self.batch.len() >= BG_SAVE_CHUNK_SIZE {
-            self.flush_batch();
+        if self.unemitted.is_empty() {
+            if let Some(old) = self.flushed_entries.take() {
+                keyspace.defer_drop_entries(old);
+            }
+        }
+
+        if self.batch.is_empty() {
+            None
+        } else {
+            let batch = std::mem::take(&mut self.batch);
+            let bytes = std::mem::take(&mut self.batch_bytes);
+            Some((batch, bytes))
         }
     }
 
-    fn flush_batch(&mut self) {
+    fn push_entry(
+        &mut self,
+        entry: SnapEntry,
+        limits: BgSaveLimits,
+        shard_id: u16,
+        keyspace: &Keyspace,
+    ) {
+        let bytes = snap_entry_bytes(&entry);
+        self.batch.push(entry);
+        self.batch_bytes = self.batch_bytes.saturating_add(bytes);
+        let flush_threshold = BG_SAVE_BATCH_TARGET_BYTES.min(limits.max_ready_batch_bytes);
+        if self.batch.len() >= BG_SAVE_CHUNK_SIZE
+            || self.batch_bytes >= flush_threshold
+            || self.ready_batch_bytes.saturating_add(self.batch_bytes)
+                > limits.max_ready_batch_bytes
+        {
+            self.flush_batch(limits, shard_id, keyspace);
+        }
+    }
+
+    fn flush_batch(&mut self, limits: BgSaveLimits, shard_id: u16, keyspace: &Keyspace) {
         if self.batch.is_empty() {
             return;
         }
         let batch = std::mem::take(&mut self.batch);
+        let bytes = std::mem::take(&mut self.batch_bytes);
         if self.ready_batches.is_empty() {
-            self.try_send_batch(batch, false);
+            self.try_send_batch(batch, bytes, false, keyspace);
         } else {
-            self.ready_batches.push_back(batch);
+            self.ready_batch_bytes = self.ready_batch_bytes.saturating_add(bytes);
+            self.ready_batches.push_back((batch, bytes));
+        }
+
+        if !self.writer_failed
+            && self.ready_batch_bytes.saturating_add(self.batch_bytes)
+                > limits.max_ready_batch_bytes
+        {
+            self.abort(
+                format!(
+                    "ERR background snapshot aborted: CoW buffer exceeded memory limit ({} bytes)",
+                    limits.max_ready_batch_bytes
+                ),
+                shard_id,
+                keyspace,
+            );
         }
     }
 
-    fn try_send_batch(&mut self, batch: Vec<SnapEntry>, requeue_front: bool) {
+    fn try_send_batch(
+        &mut self,
+        batch: Vec<SnapEntry>,
+        bytes: usize,
+        requeue_front: bool,
+        keyspace: &Keyspace,
+    ) {
         let Some(ref tx) = self.writer_tx else {
             return;
         };
         match tx.try_send(SnapshotMsg::Batch(batch)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(SnapshotMsg::Batch(batch))) => {
+                self.ready_batch_bytes = self.ready_batch_bytes.saturating_add(bytes);
                 if requeue_front {
-                    self.ready_batches.push_front(batch);
+                    self.ready_batches.push_front((batch, bytes));
                 } else {
-                    self.ready_batches.push_back(batch);
+                    self.ready_batches.push_back((batch, bytes));
                 }
             }
             Err(mpsc::error::TrySendError::Full(SnapshotMsg::Finish)) => {
                 unreachable!("sent SnapshotMsg::Batch")
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.on_writer_channel_closed();
+                self.on_writer_channel_closed(keyspace);
             }
         }
     }
@@ -644,77 +775,405 @@ impl BgSaveState {
                 self.finish_pending = true;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.on_writer_channel_closed();
+                self.writer_failed = true;
+                self.finish_pending = false;
+                self.writer_tx = None;
+            }
+        }
+    }
+
+    fn on_writer_channel_closed(&mut self, keyspace: &Keyspace) {
+        self.writer_failed = true;
+        self.finish_pending = false;
+        self.writer_tx = None;
+        self.release_buffers(keyspace);
+    }
+
+    fn abort(&mut self, reason: String, shard_id: u16, keyspace: &Keyspace) {
+        warn!(shard_id, "{reason}");
+        self.aborted_reason = Some(reason);
+        self.writer_failed = true;
+        self.finish_pending = false;
+        // Dropping `writer_tx` without sending `SnapshotMsg::Finish` causes
+        // `run_snapshot_writer` to clean up `.snap.tmp` without touching live `.snap`.
+        self.writer_tx = None;
+        self.release_buffers(keyspace);
+    }
+
+    fn release_buffers(&mut self, keyspace: &Keyspace) {
+        self.unemitted.clear();
+        self.unemitted.shrink_to(0);
+        if let Some(old) = self.flushed_entries.take() {
+            keyspace.defer_drop_entries(old);
+        }
+        self.batch.clear();
+        self.batch.shrink_to(0);
+        self.batch_bytes = 0;
+        self.ready_batches.clear();
+        self.ready_batches.shrink_to(0);
+        self.ready_batch_bytes = 0;
+        self.post_snapshot_aof.clear();
+        self.post_snapshot_aof.shrink_to(0);
+        self.post_snapshot_aof_bytes = 0;
+    }
+}
+
+impl BgSaveState {
+    /// Returns `true` while the snapshot phase still requires pre-mutation CoW
+    /// hooks on the live keyspace (false after `FLUSHDB` moves entries out,
+    /// once all keys are emitted, after abort/failure, or during AOF compaction).
+    #[inline]
+    pub(super) fn needs_cow(&self) -> bool {
+        matches!(
+            &self.phase,
+            BgSavePhase::Snapshotting(s)
+                if !s.writer_failed && s.flushed_entries.is_none() && !s.unemitted.is_empty()
+        )
+    }
+
+    /// Returns `true` when `FLUSHDB` / `FLUSHDB ASYNC` should move the owned
+    /// `EntryMap` out of `Keyspace` into this snapshot rather than clearing it.
+    #[inline]
+    pub(super) fn needs_flush_take(&self) -> bool {
+        self.needs_cow()
+    }
+
+    /// Installs the owned `EntryMap` moved out of `Keyspace` by `FLUSHDB` /
+    /// `FLUSHDB ASYNC` so remaining unemitted T0 keys drain incrementally by
+    /// value without cloning.
+    pub(super) fn install_flushed_entries(&mut self, entries: EntryMap) {
+        if let BgSavePhase::Snapshotting(ref mut s) = self.phase {
+            if !s.writer_failed && s.flushed_entries.is_none() {
+                s.flushed_entries = Some(entries);
+            }
+        }
+    }
+
+    /// Pre-mutation CoW hook for a single key.
+    ///
+    /// If `key` was live at T0 and has not yet been emitted (and entries were
+    /// not already detached via `FLUSHDB`), removes it from `unemitted` and
+    /// captures its current pre-mutation live entry into the outgoing batch.
+    #[inline]
+    pub(super) fn capture_key(&mut self, key: &str, keyspace: &Keyspace) {
+        let BgSavePhase::Snapshotting(ref mut s) = self.phase else {
+            return;
+        };
+        if s.writer_failed || s.flushed_entries.is_some() || !s.unemitted.swap_remove(key) {
+            return;
+        }
+        if let Some((value, expires_at_ms)) = keyspace.get_live_entry_ref(key) {
+            s.push_entry(
+                to_snap_entry(key, value, expires_at_ms),
+                self.limits,
+                self.shard_id,
+                keyspace,
+            );
+        }
+        s.finish_feeding_if_done();
+    }
+
+    /// Captures a detached entry that was just evicted by LRU during a write.
+    pub(super) fn capture_evicted_entry(
+        &mut self,
+        key: &str,
+        value: &Value,
+        expires_at_ms: u64,
+        keyspace: &Keyspace,
+    ) {
+        let BgSavePhase::Snapshotting(ref mut s) = self.phase else {
+            return;
+        };
+        if s.writer_failed || s.flushed_entries.is_some() || !s.unemitted.swap_remove(key) {
+            return;
+        }
+        if !crate::time::is_expired(expires_at_ms) {
+            s.push_entry(
+                to_snap_entry(key, value, expires_at_ms),
+                self.limits,
+                self.shard_id,
+                keyspace,
+            );
+        }
+        s.finish_feeding_if_done();
+    }
+
+    /// Cooperatively feeds one batch (up to [`BG_SAVE_CHUNK_SIZE`] entries) to
+    /// the background writer when the channel has capacity.
+    pub(super) fn feed_chunk(&mut self, keyspace: &Keyspace) {
+        let BgSavePhase::Snapshotting(ref mut s) = self.phase else {
+            return;
+        };
+        if s.writer_failed {
+            return;
+        }
+        if s.finish_pending {
+            s.try_send_finish();
+            return;
+        }
+        if let Some((batch, bytes)) = s.take_next_batch(keyspace) {
+            s.try_send_batch(batch, bytes, true, keyspace);
+        }
+        s.finish_feeding_if_done();
+    }
+
+    /// Called when the writer channel closed early (writer exited with an error).
+    pub(super) fn on_writer_channel_closed(&mut self, keyspace: &Keyspace) {
+        if let BgSavePhase::Snapshotting(ref mut s) = self.phase {
+            s.on_writer_channel_closed(keyspace);
+        }
+    }
+
+    /// Appends a single AOF record to the active delta buffer (`post_snapshot_aof`
+    /// during snapshotting or `tail_aof` during compaction) and returns its
+    /// index for rollback if a held blocking-pop delivery is cancelled.
+    ///
+    /// Returns `None` if buffering is skipped because the memory cap was
+    /// exceeded or the snapshot already failed.
+    pub(super) fn push_post_aof_record(&mut self, record: AofRecord) -> Option<usize> {
+        if self.compaction_skipped {
+            return None;
+        }
+        let rec_bytes = record.estimated_bytes();
+        match &mut self.phase {
+            BgSavePhase::Snapshotting(s) => {
+                if s.writer_failed {
+                    return None;
+                }
+                if self.aof_pre_anchored
+                    && s.post_snapshot_aof_bytes.saturating_add(rec_bytes)
+                        > self.limits.max_post_aof_bytes
+                {
+                    warn!(
+                        shard_id = self.shard_id,
+                        cap_bytes = self.limits.max_post_aof_bytes,
+                        "post-snapshot AOF delta exceeded memory cap; skipping AOF compaction (live AOF remains anchored)"
+                    );
+                    s.post_snapshot_aof.clear();
+                    s.post_snapshot_aof.shrink_to(0);
+                    s.post_snapshot_aof_bytes = 0;
+                    self.compaction_skipped = true;
+                    return None;
+                }
+                let idx = s.post_snapshot_aof.len();
+                s.post_snapshot_aof.push(record);
+                s.post_snapshot_aof_bytes = s.post_snapshot_aof_bytes.saturating_add(rec_bytes);
+                Some(idx)
+            }
+            BgSavePhase::CompactingAof(c) => {
+                if self.aof_pre_anchored
+                    && c.tail_aof_bytes.saturating_add(rec_bytes) > self.limits.max_tail_aof_bytes
+                {
+                    warn!(
+                        shard_id = self.shard_id,
+                        cap_bytes = self.limits.max_tail_aof_bytes,
+                        "AOF compaction tail delta exceeded memory cap; skipping AOF compaction (live AOF remains anchored)"
+                    );
+                    c.tail_aof.clear();
+                    c.tail_aof.shrink_to(0);
+                    c.tail_aof_bytes = 0;
+                    self.compaction_skipped = true;
+                    return None;
+                }
+                let idx = c.tail_aof.len();
+                c.tail_aof.push(record);
+                c.tail_aof_bytes = c.tail_aof_bytes.saturating_add(rec_bytes);
+                Some(idx)
+            }
+        }
+    }
+
+    /// Appends an iterator of AOF records to the active delta buffer, enforcing
+    /// the configured byte cap.
+    pub(super) fn extend_post_aof(&mut self, records: impl IntoIterator<Item = AofRecord>) {
+        for record in records {
+            if self.push_post_aof_record(record).is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Removes a rolled-back post-snapshot AOF record by index (must be called
+    /// in strictly descending index order when cancelling held deliveries).
+    pub(super) fn remove_post_aof_at(&mut self, idx: usize) {
+        if self.compaction_skipped {
+            return;
+        }
+        match &mut self.phase {
+            BgSavePhase::Snapshotting(s) => {
+                if !s.writer_failed && idx < s.post_snapshot_aof.len() {
+                    let removed = s.post_snapshot_aof.remove(idx);
+                    s.post_snapshot_aof_bytes = s
+                        .post_snapshot_aof_bytes
+                        .saturating_sub(removed.estimated_bytes());
+                }
+            }
+            BgSavePhase::CompactingAof(c) => {
+                if idx < c.tail_aof.len() {
+                    let removed = c.tail_aof.remove(idx);
+                    c.tail_aof_bytes = c.tail_aof_bytes.saturating_sub(removed.estimated_bytes());
+                }
+            }
+        }
+    }
+
+    /// Finishes feeding all remaining entries and completes off-thread AOF
+    /// compaction during graceful shard shutdown.
+    pub(super) async fn finish_on_shutdown(
+        mut self,
+        keyspace: &Keyspace,
+        mut aof: Option<&mut aof::AofLog>,
+        shard_id: u16,
+    ) {
+        match &mut self.phase {
+            BgSavePhase::Snapshotting(s) => {
+                if !s.writer_failed {
+                    if let Some(tx) = s.writer_tx.take() {
+                        while !s.ready_batches.is_empty()
+                            || !s.unemitted.is_empty()
+                            || !s.batch.is_empty()
+                        {
+                            if let Some((batch, _)) = s.take_next_batch(keyspace) {
+                                if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
+                                    s.on_writer_channel_closed(keyspace);
+                                    break;
+                                }
+                            }
+                        }
+                        if !s.writer_failed && tx.send(SnapshotMsg::Finish).await.is_err() {
+                            s.on_writer_channel_closed(keyspace);
+                        }
+                        drop(tx);
+                    }
+                }
+                if let Some(old) = s.flushed_entries.take() {
+                    keyspace.defer_drop_entries(old);
+                }
+                let result = (&mut s.writer_done).await;
+                if let Some(mut compacting) =
+                    on_snapshot_completed(self, result, keyspace, aof.as_deref(), shard_id)
+                {
+                    let BgSavePhase::CompactingAof(ref mut c) = compacting.phase else {
+                        unreachable!("on_snapshot_completed only returns CompactingAof");
+                    };
+                    let comp_res = (&mut c.compactor_done).await;
+                    complete_aof_compaction(compacting, comp_res, aof.as_deref_mut(), shard_id);
+                }
+            }
+            BgSavePhase::CompactingAof(c) => {
+                let comp_res = (&mut c.compactor_done).await;
+                complete_aof_compaction(self, comp_res, aof, shard_id);
             }
         }
     }
 }
 
-/// Awaits the next background snapshot event (either channel capacity to feed
-/// the next chunk, early channel close, or writer task completion).
+/// Awaits the next background snapshot / AOF compaction event.
 ///
 /// Cancel-safe: dropping the returned future when another `select!` branch
-/// wins leaves both `writer_tx` and `writer_done` intact.
+/// wins leaves channels and oneshots intact.
 pub(super) async fn next_bg_save_event(bg: &mut BgSaveState) -> BgSaveEvent {
-    let writer_tx = bg.writer_tx.as_ref();
-    let writer_done = &mut bg.writer_done;
+    match &mut bg.phase {
+        BgSavePhase::Snapshotting(s) => {
+            let writer_tx = s.writer_tx.as_ref();
+            let writer_done = &mut s.writer_done;
 
-    match writer_tx {
-        Some(tx) => {
-            tokio::select! {
-                res = writer_done => BgSaveEvent::Completed(res),
-                permit = tx.reserve() => match permit {
-                    Ok(_permit) => BgSaveEvent::ReadyToFeed,
-                    Err(_) => BgSaveEvent::WriterChannelClosed,
-                },
+            match writer_tx {
+                Some(tx) => {
+                    tokio::select! {
+                        res = writer_done => BgSaveEvent::SnapshotCompleted(res),
+                        permit = tx.reserve() => match permit {
+                            Ok(_permit) => BgSaveEvent::ReadyToFeed,
+                            Err(_) => BgSaveEvent::WriterChannelClosed,
+                        },
+                    }
+                }
+                None => BgSaveEvent::SnapshotCompleted(writer_done.await),
             }
         }
-        None => BgSaveEvent::Completed(writer_done.await),
+        BgSavePhase::CompactingAof(c) => {
+            BgSaveEvent::AofCompactionCompleted((&mut c.compactor_done).await)
+        }
     }
 }
 
-/// Finalizes a background snapshot once the writer task resolves.
+/// Handles completion of the background snapshot writer (Phase 1 -> Phase 2).
 ///
-/// On writer success, atomically resets the AOF with the new `snapshot_id`,
-/// any T0 protobuf schemas, and every post-snapshot mutation recorded in
-/// `post_snapshot_aof`. On writer error, the existing snapshot and AOF remain
-/// untouched.
-pub(super) fn complete_bg_save(
+/// On writer success with AOF active (and compaction not skipped), spawns the
+/// off-thread `spawn_blocking` `.aof.tmp` stager and returns `Some(compacting)`
+/// to continue running in [`BgSavePhase::CompactingAof`]. Otherwise notifies
+/// `done` immediately and returns `None`.
+pub(super) fn on_snapshot_completed(
     bg: BgSaveState,
     result: Result<Result<(u32, u64), FormatError>, oneshot::error::RecvError>,
-    aof: Option<&mut aof::AofLog>,
+    keyspace: &Keyspace,
+    aof: Option<&aof::AofLog>,
     shard_id: u16,
-) {
+) -> Option<BgSaveState> {
     let BgSaveState {
-        schema_records,
-        post_snapshot_aof,
+        phase,
+        snapshot_id,
+        aof_pre_anchored,
+        compaction_skipped,
+        limits,
         done,
         ..
     } = bg;
 
+    let BgSavePhase::Snapshotting(mut snap) = phase else {
+        unreachable!("SnapshotCompleted only arrives during Snapshotting phase");
+    };
+
+    if let Some(old) = snap.flushed_entries.take() {
+        keyspace.defer_drop_entries(old);
+    }
+
+    if let Some(reason) = snap.aborted_reason {
+        if let Some(tx) = done {
+            let _ = tx.send(Err(reason));
+        }
+        return None;
+    }
+
     let outcome: Result<(), String> = match result {
-        Ok(Ok((count, snapshot_id))) => {
-            let aof_res = if let Some(aof) = aof {
-                let initial_records = if schema_records.is_empty() {
-                    post_snapshot_aof
-                } else {
-                    let mut combined = schema_records;
-                    combined.extend(post_snapshot_aof);
-                    combined
-                };
-                aof.reset_after_snapshot(snapshot_id, &initial_records)
-            } else {
-                Ok(())
-            };
-            match aof_res {
-                Ok(()) => {
-                    info!(shard_id, entries = count, "background snapshot written");
+        Ok(Ok((count, written_snapshot_id))) => {
+            debug_assert_eq!(written_snapshot_id, snapshot_id);
+            if let Some(aof) = aof {
+                if compaction_skipped {
+                    info!(
+                        shard_id,
+                        entries = count,
+                        "background snapshot written; aof compaction skipped (live aof remains anchored)"
+                    );
                     Ok(())
+                } else {
+                    let target = aof.rewrite_target();
+                    let schema_records = snap.schema_records;
+                    let post_snapshot_aof = snap.post_snapshot_aof;
+                    let (compactor_tx, compactor_rx) = oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let res =
+                            target.stage(written_snapshot_id, &schema_records, &post_snapshot_aof);
+                        let _ = compactor_tx.send(res);
+                    });
+                    return Some(BgSaveState {
+                        phase: BgSavePhase::CompactingAof(CompactingAofState {
+                            entry_count: count,
+                            compactor_done: compactor_rx,
+                            tail_aof: Vec::new(),
+                            tail_aof_bytes: 0,
+                        }),
+                        snapshot_id: written_snapshot_id,
+                        aof_pre_anchored,
+                        compaction_skipped: false,
+                        limits,
+                        shard_id,
+                        done,
+                    });
                 }
-                Err(e) => {
-                    warn!(shard_id, "aof truncate failed: {e}");
-                    Err(format!("ERR aof truncate failed: {e}"))
-                }
+            } else {
+                info!(shard_id, entries = count, "background snapshot written");
+                Ok(())
             }
         }
         Ok(Err(e)) => {
@@ -729,6 +1188,98 @@ pub(super) fn complete_bg_save(
 
     if let Some(tx) = done {
         let _ = tx.send(outcome);
+    }
+    None
+}
+
+/// Completes Phase 2 off-thread AOF compaction by installing the staged
+/// `.aof.tmp` (plus any small T1->T2 tail delta) atomically over the live AOF.
+///
+/// If compaction failed (e.g. ENOSPC) or was skipped because `tail_aof` hit
+/// its cap, the live AOF is left completely untouched — it was already anchored
+/// at `Checkpoint(snapshot_id)` + `schema_records` at T0, so we never append a
+/// duplicate checkpoint or duplicate post-T0 records.
+pub(super) fn complete_aof_compaction(
+    bg: BgSaveState,
+    result: Result<Result<StagedAof, FormatError>, oneshot::error::RecvError>,
+    aof: Option<&mut aof::AofLog>,
+    shard_id: u16,
+) {
+    let BgSaveState {
+        phase,
+        compaction_skipped,
+        done,
+        ..
+    } = bg;
+
+    let BgSavePhase::CompactingAof(comp) = phase else {
+        unreachable!("AofCompactionCompleted only arrives during CompactingAof phase");
+    };
+
+    let outcome: Result<(), String> = if compaction_skipped {
+        // Dropping `result` removes `.aof.tmp` via `StagedAof`'s `TempGuard`.
+        drop(result);
+        info!(
+            shard_id,
+            entries = comp.entry_count,
+            "background snapshot written; aof compaction skipped after tail cap (live aof remains anchored)"
+        );
+        Ok(())
+    } else {
+        match result {
+            Ok(Ok(staged)) => match aof {
+                Some(aof) => match aof.install_staged(staged, &comp.tail_aof) {
+                    Ok(()) => {
+                        info!(
+                            shard_id,
+                            entries = comp.entry_count,
+                            "background snapshot written"
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        warn!(shard_id, "aof truncate failed: {e}");
+                        Err(format!("ERR aof truncate failed: {e}"))
+                    }
+                },
+                None => Ok(()),
+            },
+            Ok(Err(e)) => {
+                warn!(shard_id, "aof truncate failed: {e}");
+                Err(format!("ERR aof truncate failed: {e}"))
+            }
+            Err(_) => {
+                error!(shard_id, "background aof compaction task failed");
+                Err("ERR background aof compaction task failed".into())
+            }
+        }
+    };
+
+    if let Some(tx) = done {
+        let _ = tx.send(outcome);
+    }
+}
+
+/// Converts an owned keyspace [`Entry`] into a [`SnapEntry`] without cloning
+/// `String` or `Proto` payloads, deferring drops of large replaced collections.
+fn into_snap_entry(key: String, entry: Entry, keyspace: &Keyspace) -> SnapEntry {
+    let expires_at_ms = crate::time::monotonic_to_unix_ms(entry.expires_at_ms)
+        .map(|ms| ms.max(1))
+        .unwrap_or(0);
+    let value = match entry.value {
+        Value::String(data) => SnapValue::String(data),
+        #[cfg(feature = "protobuf")]
+        Value::Proto { type_name, data } => SnapValue::Proto { type_name, data },
+        other => {
+            let snap = value_to_snap(&other);
+            keyspace.defer_drop_value(other);
+            snap
+        }
+    };
+    SnapEntry {
+        key,
+        value,
+        expires_at_ms,
     }
 }
 
@@ -858,9 +1409,10 @@ pub(super) fn write_snapshot(
         &ember_persistence::encryption::EncryptionKey,
     >,
 ) -> Result<(u32, u64), FormatError> {
-    let mut writer = create_snapshot_writer(
+    let mut writer = create_snapshot_writer_with_id(
         path,
         shard_id,
+        snapshot::generate_snapshot_id(),
         #[cfg(feature = "encryption")]
         encryption_key,
     )?;
@@ -2234,6 +2786,7 @@ mod tests {
             run_snapshot_writer(
                 &writer_path,
                 0,
+                snapshot::generate_snapshot_id(),
                 #[cfg(feature = "encryption")]
                 None,
                 &mut rx,
@@ -2606,5 +3159,1018 @@ mod tests {
             }
             shard.shutdown().await;
         }
+    }
+
+    /// Reads every record in shard 0's AOF file.
+    fn read_aof_records(
+        dir: &Path,
+        #[cfg(feature = "encryption")] key: Option<&ember_persistence::encryption::EncryptionKey>,
+    ) -> Vec<AofRecord> {
+        let path = ember_persistence::aof::aof_path(dir, 0);
+        #[cfg(feature = "encryption")]
+        let mut reader = match key {
+            Some(k) => {
+                ember_persistence::aof::AofReader::open_encrypted_for_shard(&path, k, 0).unwrap()
+            }
+            None => ember_persistence::aof::AofReader::open(&path).unwrap(),
+        };
+        #[cfg(not(feature = "encryption"))]
+        let mut reader = ember_persistence::aof::AofReader::open(&path).unwrap();
+
+        let mut records = Vec::new();
+        while let Some(rec) = reader.read_record().unwrap() {
+            records.push(rec);
+        }
+        records
+    }
+
+    #[cfg(feature = "protobuf")]
+    fn make_test_proto_descriptor(package: &str, msg: &str, field: &str) -> Bytes {
+        use prost_reflect::prost::Message;
+        use prost_reflect::prost_types::{
+            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
+        };
+
+        let fds = FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some(format!("{package}.proto")),
+                package: Some(package.to_owned()),
+                message_type: vec![DescriptorProto {
+                    name: Some(msg.to_owned()),
+                    field: vec![FieldDescriptorProto {
+                        name: Some(field.to_owned()),
+                        number: Some(1),
+                        r#type: Some(9), // TYPE_STRING
+                        label: Some(1),  // LABEL_OPTIONAL
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let mut buf = Vec::new();
+        fds.encode(&mut buf).unwrap();
+        Bytes::from(buf)
+    }
+
+    async fn run_crash_between_snap_rename_and_aof_compaction(
+        #[cfg(feature = "encryption")] key: Option<ember_persistence::encryption::EncryptionKey>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: key.clone(),
+        };
+
+        let mut ks = Keyspace::new();
+        ks.set(
+            "t0_keep".into(),
+            Bytes::from("orig"),
+            None,
+            SetCondition::Always,
+        );
+        ks.set(
+            "counter".into(),
+            Bytes::from("10"),
+            None,
+            SetCondition::Always,
+        );
+
+        #[cfg(feature = "protobuf")]
+        let schema_registry = crate::schema::SchemaRegistry::shared();
+        #[cfg(feature = "protobuf")]
+        {
+            let desc = make_test_proto_descriptor("crash", "Item", "name");
+            schema_registry
+                .write()
+                .unwrap()
+                .register("items/v1".into(), desc)
+                .unwrap();
+        }
+
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        #[cfg(feature = "encryption")]
+        let writer = match key {
+            Some(ref k) => AofWriter::open_encrypted_for_shard(&aof_path, k.clone(), 0).unwrap(),
+            None => AofWriter::open(&aof_path).unwrap(),
+        };
+        #[cfg(not(feature = "encryption"))]
+        let writer = AofWriter::open(&aof_path).unwrap();
+        let mut aof_log = aof::AofLog::new(writer, FsyncPolicy::Always, 0);
+
+        // Baseline snapshot + anchored AOF (S_old).
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                Some(&schema_registry),
+            ),
+            ShardResponse::Ok
+        ));
+
+        // Start forkless BGSAVE at T0: writes & syncs Checkpoint(S_new) + schemas
+        // into the live AOF BEFORE any post-T0 write and BEFORE `.snap` rename.
+        let mut bg = start_bg_save(
+            &ks,
+            Some(&pcfg),
+            Some(&mut aof_log),
+            0,
+            None,
+            #[cfg(feature = "protobuf")]
+            Some(&schema_registry),
+        )
+        .unwrap();
+        let s_new = bg.snapshot_id;
+
+        // Apply post-T0 writes to live keyspace + live AOF (with FsyncPolicy::Always).
+        bg.capture_key("counter", &ks);
+        ks.incr("counter").unwrap();
+        ks.incr("counter").unwrap();
+        ks.set(
+            "post_t0".into(),
+            Bytes::from("durable_after_crash"),
+            None,
+            SetCondition::Always,
+        );
+        let post_records = vec![
+            AofRecord::Incr {
+                key: "counter".into(),
+            },
+            AofRecord::Incr {
+                key: "counter".into(),
+            },
+            AofRecord::Set {
+                key: "post_t0".into(),
+                value: Bytes::from("durable_after_crash"),
+                expire_ms: -1,
+            },
+        ];
+        assert!(aof_log.append(&post_records));
+        bg.extend_post_aof(post_records);
+
+        // Drive ONLY Phase 1 (snapshot writer) to completion so `.snap.tmp` is
+        // atomically renamed to `.snap(S_new)`.
+        while let BgSavePhase::Snapshotting(ref s) = bg.phase {
+            if s.writer_tx.is_none() {
+                break;
+            }
+            bg.feed_chunk(&ks);
+            tokio::task::yield_now().await;
+        }
+        let BgSavePhase::Snapshotting(ref mut snap_state) = bg.phase else {
+            panic!("expected Snapshotting phase");
+        };
+        let (count, written_id) = (&mut snap_state.writer_done).await.unwrap().unwrap();
+        assert_eq!(written_id, s_new);
+        assert_eq!(count, 2);
+
+        // SIMULATE CRASH RIGHT HERE: `.snap` is now S_new, while `.aof` was NEVER
+        // compacted (still starts at S_old, with Checkpoint(S_new) + schemas +
+        // post-T0 writes appended).
+        drop(bg);
+        drop(aof_log);
+
+        // Recover into a brand-new keyspace and schema registry!
+        let mut recovered_ks = Keyspace::new();
+        #[cfg(feature = "protobuf")]
+        let recovered_registry = crate::schema::SchemaRegistry::shared();
+        let res = recover(
+            &mut recovered_ks,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            Some(&recovered_registry),
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot);
+        assert!(res.replayed_aof);
+        assert!(
+            !res.stale_aof,
+            "live AOF anchored at T0 with Checkpoint(S_new) must NOT be treated as stale"
+        );
+        assert_eq!(
+            get_string(&mut recovered_ks, "t0_keep"),
+            Some(Bytes::from("orig"))
+        );
+        assert_eq!(
+            get_string(&mut recovered_ks, "counter"),
+            Some(Bytes::from("12"))
+        );
+        assert_eq!(
+            get_string(&mut recovered_ks, "post_t0"),
+            Some(Bytes::from("durable_after_crash"))
+        );
+        #[cfg(feature = "protobuf")]
+        assert_eq!(
+            recovered_registry.read().unwrap().schema_names(),
+            vec!["items/v1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_save_crash_between_snap_rename_and_aof_compaction_preserves_writes_plaintext() {
+        run_crash_between_snap_rename_and_aof_compaction(
+            #[cfg(feature = "encryption")]
+            None,
+        )
+        .await;
+    }
+
+    #[cfg(feature = "encryption")]
+    #[tokio::test]
+    async fn bg_save_crash_between_snap_rename_and_aof_compaction_preserves_writes_encrypted() {
+        let key = ember_persistence::encryption::EncryptionKey::from_bytes([0xA5; 32]);
+        run_crash_between_snap_rename_and_aof_compaction(Some(key)).await;
+    }
+
+    #[tokio::test]
+    async fn bg_save_failed_aof_compaction_preserves_live_aof_without_duplicate_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+
+        let mut ks = Keyspace::new();
+        ks.set(
+            "counter".into(),
+            Bytes::from("10"),
+            None,
+            SetCondition::Always,
+        );
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let mut aof_log =
+            aof::AofLog::new(AofWriter::open(&aof_path).unwrap(), FsyncPolicy::Always, 0);
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                None,
+            ),
+            ShardResponse::Ok
+        ));
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let mut bg = start_bg_save(
+            &ks,
+            Some(&pcfg),
+            Some(&mut aof_log),
+            0,
+            Some(done_tx),
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        let s_new = bg.snapshot_id;
+
+        // Apply post-T0 INCRs (non-idempotent!) so any duplicate record would
+        // double-increment on recovery.
+        bg.capture_key("counter", &ks);
+        ks.incr("counter").unwrap();
+        ks.incr("counter").unwrap();
+        let post = vec![
+            AofRecord::Incr {
+                key: "counter".into(),
+            },
+            AofRecord::Incr {
+                key: "counter".into(),
+            },
+        ];
+        assert!(aof_log.append(&post));
+        bg.extend_post_aof(post);
+
+        // Complete Phase 1 snapshot writer.
+        while let BgSavePhase::Snapshotting(ref s) = bg.phase {
+            if s.writer_tx.is_none() {
+                break;
+            }
+            bg.feed_chunk(&ks);
+            tokio::task::yield_now().await;
+        }
+        let snap_res = match bg.phase {
+            BgSavePhase::Snapshotting(ref mut s) => (&mut s.writer_done).await,
+            _ => unreachable!(),
+        };
+        let compacting = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0)
+            .expect("should enter CompactingAof phase");
+
+        // Simulate ENOSPC failure during Phase 2 `.aof.tmp` compaction.
+        let simulated_enospc = Ok(Err(FormatError::Io(std::io::Error::other(
+            "simulated ENOSPC during compaction",
+        ))));
+        complete_aof_compaction(compacting, simulated_enospc, Some(&mut aof_log), 0);
+
+        let err = done_rx.await.unwrap().unwrap_err();
+        assert!(err.starts_with("ERR aof truncate failed:"), "{err}");
+        // Live AOF must stay healthy (not poisoned by compaction ENOSPC).
+        assert!(!aof_log.failing());
+        // Additional post-failure write still lands cleanly in live AOF.
+        ks.incr("counter").unwrap();
+        assert!(aof_log.append(&[AofRecord::Incr {
+            key: "counter".into()
+        }]));
+        drop(aof_log);
+
+        // Inspect live AOF directly: exactly ONE Checkpoint(s_new) and THREE Incrs.
+        let records = read_aof_records(
+            dir.path(),
+            #[cfg(feature = "encryption")]
+            None,
+        );
+        let cp_count = records
+            .iter()
+            .filter(|r| matches!(r, AofRecord::Checkpoint { snapshot_id } if *snapshot_id == s_new))
+            .count();
+        let incr_count = records
+            .iter()
+            .filter(|r| matches!(r, AofRecord::Incr { key } if key == "counter"))
+            .count();
+        assert_eq!(cp_count, 1, "must not append duplicate Checkpoint(S_new)");
+        assert_eq!(
+            incr_count, 3,
+            "must not duplicate post_snapshot_aof records"
+        );
+
+        // Full recovery restores exact counter = 13 (10 + 3).
+        let mut recovered = Keyspace::new();
+        let res = recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot && res.replayed_aof && !res.stale_aof);
+        assert_eq!(
+            get_string(&mut recovered, "counter"),
+            Some(Bytes::from("13"))
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_save_aborted_after_t0_checkpoint_recovers_all_pre_and_post_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+
+        let mut ks = Keyspace::new();
+        ks.set("k1".into(), Bytes::from("v1"), None, SetCondition::Always);
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let mut aof_log =
+            aof::AofLog::new(AofWriter::open(&aof_path).unwrap(), FsyncPolicy::Always, 0);
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                None,
+            ),
+            ShardResponse::Ok
+        ));
+        let snap_before = std::fs::read(snapshot::snapshot_path(dir.path(), 0)).unwrap();
+
+        // Pre-T0 write after S_old.
+        ks.set("k2".into(), Bytes::from("v2"), None, SetCondition::Always);
+        assert!(aof_log.append(&[set("k2", "v2")]));
+
+        // Start BGSAVE (appends Checkpoint(S_new) to live AOF) then immediately
+        // abort before Finish so `.snap` remains S_old!
+        let bg = start_bg_save(
+            &ks,
+            Some(&pcfg),
+            Some(&mut aof_log),
+            0,
+            None,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        drop(bg);
+
+        // Post-T0 write after unused Checkpoint(S_new).
+        ks.set("k3".into(), Bytes::from("v3"), None, SetCondition::Always);
+        assert!(aof_log.append(&[set("k3", "v3")]));
+        drop(aof_log);
+
+        assert_eq!(
+            std::fs::read(snapshot::snapshot_path(dir.path(), 0)).unwrap(),
+            snap_before
+        );
+
+        let mut recovered = Keyspace::new();
+        let res = recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot && res.replayed_aof && !res.stale_aof);
+        assert_eq!(get_string(&mut recovered, "k1"), Some(Bytes::from("v1")));
+        assert_eq!(get_string(&mut recovered, "k2"), Some(Bytes::from("v2")));
+        assert_eq!(get_string(&mut recovered, "k3"), Some(Bytes::from("v3")));
+    }
+
+    #[tokio::test]
+    async fn bg_save_post_snapshot_aof_cap_skips_compaction_and_recovers_all_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+
+        let mut ks = Keyspace::new();
+        ks.set("base".into(), Bytes::from("t0"), None, SetCondition::Always);
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let mut aof_log =
+            aof::AofLog::new(AofWriter::open(&aof_path).unwrap(), FsyncPolicy::Always, 0);
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                None,
+            ),
+            ShardResponse::Ok
+        ));
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let limits = BgSaveLimits {
+            max_post_aof_bytes: 1024,
+            max_ready_batch_bytes: 1024 * 1024,
+            max_tail_aof_bytes: 512,
+        };
+        let mut bg = start_bg_save_with_limits(
+            &ks,
+            Some(&pcfg),
+            Some(&mut aof_log),
+            0,
+            Some(done_tx),
+            limits,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+
+        // Push >2 KiB of post-T0 writes (exceeding the 1024-byte cap).
+        for i in 0..8 {
+            let key = format!("post:{i}");
+            let val = Bytes::from(vec![b'p'; 256]);
+            ks.set(key.clone(), val.clone(), None, SetCondition::Always);
+            let rec = AofRecord::Set {
+                key,
+                value: val,
+                expire_ms: -1,
+            };
+            assert!(aof_log.append(std::slice::from_ref(&rec)));
+            bg.extend_post_aof([rec]);
+        }
+
+        assert!(
+            bg.compaction_skipped,
+            "exceeding max_post_aof_bytes must mark compaction skipped"
+        );
+        if let BgSavePhase::Snapshotting(ref s) = bg.phase {
+            assert!(s.post_snapshot_aof.is_empty());
+            assert_eq!(s.post_snapshot_aof.capacity(), 0);
+            assert_eq!(s.post_snapshot_aof_bytes, 0);
+        } else {
+            panic!("expected Snapshotting phase");
+        }
+
+        while let BgSavePhase::Snapshotting(ref s) = bg.phase {
+            if s.writer_tx.is_none() {
+                break;
+            }
+            bg.feed_chunk(&ks);
+            tokio::task::yield_now().await;
+        }
+        let snap_res = match bg.phase {
+            BgSavePhase::Snapshotting(ref mut s) => (&mut s.writer_done).await,
+            _ => unreachable!(),
+        };
+        // Skipped compaction finishes immediately without spawning Phase 2.
+        let next = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0);
+        assert!(next.is_none());
+        done_rx.await.unwrap().unwrap();
+        drop(aof_log);
+
+        // Full recovery from `.snap(S_new)` + live AOF loses zero writes.
+        let mut recovered = Keyspace::new();
+        let res = recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot && res.replayed_aof && !res.stale_aof);
+        assert_eq!(get_string(&mut recovered, "base"), Some(Bytes::from("t0")));
+        for i in 0..8 {
+            assert_eq!(
+                get_string(&mut recovered, &format!("post:{i}")),
+                Some(Bytes::from(vec![b'p'; 256]))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_save_tail_aof_cap_during_compaction_cleans_tmp_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+
+        let mut ks = Keyspace::new();
+        ks.set("base".into(), Bytes::from("t0"), None, SetCondition::Always);
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let mut aof_log =
+            aof::AofLog::new(AofWriter::open(&aof_path).unwrap(), FsyncPolicy::Always, 0);
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                None,
+            ),
+            ShardResponse::Ok
+        ));
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let limits = BgSaveLimits {
+            max_post_aof_bytes: 64 * 1024,
+            max_ready_batch_bytes: 64 * 1024,
+            max_tail_aof_bytes: 256,
+        };
+        let mut bg = start_bg_save_with_limits(
+            &ks,
+            Some(&pcfg),
+            Some(&mut aof_log),
+            0,
+            Some(done_tx),
+            limits,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+
+        while let BgSavePhase::Snapshotting(ref s) = bg.phase {
+            if s.writer_tx.is_none() {
+                break;
+            }
+            bg.feed_chunk(&ks);
+            tokio::task::yield_now().await;
+        }
+        let snap_res = match bg.phase {
+            BgSavePhase::Snapshotting(ref mut s) => (&mut s.writer_done).await,
+            _ => unreachable!(),
+        };
+        let mut compacting = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0)
+            .expect("should enter CompactingAof");
+
+        // Push >256 B of T1->T2 tail writes into live AOF + tail buffer.
+        for i in 0..4 {
+            let key = format!("tail:{i}");
+            let val = Bytes::from(vec![b't'; 128]);
+            let rec = AofRecord::Set {
+                key,
+                value: val,
+                expire_ms: -1,
+            };
+            assert!(aof_log.append(std::slice::from_ref(&rec)));
+            compacting.extend_post_aof([rec]);
+        }
+        assert!(compacting.compaction_skipped);
+
+        let comp_res = match compacting.phase {
+            BgSavePhase::CompactingAof(ref mut c) => (&mut c.compactor_done).await,
+            _ => unreachable!(),
+        };
+        complete_aof_compaction(compacting, comp_res, Some(&mut aof_log), 0);
+        done_rx.await.unwrap().unwrap();
+        assert!(!aof_path.with_extension("aof.tmp").exists());
+        drop(aof_log);
+
+        let mut recovered = Keyspace::new();
+        let res = recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot && res.replayed_aof && !res.stale_aof);
+        for i in 0..4 {
+            assert_eq!(
+                get_string(&mut recovered, &format!("tail:{i}")),
+                Some(Bytes::from(vec![b't'; 128]))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_save_ready_batches_cap_aborts_cleanly_preserving_live_snapshot_and_aof() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+
+        let mut ks = Keyspace::new();
+        for i in 0..64 {
+            ks.set(
+                format!("k:{i}"),
+                Bytes::from(vec![b'v'; 512]),
+                None,
+                SetCondition::Always,
+            );
+        }
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let mut aof_log =
+            aof::AofLog::new(AofWriter::open(&aof_path).unwrap(), FsyncPolicy::Always, 0);
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                None,
+            ),
+            ShardResponse::Ok
+        ));
+        let snap_path = snapshot::snapshot_path(dir.path(), 0);
+        let snap_before = std::fs::read(&snap_path).unwrap();
+
+        // Construct a BgSaveState backed by a small unconsumed channel (simulating
+        // a stalled disk writer) so CoW captures spill into `ready_batches`.
+        let s_new = snapshot::generate_snapshot_id();
+        aof_log.anchor_bg_save(s_new, &[]).unwrap();
+        let (writer_tx, _stalled_rx) = mpsc::channel::<SnapshotMsg>(1);
+        let (done_tx, done_rx) = oneshot::channel();
+        let (writer_done_tx, writer_done_rx) = oneshot::channel();
+
+        let mut unemitted = IndexSet::with_hasher(ahash::RandomState::default());
+        for key in ks.iter_live_keys() {
+            unemitted.insert(key.clone());
+        }
+        let mut bg = BgSaveState {
+            phase: BgSavePhase::Snapshotting(Box::new(SnapshottingState {
+                unemitted,
+                flushed_entries: None,
+                batch: Vec::new(),
+                batch_bytes: 0,
+                ready_batches: VecDeque::new(),
+                ready_batch_bytes: 0,
+                writer_tx: Some(writer_tx),
+                finish_pending: false,
+                writer_done: writer_done_rx,
+                schema_records: Vec::new(),
+                post_snapshot_aof: Vec::new(),
+                post_snapshot_aof_bytes: 0,
+                writer_failed: false,
+                aborted_reason: None,
+            })),
+            snapshot_id: s_new,
+            aof_pre_anchored: true,
+            compaction_skipped: false,
+            limits: BgSaveLimits {
+                max_post_aof_bytes: 64 * 1024,
+                max_ready_batch_bytes: 1024,
+                max_tail_aof_bytes: 64 * 1024,
+            },
+            shard_id: 0,
+            done: Some(done_tx),
+        };
+
+        // Trigger CoW captures until `ready_batches` exceeds 1024 bytes.
+        for i in 0..20 {
+            let key = format!("k:{i}");
+            bg.capture_key(&key, &ks);
+            ks.set(
+                key.clone(),
+                Bytes::from("mutated"),
+                None,
+                SetCondition::Always,
+            );
+            assert!(aof_log.append(&[set(&key, "mutated")]));
+        }
+
+        match &bg.phase {
+            BgSavePhase::Snapshotting(s) => {
+                assert!(
+                    s.writer_failed,
+                    "snapshot must abort on CoW buffer overflow"
+                );
+                assert!(s.aborted_reason.is_some());
+                assert!(s.writer_tx.is_none());
+                assert_eq!(s.ready_batch_bytes, 0);
+                assert!(s.ready_batches.is_empty());
+                assert!(s.unemitted.is_empty());
+            }
+            _ => panic!("expected Snapshotting"),
+        }
+
+        // Simulate writer task observing closed channel and exiting with BrokenPipe.
+        let _ = writer_done_tx.send(Err(FormatError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "background snapshot aborted before completion",
+        ))));
+        let res = match bg.phase {
+            BgSavePhase::Snapshotting(ref mut s) => (&mut s.writer_done).await,
+            _ => unreachable!(),
+        };
+        assert!(on_snapshot_completed(bg, res, &ks, Some(&aof_log), 0).is_none());
+        let err = done_rx.await.unwrap().unwrap_err();
+        assert!(err.contains("CoW buffer exceeded memory limit"), "{err}");
+        assert_eq!(std::fs::read(&snap_path).unwrap(), snap_before);
+        drop(aof_log);
+
+        // Existing snapshot + live AOF still recover every mutated and untouched key.
+        let mut recovered = Keyspace::new();
+        let rec = recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(rec.loaded_snapshot && rec.replayed_aof && !rec.stale_aof);
+        assert_eq!(
+            get_string(&mut recovered, "k:0"),
+            Some(Bytes::from("mutated"))
+        );
+        assert_eq!(
+            get_string(&mut recovered, "k:63"),
+            Some(Bytes::from(vec![b'v'; 512]))
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_save_flushdb_moves_owned_entries_without_cloning_into_ready_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+
+        let mut ks = Keyspace::new();
+        const N: usize = 600;
+        for i in 0..N {
+            ks.set(
+                format!("f:{i}"),
+                Bytes::from(vec![b'a'; 1024]),
+                None,
+                SetCondition::Always,
+            );
+        }
+        ks.rpush("l:0", &[Bytes::from("x"), Bytes::from("y")])
+            .unwrap();
+        ks.hset("h:0", &[("field".into(), Bytes::from("val"))])
+            .unwrap();
+
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        let mut aof_log =
+            aof::AofLog::new(AofWriter::open(&aof_path).unwrap(), FsyncPolicy::Always, 0);
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                None,
+            ),
+            ShardResponse::Ok
+        ));
+
+        // Tiny ready_batch cap (4 KiB vs >600 KiB keyspace): synchronous cloning
+        // into ready_batches on FLUSHDB would blow past this cap by >150x!
+        let (done_tx, done_rx) = oneshot::channel();
+        let limits = BgSaveLimits {
+            max_post_aof_bytes: 1024 * 1024,
+            max_ready_batch_bytes: 4096,
+            max_tail_aof_bytes: 1024 * 1024,
+        };
+        let mut bg = start_bg_save_with_limits(
+            &ks,
+            Some(&pcfg),
+            Some(&mut aof_log),
+            0,
+            Some(done_tx),
+            limits,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+
+        // Execute FLUSHDB path: move EntryMap in O(1) into `bg.flushed_entries`.
+        assert!(bg.needs_flush_take());
+        let old = ks.take_entries_for_flush();
+        bg.install_flushed_entries(old);
+        assert!(ks.is_empty());
+        assert!(!bg.needs_cow());
+        assert!(aof_log.append(&[AofRecord::FlushAll]));
+        bg.extend_post_aof([AofRecord::FlushAll]);
+
+        // Zero bytes queued in ready_batches!
+        if let BgSavePhase::Snapshotting(ref s) = bg.phase {
+            assert!(s.ready_batches.is_empty());
+            assert_eq!(s.ready_batch_bytes, 0);
+            assert!(s.flushed_entries.is_some());
+        } else {
+            panic!("expected Snapshotting");
+        }
+
+        // Recreate a key that existed at T0 BEFORE draining `flushed_entries`:
+        // capture_key must be a no-op so T0 value in `flushed_entries` stays intact!
+        bg.capture_key("f:0", &ks);
+        ks.set(
+            "f:0".into(),
+            Bytes::from("post_flush"),
+            None,
+            SetCondition::Always,
+        );
+        let post_set = set("f:0", "post_flush");
+        assert!(aof_log.append(std::slice::from_ref(&post_set)));
+        bg.extend_post_aof([post_set]);
+
+        // Drain cooperatively and complete both phases cleanly.
+        bg.finish_on_shutdown(&ks, Some(&mut aof_log), 0).await;
+        done_rx.await.unwrap().unwrap();
+        drop(aof_log);
+
+        // Snapshot MUST contain all N + 2 original T0 entries (with original f:0).
+        let snap = read_snapshot_map(
+            dir.path(),
+            #[cfg(feature = "encryption")]
+            None,
+        );
+        assert_eq!(snap.len(), N + 2);
+        assert_eq!(
+            snap.get("f:0"),
+            Some(&SnapValue::String(Bytes::from(vec![b'a'; 1024])))
+        );
+
+        // Recovery replays FlushAll + SET f:0 post_flush -> exact live state!
+        let mut recovered = Keyspace::new();
+        let res = recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot && res.replayed_aof && !res.stale_aof);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            get_string(&mut recovered, "f:0"),
+            Some(Bytes::from("post_flush"))
+        );
+    }
+
+    #[tokio::test]
+    async fn bg_save_concurrent_tail_writes_during_offthread_aof_compaction_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: Some(ember_persistence::encryption::EncryptionKey::from_bytes(
+                [0x4E; 32],
+            )),
+        };
+
+        let mut ks = Keyspace::new();
+        ks.set("t0".into(), Bytes::from("v0"), None, SetCondition::Always);
+        let aof_path = ember_persistence::aof::aof_path(dir.path(), 0);
+        #[cfg(feature = "encryption")]
+        let writer =
+            AofWriter::open_encrypted_for_shard(&aof_path, pcfg.encryption_key.clone().unwrap(), 0)
+                .unwrap();
+        #[cfg(not(feature = "encryption"))]
+        let writer = AofWriter::open(&aof_path).unwrap();
+        let mut aof_log = aof::AofLog::new(writer, FsyncPolicy::Always, 0);
+        assert!(matches!(
+            handle_snapshot(
+                &ks,
+                Some(&pcfg),
+                Some(&mut aof_log),
+                0,
+                #[cfg(feature = "protobuf")]
+                None,
+            ),
+            ShardResponse::Ok
+        ));
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let mut bg = start_bg_save(
+            &ks,
+            Some(&pcfg),
+            Some(&mut aof_log),
+            0,
+            Some(done_tx),
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+
+        // T0..T1 write
+        let w1 = set("t0_t1", "v1");
+        assert!(aof_log.append(std::slice::from_ref(&w1)));
+        bg.extend_post_aof([w1]);
+
+        while let BgSavePhase::Snapshotting(ref s) = bg.phase {
+            if s.writer_tx.is_none() {
+                break;
+            }
+            bg.feed_chunk(&ks);
+            tokio::task::yield_now().await;
+        }
+        let snap_res = match bg.phase {
+            BgSavePhase::Snapshotting(ref mut s) => (&mut s.writer_done).await,
+            _ => unreachable!(),
+        };
+        let mut compacting = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0)
+            .expect("should enter CompactingAof");
+
+        // T1..T2 tail writes arriving while `.aof.tmp` stages off-thread!
+        let w2 = set("t1_t2", "v2");
+        assert!(aof_log.append(std::slice::from_ref(&w2)));
+        compacting.extend_post_aof([w2]);
+
+        let comp_res = match compacting.phase {
+            BgSavePhase::CompactingAof(ref mut c) => (&mut c.compactor_done).await,
+            _ => unreachable!(),
+        };
+        complete_aof_compaction(compacting, comp_res, Some(&mut aof_log), 0);
+        done_rx.await.unwrap().unwrap();
+
+        // Post-T2 write into newly installed encrypted/plaintext AOF.
+        let w3 = set("post_t2", "v3");
+        assert!(aof_log.append(&[w3]));
+        drop(aof_log);
+
+        let mut recovered = Keyspace::new();
+        let res = recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot && res.replayed_aof && !res.stale_aof);
+        assert_eq!(get_string(&mut recovered, "t0"), Some(Bytes::from("v0")));
+        assert_eq!(get_string(&mut recovered, "t0_t1"), Some(Bytes::from("v1")));
+        assert_eq!(get_string(&mut recovered, "t1_t2"), Some(Bytes::from("v2")));
+        assert_eq!(
+            get_string(&mut recovered, "post_t2"),
+            Some(Bytes::from("v3"))
+        );
     }
 }

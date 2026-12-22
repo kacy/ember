@@ -325,8 +325,11 @@ pub(crate) struct ServerContext {
     /// Keyspace notification event flags. 0 = disabled (zero overhead on the hot path).
     /// Updated atomically when CONFIG SET notify-keyspace-events is called.
     pub(crate) keyspace_event_flags: AtomicU32,
-    /// Level-triggered shutdown signal shared across connections and blocking commands.
+    /// Level-triggered phase-1 shutdown signal shared across connections and blocking commands.
     pub(crate) shutdown: watch::Receiver<bool>,
+    /// Level-triggered phase-2 shutdown signal sent to shard tasks after listeners
+    /// and in-flight connections have drained.
+    pub(crate) shard_shutdown: watch::Receiver<bool>,
     /// Notified whenever `connections_active` drops to 0 so graceful shutdown
     /// can drain connections promptly before stopping shard tasks.
     pub(crate) connections_drained: Arc<tokio::sync::Notify>,
@@ -341,6 +344,13 @@ impl ServerContext {
     /// Resolves once server shutdown is signaled (or the shutdown sender drops).
     pub(crate) async fn wait_shutdown(&self) {
         let mut rx = self.shutdown.clone();
+        wait_shutdown(&mut rx).await;
+    }
+
+    /// Resolves once phase-2 shard shutdown is signaled (after listeners and
+    /// active connections have drained, or when the sender drops).
+    pub(crate) async fn wait_shard_shutdown(&self) {
+        let mut rx = self.shard_shutdown.clone();
         wait_shutdown(&mut rx).await;
     }
 
@@ -499,6 +509,18 @@ impl ServerContext {
     #[cfg(test)]
     pub(crate) fn test_default(acl: SharedAclState) -> Arc<Self> {
         let (_shutdown_tx, shutdown) = watch::channel(false);
+        let (_shard_shutdown_tx, shard_shutdown) = watch::channel(false);
+        Self::test_with_shutdown(acl, shutdown, shard_shutdown)
+    }
+
+    /// Builds a minimal [`ServerContext`] for unit tests with explicit phase-1
+    /// and phase-2 shutdown receivers.
+    #[cfg(test)]
+    pub(crate) fn test_with_shutdown(
+        acl: SharedAclState,
+        shutdown: watch::Receiver<bool>,
+        shard_shutdown: watch::Receiver<bool>,
+    ) -> Arc<Self> {
         let cfg = crate::config::EmberConfig::default();
         let limits = cfg.connection_limits().unwrap();
         Arc::new(Self {
@@ -532,6 +554,7 @@ impl ServerContext {
             clients: Mutex::new(HashMap::new()),
             keyspace_event_flags: AtomicU32::new(0),
             shutdown,
+            shard_shutdown,
             connections_drained: Arc::new(tokio::sync::Notify::new()),
             shard_exit: Arc::new(tokio::sync::Notify::new()),
             reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
@@ -889,7 +912,7 @@ pub(crate) async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Erro
     // second-phase shutdown signal sent to shard tasks only after listeners and
     // in-flight connections have drained, allowing shards to finish in-flight
     // background snapshots cleanly before exiting
-    let (shard_shutdown_tx, _shard_shutdown_rx) = watch::channel(false);
+    let (shard_shutdown_tx, shard_shutdown) = watch::channel(false);
     let acceptors_stopped = Arc::new(AcceptorShutdownTracker::new());
 
     let replica_tracker = Arc::new(ReplicaTracker::new());
@@ -945,6 +968,7 @@ pub(crate) async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Erro
         clients: Mutex::new(HashMap::new()),
         keyspace_event_flags: AtomicU32::new(initial_kn_flags),
         shutdown: shutdown.clone(),
+        shard_shutdown: shard_shutdown.clone(),
         connections_drained: Arc::new(tokio::sync::Notify::new()),
         shard_exit: Arc::new(tokio::sync::Notify::new()),
         reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),

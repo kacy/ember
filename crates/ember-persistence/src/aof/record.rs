@@ -323,6 +323,133 @@ pub enum AofRecord {
 }
 
 impl AofRecord {
+    /// Estimates the in-memory footprint (struct + heap allocations) of this
+    /// record in bytes, used to bound in-flight background snapshot AOF buffers.
+    pub fn estimated_bytes(&self) -> usize {
+        let base = std::mem::size_of::<Self>();
+        let extra = match self {
+            AofRecord::Del { key }
+            | AofRecord::LPop { key }
+            | AofRecord::RPop { key }
+            | AofRecord::Persist { key }
+            | AofRecord::Incr { key }
+            | AofRecord::Decr { key }
+            | AofRecord::Expire { key, .. }
+            | AofRecord::Pexpire { key, .. }
+            | AofRecord::Pexpireat { key, .. }
+            | AofRecord::IncrBy { key, .. }
+            | AofRecord::DecrBy { key, .. }
+            | AofRecord::LTrim { key, .. }
+            | AofRecord::SetBit { key, .. } => key.len(),
+            AofRecord::Set { key, value, .. }
+            | AofRecord::SetExpireAt { key, value, .. }
+            | AofRecord::LSet { key, value, .. }
+            | AofRecord::LRem { key, value, .. }
+            | AofRecord::Append { key, value }
+            | AofRecord::SetRange { key, value, .. } => key.len().saturating_add(value.len()),
+            AofRecord::LPush { key, values } | AofRecord::RPush { key, values } => {
+                let items: usize = values
+                    .iter()
+                    .map(|v| v.len().saturating_add(std::mem::size_of::<Bytes>()))
+                    .fold(0usize, usize::saturating_add);
+                key.len().saturating_add(items)
+            }
+            AofRecord::LInsert {
+                key, pivot, value, ..
+            } => key
+                .len()
+                .saturating_add(pivot.len())
+                .saturating_add(value.len()),
+            AofRecord::ZAdd { key, members } => {
+                let items: usize = members
+                    .iter()
+                    .map(|(_, m)| m.len().saturating_add(std::mem::size_of::<(f64, String)>()))
+                    .fold(0usize, usize::saturating_add);
+                key.len().saturating_add(items)
+            }
+            AofRecord::ZRem { key, members }
+            | AofRecord::SAdd { key, members }
+            | AofRecord::SRem { key, members } => {
+                let items: usize = members
+                    .iter()
+                    .map(|m| m.len().saturating_add(std::mem::size_of::<String>()))
+                    .fold(0usize, usize::saturating_add);
+                key.len().saturating_add(items)
+            }
+            AofRecord::HSet { key, fields } => {
+                let items: usize = fields
+                    .iter()
+                    .map(|(f, v)| {
+                        f.len()
+                            .saturating_add(v.len())
+                            .saturating_add(std::mem::size_of::<(String, Bytes)>())
+                    })
+                    .fold(0usize, usize::saturating_add);
+                key.len().saturating_add(items)
+            }
+            AofRecord::HDel { key, fields } => {
+                let items: usize = fields
+                    .iter()
+                    .map(|f| f.len().saturating_add(std::mem::size_of::<String>()))
+                    .fold(0usize, usize::saturating_add);
+                key.len().saturating_add(items)
+            }
+            AofRecord::HIncrBy { key, field, .. } => key.len().saturating_add(field.len()),
+            AofRecord::BitOp { dest, keys, .. } => {
+                let items: usize = keys
+                    .iter()
+                    .map(|k| k.len().saturating_add(std::mem::size_of::<String>()))
+                    .fold(0usize, usize::saturating_add);
+                dest.len().saturating_add(items)
+            }
+            AofRecord::Rename { key, newkey } => key.len().saturating_add(newkey.len()),
+            AofRecord::Copy {
+                source,
+                destination,
+                ..
+            } => source.len().saturating_add(destination.len()),
+            AofRecord::FlushAll | AofRecord::Checkpoint { .. } => 0,
+            AofRecord::Restore { key, data, .. } => key.len().saturating_add(data.len()),
+            #[cfg(feature = "vector")]
+            AofRecord::VAdd {
+                key,
+                element,
+                vector,
+                ..
+            } => key
+                .len()
+                .saturating_add(element.len())
+                .saturating_add(vector.len().saturating_mul(std::mem::size_of::<f32>())),
+            #[cfg(feature = "vector")]
+            AofRecord::VRem { key, element } => key.len().saturating_add(element.len()),
+            #[cfg(feature = "protobuf")]
+            AofRecord::ProtoSet {
+                key,
+                type_name,
+                data,
+                ..
+            } => key
+                .len()
+                .saturating_add(type_name.len())
+                .saturating_add(data.len()),
+            #[cfg(feature = "protobuf")]
+            AofRecord::ProtoRegister { name, descriptor } => {
+                name.len().saturating_add(descriptor.len())
+            }
+            AofRecord::PfAdd { key, elements } => {
+                let items: usize = elements
+                    .iter()
+                    .map(|e| e.len().saturating_add(std::mem::size_of::<Bytes>()))
+                    .fold(0usize, usize::saturating_add);
+                key.len().saturating_add(items)
+            }
+            AofRecord::PfSetRegisters { key, registers } => {
+                key.len().saturating_add(registers.len())
+            }
+        };
+        base.saturating_add(extra)
+    }
+
     /// Appends this record's binary encoding (`[tag][payload...]`, without framing)
     /// directly into `buf`.
     pub fn encode_into(&self, buf: &mut Vec<u8>) -> Result<(), FormatError> {

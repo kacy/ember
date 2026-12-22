@@ -1,5 +1,5 @@
 .PHONY: build release test fmt fmt-check clippy check clean docker-build docker-run \
-       release-patch release-minor release-major github-release \
+       release-patch release-minor release-major \
        publish publish-dry-run bench bench-core bench-protocol bench-compare bench-quick \
        bench-memory bench-full \
        helm-lint helm-template proto-gen proto-go proto-py proto-ts \
@@ -80,17 +80,24 @@ bench-full:
 #   make release-patch   # 0.1.0 -> 0.1.1
 #   make release-minor   # 0.1.0 -> 0.2.0
 #   make release-major   # 0.1.0 -> 1.0.0
-#   make github-release  # create a github release for the current version
+#
+# pushing the v* tag triggers .github/workflows/release.yml to build release
+# binaries, publish Docker images, create the GitHub Release, and publish emberdb.
 
 define do-release
 	@echo "bumping version: $(VERSION) -> $(1)"
-	@sed 's/^version = "$(VERSION)"/version = "$(1)"/' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+	@sed \
+		-e 's/^version = "[^"]*"/version = "$(1)"/' \
+		-e 's/^\([a-z0-9_-]* = { version = \)"[^"]*"\(, path = "crates\/\)/\1"$(1)"\2/' \
+		Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+	@sed 's/^appVersion: "[^"]*"/appVersion: "$(1)"/' \
+		helm/ember/Chart.yaml > helm/ember/Chart.yaml.tmp && mv helm/ember/Chart.yaml.tmp helm/ember/Chart.yaml
 	@$(MAKE) check
-	git add Cargo.toml Cargo.lock
+	git add Cargo.toml Cargo.lock helm/ember/Chart.yaml
 	git commit -m "release: v$(1)"
 	git tag -a "v$(1)" -m "v$(1)"
 	@echo ""
-	@echo "tagged v$(1). push with:"
+	@echo "tagged v$(1). push with (triggers GitHub Release workflow):"
 	@echo "  git push && git push --tags"
 endef
 
@@ -105,9 +112,6 @@ release-minor:
 release-major:
 	$(eval V := $(subst ., ,$(VERSION)))
 	$(call do-release,$(shell expr $(word 1,$(V)) + 1).0.0)
-
-github-release:
-	gh release create "v$(VERSION)" --title "v$(VERSION)" --generate-notes
 
 # --- crates.io publishing ---
 #
@@ -126,10 +130,7 @@ CRATES_ORDER = ember-persistence ember-protocol ember-cluster emberkv-core ember
 
 publish-dry-run:
 	@echo "dry run: checking all crates can be packaged..."
-	@for crate in $(CRATES_ORDER); do \
-		echo "  checking $$crate..."; \
-		cargo publish --dry-run -p $$crate || exit 1; \
-	done
+	cargo publish --workspace --dry-run
 	@echo "all crates passed dry run"
 
 publish:
@@ -148,6 +149,7 @@ publish:
 # --- proto ---
 
 proto-gen:
+	mkdir -p crates/ember-server/proto/ember/v1 && cp proto/ember/v1/ember.proto crates/ember-server/proto/ember/v1/ember.proto
 	cargo build -p ember-server --features grpc
 
 proto-go:

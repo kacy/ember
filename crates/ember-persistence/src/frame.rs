@@ -129,6 +129,38 @@ impl Codec {
         }
     }
 
+    /// Returns the next encrypted frame position (0 for plaintext/locked codecs).
+    /// Paired with [`rewind_to`](Self::rewind_to) to roll back multi-record
+    /// encoding into a pending buffer if a later record fails.
+    pub(crate) fn position(&self) -> u64 {
+        #[cfg(feature = "encryption")]
+        {
+            match self {
+                Codec::Encrypted { next, .. } => *next,
+                Codec::Plain | Codec::LockedNeedsRewrite => 0,
+            }
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            0
+        }
+    }
+
+    /// Rewinds the encrypted frame position to a snapshot captured by
+    /// [`position`](Self::position) before a failed multi-record write.
+    pub(crate) fn rewind_to(&mut self, pos: u64) {
+        #[cfg(feature = "encryption")]
+        {
+            if let Codec::Encrypted { next, .. } = self {
+                *next = pos;
+            }
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            let _ = pos;
+        }
+    }
+
     #[cfg(all(test, feature = "encryption"))]
     pub(crate) fn set_next_for_test(&mut self, value: u64) {
         if let Codec::Encrypted { next, .. } = self {

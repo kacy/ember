@@ -2,19 +2,28 @@
 //!
 //! Rotates all encrypted snapshot (`shard-{id}.snap`) and AOF (`shard-{id}.aof`)
 //! files in a data directory from an old master key to a new master key using a
-//! two-phase protocol:
+//! crash-safe, resumable two-phase protocol:
 //!
 //! 1. **Stage & verify:** Every file is decrypted and fully validated under
 //!    `old_key`, re-encrypted with a fresh random salt under `new_key` into a
 //!    sibling `*.rotate.tmp` file (preserving each snapshot's `snapshot_id` and
 //!    upgrading legacy v6 encrypted AOFs to v7 shard-bound AOFs), fsynced, and
 //!    read back end-to-end under `new_key` to confirm decryptability and
-//!    entry/record count parity. Any failure in Phase 1 deletes all staged
-//!    `*.rotate.tmp` files and leaves the live files untouched.
-//! 2. **Atomic swap:** Every verified `*.rotate.tmp` file is atomically renamed
-//!    over its live target and the data directory is fsynced.
+//!    entry/record count parity. Once every staged file is verified, a
+//!    CRC-protected commit journal (`.rotate-commit.journal`) listing all swaps
+//!    is atomically written and fsynced alongside `data_dir`. Any failure
+//!    before the commit journal is durable deletes all staged `*.rotate.tmp`
+//!    files and leaves the live files untouched.
+//! 2. **Atomic swap (resumable):** [`StageGuard`] is disarmed once the commit
+//!    journal is durable so a mid-swap failure never deletes remaining verified
+//!    `*.rotate.tmp` files. Every staged file is atomically renamed over its
+//!    live target, `data_dir` is fsynced, the commit journal is removed, and
+//!    `data_dir` is fsynced again. If a crash or I/O error interrupts Phase 2,
+//!    normal server startup refuses to open `data_dir` while the commit journal
+//!    is present, and re-running [`rotate_data_dir`] validates the journal and
+//!    idempotently finishes all remaining swaps.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -29,8 +38,19 @@ use crate::frame::{self, Frame};
 use crate::manifest::MANIFEST_FILE;
 use crate::snapshot::{self, SnapshotReader};
 
+pub use crate::format::ROTATE_JOURNAL_FILE;
+
 /// Suffix appended to staged temporary files during Phase 1.
 const ROTATE_TMP_SUFFIX: &str = ".rotate.tmp";
+
+/// Sibling temporary file used to atomically write [`ROTATE_JOURNAL_FILE`].
+const ROTATE_JOURNAL_TMP_FILE: &str = ".rotate-commit.journal.tmp";
+
+/// Header line identifying version 1 of the offline key-rotation commit journal.
+const JOURNAL_MAGIC: &str = "EMBER-ROTATE-JOURNAL-V1";
+
+/// Maximum accepted commit journal size in bytes (16 MiB).
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Summary of a completed key rotation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +123,27 @@ pub enum RotationError {
         #[source]
         source: io::Error,
     },
+
+    /// The rotation commit journal is missing required fields, corrupted, or
+    /// inconsistent with `data_dir`.
+    #[error("invalid key-rotation commit journal {}: {reason}", path.display())]
+    Journal { path: PathBuf, reason: String },
+}
+
+/// File-kind-specific verification metadata recorded in the commit journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JournalEntryKind {
+    Snapshot { entry_count: u32, snapshot_id: u64 },
+    Aof { record_count: u64 },
+}
+
+/// One planned atomic `(tmp -> target)` swap recorded in [`ROTATE_JOURNAL_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JournalEntry {
+    shard_id: u16,
+    tmp_name: String,
+    target_name: String,
+    kind: JournalEntryKind,
 }
 
 /// Discovered persistence files in a data directory, sorted by shard ID.
@@ -145,29 +186,61 @@ impl Drop for StageGuard {
 }
 
 /// Rotates all encrypted snapshot and AOF files in `data_dir` from `old_key`
-/// to `new_key` using a crash-safe two-phase commit.
+/// to `new_key` using a crash-safe, resumable two-phase commit.
 ///
 /// The caller must ensure no `ember-server` instance holds `data_dir` open
 /// while rotation runs.
 ///
-/// # Phase 1 (Stage & Verify)
+/// # Phase 1 (Stage, Verify & Commit Journal)
 /// Every discovered `shard-*.snap` and `shard-*.aof` is decrypted and verified
 /// with `old_key`, written to a sibling `*.rotate.tmp` file with a fresh random
 /// salt under `new_key`, fsynced, and read back end-to-end under `new_key`.
 /// Snapshot `snapshot_id`s are preserved verbatim so AOF `Checkpoint` records
 /// remain valid; legacy v6 encrypted AOFs are upgraded to v7 shard-bound AOFs.
-/// Any error removes all `*.rotate.tmp` files and leaves `data_dir` untouched.
+/// Once every staged file is verified, [`ROTATE_JOURNAL_FILE`] is written
+/// atomically and fsynced alongside `data_dir`. Any error before the commit
+/// journal is durable removes all `*.rotate.tmp` files and leaves `data_dir`
+/// untouched.
 ///
-/// # Phase 2 (Atomic Swap)
-/// Every verified `*.rotate.tmp` file is atomically renamed over its live
-/// target and `data_dir` is fsynced on Unix.
+/// # Phase 2 (Resumable Atomic Swap)
+/// [`StageGuard`] is disarmed before the first rename so a mid-swap failure
+/// never deletes remaining verified `*.rotate.tmp` files. Every staged file is
+/// atomically renamed over its live target, `data_dir` is fsynced, the commit
+/// journal is removed, and `data_dir` is fsynced again.
+///
+/// If [`ROTATE_JOURNAL_FILE`] already exists on entry (from an interrupted
+/// Phase 2 swap), this function validates the journal, verifies every file
+/// under `new_key`, finishes any remaining renames idempotently, and removes
+/// the journal.
 pub fn rotate_data_dir(
     data_dir: &Path,
     old_key: &EncryptionKey,
     new_key: &EncryptionKey,
 ) -> Result<RotationReport, RotationError> {
+    rotate_data_dir_with_renamer(data_dir, old_key, new_key, |from, to| fs::rename(from, to))
+}
+
+/// Internal implementation of [`rotate_data_dir`] parameterized by `rename_fn`
+/// so tests can deterministically inject mid-Phase-2 rename failures.
+fn rotate_data_dir_with_renamer(
+    data_dir: &Path,
+    old_key: &EncryptionKey,
+    new_key: &EncryptionKey,
+    mut rename_fn: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<RotationReport, RotationError> {
     if old_key.ct_eq(new_key) {
         return Err(RotationError::SameKey);
+    }
+
+    ensure_data_dir(data_dir)?;
+
+    if let Some(journal_path) =
+        format::pending_rotation_journal(data_dir).map_err(|source| RotationError::DataDir {
+            path: data_dir.join(ROTATE_JOURNAL_FILE),
+            source,
+        })?
+    {
+        return resume_rotation(data_dir, &journal_path, new_key, rename_fn);
     }
 
     let discovered = discover_files(data_dir)?;
@@ -179,40 +252,376 @@ pub fn rotate_data_dir(
     }
 
     let mut guard = StageGuard::new();
-    let mut swaps: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(total_files);
+    let mut entries: Vec<JournalEntry> = Vec::with_capacity(total_files);
 
     // Phase 1: stage and read-back verify every snapshot and AOF before any rename.
     for (shard_id, snap_path) in &discovered.snapshots {
         let tmp_path = rotate_tmp_path(snap_path);
         guard.track(tmp_path.clone());
-        let entries = stage_and_verify_snapshot(snap_path, &tmp_path, *shard_id, old_key, new_key)?;
+        let (entry_count, snapshot_id) =
+            stage_and_verify_snapshot(snap_path, &tmp_path, *shard_id, old_key, new_key)?;
         report.snapshots_rotated += 1;
-        report.entries_rotated += entries;
-        swaps.push((tmp_path, snap_path.clone()));
+        report.entries_rotated += u64::from(entry_count);
+        let target_name = format!("shard-{shard_id}.snap");
+        entries.push(JournalEntry {
+            shard_id: *shard_id,
+            tmp_name: format!("{target_name}{ROTATE_TMP_SUFFIX}"),
+            target_name,
+            kind: JournalEntryKind::Snapshot {
+                entry_count,
+                snapshot_id,
+            },
+        });
     }
 
     for (shard_id, aof_path) in &discovered.aofs {
         let tmp_path = rotate_tmp_path(aof_path);
         guard.track(tmp_path.clone());
-        let records = stage_and_verify_aof(aof_path, &tmp_path, *shard_id, old_key, new_key)?;
+        let record_count = stage_and_verify_aof(aof_path, &tmp_path, *shard_id, old_key, new_key)?;
         report.aofs_rotated += 1;
-        report.records_rotated += records;
-        swaps.push((tmp_path, aof_path.clone()));
+        report.records_rotated += record_count;
+        let target_name = format!("shard-{shard_id}.aof");
+        entries.push(JournalEntry {
+            shard_id: *shard_id,
+            tmp_name: format!("{target_name}{ROTATE_TMP_SUFFIX}"),
+            target_name,
+            kind: JournalEntryKind::Aof { record_count },
+        });
     }
 
+    // Commit point: persist and fsync the commit journal listing every swap,
+    // plus fsync the directory so both staged files and the journal are durable.
+    // If writing the journal fails, `guard` is still armed and cleans up all
+    // staged files leaving `data_dir` untouched.
+    let journal_path = data_dir.join(ROTATE_JOURNAL_FILE);
+    write_commit_journal(data_dir, &journal_path, &entries)?;
+
+    // Disarm StageGuard BEFORE entering Phase 2 so a mid-swap rename error on
+    // file `k >= 1` never deletes the remaining verified `*.rotate.tmp` files.
+    guard.disarm();
+
     // Phase 2: atomically swap every verified staged file over its live target.
-    for (tmp_path, target_path) in &swaps {
-        fs::rename(tmp_path, target_path).map_err(|source| RotationError::Swap {
+    for entry in &entries {
+        let tmp_path = data_dir.join(&entry.tmp_name);
+        let target_path = data_dir.join(&entry.target_name);
+        rename_fn(&tmp_path, &target_path).map_err(|source| RotationError::Swap {
+            path: target_path,
+            source,
+        })?;
+    }
+
+    finalize_commit_journal(data_dir, &journal_path)?;
+
+    Ok(report)
+}
+
+/// Resumes an interrupted Phase 2 key rotation described by `journal_path`.
+///
+/// Validates the journal checksum and entries, verifies every remaining staged
+/// file and every already-swapped target file under `new_key` BEFORE mutating
+/// disk state, finishes all remaining renames, fsyncs `data_dir`, and removes
+/// the commit journal.
+fn resume_rotation(
+    data_dir: &Path,
+    journal_path: &Path,
+    new_key: &EncryptionKey,
+    mut rename_fn: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<RotationReport, RotationError> {
+    let entries = read_commit_journal(journal_path)?;
+
+    let mut snapshots = Vec::new();
+    let mut aofs = Vec::new();
+    for entry in &entries {
+        let target_path = data_dir.join(&entry.target_name);
+        match entry.kind {
+            JournalEntryKind::Snapshot { .. } => snapshots.push((entry.shard_id, target_path)),
+            JournalEntryKind::Aof { .. } => aofs.push((entry.shard_id, target_path)),
+        }
+    }
+    validate_manifest(data_dir, &snapshots, &aofs)?;
+
+    let mut report = RotationReport::default();
+    let mut remaining_swaps: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    // Verify every entry under `new_key` before performing any remaining rename
+    // so a wrong `new_key` or damaged staged file aborts without further changes.
+    for entry in &entries {
+        let tmp_path = data_dir.join(&entry.tmp_name);
+        let target_path = data_dir.join(&entry.target_name);
+        let tmp_exists = match fs::metadata(&tmp_path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(RotationError::Journal {
+                        path: journal_path.to_path_buf(),
+                        reason: format!("staged path {} is not a regular file", tmp_path.display()),
+                    });
+                }
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(source) => {
+                return Err(RotationError::DataDir {
+                    path: tmp_path,
+                    source,
+                });
+            }
+        };
+
+        let path_to_verify = if tmp_exists { &tmp_path } else { &target_path };
+
+        match entry.kind {
+            JournalEntryKind::Snapshot {
+                entry_count,
+                snapshot_id,
+            } => {
+                verify_staged_snapshot(
+                    &target_path,
+                    path_to_verify,
+                    entry.shard_id,
+                    entry_count,
+                    snapshot_id,
+                    new_key,
+                )?;
+                report.snapshots_rotated += 1;
+                report.entries_rotated += u64::from(entry_count);
+            }
+            JournalEntryKind::Aof { record_count } => {
+                verify_staged_aof(
+                    &target_path,
+                    path_to_verify,
+                    entry.shard_id,
+                    record_count,
+                    new_key,
+                )?;
+                report.aofs_rotated += 1;
+                report.records_rotated += record_count;
+            }
+        }
+
+        if tmp_exists {
+            remaining_swaps.push((tmp_path, target_path));
+        }
+    }
+
+    for (tmp_path, target_path) in &remaining_swaps {
+        rename_fn(tmp_path, target_path).map_err(|source| RotationError::Swap {
             path: target_path.clone(),
             source,
         })?;
     }
 
-    // All staged files have replaced their targets; disarm cleanup before directory sync.
-    guard.disarm();
-    sync_dir(data_dir)?;
+    finalize_commit_journal(data_dir, journal_path)?;
 
     Ok(report)
+}
+
+/// Fsyncs `data_dir` after all renames complete, removes the commit journal,
+/// and fsyncs `data_dir` again so journal removal is durable.
+fn finalize_commit_journal(data_dir: &Path, journal_path: &Path) -> Result<(), RotationError> {
+    sync_dir(data_dir)?;
+    fs::remove_file(journal_path).map_err(|source| RotationError::Swap {
+        path: journal_path.to_path_buf(),
+        source,
+    })?;
+    sync_dir(data_dir)?;
+    Ok(())
+}
+
+/// Encodes `entries` with a trailing CRC32 checksum, atomically writes and
+/// fsyncs [`ROTATE_JOURNAL_FILE`], and fsyncs `data_dir`.
+fn write_commit_journal(
+    data_dir: &Path,
+    journal_path: &Path,
+    entries: &[JournalEntry],
+) -> Result<(), RotationError> {
+    let mut body = String::with_capacity(64 + entries.len() * 64);
+    body.push_str(JOURNAL_MAGIC);
+    body.push('\n');
+    for entry in entries {
+        match entry.kind {
+            JournalEntryKind::Snapshot {
+                entry_count,
+                snapshot_id,
+            } => {
+                body.push_str(&format!(
+                    "snap {} {} {} {} {}\n",
+                    entry.shard_id, entry.tmp_name, entry.target_name, entry_count, snapshot_id
+                ));
+            }
+            JournalEntryKind::Aof { record_count } => {
+                body.push_str(&format!(
+                    "aof {} {} {} {}\n",
+                    entry.shard_id, entry.tmp_name, entry.target_name, record_count
+                ));
+            }
+        }
+    }
+    let crc = format::crc32(body.as_bytes());
+    body.push_str(&format!("crc32={crc:08x}\n"));
+
+    let tmp_path = data_dir.join(ROTATE_JOURNAL_TMP_FILE);
+    format::write_atomic_private(journal_path, &tmp_path, body.as_bytes()).map_err(|source| {
+        RotationError::Swap {
+            path: journal_path.to_path_buf(),
+            source,
+        }
+    })?;
+    sync_dir(data_dir)?;
+    Ok(())
+}
+
+/// Reads, checksum-verifies, and strictly parses [`ROTATE_JOURNAL_FILE`].
+fn read_commit_journal(journal_path: &Path) -> Result<Vec<JournalEntry>, RotationError> {
+    let journal_err = |reason: String| RotationError::Journal {
+        path: journal_path.to_path_buf(),
+        reason,
+    };
+
+    let meta = fs::metadata(journal_path).map_err(|source| RotationError::DataDir {
+        path: journal_path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(journal_err("commit journal is not a regular file".into()));
+    }
+    if meta.len() > MAX_JOURNAL_BYTES {
+        return Err(journal_err(format!(
+            "commit journal size {} exceeds maximum {MAX_JOURNAL_BYTES}",
+            meta.len()
+        )));
+    }
+
+    let raw = fs::read_to_string(journal_path)
+        .map_err(|e| journal_err(format!("failed to read journal: {e}")))?;
+
+    let trimmed_end = raw.trim_end_matches('\n');
+    let Some(crc_pos) = trimmed_end.rfind("\ncrc32=") else {
+        return Err(journal_err("missing trailing crc32 checksum line".into()));
+    };
+    let body = &raw[..crc_pos + 1];
+    let crc_line = &trimmed_end[crc_pos + 1..];
+    let Some(hex) = crc_line.strip_prefix("crc32=") else {
+        return Err(journal_err("malformed crc32 checksum line".into()));
+    };
+    if hex.len() != 8 {
+        return Err(journal_err(format!("malformed crc32 checksum '{hex}'")));
+    }
+    let expected_crc = u32::from_str_radix(hex, 16)
+        .map_err(|_| journal_err(format!("malformed crc32 checksum '{hex}'")))?;
+    let actual_crc = format::crc32(body.as_bytes());
+    if actual_crc != expected_crc {
+        return Err(journal_err(format!(
+            "checksum mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+        )));
+    }
+
+    let mut lines = body.lines();
+    let Some(magic) = lines.next() else {
+        return Err(journal_err("empty commit journal".into()));
+    };
+    if magic != JOURNAL_MAGIC {
+        return Err(journal_err(format!("unexpected journal header '{magic}'")));
+    }
+
+    let mut entries = Vec::new();
+    let mut seen_targets = HashSet::new();
+
+    for line in lines {
+        let parts: Vec<&str> = line.split(' ').collect();
+        let entry = match parts.as_slice() {
+            ["snap", id_str, tmp_name, target_name, count_str, snap_id_str] => {
+                let shard_id = parse_journal_shard_id(id_str, journal_path)?;
+                let expected_target = format!("shard-{shard_id}.snap");
+                let expected_tmp = format!("{expected_target}{ROTATE_TMP_SUFFIX}");
+                if *target_name != expected_target || *tmp_name != expected_tmp {
+                    return Err(journal_err(format!(
+                        "invalid snapshot swap names '{tmp_name}' -> '{target_name}'"
+                    )));
+                }
+                let entry_count = count_str
+                    .parse::<u32>()
+                    .map_err(|_| journal_err(format!("invalid entry count '{count_str}'")))?;
+                let snapshot_id = snap_id_str
+                    .parse::<u64>()
+                    .map_err(|_| journal_err(format!("invalid snapshot_id '{snap_id_str}'")))?;
+                JournalEntry {
+                    shard_id,
+                    tmp_name: expected_tmp,
+                    target_name: expected_target,
+                    kind: JournalEntryKind::Snapshot {
+                        entry_count,
+                        snapshot_id,
+                    },
+                }
+            }
+            ["aof", id_str, tmp_name, target_name, count_str] => {
+                let shard_id = parse_journal_shard_id(id_str, journal_path)?;
+                let expected_target = format!("shard-{shard_id}.aof");
+                let expected_tmp = format!("{expected_target}{ROTATE_TMP_SUFFIX}");
+                if *target_name != expected_target || *tmp_name != expected_tmp {
+                    return Err(journal_err(format!(
+                        "invalid aof swap names '{tmp_name}' -> '{target_name}'"
+                    )));
+                }
+                let record_count = count_str
+                    .parse::<u64>()
+                    .map_err(|_| journal_err(format!("invalid record count '{count_str}'")))?;
+                JournalEntry {
+                    shard_id,
+                    tmp_name: expected_tmp,
+                    target_name: expected_target,
+                    kind: JournalEntryKind::Aof { record_count },
+                }
+            }
+            _ => {
+                return Err(journal_err(format!("malformed journal entry '{line}'")));
+            }
+        };
+
+        if !seen_targets.insert(entry.target_name.clone()) {
+            return Err(journal_err(format!(
+                "duplicate swap target '{}'",
+                entry.target_name
+            )));
+        }
+        entries.push(entry);
+    }
+
+    if entries.is_empty() {
+        return Err(journal_err(
+            "commit journal contains no swap entries".into(),
+        ));
+    }
+
+    Ok(entries)
+}
+
+fn parse_journal_shard_id(id_str: &str, journal_path: &Path) -> Result<u16, RotationError> {
+    let id = id_str.parse::<u16>().map_err(|_| RotationError::Journal {
+        path: journal_path.to_path_buf(),
+        reason: format!("invalid shard_id '{id_str}'"),
+    })?;
+    if id.to_string() != id_str {
+        return Err(RotationError::Journal {
+            path: journal_path.to_path_buf(),
+            reason: format!("non-canonical shard_id '{id_str}'"),
+        });
+    }
+    Ok(id)
+}
+
+fn ensure_data_dir(data_dir: &Path) -> Result<(), RotationError> {
+    let meta = fs::metadata(data_dir).map_err(|source| RotationError::DataDir {
+        path: data_dir.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_dir() {
+        return Err(RotationError::DataDir {
+            path: data_dir.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::NotADirectory, "path is not a directory"),
+        });
+    }
+    Ok(())
 }
 
 /// Returns `<path>.rotate.tmp` for a live persistence file path.
@@ -225,16 +634,7 @@ fn rotate_tmp_path(path: &Path) -> PathBuf {
 /// Discovers and validates all `shard-*.snap` and `shard-*.aof` files in
 /// `data_dir`, checking them against the `shards` manifest if present.
 fn discover_files(data_dir: &Path) -> Result<DiscoveredFiles, RotationError> {
-    let meta = fs::metadata(data_dir).map_err(|source| RotationError::DataDir {
-        path: data_dir.to_path_buf(),
-        source,
-    })?;
-    if !meta.is_dir() {
-        return Err(RotationError::DataDir {
-            path: data_dir.to_path_buf(),
-            source: io::Error::new(io::ErrorKind::NotADirectory, "path is not a directory"),
-        });
-    }
+    ensure_data_dir(data_dir)?;
 
     let mut snapshots = Vec::new();
     let mut aofs = Vec::new();
@@ -422,7 +822,7 @@ fn stage_and_verify_snapshot(
     expected_shard_id: u16,
     old_key: &EncryptionKey,
     new_key: &EncryptionKey,
-) -> Result<u64, RotationError> {
+) -> Result<(u32, u64), RotationError> {
     let (entry_count, snapshot_id) =
         stage_snapshot(src_path, tmp_path, expected_shard_id, old_key, new_key)
             .map_err(|e| map_snap_err(src_path, e))?;
@@ -436,7 +836,7 @@ fn stage_and_verify_snapshot(
         new_key,
     )?;
 
-    Ok(u64::from(entry_count))
+    Ok((entry_count, snapshot_id))
 }
 
 /// Decrypts `src_path` under `old_key`, verifies every entry frame and trailer
@@ -1391,5 +1791,245 @@ mod tests {
             "expected shard mismatch error, got {err:?}"
         );
         assert!(!has_rotate_tmp_files(dir.path()));
+    }
+
+    #[test]
+    fn mid_phase2_rename_failure_preserves_staged_files_blocks_startup_and_resumes_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = old_key();
+        let new = new_key();
+        let wrong_new = EncryptionKey::from_bytes([0x99; 32]);
+        manifest::check_shard_count(dir.path(), 2).unwrap();
+
+        let snap0_id = write_encrypted_snapshot(
+            dir.path(),
+            0,
+            &old,
+            &[SnapEntry {
+                key: "k0".into(),
+                value: SnapValue::String(Bytes::from("v0")),
+                expires_at_ms: 0,
+            }],
+        );
+        let snap1_id = write_encrypted_snapshot(
+            dir.path(),
+            1,
+            &old,
+            &[SnapEntry {
+                key: "k1".into(),
+                value: SnapValue::String(Bytes::from("v1")),
+                expires_at_ms: 0,
+            }],
+        );
+        write_encrypted_v7_aof(
+            dir.path(),
+            0,
+            &old,
+            &[
+                AofRecord::Checkpoint {
+                    snapshot_id: snap0_id,
+                },
+                AofRecord::Set {
+                    key: "after0".into(),
+                    value: Bytes::from("ok0"),
+                    expire_ms: -1,
+                },
+            ],
+        );
+        write_encrypted_v7_aof(
+            dir.path(),
+            1,
+            &old,
+            &[
+                AofRecord::Checkpoint {
+                    snapshot_id: snap1_id,
+                },
+                AofRecord::Set {
+                    key: "after1".into(),
+                    value: Bytes::from("ok1"),
+                    expire_ms: -1,
+                },
+            ],
+        );
+
+        // Inject a failure on the 2nd rename (k = 1) after shard-0.snap (k = 0)
+        // has already been atomically swapped.
+        let mut rename_calls = 0usize;
+        let err = rotate_data_dir_with_renamer(dir.path(), &old, &new, |from, to| {
+            let idx = rename_calls;
+            rename_calls += 1;
+            if idx == 1 {
+                return Err(io::Error::other("simulated mid-swap disk error"));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(matches!(err, RotationError::Swap { .. }), "{err:?}");
+
+        // Commit journal MUST exist, shard-0.snap was swapped, and StageGuard
+        // MUST NOT have deleted the remaining verified *.rotate.tmp files!
+        let journal_path = dir.path().join(ROTATE_JOURNAL_FILE);
+        assert!(journal_path.exists(), "commit journal must remain on disk");
+        assert!(!rotate_tmp_path(&snapshot::snapshot_path(dir.path(), 0)).exists());
+        assert!(rotate_tmp_path(&snapshot::snapshot_path(dir.path(), 1)).exists());
+        assert!(rotate_tmp_path(&aof::aof_path(dir.path(), 0)).exists());
+        assert!(rotate_tmp_path(&aof::aof_path(dir.path(), 1)).exists());
+
+        // Normal server startup / recovery MUST refuse to open data_dir while
+        // the commit journal exists.
+        let mut rec = Recorded::default();
+        let rec_err = recovery::recover_shard_encrypted(dir.path(), 0, &new, &mut rec).unwrap_err();
+        assert!(matches!(
+            rec_err,
+            recovery::RecoveryError::InterruptedKeyRotation { .. }
+        ));
+        assert!(rec_err.to_string().contains("--rotate-key"), "{rec_err}");
+
+        let man_err = manifest::check_shard_count(dir.path(), 2).unwrap_err();
+        assert!(matches!(
+            man_err,
+            manifest::ManifestError::InterruptedKeyRotation { .. }
+        ));
+
+        // Attempting to resume with the WRONG new key must fail without
+        // deleting the journal or any staged files.
+        let wrong_err = rotate_data_dir(dir.path(), &old, &wrong_new).unwrap_err();
+        assert!(
+            matches!(
+                wrong_err,
+                RotationError::Snapshot {
+                    source: FormatError::DecryptionFailed,
+                    ..
+                }
+            ),
+            "expected DecryptionFailed with wrong new_key, got {wrong_err:?}"
+        );
+        assert!(journal_path.exists());
+        assert!(rotate_tmp_path(&snapshot::snapshot_path(dir.path(), 1)).exists());
+
+        // Resuming with the right keys completes all remaining swaps idempotently
+        // and removes the commit journal and all *.rotate.tmp files.
+        let report = rotate_data_dir(dir.path(), &old, &new).unwrap();
+        assert_eq!(
+            report,
+            RotationReport {
+                snapshots_rotated: 2,
+                aofs_rotated: 2,
+                entries_rotated: 2,
+                records_rotated: 4,
+            }
+        );
+        assert!(!journal_path.exists());
+        assert!(!has_rotate_tmp_files(dir.path()));
+
+        // Both shards now recover cleanly under new_key (and fail under old_key).
+        manifest::check_shard_count(dir.path(), 2).unwrap();
+        let mut target0 = Recorded::default();
+        let res0 = recovery::recover_shard_encrypted(dir.path(), 0, &new, &mut target0).unwrap();
+        assert!(res0.loaded_snapshot && res0.replayed_aof && !res0.stale_aof);
+        assert_eq!(target0.restored.len(), 1);
+        assert_eq!(target0.applied.len(), 1);
+
+        let mut target1 = Recorded::default();
+        let res1 = recovery::recover_shard_encrypted(dir.path(), 1, &new, &mut target1).unwrap();
+        assert!(res1.loaded_snapshot && res1.replayed_aof && !res1.stale_aof);
+        assert_eq!(target1.restored.len(), 1);
+        assert_eq!(target1.applied.len(), 1);
+
+        let mut old_target = Recorded::default();
+        assert!(recovery::recover_shard_encrypted(dir.path(), 0, &old, &mut old_target).is_err());
+        assert!(recovery::recover_shard_encrypted(dir.path(), 1, &old, &mut old_target).is_err());
+    }
+
+    #[test]
+    fn resume_after_all_renames_succeeded_before_journal_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = old_key();
+        let new = new_key();
+        manifest::check_shard_count(dir.path(), 1).unwrap();
+
+        let snap0_id = write_encrypted_snapshot(
+            dir.path(),
+            0,
+            &old,
+            &[SnapEntry {
+                key: "only".into(),
+                value: SnapValue::String(Bytes::from("val")),
+                expires_at_ms: 0,
+            }],
+        );
+        write_encrypted_v7_aof(
+            dir.path(),
+            0,
+            &old,
+            &[AofRecord::Checkpoint {
+                snapshot_id: snap0_id,
+            }],
+        );
+
+        // Complete a normal rotation, then recreate the matching commit journal
+        // to simulate a crash between the final rename and journal deletion.
+        let report1 = rotate_data_dir(dir.path(), &old, &new).unwrap();
+        let journal_path = dir.path().join(ROTATE_JOURNAL_FILE);
+        write_commit_journal(
+            dir.path(),
+            &journal_path,
+            &[
+                JournalEntry {
+                    shard_id: 0,
+                    tmp_name: format!("shard-0.snap{ROTATE_TMP_SUFFIX}"),
+                    target_name: "shard-0.snap".into(),
+                    kind: JournalEntryKind::Snapshot {
+                        entry_count: 1,
+                        snapshot_id: snap0_id,
+                    },
+                },
+                JournalEntry {
+                    shard_id: 0,
+                    tmp_name: format!("shard-0.aof{ROTATE_TMP_SUFFIX}"),
+                    target_name: "shard-0.aof".into(),
+                    kind: JournalEntryKind::Aof { record_count: 1 },
+                },
+            ],
+        )
+        .unwrap();
+
+        let report2 = rotate_data_dir(dir.path(), &old, &new).unwrap();
+        assert_eq!(report2, report1);
+        assert!(!journal_path.exists());
+
+        let mut target = Recorded::default();
+        let res = recovery::recover_shard_encrypted(dir.path(), 0, &new, &mut target).unwrap();
+        assert!(res.loaded_snapshot && !res.stale_aof);
+        assert_eq!(target.restored.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_or_tampered_commit_journal_is_rejected_without_touching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = old_key();
+        let new = new_key();
+        write_encrypted_snapshot(dir.path(), 0, &old, &[]);
+        let snap_path = snapshot::snapshot_path(dir.path(), 0);
+        let snap_before = fs::read(&snap_path).unwrap();
+
+        let journal_path = dir.path().join(ROTATE_JOURNAL_FILE);
+        for bad_contents in [
+            "garbage\n",
+            "EMBER-ROTATE-JOURNAL-V1\nsnap 0 shard-0.snap.rotate.tmp shard-0.snap 0 1\ncrc32=00000000\n",
+            &{
+                let body = "EMBER-ROTATE-JOURNAL-V1\nsnap 0 ../evil.tmp ../evil 0 1\n";
+                format!("{body}crc32={:08x}\n", format::crc32(body.as_bytes()))
+            },
+        ] {
+            fs::write(&journal_path, bad_contents).unwrap();
+            let err = rotate_data_dir(dir.path(), &old, &new).unwrap_err();
+            assert!(
+                matches!(err, RotationError::Journal { .. }),
+                "expected Journal error for {bad_contents:?}, got {err:?}"
+            );
+            assert_eq!(fs::read(&snap_path).unwrap(), snap_before);
+            assert!(journal_path.exists());
+        }
     }
 }

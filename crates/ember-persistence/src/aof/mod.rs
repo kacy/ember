@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::format::{self, FormatError};
@@ -32,33 +32,150 @@ fn shrink_if_oversized(buf: &mut Vec<u8>) {
     }
 }
 
-/// Atomically creates or replaces an AOF at `path` via a sibling `.aof.tmp`
-/// file: writes the header plus any body produced by `write_body`, fsyncs,
-/// atomically renames into `path`, and fsyncs the parent directory.
-fn create_atomic_aof(
-    path: &Path,
+/// Streams `records` one frame at a time through `writer`, reusing `frame_buf`
+/// (and `scratch` when encryption is enabled) so large AOF rewrites never
+/// accumulate all encoded records into a single contiguous buffer.
+fn stream_records_to_buf_writer(
+    writer: &mut BufWriter<File>,
+    codec: &mut Codec,
+    records: &[AofRecord],
+    frame_buf: &mut Vec<u8>,
+    #[cfg(feature = "encryption")] scratch: &mut Vec<u8>,
+) -> Result<u64, FormatError> {
+    let mut bytes_written: u64 = 0;
+    for record in records {
+        frame_buf.clear();
+        encode_record(
+            codec,
+            record,
+            frame_buf,
+            #[cfg(feature = "encryption")]
+            scratch,
+        )?;
+        writer.write_all(frame_buf)?;
+        bytes_written = bytes_written.saturating_add(frame_buf.len() as u64);
+        shrink_if_oversized(frame_buf);
+    }
+    Ok(bytes_written)
+}
+
+/// Parameters required to build a compacted replacement AOF off the shard
+/// thread via [`AofRewriteTarget::stage`].
+pub struct AofRewriteTarget {
+    path: PathBuf,
+    key: Option<Key>,
+    shard_id: Option<u16>,
+}
+
+/// A fully written and `sync_all`'d sibling `.aof.tmp` replacement file ready
+/// to absorb any final tail records and atomically replace the live AOF via
+/// [`AofWriter::install_staged`].
+///
+/// Dropping a `StagedAof` without installing it automatically deletes the
+/// temporary `.aof.tmp` file via [`format::TempGuard`].
+pub struct StagedAof {
+    file: File,
+    target_path: PathBuf,
+    tmp: format::TempGuard,
+    codec: Codec,
+    written_len: u64,
+}
+
+impl AofRewriteTarget {
+    /// Streams `[Header, Checkpoint(snapshot_id), ...schema_records, ...post_snapshot_records]`
+    /// into a sibling `.aof.tmp` file through a `BufWriter<File>` and calls
+    /// `sync_all()`.
+    ///
+    /// Safe to execute off the shard thread (e.g. inside `spawn_blocking`):
+    /// leaves the live AOF untouched until [`AofWriter::install_staged`]
+    /// atomically renames the staged file into place.
+    pub fn stage(
+        self,
+        snapshot_id: u64,
+        schema_records: &[AofRecord],
+        post_snapshot_records: &[AofRecord],
+    ) -> Result<StagedAof, FormatError> {
+        let checkpoint = [AofRecord::Checkpoint { snapshot_id }];
+        stage_aof_slices(
+            self.path,
+            self.key.as_ref(),
+            self.shard_id,
+            &[&checkpoint, schema_records, post_snapshot_records],
+        )
+    }
+}
+
+/// Streams a fresh AOF header followed by every slice in `record_slices` into
+/// a sibling `.aof.tmp` file via `BufWriter<File>`, flushes, and calls
+/// `sync_all()`.
+fn stage_aof_slices(
+    target_path: PathBuf,
     key: Option<&Key>,
     shard_id: Option<u16>,
-    write_body: impl FnOnce(&mut Codec, &mut Vec<u8>) -> Result<(), FormatError>,
-) -> Result<(File, Codec, u64), FormatError> {
-    let tmp_path = path.with_extension("aof.tmp");
+    record_slices: &[&[AofRecord]],
+) -> Result<StagedAof, FormatError> {
+    let tmp_path = target_path.with_extension("aof.tmp");
     match fs::remove_file(&tmp_path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let mut guard = format::TempGuard::new(tmp_path);
-    let mut tmp_file =
+    let guard = format::TempGuard::new(tmp_path);
+    let tmp_file =
         format::open_private_file(guard.path(), OpenOptions::new().create(true).append(true))?;
-    let mut contents = Vec::with_capacity(frame::MAX_AOF_HEADER_LEN);
+    let mut writer = BufWriter::new(tmp_file);
+
+    let mut frame_buf = Vec::with_capacity(frame::MAX_AOF_HEADER_LEN);
     let mut codec =
-        frame::write_header_with_shard(&mut contents, format::AOF_MAGIC, key, shard_id)?;
-    write_body(&mut codec, &mut contents)?;
-    tmp_file.write_all(&contents)?;
+        frame::write_header_with_shard(&mut frame_buf, format::AOF_MAGIC, key, shard_id)?;
+    writer.write_all(&frame_buf)?;
+    let mut written_len = frame_buf.len() as u64;
+
+    #[cfg(feature = "encryption")]
+    let mut scratch = Zeroizing::new(Vec::new());
+
+    for slice in record_slices {
+        if slice.is_empty() {
+            continue;
+        }
+        written_len = written_len.saturating_add(stream_records_to_buf_writer(
+            &mut writer,
+            &mut codec,
+            slice,
+            &mut frame_buf,
+            #[cfg(feature = "encryption")]
+            &mut scratch,
+        )?);
+    }
+
+    let tmp_file = writer
+        .into_inner()
+        .map_err(|e| FormatError::Io(e.into_error()))?;
     tmp_file.sync_all()?;
-    fs::rename(guard.path(), path)?;
-    guard.disarm();
+
+    Ok(StagedAof {
+        file: tmp_file,
+        target_path,
+        tmp: guard,
+        codec,
+        written_len,
+    })
+}
+
+/// Atomically creates or replaces an AOF at `path` via a sibling `.aof.tmp`
+/// file: streams the header plus `record_slices` through a `BufWriter<File>`,
+/// calls `sync_all()`, atomically renames into `path`, and fsyncs the parent
+/// directory.
+fn create_atomic_aof(
+    path: &Path,
+    key: Option<&Key>,
+    shard_id: Option<u16>,
+    record_slices: &[&[AofRecord]],
+) -> Result<(File, Codec, u64), FormatError> {
+    let mut staged = stage_aof_slices(path.to_path_buf(), key, shard_id, record_slices)?;
+    fs::rename(staged.tmp.path(), path)?;
+    staged.tmp.disarm();
     format::sync_parent_dir(path);
-    Ok((tmp_file, codec, contents.len() as u64))
+    Ok((staged.file, staged.codec, staged.written_len))
 }
 
 /// Configurable fsync policy for the AOF writer.
@@ -151,7 +268,7 @@ impl AofWriter {
         let (file, codec, needs_rewrite, written_len) = match existing_len {
             None | Some(0) => {
                 let (file, codec, written_len) =
-                    create_atomic_aof(&path, key.as_ref(), shard_id, |_, _| Ok(()))?;
+                    create_atomic_aof(&path, key.as_ref(), shard_id, &[])?;
                 (file, codec, false, written_len)
             }
             Some(_) => {
@@ -230,6 +347,35 @@ impl AofWriter {
         )
     }
 
+    /// Atomically queues every record in `records` into the pending buffer.
+    ///
+    /// If encoding or sealing any record fails mid-slice, rolls back both
+    /// `self.pending` and the encrypted frame counter to their original values
+    /// so neither subsequent flushes nor [`Drop`] ever emit a truncated batch.
+    pub fn write_records(&mut self, records: &[AofRecord]) -> Result<(), FormatError> {
+        if self.needs_rewrite {
+            return Err(FormatError::InvalidData(
+                "AOF requires rewrite before further writes".into(),
+            ));
+        }
+        let orig_len = self.pending.len();
+        let orig_pos = self.codec.position();
+        for record in records {
+            if let Err(e) = encode_record(
+                &mut self.codec,
+                record,
+                &mut self.pending,
+                #[cfg(feature = "encryption")]
+                &mut self.scratch,
+            ) {
+                self.pending.truncate(orig_len);
+                self.codec.rewind_to(orig_pos);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the queued records to the OS. On failure the file is cut
     /// back to its last whole record and the records stay queued.
     pub fn flush(&mut self) -> Result<(), FormatError> {
@@ -248,10 +394,87 @@ impl AofWriter {
         Ok(())
     }
 
-    /// Writes the queued records and fsyncs the file.
+    /// Writes the queued records and fsyncs the file data.
     pub fn sync(&mut self) -> Result<(), FormatError> {
         self.flush()?;
         self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// Writes the queued records and durably fsyncs both file data and metadata.
+    pub fn sync_all(&mut self) -> Result<(), FormatError> {
+        self.flush()?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+
+    /// Returns a sendable target for staging a compacted replacement AOF off
+    /// the shard thread via [`AofRewriteTarget::stage`].
+    pub fn rewrite_target(&self) -> AofRewriteTarget {
+        AofRewriteTarget {
+            path: self.path.clone(),
+            key: self.key.clone(),
+            shard_id: self.shard_id,
+        }
+    }
+
+    /// Appends any final `tail_records` to a pre-staged `.aof.tmp` file (syncing
+    /// it again if `tail_records` is non-empty), atomically renames it over the
+    /// active AOF, fsyncs the parent directory, and switches this writer to the
+    /// new handle and codec.
+    ///
+    /// On error, drops `staged` (deleting `.aof.tmp`) and leaves the active AOF
+    /// file and writer state untouched.
+    pub fn install_staged(
+        &mut self,
+        mut staged: StagedAof,
+        tail_records: &[AofRecord],
+    ) -> Result<(), FormatError> {
+        if staged.target_path != self.path {
+            return Err(FormatError::InvalidData(
+                "staged AOF target path does not match active writer path".into(),
+            ));
+        }
+
+        // Best-effort flush of queued records to the old file in case the
+        // tail write or atomic rename below fails.
+        let _ = self.flush();
+
+        if !tail_records.is_empty() {
+            let mut writer = BufWriter::new(staged.file);
+            let mut frame_buf = Vec::new();
+            let added = stream_records_to_buf_writer(
+                &mut writer,
+                &mut staged.codec,
+                tail_records,
+                &mut frame_buf,
+                #[cfg(feature = "encryption")]
+                &mut self.scratch,
+            )?;
+            let file = writer
+                .into_inner()
+                .map_err(|e| FormatError::Io(e.into_error()))?;
+            file.sync_all()?;
+            staged.file = file;
+            staged.written_len = staged.written_len.saturating_add(added);
+        }
+
+        fs::rename(staged.tmp.path(), &self.path)?;
+        staged.tmp.disarm();
+        format::sync_parent_dir(&self.path);
+
+        self.file = staged.file;
+        self.codec = staged.codec;
+        self.pending.clear();
+        shrink_if_oversized(&mut self.pending);
+        #[cfg(feature = "encryption")]
+        {
+            format::clear_plain_buf(&mut self.scratch);
+            shrink_if_oversized(&mut self.scratch);
+        }
+        self.written_len = staged.written_len;
+        self.torn = false;
+        self.needs_rewrite = false;
         Ok(())
     }
 
@@ -288,34 +511,15 @@ impl AofWriter {
         // until the rename replaces the file
         let _ = self.flush();
 
-        // Write a fresh header, checkpoint, and initial records to a temp file
+        // Stream a fresh header, checkpoint, and initial records to a temp file
         // next to the real AOF, sync it, and rename it into place. The open
         // handle follows the file across the rename so nothing needs reopening.
-        #[cfg(feature = "encryption")]
-        let scratch = &mut self.scratch;
+        let checkpoint = [AofRecord::Checkpoint { snapshot_id }];
         let (tmp_file, codec, written_len) = create_atomic_aof(
             &self.path,
             self.key.as_ref(),
             self.shard_id,
-            |codec, contents| {
-                encode_record(
-                    codec,
-                    &AofRecord::Checkpoint { snapshot_id },
-                    contents,
-                    #[cfg(feature = "encryption")]
-                    scratch,
-                )?;
-                for record in initial_records {
-                    encode_record(
-                        codec,
-                        record,
-                        contents,
-                        #[cfg(feature = "encryption")]
-                        scratch,
-                    )?;
-                }
-                Ok(())
-            },
+            &[&checkpoint, initial_records],
         )?;
         self.file = tmp_file;
         self.codec = codec;

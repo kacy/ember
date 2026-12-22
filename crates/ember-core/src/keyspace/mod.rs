@@ -1241,6 +1241,17 @@ impl Keyspace {
     /// tracking, deferring deallocation to the background drop thread when
     /// a drop handle is configured.
     pub(crate) fn flush_async(&mut self) {
+        let old = self.take_entries_for_flush();
+        self.defer_drop_entries(old);
+    }
+
+    /// Moves all entries out of the keyspace in O(1) and resets memory,
+    /// expiry, and WATCH version tracking without cloning any entry.
+    ///
+    /// Used by `FLUSHDB` / `FLUSHDB ASYNC` while a background snapshot is
+    /// active so the snapshot can drain remaining unemitted entries by value
+    /// without a 2x RAM spike.
+    pub(crate) fn take_entries_for_flush(&mut self) -> EntryMap {
         let old = std::mem::take(&mut self.entries);
         self.memory.reset();
         self.expiring.clear();
@@ -1248,8 +1259,15 @@ impl Keyspace {
             self.expiring.shrink_to(0);
         }
         self.forget_versions();
+        old
+    }
+
+    /// Defers dropping a detached `EntryMap` onto the background drop thread
+    /// when configured, or drops it inline otherwise.
+    #[inline]
+    pub(crate) fn defer_drop_entries(&self, entries: EntryMap) {
         if let Some(ref handle) = self.drop_handle {
-            handle.defer_entries(old);
+            handle.defer_entries(entries);
         }
     }
 

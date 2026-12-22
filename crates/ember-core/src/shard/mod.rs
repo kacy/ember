@@ -522,10 +522,26 @@ impl ShardState {
         }
     }
 
+    fn has_unsettled_burst(&self) -> bool {
+        !self.held_deliveries.is_empty()
+            || !self.held_replies.is_empty()
+            || self.aof.as_ref().is_some_and(aof::AofLog::has_pending)
+            || self
+                .replication
+                .as_ref()
+                .is_some_and(aof::ReplicationLog::has_pending)
+    }
+
     fn handle_burst(&mut self, first: ShardMessage, rx: &mut mpsc::Receiver<ShardMessage>) {
         self.process_message(first);
         drain_queued(rx, |msg| self.process_message(msg));
+        self.settle_burst();
+    }
 
+    /// Flushes pending AOF and replication records for the current burst,
+    /// delivers or rolls back held blocking-pop deliveries, and sends all held
+    /// replies.
+    fn settle_burst(&mut self) {
         let flushed = self.aof.as_mut().is_none_or(aof::AofLog::flush);
         if let Some(ref mut replication) = self.replication {
             if flushed {
@@ -597,18 +613,28 @@ impl ShardState {
         match persistence::start_bg_save(
             &self.keyspace,
             self.persistence.as_ref(),
-            self.aof.is_some(),
+            self.aof.as_mut(),
             self.shard_id,
             done,
             #[cfg(feature = "protobuf")]
             self.schema_registry.as_ref(),
         ) {
             Ok(bg) => {
-                self.keyspace.set_capture_evicted(true);
+                self.keyspace.set_capture_evicted(bg.needs_cow());
                 self.bg_save = Some(bg);
                 ShardResponse::Ok
             }
             Err(msg) => ShardResponse::Err(msg),
+        }
+    }
+
+    fn sync_capture_evicted(&mut self) {
+        if !self
+            .bg_save
+            .as_ref()
+            .is_some_and(persistence::BgSaveState::needs_cow)
+        {
+            self.keyspace.set_capture_evicted(false);
         }
     }
 
@@ -618,16 +644,34 @@ impl ShardState {
                 if let Some(ref mut bg) = self.bg_save {
                     bg.feed_chunk(&self.keyspace);
                 }
+                self.sync_capture_evicted();
             }
             persistence::BgSaveEvent::WriterChannelClosed => {
                 if let Some(ref mut bg) = self.bg_save {
-                    bg.on_writer_channel_closed();
+                    bg.on_writer_channel_closed(&self.keyspace);
                 }
+                self.sync_capture_evicted();
             }
-            persistence::BgSaveEvent::Completed(result) => {
+            persistence::BgSaveEvent::SnapshotCompleted(result) => {
                 self.keyspace.set_capture_evicted(false);
                 if let Some(bg) = self.bg_save.take() {
-                    persistence::complete_bg_save(bg, result, self.aof.as_mut(), self.shard_id);
+                    self.bg_save = persistence::on_snapshot_completed(
+                        bg,
+                        result,
+                        &self.keyspace,
+                        self.aof.as_ref(),
+                        self.shard_id,
+                    );
+                }
+            }
+            persistence::BgSaveEvent::AofCompactionCompleted(result) => {
+                if let Some(bg) = self.bg_save.take() {
+                    persistence::complete_aof_compaction(
+                        bg,
+                        result,
+                        self.aof.as_mut(),
+                        self.shard_id,
+                    );
                 }
             }
         }
@@ -649,6 +693,7 @@ impl ShardState {
         if let Some(ref mut bg) = self.bg_save {
             bg.capture_key(key, &self.keyspace);
         }
+        self.sync_capture_evicted();
     }
 
     /// Captures any entries evicted during the preceding write command so the
@@ -662,10 +707,16 @@ impl ShardState {
         }
         for (key, entry) in evicted {
             if let Some(ref mut bg) = self.bg_save {
-                bg.capture_evicted_entry(key.as_str(), &entry.value, entry.expires_at_ms);
+                bg.capture_evicted_entry(
+                    key.as_str(),
+                    &entry.value,
+                    entry.expires_at_ms,
+                    &self.keyspace,
+                );
             }
             self.keyspace.defer_drop_value(entry.value);
         }
+        self.sync_capture_evicted();
     }
 
     /// Pre-mutation CoW hook invoked when a background snapshot is active.
@@ -679,9 +730,15 @@ impl ShardState {
             return;
         };
         match request {
-            // Whole-keyspace wipes must capture all remaining unemitted keys first.
+            // Whole-keyspace wipes move the owned EntryMap out of Keyspace in
+            // O(1) without cloning so unemitted entries drain incrementally
+            // by value without a 2x RAM spike.
             ShardRequest::FlushDb | ShardRequest::FlushDbAsync => {
-                bg.capture_all(&self.keyspace);
+                if bg.needs_flush_take() {
+                    let old = self.keyspace.take_entries_for_flush();
+                    self.keyspace.set_capture_evicted(false);
+                    bg.install_flushed_entries(old);
+                }
             }
 
             // Single-key mutations targeting `key`.
@@ -984,23 +1041,42 @@ impl ShardState {
                 return;
             }
             ShardRequest::StartBackgroundSnapshot { done } => {
+                if self.bg_save.is_some() {
+                    self.respond(
+                        reply,
+                        ShardResponse::Err("ERR Background save already in progress".into()),
+                    );
+                    return;
+                }
+                // Always start BGSAVE on a clean burst boundary so any prior
+                // pending AOF writes and held blocking-pop deliveries are
+                // flushed/settled (or rolled back) BEFORE capturing T0 state.
+                if self.has_unsettled_burst() {
+                    self.settle_burst();
+                }
                 let resp = self.start_bg_save(done);
                 self.respond(reply, resp);
                 return;
             }
             ShardRequest::Snapshot | ShardRequest::RewriteAof => {
-                let resp = if self.bg_save.is_some() {
-                    ShardResponse::Err("ERR Background save already in progress".into())
-                } else {
-                    persistence::handle_snapshot(
-                        &self.keyspace,
-                        self.persistence.as_ref(),
-                        self.aof.as_mut(),
-                        self.shard_id,
-                        #[cfg(feature = "protobuf")]
-                        self.schema_registry.as_ref(),
-                    )
-                };
+                if self.bg_save.is_some() {
+                    self.respond(
+                        reply,
+                        ShardResponse::Err("ERR Background save already in progress".into()),
+                    );
+                    return;
+                }
+                if self.has_unsettled_burst() {
+                    self.settle_burst();
+                }
+                let resp = persistence::handle_snapshot(
+                    &self.keyspace,
+                    self.persistence.as_ref(),
+                    self.aof.as_mut(),
+                    self.shard_id,
+                    #[cfg(feature = "protobuf")]
+                    self.schema_registry.as_ref(),
+                );
                 self.respond(reply, resp);
                 return;
             }
@@ -1017,10 +1093,16 @@ impl ShardState {
         }
 
         // Pre-mutation point-in-time CoW capture when a background snapshot is active.
-        // Guarded by a single `Option::is_some()` check (zero overhead when idle,
-        // and skipped for read-only commands).
-        if self.bg_save.is_some() && request.is_write() {
+        // Guarded by a cheap check (zero overhead when idle, after FLUSHDB takes
+        // the owned EntryMap, or during off-thread AOF compaction).
+        if self
+            .bg_save
+            .as_ref()
+            .is_some_and(persistence::BgSaveState::needs_cow)
+            && request.is_write()
+        {
             self.cow_capture_for_request(&request);
+            self.sync_capture_evicted();
         }
 
         // Only check/clone a wake target when clients are actually blocked on that key.
@@ -1049,7 +1131,11 @@ impl ShardState {
             (resp, false)
         };
 
-        if self.bg_save.is_some() {
+        if self
+            .bg_save
+            .as_ref()
+            .is_some_and(persistence::BgSaveState::needs_cow)
+        {
             self.cow_capture_evicted();
         }
 
@@ -1456,5 +1542,278 @@ mod tests {
         assert!(req_size <= 88, "ShardRequest grew to {req_size} bytes");
         assert!(msg_size <= 104, "ShardMessage grew to {msg_size} bytes");
         assert!(resp_size <= 64, "ShardResponse grew to {resp_size} bytes");
+    }
+
+    #[tokio::test]
+    async fn mid_burst_blpop_and_bzpopmin_rollback_settles_before_start_background_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::EverySec,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let mut init = ShardInit::for_test(32, ShardConfig::default());
+        init.persistence = Some(pcfg.clone());
+        let (_handle, prepared) = prepare_shard(init);
+        let (mut state, mut rx, _, _) = ShardState::init(prepared).expect("shard init");
+        assert!(state.hold_replies);
+
+        // Seed list "q" = ["a", "b"] and sorted set "z" = [(1.0, "m1"), (2.0, "m2")].
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Batch(vec![
+                (
+                    ShardRequest::RPush {
+                        key: "q".into(),
+                        values: vec![Bytes::from("a"), Bytes::from("b")],
+                    },
+                    tx1,
+                ),
+                (
+                    ShardRequest::ZAdd {
+                        key: "z".into(),
+                        members: vec![(1.0, "m1".into()), (2.0, "m2".into())],
+                        flags: crate::types::sorted_set::ZAddFlags::default(),
+                    },
+                    tx2,
+                ),
+            ]),
+            &mut rx,
+        );
+        assert!(matches!(rx1.await.unwrap(), ShardResponse::Len(2)));
+        assert!(matches!(rx2.await.unwrap(), ShardResponse::Len(2)));
+
+        // Inject a 1-shot AOF flush failure on the burst containing:
+        //   [BLPop("q"), BZPopMin("z"), StartBackgroundSnapshot]
+        // `StartBackgroundSnapshot` MUST flush/settle the prior burst BEFORE
+        // capturing T0, so the failed flush rolls back BOTH pops BEFORE T0!
+        state.aof.as_mut().unwrap().fail_next_flush = true;
+
+        let (blpop_waiter, mut blpop_rx) = PopWaiter::new();
+        let (bzpop_waiter, mut bzpop_rx) = ZPopWaiter::new();
+        let (done_tx, done_rx) = oneshot::channel();
+        let (r1_tx, r1_rx) = oneshot::channel();
+        let (r2_tx, r2_rx) = oneshot::channel();
+        let (r3_tx, r3_rx) = oneshot::channel();
+
+        state.handle_burst(
+            ShardMessage::Batch(vec![
+                (
+                    ShardRequest::BLPop {
+                        key: "q".into(),
+                        waiter: blpop_waiter,
+                    },
+                    r1_tx,
+                ),
+                (
+                    ShardRequest::BZPopMin {
+                        key: "z".into(),
+                        waiter: bzpop_waiter,
+                    },
+                    r2_tx,
+                ),
+                (
+                    ShardRequest::StartBackgroundSnapshot {
+                        done: Some(done_tx),
+                    },
+                    r3_tx,
+                ),
+            ]),
+            &mut rx,
+        );
+
+        // Both pops must have been rolled back and notified with failure/None.
+        assert!(matches!(
+            r1_rx.await.unwrap(),
+            ShardResponse::Err(ref m) if m == AOF_WRITE_FAILED
+        ));
+        assert!(matches!(
+            r2_rx.await.unwrap(),
+            ShardResponse::Err(ref m) if m == AOF_WRITE_FAILED
+        ));
+        assert_eq!(blpop_rx.recv().await, Some(None));
+        assert_eq!(bzpop_rx.recv().await, Some(None));
+        assert!(matches!(r3_rx.await.unwrap(), ShardResponse::Ok));
+
+        // Live keyspace holds exact restored elements in original order.
+        assert_eq!(
+            state.keyspace.lrange("q", 0, -1).unwrap(),
+            vec![Bytes::from("a"), Bytes::from("b")]
+        );
+        assert_eq!(
+            state.keyspace.zrange("z", 0, -1).unwrap(),
+            vec![("m1".into(), 1.0), ("m2".into(), 2.0)]
+        );
+
+        // Complete the background snapshot and verify the snapshot on disk
+        // captured the restored pre-pop T0 state (neither "a" nor "m1" missing!).
+        state.finish_bg_save_on_shutdown().await;
+        done_rx.await.unwrap().unwrap();
+        drop(state);
+
+        let snap_path = ember_persistence::snapshot::snapshot_path(dir.path(), 0);
+        let mut reader = ember_persistence::snapshot::SnapshotReader::open(&snap_path).unwrap();
+        let mut snap_map = std::collections::HashMap::new();
+        while let Some(entry) = reader.read_entry().unwrap() {
+            snap_map.insert(entry.key, entry.value);
+        }
+        reader.verify_footer().unwrap();
+        assert_eq!(
+            snap_map.get("q"),
+            Some(&ember_persistence::snapshot::SnapValue::List(
+                std::collections::VecDeque::from([Bytes::from("a"), Bytes::from("b")])
+            ))
+        );
+        assert_eq!(
+            snap_map.get("z"),
+            Some(&ember_persistence::snapshot::SnapValue::SortedSet(vec![
+                (1.0, "m1".into()),
+                (2.0, "m2".into()),
+            ]))
+        );
+
+        // Full restart recovery also restores exact intact list & sorted set.
+        let mut recovered = Keyspace::new();
+        let res = persistence::recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert!(res.loaded_snapshot && !res.stale_aof);
+        assert_eq!(
+            recovered.lrange("q", 0, -1).unwrap(),
+            vec![Bytes::from("a"), Bytes::from("b")]
+        );
+        assert_eq!(
+            recovered.zrange("z", 0, -1).unwrap(),
+            vec![("m1".into(), 1.0), ("m2".into(), 2.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_burst_separate_messages_and_post_t0_blpop_rollback_stay_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::EverySec,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let mut init = ShardInit::for_test(32, ShardConfig::default());
+        init.persistence = Some(pcfg.clone());
+        let (handle, prepared) = prepare_shard(init);
+        let (mut state, mut rx, _, _) = ShardState::init(prepared).expect("shard init");
+
+        // Seed list "q" = ["x", "y"].
+        let (tx, rx_r) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::RPush {
+                    key: "q".into(),
+                    values: vec![Bytes::from("x"), Bytes::from("y")],
+                },
+                reply: tx,
+            },
+            &mut rx,
+        );
+        assert!(matches!(rx_r.await.unwrap(), ShardResponse::Len(2)));
+
+        // Part 1: Separate queued messages drained in `handle_burst`:
+        // BLPop("q") as first message, StartBackgroundSnapshot queued in `rx`,
+        // with persistent AOF flush failure.
+        state.aof.as_mut().unwrap().fail_all_flushes = true;
+        let (w1, mut w1_rx) = PopWaiter::new();
+        let (r1_tx, r1_rx) = oneshot::channel();
+        let r2_rx = handle
+            .dispatch(ShardRequest::StartBackgroundSnapshot { done: None })
+            .await
+            .unwrap();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::BLPop {
+                    key: "q".into(),
+                    waiter: w1,
+                },
+                reply: r1_tx,
+            },
+            &mut rx,
+        );
+        assert!(matches!(
+            r1_rx.await.unwrap(),
+            ShardResponse::Err(ref m) if m == AOF_WRITE_FAILED
+        ));
+        assert_eq!(w1_rx.recv().await, Some(None));
+        assert!(matches!(
+            r2_rx.await.unwrap(),
+            ShardResponse::Err(ref m) if m.starts_with("ERR aof checkpoint failed:")
+        ));
+        assert!(state.bg_save.is_none());
+        assert_eq!(
+            state.keyspace.lrange("q", 0, -1).unwrap(),
+            vec![Bytes::from("x"), Bytes::from("y")]
+        );
+
+        // Part 2: Disk recovers for BGSAVE start, then flush fails AFTER T0
+        // on `[StartBackgroundSnapshot, BLPop("q")]`.
+        state.aof.as_mut().unwrap().fail_all_flushes = false;
+        assert!(state.aof.as_mut().unwrap().flush());
+        // After StartBackgroundSnapshot succeeds (0 pending), the subsequent
+        // BLPop in the same burst fails flush -> must CoW capture T0 AND remove
+        // its record from post_snapshot_aof on rollback.
+        let (done_tx, done_rx) = oneshot::channel();
+        let (w2, mut w2_rx) = PopWaiter::new();
+        let (b1_tx, b1_rx) = oneshot::channel();
+        let (b2_tx, b2_rx) = oneshot::channel();
+        state.process_single(
+            ShardRequest::StartBackgroundSnapshot {
+                done: Some(done_tx),
+            },
+            ReplySender::Oneshot(b1_tx),
+        );
+        state.process_single(
+            ShardRequest::BLPop {
+                key: "q".into(),
+                waiter: w2,
+            },
+            ReplySender::Oneshot(b2_tx),
+        );
+        state.aof.as_mut().unwrap().fail_next_flush = true;
+        state.settle_burst();
+
+        assert!(matches!(b1_rx.await.unwrap(), ShardResponse::Ok));
+        assert!(matches!(
+            b2_rx.await.unwrap(),
+            ShardResponse::Err(ref m) if m == AOF_WRITE_FAILED
+        ));
+        assert_eq!(w2_rx.recv().await, Some(None));
+        assert_eq!(
+            state.keyspace.lrange("q", 0, -1).unwrap(),
+            vec![Bytes::from("x"), Bytes::from("y")]
+        );
+
+        state.finish_bg_save_on_shutdown().await;
+        done_rx.await.unwrap().unwrap();
+        drop(state);
+
+        let mut recovered = Keyspace::new();
+        persistence::recover(
+            &mut recovered,
+            &pcfg,
+            0,
+            #[cfg(feature = "protobuf")]
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            recovered.lrange("q", 0, -1).unwrap(),
+            vec![Bytes::from("x"), Bytes::from("y")]
+        );
     }
 }
