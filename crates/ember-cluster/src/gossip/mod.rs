@@ -1026,7 +1026,7 @@ impl GossipEngine {
         from: SocketAddr,
         updates: &[NodeUpdate],
     ) -> SenderClaims {
-        if sender == self.local_id || !self.members.get(&sender).is_some_and(|m| m.addr == from) {
+        if sender == self.local_id || self.members.get(&sender).is_none_or(|m| m.addr != from) {
             return SenderClaims::default();
         }
         let mut claims = SenderClaims::default();
