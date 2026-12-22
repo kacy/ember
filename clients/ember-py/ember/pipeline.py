@@ -158,6 +158,8 @@ class Pipeline:
         seen = [False] * len(entries)
         first_error: PipelineError | None = None
 
+        stream = None
+        completed = False
         try:
             stream = self._client._stub.Pipeline(
                 iter(requests),
@@ -176,8 +178,14 @@ class Pipeline:
                 else:
                     _, decoder = entries[idx]
                     results[idx] = decoder(resp)
+            completed = True
         except grpc.RpcError as exc:
             raise wrap_grpc_error(exc) from exc
+        finally:
+            if not completed and stream is not None:
+                cancel = getattr(stream, "cancel", None)
+                if callable(cancel):
+                    cancel()
 
         for idx, ok in enumerate(seen):
             if not ok:

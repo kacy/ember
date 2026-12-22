@@ -129,12 +129,12 @@ export function wrapGrpcError(err: unknown): Error {
     case grpc.status.PERMISSION_DENIED:
       return new AclError(message, meta);
     case grpc.status.RESOURCE_EXHAUSTED:
-      // AuthInterceptor uses ResourceExhausted for auth failure lockouts; do not
-      // misclassify those as OOM.
-      if (details.toLowerCase().startsWith('too many authentication failures')) {
-        return new EmberError(message, { ...meta, kind: 'resource_exhausted' });
+      // ResourceExhausted is shared by server OOM replies, auth failure lockouts,
+      // and gRPC transport limits (e.g. max message size). Only OOM maps to OutOfMemoryError.
+      if (hasWordPrefix(details, 'OOM')) {
+        return new OutOfMemoryError(message, meta);
       }
-      return new OutOfMemoryError(message, meta);
+      return new EmberError(message, { ...meta, kind: 'resource_exhausted' });
     case grpc.status.INVALID_ARGUMENT:
       return new InvalidArgumentError(message, meta);
     case grpc.status.UNAVAILABLE:

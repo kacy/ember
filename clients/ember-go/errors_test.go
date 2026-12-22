@@ -116,10 +116,28 @@ func TestWrapErrStatusClassification(t *testing.T) {
 			wantKind: ErrOutOfMemory,
 		},
 		{
-			name:     "generic ResourceExhausted",
+			name:     "bare OOM ResourceExhausted",
+			code:     codes.ResourceExhausted,
+			msg:      "OOM",
+			wantKind: ErrOutOfMemory,
+		},
+		{
+			name:     "OOMFOO non-word-prefix ResourceExhausted is not ErrOutOfMemory",
+			code:     codes.ResourceExhausted,
+			msg:      "OOMFOO",
+			wantKind: nil,
+		},
+		{
+			name:     "gRPC max message size ResourceExhausted is not ErrOutOfMemory",
+			code:     codes.ResourceExhausted,
+			msg:      "grpc: received message larger than max (5242880 vs. 4194304)",
+			wantKind: nil,
+		},
+		{
+			name:     "generic ResourceExhausted is not ErrOutOfMemory",
 			code:     codes.ResourceExhausted,
 			msg:      "memory limit exceeded",
-			wantKind: ErrOutOfMemory,
+			wantKind: nil,
 		},
 		{
 			name:     "auth lockout ResourceExhausted is not ErrOutOfMemory",

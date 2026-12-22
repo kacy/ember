@@ -114,7 +114,7 @@ jobs:
           version: '28.x'
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: check
-        run: cargo check --workspace --features protobuf,grpc
+        run: cargo check --workspace --features protobuf,grpc,vector,encryption
 
   python-client:
     name: python client

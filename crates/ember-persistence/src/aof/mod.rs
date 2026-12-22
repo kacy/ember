@@ -115,13 +115,8 @@ fn stage_aof_slices(
     record_slices: &[&[AofRecord]],
 ) -> Result<StagedAof, FormatError> {
     let tmp_path = target_path.with_extension("aof.tmp");
-    match fs::remove_file(&tmp_path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    let tmp_file = format::create_private_temp_file_append(&tmp_path)?;
     let guard = format::TempGuard::new(tmp_path);
-    let tmp_file =
-        format::open_private_file(guard.path(), OpenOptions::new().create(true).append(true))?;
     let mut writer = BufWriter::new(tmp_file);
 
     let mut frame_buf = Vec::with_capacity(frame::MAX_AOF_HEADER_LEN);

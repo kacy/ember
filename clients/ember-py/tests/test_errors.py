@@ -148,10 +148,28 @@ class TestWrapGrpcErrorClassification(unittest.TestCase):
                 OutOfMemoryError,
             ),
             (
-                "generic ResourceExhausted",
+                "bare OOM ResourceExhausted",
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "OOM",
+                OutOfMemoryError,
+            ),
+            (
+                "OOMFOO non-word-prefix ResourceExhausted stays base EmberError",
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "OOMFOO",
+                EmberError,
+            ),
+            (
+                "gRPC max message size ResourceExhausted stays base EmberError",
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                "grpc: received message larger than max (5242880 vs. 4194304)",
+                EmberError,
+            ),
+            (
+                "generic ResourceExhausted stays base EmberError",
                 grpc.StatusCode.RESOURCE_EXHAUSTED,
                 "memory exhausted",
-                OutOfMemoryError,
+                EmberError,
             ),
             (
                 "auth lockout ResourceExhausted stays base EmberError",

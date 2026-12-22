@@ -102,13 +102,20 @@ pub(super) async fn subscribe(
 
     let ctx = Arc::clone(&svc.ctx);
     tokio::spawn(async move {
+        let shutdown = ctx.wait_shutdown();
+        tokio::pin!(shutdown);
         loop {
-            // a client that disconnects ends the stream even on a channel
-            // that never gets a message. dropping `subs` releases its
-            // subscriptions
+            // A client disconnect or server shutdown ends the stream even on a
+            // channel that never receives a message. Dropping `subs` releases
+            // its subscriptions.
             let msg = tokio::select! {
-                msg = subs.recv() => msg,
+                biased;
                 _ = tx.closed() => break,
+                _ = &mut shutdown => {
+                    let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
+                    break;
+                }
+                msg = subs.recv() => msg,
             };
             // Stop delivering to a user that was deleted, disabled, or lost
             // permission on a subscribed channel/pattern (matching RESP).
@@ -131,7 +138,15 @@ pub(super) async fn subscribe(
                 data: msg.data.to_vec(),
                 pattern: msg.pattern.as_deref().map(str::to_owned),
             };
-            if tx.send(Ok(event)).await.is_err() {
+            let sent = tokio::select! {
+                biased;
+                _ = &mut shutdown => {
+                    let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
+                    false
+                }
+                res = tx.send(Ok(event)) => res.is_ok(),
+            };
+            if !sent {
                 break;
             }
         }
@@ -177,4 +192,62 @@ pub(super) async fn pub_sub_num_pat(
 ) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc.call(request, |_| Command::PubSubNumPat).await?;
     reply::int_response(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ember_core::Engine;
+    use tokio::sync::watch;
+    use tokio_stream::StreamExt;
+    use tonic::Code;
+
+    use crate::acl::{Acl, AclState};
+    use crate::pubsub::PubSubManager;
+    use crate::server::ServerContext;
+    use crate::session::Session;
+    use crate::slowlog::{SlowLog, SlowLogConfig};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn subscribe_ends_promptly_on_phase1_shutdown() {
+        let acl = Arc::new(Acl::new(AclState::new(None)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx = ServerContext::test_with_shutdown(acl, shutdown_rx, shard_shutdown_rx);
+        let engine = Engine::new(1);
+        let slow_log = Arc::new(SlowLog::new(SlowLogConfig::default()));
+        let pubsub = Arc::new(PubSubManager::new());
+        let svc = EmberService::new(engine, Arc::clone(&ctx), slow_log, Arc::clone(&pubsub));
+
+        let mut req = Request::new(proto::SubscribeRequest {
+            channels: vec!["updates".into()],
+            patterns: vec![],
+        });
+        req.extensions_mut().insert(Session::new(&ctx));
+
+        let mut stream = subscribe(&svc, req).await.unwrap().into_inner();
+        assert!(pubsub.has_subscribers());
+
+        shutdown_tx.send(true).unwrap();
+
+        let item = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("subscribe stream stalled on shutdown")
+            .expect("expected shutdown status before stream close");
+        let status = item.unwrap_err();
+        assert_eq!(status.code(), Code::Unavailable);
+        assert!(
+            status.message().contains("shutting down"),
+            "unexpected status: {status:?}"
+        );
+
+        let end = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("subscribe stream did not close after shutdown status");
+        assert!(end.is_none());
+        assert!(!pubsub.has_subscribers());
+    }
 }

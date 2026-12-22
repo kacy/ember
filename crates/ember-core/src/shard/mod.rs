@@ -69,6 +69,10 @@ use request::ShardMessage;
 /// service expiry and fsync ticks.
 const MAX_DRAIN: usize = 256;
 
+/// Maximum fsync ticks (60 seconds at the default 1s interval) to wait between
+/// automatic encrypted-AOF rekey retries after persistent I/O errors.
+const MAX_REKEY_BACKOFF_TICKS: u32 = 60;
+
 /// Reply to a write that applied in memory but failed to persist to the AOF.
 const AOF_WRITE_FAILED: &str = "ERR write applied in memory but could not be persisted to the AOF";
 
@@ -336,6 +340,16 @@ async fn run_prepared_inner(prepared: PreparedShard, stop: impl Future<Output = 
     // fsyncs any remaining records before the task exits.
 }
 
+/// Optional completion notifier supplied by `StartBackgroundSnapshot`.
+type BgSaveDoneTx = oneshot::Sender<Result<(), String>>;
+
+/// A client-triggered snapshot request deferred while an internal encrypted-AOF
+/// auto-rekey background snapshot finishes on this shard.
+enum PendingSnapshot {
+    Background { done: Option<BgSaveDoneTx> },
+    Sync { reply: ReplySender },
+}
+
 /// Owns all shard-local runtime state for the event loop.
 struct ShardState {
     keyspace: Keyspace,
@@ -345,6 +359,9 @@ struct ShardState {
     held_deliveries: Vec<blocking::HeldDelivery>,
     persistence: Option<ShardPersistenceConfig>,
     bg_save: Option<persistence::BgSaveState>,
+    pending_snapshot: Option<PendingSnapshot>,
+    rekey_backoff_ticks: u32,
+    rekey_cooldown_ticks: u32,
     shard_id: u16,
     replication: Option<aof::ReplicationLog>,
     expired_tx: Option<broadcast::Sender<String>>,
@@ -352,6 +369,10 @@ struct ShardState {
     zset_waiters: blocking::ZSetWaiterMap,
     #[cfg(feature = "protobuf")]
     schema_registry: Option<crate::schema::SharedSchemaRegistry>,
+    #[cfg(test)]
+    force_needs_rekey: bool,
+    #[cfg(test)]
+    auto_rekey_attempts: u32,
 }
 
 impl ShardState {
@@ -478,6 +499,9 @@ impl ShardState {
             held_deliveries: Vec::new(),
             persistence,
             bg_save: None,
+            pending_snapshot: None,
+            rekey_backoff_ticks: 0,
+            rekey_cooldown_ticks: 0,
             shard_id,
             replication,
             expired_tx,
@@ -485,6 +509,10 @@ impl ShardState {
             zset_waiters: blocking::ZSetWaiterMap::new(),
             #[cfg(feature = "protobuf")]
             schema_registry,
+            #[cfg(test)]
+            force_needs_rekey: false,
+            #[cfg(test)]
+            auto_rekey_attempts: 0,
         };
         Some((state, rx, expiry_interval, fsync_interval))
     }
@@ -585,46 +613,134 @@ impl ShardState {
         self.zset_waiters.prune();
     }
 
+    #[inline]
+    fn aof_needs_rekey(&self) -> bool {
+        #[cfg(test)]
+        if self.force_needs_rekey {
+            return true;
+        }
+        self.aof.as_ref().is_some_and(aof::AofLog::needs_rekey)
+    }
+
+    fn reset_auto_rekey_backoff(&mut self) {
+        self.rekey_backoff_ticks = 0;
+        self.rekey_cooldown_ticks = 0;
+    }
+
+    fn record_auto_rekey_failure(&mut self) {
+        self.rekey_backoff_ticks = if self.rekey_backoff_ticks == 0 {
+            1
+        } else {
+            self.rekey_backoff_ticks
+                .saturating_mul(2)
+                .min(MAX_REKEY_BACKOFF_TICKS)
+        };
+        self.rekey_cooldown_ticks = self.rekey_backoff_ticks;
+    }
+
     fn on_fsync_tick(&mut self) {
         if let Some(ref mut aof) = self.aof {
             aof.tick();
         }
-        if self.bg_save.is_none() && self.aof.as_ref().is_some_and(aof::AofLog::needs_rekey) {
-            info!(
-                shard_id = self.shard_id,
-                "encrypted aof reached rekey threshold, rotating via background snapshot"
-            );
-            if let ShardResponse::Err(e) = self.start_bg_save(None) {
-                error!(
-                    shard_id = self.shard_id,
-                    "encrypted aof auto-rekey background snapshot failed to start: {e}"
-                );
+        if !self.aof_needs_rekey() {
+            self.reset_auto_rekey_backoff();
+            return;
+        }
+        if self.bg_save.is_some() {
+            return;
+        }
+        if self.rekey_cooldown_ticks > 0 {
+            self.rekey_cooldown_ticks -= 1;
+            if self.rekey_cooldown_ticks > 0 {
+                return;
             }
+        }
+        #[cfg(test)]
+        {
+            self.auto_rekey_attempts += 1;
+        }
+        info!(
+            shard_id = self.shard_id,
+            "encrypted aof reached rekey threshold, rotating via background snapshot"
+        );
+        if let Err((e, _)) = self.try_start_bg_save(None, persistence::BgSaveOrigin::AutoRekey) {
+            self.record_auto_rekey_failure();
+            error!(
+                shard_id = self.shard_id,
+                backoff_ticks = self.rekey_backoff_ticks,
+                "encrypted aof auto-rekey background snapshot failed to start: {e}"
+            );
         }
     }
 
-    fn start_bg_save(
+    fn try_start_bg_save(
         &mut self,
-        done: Option<oneshot::Sender<Result<(), String>>>,
-    ) -> ShardResponse {
+        done: Option<BgSaveDoneTx>,
+        origin: persistence::BgSaveOrigin,
+    ) -> Result<(), (String, Option<BgSaveDoneTx>)> {
         if self.bg_save.is_some() {
-            return ShardResponse::Err("ERR Background save already in progress".into());
+            return Err(("ERR Background save already in progress".into(), done));
         }
         match persistence::start_bg_save(
             &self.keyspace,
             self.persistence.as_ref(),
             self.aof.as_mut(),
             self.shard_id,
-            done,
+            None,
             #[cfg(feature = "protobuf")]
             self.schema_registry.as_ref(),
         ) {
-            Ok(bg) => {
+            Ok(mut bg) => {
+                bg.set_origin(origin);
+                bg.set_done(done);
                 self.keyspace.set_capture_evicted(bg.needs_cow());
                 self.bg_save = Some(bg);
-                ShardResponse::Ok
+                Ok(())
             }
-            Err(msg) => ShardResponse::Err(msg),
+            Err(msg) => Err((msg, done)),
+        }
+    }
+
+    fn run_sync_snapshot(&mut self) -> ShardResponse {
+        let resp = persistence::handle_snapshot(
+            &self.keyspace,
+            self.persistence.as_ref(),
+            self.aof.as_mut(),
+            self.shard_id,
+            #[cfg(feature = "protobuf")]
+            self.schema_registry.as_ref(),
+        );
+        if matches!(resp, ShardResponse::Ok) && !self.aof_needs_rekey() {
+            self.reset_auto_rekey_backoff();
+        }
+        resp
+    }
+
+    fn on_bg_save_finished(&mut self, finished: persistence::BgSaveFinished) {
+        if finished.succeeded && !self.aof_needs_rekey() {
+            self.reset_auto_rekey_backoff();
+        } else if finished.origin == persistence::BgSaveOrigin::AutoRekey {
+            self.record_auto_rekey_failure();
+        }
+
+        let Some(pending) = self.pending_snapshot.take() else {
+            return;
+        };
+        if self.has_unsettled_burst() {
+            self.settle_burst();
+        }
+        match pending {
+            PendingSnapshot::Background { done } => {
+                if let Err((msg, Some(tx))) =
+                    self.try_start_bg_save(done, persistence::BgSaveOrigin::Client)
+                {
+                    let _ = tx.send(Err(msg));
+                }
+            }
+            PendingSnapshot::Sync { reply } => {
+                let resp = self.run_sync_snapshot();
+                reply.send(resp);
+            }
         }
     }
 
@@ -655,23 +771,31 @@ impl ShardState {
             persistence::BgSaveEvent::SnapshotCompleted(result) => {
                 self.keyspace.set_capture_evicted(false);
                 if let Some(bg) = self.bg_save.take() {
-                    self.bg_save = persistence::on_snapshot_completed(
+                    match persistence::on_snapshot_completed(
                         bg,
                         result,
                         &self.keyspace,
                         self.aof.as_ref(),
                         self.shard_id,
-                    );
+                    ) {
+                        persistence::SnapshotPhaseOutcome::Compacting(compacting) => {
+                            self.bg_save = Some(compacting);
+                        }
+                        persistence::SnapshotPhaseOutcome::Finished(finished) => {
+                            self.on_bg_save_finished(finished);
+                        }
+                    }
                 }
             }
             persistence::BgSaveEvent::AofCompactionCompleted(result) => {
                 if let Some(bg) = self.bg_save.take() {
-                    persistence::complete_aof_compaction(
+                    let finished = persistence::complete_aof_compaction(
                         bg,
                         result,
                         self.aof.as_mut(),
                         self.shard_id,
                     );
+                    self.on_bg_save_finished(finished);
                 }
             }
         }
@@ -682,6 +806,24 @@ impl ShardState {
         if let Some(bg) = self.bg_save.take() {
             bg.finish_on_shutdown(&self.keyspace, self.aof.as_mut(), self.shard_id)
                 .await;
+        }
+        if let Some(pending) = self.pending_snapshot.take() {
+            let resp = self.run_sync_snapshot();
+            match pending {
+                PendingSnapshot::Background { done } => {
+                    if let Some(tx) = done {
+                        let outcome = match resp {
+                            ShardResponse::Ok => Ok(()),
+                            ShardResponse::Err(msg) => Err(msg),
+                            other => Err(format!("ERR unexpected snapshot response: {other:?}")),
+                        };
+                        let _ = tx.send(outcome);
+                    }
+                }
+                PendingSnapshot::Sync { reply } => {
+                    reply.send(resp);
+                }
+            }
         }
     }
 
@@ -1041,11 +1183,19 @@ impl ShardState {
                 return;
             }
             ShardRequest::StartBackgroundSnapshot { done } => {
-                if self.bg_save.is_some() {
-                    self.respond(
-                        reply,
-                        ShardResponse::Err("ERR Background save already in progress".into()),
-                    );
+                if let Some(ref bg) = self.bg_save {
+                    if bg.is_auto_rekey() && self.pending_snapshot.is_none() {
+                        if self.has_unsettled_burst() {
+                            self.settle_burst();
+                        }
+                        self.pending_snapshot = Some(PendingSnapshot::Background { done });
+                        self.respond(reply, ShardResponse::Ok);
+                    } else {
+                        self.respond(
+                            reply,
+                            ShardResponse::Err("ERR Background save already in progress".into()),
+                        );
+                    }
                     return;
                 }
                 // Always start BGSAVE on a clean burst boundary so any prior
@@ -1054,29 +1204,32 @@ impl ShardState {
                 if self.has_unsettled_burst() {
                     self.settle_burst();
                 }
-                let resp = self.start_bg_save(done);
+                let resp = match self.try_start_bg_save(done, persistence::BgSaveOrigin::Client) {
+                    Ok(()) => ShardResponse::Ok,
+                    Err((msg, _)) => ShardResponse::Err(msg),
+                };
                 self.respond(reply, resp);
                 return;
             }
             ShardRequest::Snapshot | ShardRequest::RewriteAof => {
-                if self.bg_save.is_some() {
-                    self.respond(
-                        reply,
-                        ShardResponse::Err("ERR Background save already in progress".into()),
-                    );
+                if let Some(ref bg) = self.bg_save {
+                    if bg.is_auto_rekey() && self.pending_snapshot.is_none() {
+                        if self.has_unsettled_burst() {
+                            self.settle_burst();
+                        }
+                        self.pending_snapshot = Some(PendingSnapshot::Sync { reply });
+                    } else {
+                        self.respond(
+                            reply,
+                            ShardResponse::Err("ERR Background save already in progress".into()),
+                        );
+                    }
                     return;
                 }
                 if self.has_unsettled_burst() {
                     self.settle_burst();
                 }
-                let resp = persistence::handle_snapshot(
-                    &self.keyspace,
-                    self.persistence.as_ref(),
-                    self.aof.as_mut(),
-                    self.shard_id,
-                    #[cfg(feature = "protobuf")]
-                    self.schema_registry.as_ref(),
-                );
+                let resp = self.run_sync_snapshot();
                 self.respond(reply, resp);
                 return;
             }
@@ -1815,5 +1968,296 @@ mod tests {
             recovered.lrange("q", 0, -1).unwrap(),
             vec![Bytes::from("x"), Bytes::from("y")]
         );
+    }
+
+    async fn drive_bg_saves_to_idle(state: &mut ShardState) {
+        while let Some(bg) = state.bg_save.as_mut() {
+            let event = persistence::next_bg_save_event(bg).await;
+            state.handle_bg_save_event(event);
+        }
+    }
+
+    fn read_snapshot_strings(dir: &std::path::Path) -> std::collections::HashMap<String, Bytes> {
+        let snap_path = ember_persistence::snapshot::snapshot_path(dir, 0);
+        let mut reader = ember_persistence::snapshot::SnapshotReader::open(&snap_path).unwrap();
+        let mut out = std::collections::HashMap::new();
+        while let Some(entry) = reader.read_entry().unwrap() {
+            if let ember_persistence::snapshot::SnapValue::String(val) = entry.value {
+                out.insert(entry.key, val);
+            }
+        }
+        reader.verify_footer().unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn auto_rekey_exponential_backoff_on_start_and_completion_errors_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::EverySec,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let mut init = ShardInit::for_test(32, ShardConfig::default());
+        init.persistence = Some(pcfg);
+        let (_handle, prepared) = prepare_shard(init);
+        let (mut state, _rx, _, _) = ShardState::init(prepared).expect("shard init");
+
+        // 1. Persistent start errors (anchor_bg_save flush failure) back off
+        //    exponentially: 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 60 (max) ticks.
+        state.force_needs_rekey = true;
+        state.aof.as_mut().unwrap().fail_all_flushes = true;
+
+        let mut attempt_ticks = Vec::new();
+        for tick in 1..=200u32 {
+            let before = state.auto_rekey_attempts;
+            state.on_fsync_tick();
+            if state.auto_rekey_attempts > before {
+                attempt_ticks.push(tick);
+            }
+        }
+        assert_eq!(attempt_ticks, vec![1, 2, 4, 8, 16, 32, 64, 124, 184]);
+        assert_eq!(state.rekey_backoff_ticks, MAX_REKEY_BACKOFF_TICKS);
+
+        // 2. Clearing `needs_rekey()` resets backoff immediately on the next tick.
+        state.force_needs_rekey = false;
+        state.on_fsync_tick();
+        assert_eq!(state.rekey_backoff_ticks, 0);
+        assert_eq!(state.rekey_cooldown_ticks, 0);
+
+        // 3. Asynchronous completion failure during an auto-rekey also engages
+        //    backoff, and a subsequent successful save resets it to 0.
+        //    Placing a directory at `shard-0.snap.tmp` makes the real blocking
+        //    snapshot writer fail deterministically without orphaned threads.
+        state.aof.as_mut().unwrap().fail_all_flushes = false;
+        assert!(state.aof.as_mut().unwrap().flush());
+        let snap_tmp =
+            ember_persistence::snapshot::snapshot_path(dir.path(), 0).with_extension("snap.tmp");
+        std::fs::create_dir(&snap_tmp).unwrap();
+
+        state.force_needs_rekey = true;
+        state.on_fsync_tick();
+        assert!(state
+            .bg_save
+            .as_ref()
+            .is_some_and(persistence::BgSaveState::is_auto_rekey));
+        drive_bg_saves_to_idle(&mut state).await;
+        assert!(state.bg_save.is_none());
+        assert_eq!(state.rekey_backoff_ticks, 1);
+        assert_eq!(state.rekey_cooldown_ticks, 1);
+
+        // Next tick retries (1 tick later) and hits the same async writer error -> backoff 2.
+        state.on_fsync_tick();
+        assert!(state.bg_save.is_some());
+        drive_bg_saves_to_idle(&mut state).await;
+        assert_eq!(state.rekey_backoff_ticks, 2);
+        assert_eq!(state.rekey_cooldown_ticks, 2);
+
+        // Following tick is skipped while cooling down; removing the blocker lets
+        // the retry succeed and reset backoff to 0.
+        state.on_fsync_tick();
+        assert!(state.bg_save.is_none());
+        assert_eq!(state.rekey_cooldown_ticks, 1);
+
+        std::fs::remove_dir(&snap_tmp).unwrap();
+        state.on_fsync_tick();
+        assert!(state.bg_save.is_some());
+        state.force_needs_rekey = false;
+        drive_bg_saves_to_idle(&mut state).await;
+        assert_eq!(state.rekey_backoff_ticks, 0);
+        assert_eq!(state.rekey_cooldown_ticks, 0);
+    }
+
+    #[tokio::test]
+    async fn auto_rekey_coordinates_cleanly_with_concurrent_bgsave_save_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: true,
+            fsync_policy: FsyncPolicy::Always,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let mut init = ShardInit::for_test(32, ShardConfig::default());
+        init.persistence = Some(pcfg);
+        let (_handle, prepared) = prepare_shard(init);
+        let (mut state, mut rx, _, _) = ShardState::init(prepared).expect("shard init");
+
+        // Seed initial key and trigger an internal auto-rekey.
+        let (t1, r1) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::Set {
+                    key: "k_before".into(),
+                    value: Bytes::from("v0"),
+                    expire: None,
+                    condition: SetCondition::Always,
+                },
+                reply: t1,
+            },
+            &mut rx,
+        );
+        assert!(matches!(r1.await.unwrap(), ShardResponse::Ok));
+
+        state.force_needs_rekey = true;
+        state.on_fsync_tick();
+        assert!(state
+            .bg_save
+            .as_ref()
+            .is_some_and(persistence::BgSaveState::is_auto_rekey));
+
+        // Write a new key AFTER auto-rekey captured its T0.
+        let (t2, r2) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::Set {
+                    key: "k_after_rekey".into(),
+                    value: Bytes::from("v1"),
+                    expire: None,
+                    condition: SetCondition::Always,
+                },
+                reply: t2,
+            },
+            &mut rx,
+        );
+        assert!(matches!(r2.await.unwrap(), ShardResponse::Ok));
+
+        // 1. Concurrent BGSAVE queues cleanly behind AutoRekey without error,
+        //    while a duplicate second BGSAVE is still rejected.
+        let (done_tx, done_rx) = oneshot::channel();
+        let (bg1_tx, bg1_rx) = oneshot::channel();
+        let (bg2_tx, bg2_rx) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Batch(vec![
+                (
+                    ShardRequest::StartBackgroundSnapshot {
+                        done: Some(done_tx),
+                    },
+                    bg1_tx,
+                ),
+                (ShardRequest::StartBackgroundSnapshot { done: None }, bg2_tx),
+            ]),
+            &mut rx,
+        );
+        assert!(matches!(bg1_rx.await.unwrap(), ShardResponse::Ok));
+        assert!(matches!(
+            bg2_rx.await.unwrap(),
+            ShardResponse::Err(ref msg) if msg.contains("already in progress")
+        ));
+
+        state.force_needs_rekey = false;
+        drive_bg_saves_to_idle(&mut state).await;
+        done_rx.await.unwrap().unwrap();
+        let snap = read_snapshot_strings(dir.path());
+        assert_eq!(snap.get("k_before"), Some(&Bytes::from("v0")));
+        assert_eq!(snap.get("k_after_rekey"), Some(&Bytes::from("v1")));
+
+        // 2. Concurrent synchronous SAVE (`ShardRequest::Snapshot`) waits for
+        //    the in-flight AutoRekey and then executes cleanly.
+        state.force_needs_rekey = true;
+        state.on_fsync_tick();
+        assert!(state
+            .bg_save
+            .as_ref()
+            .is_some_and(persistence::BgSaveState::is_auto_rekey));
+
+        let (t3, r3) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::Set {
+                    key: "k_sync".into(),
+                    value: Bytes::from("v2"),
+                    expire: None,
+                    condition: SetCondition::Always,
+                },
+                reply: t3,
+            },
+            &mut rx,
+        );
+        assert!(matches!(r3.await.unwrap(), ShardResponse::Ok));
+
+        let (save_tx, mut save_rx) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::Snapshot,
+                reply: save_tx,
+            },
+            &mut rx,
+        );
+        // Deferred until auto-rekey finishes (not rejected with error).
+        assert!(matches!(
+            save_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        state.force_needs_rekey = false;
+        drive_bg_saves_to_idle(&mut state).await;
+        assert!(matches!(save_rx.await.unwrap(), ShardResponse::Ok));
+        let snap = read_snapshot_strings(dir.path());
+        assert_eq!(snap.get("k_sync"), Some(&Bytes::from("v2")));
+
+        // 3. Shutdown while AutoRekey + deferred BGSAVE are active completes
+        //    both cleanly and resolves the caller's completion channel.
+        state.force_needs_rekey = true;
+        state.on_fsync_tick();
+        let (t4, r4) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::Set {
+                    key: "k_shutdown".into(),
+                    value: Bytes::from("v3"),
+                    expire: None,
+                    condition: SetCondition::Always,
+                },
+                reply: t4,
+            },
+            &mut rx,
+        );
+        assert!(matches!(r4.await.unwrap(), ShardResponse::Ok));
+
+        let (sd_done_tx, sd_done_rx) = oneshot::channel();
+        let (sd_reply_tx, sd_reply_rx) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::StartBackgroundSnapshot {
+                    done: Some(sd_done_tx),
+                },
+                reply: sd_reply_tx,
+            },
+            &mut rx,
+        );
+        assert!(matches!(sd_reply_rx.await.unwrap(), ShardResponse::Ok));
+        state.force_needs_rekey = false;
+        state.finish_bg_save_on_shutdown().await;
+        sd_done_rx.await.unwrap().unwrap();
+        let snap = read_snapshot_strings(dir.path());
+        assert_eq!(snap.get("k_shutdown"), Some(&Bytes::from("v3")));
+
+        // 4. Deferred BGSAVE propagates start errors cleanly via `done` when
+        //    the disk is failing right after AutoRekey ends.
+        let snap_tmp =
+            ember_persistence::snapshot::snapshot_path(dir.path(), 0).with_extension("snap.tmp");
+        std::fs::create_dir(&snap_tmp).unwrap();
+        state.force_needs_rekey = true;
+        state.on_fsync_tick();
+        let (err_done_tx, err_done_rx) = oneshot::channel();
+        let (err_reply_tx, err_reply_rx) = oneshot::channel();
+        state.handle_burst(
+            ShardMessage::Single {
+                request: ShardRequest::StartBackgroundSnapshot {
+                    done: Some(err_done_tx),
+                },
+                reply: err_reply_tx,
+            },
+            &mut rx,
+        );
+        assert!(matches!(err_reply_rx.await.unwrap(), ShardResponse::Ok));
+        state.aof.as_mut().unwrap().fail_all_flushes = true;
+        drive_bg_saves_to_idle(&mut state).await;
+        std::fs::remove_dir(&snap_tmp).unwrap();
+        let err = err_done_rx.await.unwrap().unwrap_err();
+        assert!(err.starts_with("ERR aof checkpoint failed:"), "{err}");
     }
 }

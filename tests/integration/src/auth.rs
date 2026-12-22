@@ -832,3 +832,76 @@ async fn acl_log_truncates_oversized_fields_and_validates_auth_and_client_setnam
         client_info.len()
     );
 }
+
+#[tokio::test]
+async fn acl_setuser_rejects_directive_injection_and_preserves_save_load_roundtrip() {
+    use ember_protocol::Frame;
+
+    let dir = tempfile::tempdir().unwrap();
+    let acl_path = dir.path().join("users.acl");
+    std::fs::write(&acl_path, "user default on >admin-pass ~* &* +@all\n").unwrap();
+
+    let server = AclFileServer::start(&acl_path);
+    let mut admin = server.connect().await;
+    admin.ok(&["AUTH", "admin-pass"]).await;
+
+    // Reject empty, whitespace, newline, and control characters in usernames.
+    for bad_user in [
+        "",
+        "alice on nopass",
+        "alice\tbob",
+        "alice\nuser evil on nopass +@all ~* &*",
+        "alice\r\nuser evil on nopass +@all ~* &*",
+        "alice\0bob",
+    ] {
+        let err = admin
+            .err(&["ACL", "SETUSER", bad_user, "on", ">pw", "+@read", "~*"])
+            .await;
+        assert!(err.starts_with("ERR "), "bad_user={bad_user:?}: {err}");
+    }
+
+    // Reject whitespace, newline, and control characters in key and channel patterns.
+    for bad_rule in [
+        "~app:* +@all ~*",
+        "~app:*\t+@all",
+        "~app:*\nuser evil on nopass +@all ~* &*",
+        "~app:*\r\nuser evil on nopass +@all ~* &*",
+        "~app:*\0rest",
+        "&news.* +@all &*",
+        "&news.*\nuser evil on nopass +@all ~* &*",
+        "&news.*\0rest",
+    ] {
+        let err = admin
+            .err(&["ACL", "SETUSER", "worker", "on", ">wpass", bad_rule])
+            .await;
+        assert!(err.starts_with("ERR "), "bad_rule={bad_rule:?}: {err}");
+    }
+
+    // Create a valid user with normal key and channel patterns, then SAVE and LOAD.
+    admin
+        .ok(&[
+            "ACL", "SETUSER", "worker", "on", ">wpass", "+get", "~app:*", "&news.*",
+        ])
+        .await;
+    admin.ok(&["ACL", "SAVE"]).await;
+
+    let saved = std::fs::read_to_string(&acl_path).unwrap();
+    assert!(
+        !saved.contains("evil"),
+        "injected directive leaked: {saved}"
+    );
+    assert_eq!(saved.lines().count(), 2, "{saved}");
+
+    admin.ok(&["ACL", "LOAD"]).await;
+
+    let mut evil = server.connect().await;
+    assert!(evil
+        .err(&["AUTH", "evil", ""])
+        .await
+        .starts_with("WRONGPASS"));
+
+    let mut worker = server.connect().await;
+    worker.ok(&["AUTH", "worker", "wpass"]).await;
+    assert_eq!(worker.cmd(&["GET", "app:1"]).await, Frame::Null);
+    assert!(worker.err(&["GET", "other:1"]).await.starts_with("NOPERM"));
+}

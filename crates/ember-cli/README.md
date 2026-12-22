@@ -178,9 +178,9 @@ These commands run inside the REPL and are not sent to the server:
 
 | Crate | Description |
 |-------|-------------|
-| [emberkv-core](../ember-core/README.md) | Storage engine, keyspace, sharding |
-| [ember-protocol](../ember-protocol/README.md) | RESP3 parsing and command dispatch |
-| [ember-persistence](../ember-persistence/README.md) | AOF, snapshots, and crash recovery |
-| [ember-server](../ember-server/README.md) | TCP server and connection handling |
-| [ember-cluster](../ember-cluster/README.md) | Distributed coordination |
-| [ember-client](../ember-client/README.md) | Async Rust RESP3 client library |
+| [emberkv-core](https://github.com/kacy/ember/blob/main/crates/ember-core/README.md) | Storage engine, keyspace, sharding |
+| [ember-protocol](https://github.com/kacy/ember/blob/main/crates/ember-protocol/README.md) | RESP3 parsing and command dispatch |
+| [ember-persistence](https://github.com/kacy/ember/blob/main/crates/ember-persistence/README.md) | AOF, snapshots, and crash recovery |
+| [ember-server](https://github.com/kacy/ember/blob/main/crates/ember-server/README.md) | TCP server and connection handling |
+| [ember-cluster](https://github.com/kacy/ember/blob/main/crates/ember-cluster/README.md) | Distributed coordination |
+| [ember-client](https://github.com/kacy/ember/blob/main/crates/ember-client/README.md) | Async Rust RESP3 client library |

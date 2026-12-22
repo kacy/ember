@@ -314,6 +314,41 @@ enum SnapshotMsg {
     Finish,
 }
 
+/// Whether an active background snapshot was requested by a client command
+/// (`BGSAVE` / `BGREWRITEAOF` / periodic save) or triggered internally by
+/// encrypted-AOF auto-rekeying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BgSaveOrigin {
+    Client,
+    AutoRekey,
+}
+
+/// Completion summary produced when a background snapshot (and its optional
+/// off-thread AOF compaction phase) finishes completely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BgSaveFinished {
+    pub(super) origin: BgSaveOrigin,
+    pub(super) succeeded: bool,
+}
+
+/// Result of Phase 1 (`Snapshotting`) completion.
+pub(super) enum SnapshotPhaseOutcome {
+    /// Snapshot succeeded and transitioned into Phase 2 off-thread AOF compaction.
+    Compacting(BgSaveState),
+    /// The background save finished completely (succeeded, skipped compaction, or failed).
+    Finished(BgSaveFinished),
+}
+
+#[cfg(test)]
+impl SnapshotPhaseOutcome {
+    fn into_compacting(self) -> Option<BgSaveState> {
+        match self {
+            Self::Compacting(bg) => Some(bg),
+            Self::Finished(_) => None,
+        }
+    }
+}
+
 /// Per-shard state for an in-flight forkless point-in-time background snapshot
 /// and its off-thread AOF compaction phase.
 ///
@@ -359,6 +394,8 @@ pub(super) struct BgSaveState {
     limits: BgSaveLimits,
     /// Shard ID for diagnostic logging.
     shard_id: u16,
+    /// Whether this background save was client-initiated or an internal auto-rekey.
+    origin: BgSaveOrigin,
     /// Optional completion notifier supplied by `StartBackgroundSnapshot`.
     done: Option<oneshot::Sender<Result<(), String>>>,
 }
@@ -550,6 +587,7 @@ pub(super) fn start_bg_save_with_limits(
         compaction_skipped: false,
         limits,
         shard_id,
+        origin: BgSaveOrigin::Client,
         done,
     })
 }
@@ -819,6 +857,21 @@ impl SnapshottingState {
 }
 
 impl BgSaveState {
+    /// Returns `true` if this background snapshot was triggered internally by
+    /// encrypted-AOF auto-rekeying rather than a client command.
+    #[inline]
+    pub(super) fn is_auto_rekey(&self) -> bool {
+        self.origin == BgSaveOrigin::AutoRekey
+    }
+
+    pub(super) fn set_origin(&mut self, origin: BgSaveOrigin) {
+        self.origin = origin;
+    }
+
+    pub(super) fn set_done(&mut self, done: Option<oneshot::Sender<Result<(), String>>>) {
+        self.done = done;
+    }
+
     /// Returns `true` while the snapshot phase still requires pre-mutation CoW
     /// hooks on the live keyspace (false after `FLUSHDB` moves entries out,
     /// once all keys are emitted, after abort/failure, or during AOF compaction).
@@ -1050,7 +1103,7 @@ impl BgSaveState {
                     keyspace.defer_drop_entries(old);
                 }
                 let result = (&mut s.writer_done).await;
-                if let Some(mut compacting) =
+                if let SnapshotPhaseOutcome::Compacting(mut compacting) =
                     on_snapshot_completed(self, result, keyspace, aof.as_deref(), shard_id)
                 {
                     let BgSavePhase::CompactingAof(ref mut c) = compacting.phase else {
@@ -1100,22 +1153,24 @@ pub(super) async fn next_bg_save_event(bg: &mut BgSaveState) -> BgSaveEvent {
 /// Handles completion of the background snapshot writer (Phase 1 -> Phase 2).
 ///
 /// On writer success with AOF active (and compaction not skipped), spawns the
-/// off-thread `spawn_blocking` `.aof.tmp` stager and returns `Some(compacting)`
-/// to continue running in [`BgSavePhase::CompactingAof`]. Otherwise notifies
-/// `done` immediately and returns `None`.
+/// off-thread `spawn_blocking` `.aof.tmp` stager and returns
+/// [`SnapshotPhaseOutcome::Compacting`] to continue running in
+/// [`BgSavePhase::CompactingAof`]. Otherwise notifies `done` immediately and
+/// returns [`SnapshotPhaseOutcome::Finished`].
 pub(super) fn on_snapshot_completed(
     bg: BgSaveState,
     result: Result<Result<(u32, u64), FormatError>, oneshot::error::RecvError>,
     keyspace: &Keyspace,
     aof: Option<&aof::AofLog>,
     shard_id: u16,
-) -> Option<BgSaveState> {
+) -> SnapshotPhaseOutcome {
     let BgSaveState {
         phase,
         snapshot_id,
         aof_pre_anchored,
         compaction_skipped,
         limits,
+        origin,
         done,
         ..
     } = bg;
@@ -1132,7 +1187,10 @@ pub(super) fn on_snapshot_completed(
         if let Some(tx) = done {
             let _ = tx.send(Err(reason));
         }
-        return None;
+        return SnapshotPhaseOutcome::Finished(BgSaveFinished {
+            origin,
+            succeeded: false,
+        });
     }
 
     let outcome: Result<(), String> = match result {
@@ -1156,7 +1214,7 @@ pub(super) fn on_snapshot_completed(
                             target.stage(written_snapshot_id, &schema_records, &post_snapshot_aof);
                         let _ = compactor_tx.send(res);
                     });
-                    return Some(BgSaveState {
+                    return SnapshotPhaseOutcome::Compacting(BgSaveState {
                         phase: BgSavePhase::CompactingAof(CompactingAofState {
                             entry_count: count,
                             compactor_done: compactor_rx,
@@ -1168,6 +1226,7 @@ pub(super) fn on_snapshot_completed(
                         compaction_skipped: false,
                         limits,
                         shard_id,
+                        origin,
                         done,
                     });
                 }
@@ -1186,10 +1245,11 @@ pub(super) fn on_snapshot_completed(
         }
     };
 
+    let succeeded = outcome.is_ok();
     if let Some(tx) = done {
         let _ = tx.send(outcome);
     }
-    None
+    SnapshotPhaseOutcome::Finished(BgSaveFinished { origin, succeeded })
 }
 
 /// Completes Phase 2 off-thread AOF compaction by installing the staged
@@ -1204,10 +1264,11 @@ pub(super) fn complete_aof_compaction(
     result: Result<Result<StagedAof, FormatError>, oneshot::error::RecvError>,
     aof: Option<&mut aof::AofLog>,
     shard_id: u16,
-) {
+) -> BgSaveFinished {
     let BgSaveState {
         phase,
         compaction_skipped,
+        origin,
         done,
         ..
     } = bg;
@@ -1255,9 +1316,11 @@ pub(super) fn complete_aof_compaction(
         }
     };
 
+    let succeeded = outcome.is_ok();
     if let Some(tx) = done {
         let _ = tx.send(outcome);
     }
+    BgSaveFinished { origin, succeeded }
 }
 
 /// Converts an owned keyspace [`Entry`] into a [`SnapEntry`] without cloning
@@ -3465,6 +3528,7 @@ mod tests {
             _ => unreachable!(),
         };
         let compacting = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0)
+            .into_compacting()
             .expect("should enter CompactingAof phase");
 
         // Simulate ENOSPC failure during Phase 2 `.aof.tmp` compaction.
@@ -3677,7 +3741,7 @@ mod tests {
             _ => unreachable!(),
         };
         // Skipped compaction finishes immediately without spawning Phase 2.
-        let next = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0);
+        let next = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0).into_compacting();
         assert!(next.is_none());
         done_rx.await.unwrap().unwrap();
         drop(aof_log);
@@ -3760,6 +3824,7 @@ mod tests {
             _ => unreachable!(),
         };
         let mut compacting = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0)
+            .into_compacting()
             .expect("should enter CompactingAof");
 
         // Push >256 B of T1->T2 tail writes into live AOF + tail buffer.
@@ -3878,6 +3943,7 @@ mod tests {
                 max_tail_aof_bytes: 64 * 1024,
             },
             shard_id: 0,
+            origin: BgSaveOrigin::Client,
             done: Some(done_tx),
         };
 
@@ -3918,7 +3984,9 @@ mod tests {
             BgSavePhase::Snapshotting(ref mut s) => (&mut s.writer_done).await,
             _ => unreachable!(),
         };
-        assert!(on_snapshot_completed(bg, res, &ks, Some(&aof_log), 0).is_none());
+        assert!(on_snapshot_completed(bg, res, &ks, Some(&aof_log), 0)
+            .into_compacting()
+            .is_none());
         let err = done_rx.await.unwrap().unwrap_err();
         assert!(err.contains("CoW buffer exceeded memory limit"), "{err}");
         assert_eq!(std::fs::read(&snap_path).unwrap(), snap_before);
@@ -4136,6 +4204,7 @@ mod tests {
             _ => unreachable!(),
         };
         let mut compacting = on_snapshot_completed(bg, snap_res, &ks, Some(&aof_log), 0)
+            .into_compacting()
             .expect("should enter CompactingAof");
 
         // T1..T2 tail writes arriving while `.aof.tmp` stages off-thread!

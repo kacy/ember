@@ -432,14 +432,39 @@ pub(crate) fn sync_parent_dir(path: &Path) {
     }
 }
 
+/// Removes any pre-existing non-directory file or symlink at `path`,
+/// ignoring `NotFound`.
+fn remove_stale_temp_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes any pre-existing file or symlink at `path` and atomically creates
+/// a fresh regular file with `0o600` permissions on Unix (`O_CREAT | O_EXCL`).
+///
+/// Using `create_new(true)` guarantees that a pre-existing file with looser
+/// permissions (e.g. `0o644`) or a symlink can never retain its permissions
+/// or redirect writes to an arbitrary target.
+pub(crate) fn create_private_temp_file(path: &Path) -> io::Result<File> {
+    remove_stale_temp_file(path)?;
+    open_private_file(path, OpenOptions::new().write(true).create_new(true))
+}
+
+/// Like [`create_private_temp_file`], but opens the new file in append mode
+/// (`O_APPEND`) so subsequent `set_len` rollbacks never write past EOF.
+pub(crate) fn create_private_temp_file_append(path: &Path) -> io::Result<File> {
+    remove_stale_temp_file(path)?;
+    open_private_file(path, OpenOptions::new().append(true).create_new(true))
+}
+
 /// Writes `data` to `tmp` with `0o600` permissions on Unix, fsyncs it,
 /// atomically renames it to `dest`, and fsyncs the parent directory.
 pub(crate) fn write_atomic_private(dest: &Path, tmp: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = create_private_temp_file(tmp)?;
     let mut guard = TempGuard::new(tmp.to_path_buf());
-    let mut file = open_private_file(
-        tmp,
-        OpenOptions::new().write(true).create(true).truncate(true),
-    )?;
     file.write_all(data)?;
     file.sync_all()?;
     drop(file);
@@ -452,11 +477,14 @@ pub(crate) fn write_atomic_private(dest: &Path, tmp: &Path, data: &[u8]) -> io::
 /// Checks whether `data_dir` contains a leftover offline key-rotation commit
 /// journal from an interrupted Phase 2 swap.
 ///
-/// Returns `Ok(Some(journal_path))` if the journal file exists, `Ok(None)` if
+/// Uses `symlink_metadata` so even a dangling symlink at the journal path is
+/// detected rather than silently ignored.
+///
+/// Returns `Ok(Some(journal_path))` if the journal entry exists, `Ok(None)` if
 /// it is absent, or `Err(io_err)` if checking its metadata failed.
 pub(crate) fn pending_rotation_journal(data_dir: &Path) -> io::Result<Option<PathBuf>> {
     let journal_path = data_dir.join(ROTATE_JOURNAL_FILE);
-    match fs::metadata(&journal_path) {
+    match fs::symlink_metadata(&journal_path) {
         Ok(_) => Ok(Some(journal_path)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -646,5 +674,52 @@ mod tests {
             Some(Path::new("/data"))
         );
         assert_eq!(parent_dir_for_sync(Path::new("/")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_temp_file_replaces_world_readable_file_and_symlink_safely() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("file.tmp");
+        let dest = dir.path().join("file.dat");
+
+        // Pre-existing 0o644 regular file must be unlinked and recreated as a
+        // fresh 0o600 inode rather than keeping 0o644 permissions.
+        fs::write(&tmp, b"stale").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        let old_ino = fs::symlink_metadata(&tmp).unwrap().ino();
+
+        {
+            let mut f = create_private_temp_file(&tmp).unwrap();
+            f.write_all(b"secret").unwrap();
+        }
+        let meta = fs::symlink_metadata(&tmp).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_ne!(meta.ino(), old_ino);
+        assert_eq!(fs::read(&tmp).unwrap(), b"secret");
+
+        // Pre-existing symlink at `tmp` must be unlinked without touching its
+        // target, and the final file must be a 0o600 regular file.
+        let target = dir.path().join("victim.txt");
+        fs::write(&target, b"untouched").unwrap();
+        fs::remove_file(&tmp).unwrap();
+        symlink(&target, &tmp).unwrap();
+
+        write_atomic_private(&dest, &tmp, b"fresh-payload").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        let dest_meta = fs::symlink_metadata(&dest).unwrap();
+        assert!(dest_meta.is_file());
+        assert!(!dest_meta.file_type().is_symlink());
+        assert_eq!(dest_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&dest).unwrap(), b"fresh-payload");
+
+        // A pre-existing directory at `tmp` must be rejected and left intact.
+        let dir_tmp = dir.path().join("dir.tmp");
+        fs::create_dir(&dir_tmp).unwrap();
+        assert!(create_private_temp_file(&dir_tmp).is_err());
+        assert!(dir_tmp.is_dir());
     }
 }

@@ -1462,3 +1462,54 @@ fn streaming_stage_and_install_staged_round_trip_plain_and_encrypted() -> Result
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn aof_tmp_replaces_preexisting_0644_file_and_symlink_with_0600_regular_file() -> Result {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = temp_dir();
+    let path = dir.path().join("shard-0.aof");
+    let tmp_path = path.with_extension("aof.tmp");
+
+    // Pre-existing 0o644 `.aof.tmp` during initial atomic creation must be
+    // replaced by a fresh 0o600 regular file.
+    fs::write(&tmp_path, b"stale-aof-tmp")?;
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
+
+    {
+        let mut writer = AofWriter::open(&path)?;
+        writer.write_record(&AofRecord::Set {
+            key: "k1".into(),
+            value: Bytes::from("v1"),
+            expire_ms: -1,
+        })?;
+        writer.sync_all()?;
+    }
+    let aof_meta = fs::symlink_metadata(&path)?;
+    assert!(aof_meta.is_file());
+    assert_eq!(aof_meta.permissions().mode() & 0o777, 0o600);
+
+    // Pre-existing symlink at `.aof.tmp` during staged rewrite must be unlinked
+    // without modifying the symlink target.
+    let target = dir.path().join("victim.txt");
+    fs::write(&target, b"do-not-modify")?;
+    symlink(&target, &tmp_path)?;
+
+    {
+        let mut writer = AofWriter::open(&path)?;
+        let staged = writer.rewrite_target().stage(42, &[], &[])?;
+        let staged_meta = fs::symlink_metadata(&tmp_path)?;
+        assert!(staged_meta.is_file());
+        assert!(!staged_meta.file_type().is_symlink());
+        assert_eq!(staged_meta.permissions().mode() & 0o777, 0o600);
+        writer.install_staged(staged, &[])?;
+    }
+
+    assert_eq!(fs::read(&target)?, b"do-not-modify");
+    let final_meta = fs::symlink_metadata(&path)?;
+    assert!(final_meta.is_file());
+    assert!(!final_meta.file_type().is_symlink());
+    assert_eq!(final_meta.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}

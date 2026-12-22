@@ -9,22 +9,38 @@ use tracing::{debug, trace, warn};
 use crate::message::{GossipMessage, NodeUpdate};
 use crate::NodeId;
 
-use super::{GossipEngine, GossipEvent, MemberStatus};
+use super::{GossipEngine, GossipEvent, MemberStatus, MAX_PING_REQS_PER_SEC, PENDING_JOIN_TTL};
 
 /// Maximum concurrent PingReq relays waiting for an Ack. Each lasts one
 /// probe timeout; bursts past this cap are dropped.
 pub(super) const MAX_RELAYS: usize = 1024;
 
+/// How an outstanding probe expects its `Ack` to arrive.
+pub(super) enum ProbeMode {
+    /// Direct `Ping` sent to `target_addr`.
+    Direct { target_addr: SocketAddr },
+    /// Indirect `PingReq` sent to the listed `(relay_id, relay_addr)` peers.
+    Indirect { relays: Vec<(NodeId, SocketAddr)> },
+}
+
 pub(super) struct PendingProbe {
     pub(super) target: NodeId,
     pub(super) sent_at: Instant,
-    pub(super) indirect: bool,
+    pub(super) mode: ProbeMode,
+}
+
+/// Which pending table matched an incoming `Ack`.
+pub(super) enum AckMatch {
+    Probe,
+    Relay,
 }
 
 /// Tracks an in-flight PingReq relay so the target's Ack can be forwarded back
 /// to the original requester.
 pub(super) struct RelayEntry {
     pub(super) requester: SocketAddr,
+    pub(super) target: NodeId,
+    pub(super) target_addr: SocketAddr,
     pub(super) original_seq: u64,
     pub(super) sent_at: Instant,
 }
@@ -63,7 +79,13 @@ impl GossipEngine {
             );
             return Vec::new();
         }
-        self.ensure_member(sender, from);
+        if !self.ping_req_window.take(MAX_PING_REQS_PER_SEC) {
+            debug!(
+                "dropping ping-req from {}: too many ping-reqs this second",
+                sender.short()
+            );
+            return Vec::new();
+        }
         if self.relay_pending.len() >= MAX_RELAYS {
             debug!(
                 "dropping ping-req from {}: too many relays in flight",
@@ -71,12 +93,15 @@ impl GossipEngine {
             );
             return Vec::new();
         }
+        self.ensure_member(sender, from);
 
         let relay_seq = self.next_seq();
         self.relay_pending.insert(
             relay_seq,
             RelayEntry {
                 requester: from,
+                target,
+                target_addr,
                 original_seq: seq,
                 sent_at: Instant::now(),
             },
@@ -93,27 +118,69 @@ impl GossipEngine {
         )]
     }
 
-    /// Resolves any pending probe or PingReq relay matching `seq`.
-    pub(super) fn complete_probe_and_relay(
+    /// Verifies that an incoming `Ack` matches an outstanding direct probe,
+    /// indirect probe relay, or forwarded `PingReq` relay.
+    pub(super) fn find_ack_match(
+        &self,
+        seq: u64,
+        sender: NodeId,
+        from: SocketAddr,
+        now: Instant,
+    ) -> Option<AckMatch> {
+        if let Some(probe) = self.pending_probes.get(&seq) {
+            let matches_probe = match &probe.mode {
+                ProbeMode::Direct { target_addr } => {
+                    *target_addr == from
+                        && (sender == probe.target
+                            || self
+                                .pending_joins
+                                .get(&from)
+                                .is_some_and(|at| now.duration_since(*at) <= PENDING_JOIN_TTL))
+                }
+                ProbeMode::Indirect { relays } => relays
+                    .iter()
+                    .any(|&(relay_id, relay_addr)| relay_id == sender && relay_addr == from),
+            };
+            if matches_probe {
+                return Some(AckMatch::Probe);
+            }
+        }
+        if self
+            .relay_pending
+            .get(&seq)
+            .is_some_and(|relay| relay.target == sender && relay.target_addr == from)
+        {
+            return Some(AckMatch::Relay);
+        }
+        None
+    }
+
+    /// Completes the validated pending probe or `PingReq` relay matching `seq`.
+    pub(super) fn complete_ack_match(
         &mut self,
+        matched: AckMatch,
         seq: u64,
         now: Instant,
     ) -> Vec<(SocketAddr, GossipMessage)> {
-        if let Some(probe) = self.pending_probes.remove(&seq) {
-            self.mark_alive(probe.target, now);
-        }
-
-        match self.relay_pending.remove(&seq) {
-            Some(relay) => vec![(
-                relay.requester,
-                GossipMessage::Ack {
-                    seq: relay.original_seq,
-                    sender: self.local_id,
-                    repl_offset: self.local_repl_offset,
-                    updates: Vec::new(),
-                },
-            )],
-            None => Vec::new(),
+        match matched {
+            AckMatch::Probe => {
+                if let Some(probe) = self.pending_probes.remove(&seq) {
+                    self.mark_alive(probe.target, now);
+                }
+                Vec::new()
+            }
+            AckMatch::Relay => match self.relay_pending.remove(&seq) {
+                Some(relay) => vec![(
+                    relay.requester,
+                    GossipMessage::Ack {
+                        seq: relay.original_seq,
+                        sender: self.local_id,
+                        repl_offset: self.local_repl_offset,
+                        updates: Vec::new(),
+                    },
+                )],
+                None => Vec::new(),
+            },
         }
     }
 
@@ -167,10 +234,9 @@ impl GossipEngine {
             if now.duration_since(probe.sent_at) <= timeout {
                 return true;
             }
-            if probe.indirect {
-                timed_out_indirect.push(probe.target);
-            } else {
-                timed_out_direct.push(probe.target);
+            match probe.mode {
+                ProbeMode::Indirect { .. } => timed_out_indirect.push(probe.target),
+                ProbeMode::Direct { .. } => timed_out_direct.push(probe.target),
             }
             false
         });
@@ -192,11 +258,11 @@ impl GossipEngine {
                 continue;
             };
 
-            let relays: Vec<SocketAddr> = self
+            let relays: Vec<(NodeId, SocketAddr)> = self
                 .members
                 .values()
                 .filter(|m| m.state == MemberStatus::Alive && m.id != target)
-                .map(|m| m.addr)
+                .map(|m| (m.id, m.addr))
                 .choose_multiple(&mut rng, self.config.indirect_probes);
 
             if relays.is_empty() {
@@ -211,16 +277,7 @@ impl GossipEngine {
             );
 
             let indirect_seq = self.next_seq();
-            self.pending_probes.insert(
-                indirect_seq,
-                PendingProbe {
-                    target,
-                    sent_at: now,
-                    indirect: true,
-                },
-            );
-
-            for relay_addr in relays {
+            for &(_, relay_addr) in &relays {
                 outgoing.push((
                     relay_addr,
                     GossipMessage::PingReq {
@@ -231,6 +288,14 @@ impl GossipEngine {
                     },
                 ));
             }
+            self.pending_probes.insert(
+                indirect_seq,
+                PendingProbe {
+                    target,
+                    sent_at: now,
+                    mode: ProbeMode::Indirect { relays },
+                },
+            );
         }
 
         outgoing
@@ -296,7 +361,7 @@ impl GossipEngine {
             PendingProbe {
                 target: target_id,
                 sent_at: now,
-                indirect: false,
+                mode: ProbeMode::Direct { target_addr },
             },
         );
 

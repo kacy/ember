@@ -4,13 +4,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
     make \
+    g++ \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /usr/src/ember
 COPY . .
 
-RUN cargo build --release --bin ember-server --features grpc
+RUN cargo build --release --bin ember-server --features grpc,encryption,protobuf,vector
 
 # ---
 
@@ -19,6 +20,7 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
+    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 65532 ember && \

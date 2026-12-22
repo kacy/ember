@@ -190,6 +190,9 @@ async fn start_bg_persistence_op(cx: &ExecCtx<'_>, kind: BgOpKind) -> Frame {
     if !cx.ctx.persistence_enabled {
         return Frame::Error("ERR persistence not configured".into());
     }
+    if kind == BgOpKind::BgRewriteAof && !cx.ctx.aof_enabled {
+        return Frame::Error("ERR AOF persistence is not enabled".into());
+    }
 
     let bg = &cx.ctx.bg_persistence;
     if !bg.try_claim(kind) {
@@ -674,8 +677,19 @@ fn write_replication_section(out: &mut String, ctx: &ServerContext) {
 
 #[cfg(test)]
 mod tests {
-    use super::{wait_deadline, MAX_WAIT_TIMEOUT_MS};
+    use super::{bgrewriteaof, bgsave, wait_deadline, ExecCtx, MAX_WAIT_TIMEOUT_MS};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    use ember_core::{Engine, EngineConfig, ShardPersistenceConfig};
+    use ember_persistence::aof::FsyncPolicy;
+    use ember_protocol::Frame;
+
+    use crate::acl::{Acl, AclState};
+    use crate::pubsub::PubSubManager;
+    use crate::server::{BgOpKind, ServerContext};
+    use crate::session::Session;
+    use crate::slowlog::{SlowLog, SlowLogConfig};
 
     #[tokio::test]
     async fn wait_deadline_caps_zero_and_huge_timeouts() {
@@ -684,5 +698,57 @@ mod tests {
         assert_eq!(wait_deadline(now, 0), now + max_dur);
         assert_eq!(wait_deadline(now, u64::MAX), now + max_dur);
         assert_eq!(wait_deadline(now, 1500), now + Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn bgrewriteaof_rejects_snapshot_only_config_while_bgsave_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcfg = ShardPersistenceConfig {
+            data_dir: dir.path().to_owned(),
+            append_only: false,
+            fsync_policy: FsyncPolicy::No,
+            #[cfg(feature = "encryption")]
+            encryption_key: None,
+        };
+        let engine = Engine::with_config(
+            2,
+            EngineConfig {
+                persistence: Some(pcfg),
+                ..EngineConfig::default()
+            },
+        );
+        engine.wait_ready().await.unwrap();
+
+        let acl = Arc::new(Acl::new(AclState::new(None)));
+        let mut ctx = Arc::try_unwrap(ServerContext::test_default(acl)).unwrap();
+        ctx.persistence_enabled = true;
+        ctx.aof_enabled = false;
+        let pubsub = PubSubManager::new();
+        let slow_log = SlowLog::new(SlowLogConfig::default());
+        let session = Session::new(&ctx);
+        let cx = ExecCtx {
+            engine: &engine,
+            ctx: &ctx,
+            pubsub: &pubsub,
+            slow_log: &slow_log,
+            session: &session,
+        };
+
+        // BGREWRITEAOF must fail cleanly when AOF is disabled.
+        let frame = bgrewriteaof(&cx).await;
+        assert!(
+            matches!(frame, Frame::Error(ref msg) if msg.contains("AOF")),
+            "expected AOF error, got {frame:?}"
+        );
+        assert!(!ctx.bg_persistence.in_progress(BgOpKind::BgRewriteAof));
+        assert!(ctx.bg_persistence.last_ok(BgOpKind::BgRewriteAof));
+
+        // BGSAVE succeeds cleanly in snapshot-only mode and preserves last_bgsave_ok.
+        let frame = bgsave(&cx).await;
+        assert_eq!(frame, Frame::Simple("Background saving started".into()));
+        while ctx.bg_persistence.in_progress(BgOpKind::BgSave) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(ctx.bg_persistence.last_ok(BgOpKind::BgSave));
     }
 }

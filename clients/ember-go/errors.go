@@ -115,12 +115,13 @@ func classifyStatus(code codes.Code, msg string) error {
 	case codes.PermissionDenied:
 		return ErrPermissionDenied
 	case codes.ResourceExhausted:
-		// AuthInterceptor uses ResourceExhausted for auth failure lockouts; do not
-		// misclassify those as OOM.
-		if strings.HasPrefix(strings.ToLower(msg), "too many authentication failures") {
-			return nil
+		// ResourceExhausted is shared by server OOM replies, auth failure lockouts,
+		// and gRPC transport limits (e.g. max message size). Only OOM maps to
+		// ErrOutOfMemory.
+		if hasWordPrefix(msg, "OOM") {
+			return ErrOutOfMemory
 		}
-		return ErrOutOfMemory
+		return nil
 	case codes.InvalidArgument:
 		return ErrInvalidArgument
 	case codes.Unavailable:

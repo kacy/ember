@@ -47,8 +47,17 @@ const MAX_JOINS_PER_SEC: u32 = 16;
 /// Maximum Ping messages answered per second to bound Ack amplification.
 const MAX_PINGS_PER_SEC: u32 = 512;
 
+/// Maximum Ack messages accepted per second to bound piggybacked-update work.
+const MAX_ACKS_PER_SEC: u32 = 512;
+
+/// Maximum PingReq messages relayed per second to bound reflection traffic.
+const MAX_PING_REQS_PER_SEC: u32 = 256;
+
 /// Maximum Election messages accepted per second to bound vote-event flooding.
 const MAX_ELECTIONS_PER_SEC: u32 = 64;
+
+/// Maximum SlotsAnnounce messages accepted per second to bound slot-claim flooding.
+const MAX_SLOTS_ANNOUNCE_PER_SEC: u32 = 64;
 
 /// How long an outbound Join target remains eligible to deliver `Welcome`
 /// messages before expiring.
@@ -236,7 +245,10 @@ pub struct GossipEngine {
     relay_pending: HashMap<u64, RelayEntry>,
     join_window: RateWindow,
     ping_window: RateWindow,
+    ack_window: RateWindow,
+    ping_req_window: RateWindow,
     election_window: RateWindow,
+    slots_announce_window: RateWindow,
     pending_joins: HashMap<SocketAddr, Instant>,
 }
 
@@ -262,7 +274,10 @@ impl GossipEngine {
             relay_pending: HashMap::new(),
             join_window: RateWindow::new(),
             ping_window: RateWindow::new(),
+            ack_window: RateWindow::new(),
+            ping_req_window: RateWindow::new(),
             election_window: RateWindow::new(),
+            slots_announce_window: RateWindow::new(),
             pending_joins: HashMap::new(),
         }
     }
@@ -606,11 +621,26 @@ impl GossipEngine {
         updates: Vec<NodeUpdate>,
         from: SocketAddr,
     ) -> Vec<(SocketAddr, GossipMessage)> {
+        let now = Instant::now();
+        let Some(matched) = self.find_ack_match(seq, sender, from, now) else {
+            debug!(
+                "ignoring unsolicited or mismatched ack seq={seq} from {} at {from}",
+                sender.short()
+            );
+            return Vec::new();
+        };
+        if !self.ack_window.take(MAX_ACKS_PER_SEC) {
+            debug!(
+                "dropping ack from {}: too many acks this second",
+                sender.short()
+            );
+            return Vec::new();
+        }
         trace!("received ack seq={seq} from {}", sender.short());
         self.ensure_member(sender, from);
         self.apply_updates(updates);
         self.record_repl_offset(sender, repl_offset);
-        self.complete_probe_and_relay(seq, Instant::now())
+        self.complete_ack_match(matched, seq, now)
     }
 
     fn handle_join(
@@ -920,7 +950,22 @@ impl GossipEngine {
         slots: Vec<SlotRange>,
         from: SocketAddr,
     ) {
-        self.ensure_member(sender, from);
+        // Every node shares the cluster secret, so verify the announcement
+        // came from `sender`'s known gossip address before accepting it.
+        if self.members.get(&sender).is_none_or(|m| m.addr != from) {
+            debug!(
+                "ignoring slots announce claiming to be from {} sent from {from}",
+                sender.short()
+            );
+            return;
+        }
+        if !self.slots_announce_window.take(MAX_SLOTS_ANNOUNCE_PER_SEC) {
+            debug!(
+                "dropping slots announce from {}: too many announcements this second",
+                sender.short()
+            );
+            return;
+        }
         self.apply_update(
             NodeUpdate::SlotsChanged {
                 node: sender,
@@ -1301,14 +1346,14 @@ impl GossipEngine {
             return;
         }
 
+        let was_replica = !member.role.is_primary();
         let strictly_newer = config_epoch > member.config_epoch
             || incarnation > *slot_inc
             || incarnation > member.incarnation
-            || member.role != PeerRole::Primary
+            || was_replica
             || (member.slots.is_empty() && !slots.is_empty());
-        let content_changed = config_epoch != member.config_epoch
-            || member.role != PeerRole::Primary
-            || member.slots != slots;
+        let content_changed =
+            config_epoch != member.config_epoch || was_replica || member.slots != slots;
 
         member.incarnation = member.incarnation.max(incarnation);
         *slot_inc = (*slot_inc).max(incarnation);
@@ -1323,6 +1368,16 @@ impl GossipEngine {
         member.role = PeerRole::Primary;
         member.slots = slots.clone();
         member.config_epoch = config_epoch;
+        // Emit RoleChanged before SlotsChanged when promoting a replica so
+        // ClusterState updates the node's role even if the slot claim loses to
+        // a higher epoch (where apply_slot_claim returns changed == false) and
+        // any later RoleChanged at the same incarnation is deduplicated.
+        if was_replica {
+            self.emit(GossipEvent::RoleChanged {
+                node,
+                role: PeerRole::Primary,
+            });
+        }
         self.emit(GossipEvent::SlotsChanged {
             node,
             slots: slots.clone(),
@@ -1352,6 +1407,7 @@ impl GossipEngine {
         };
         let role_inc = self.role_incarnations.entry(node).or_insert(0);
         if incarnation > *role_inc {
+            let prev_role_inc = *role_inc;
             member.incarnation = member.incarnation.max(incarnation);
             *role_inc = incarnation;
             let changed = member.role != role;
@@ -1362,7 +1418,7 @@ impl GossipEngine {
                 }
                 self.emit(GossipEvent::RoleChanged { node, role });
             }
-            if changed || incarnation > 1 {
+            if changed || (prev_role_inc == 0 && !role.is_primary()) {
                 self.queue_update(NodeUpdate::RoleChanged {
                     node,
                     incarnation,

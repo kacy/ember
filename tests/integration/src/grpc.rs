@@ -2743,3 +2743,235 @@ async fn grpc_connections_count_against_maxclients() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(ping().await);
 }
+
+#[tokio::test]
+async fn grpc_pipeline_maps_error_kinds_accurately() {
+    let (server, mut c) = start().await;
+    let mut resp = server.connect().await;
+    resp.ok(&["ACL", "SETUSER", "reader", "on", ">pw", "~app:*", "+get"])
+        .await;
+    assert_eq!(resp.get_int(&["RPUSH", "app:list", "item"]).await, 1);
+
+    let reqs = vec![
+        // WRONGTYPE -> ErrorKind::WrongType
+        PipelineRequest {
+            id: 1,
+            command: Some(PipeCmd::Get(GetRequest {
+                key: "app:list".into(),
+            })),
+        },
+        // NOPERM (PermissionDenied) -> ErrorKind::Unspecified (not Internal)
+        PipelineRequest {
+            id: 2,
+            command: Some(PipeCmd::Set(SetRequest {
+                key: "app:k".into(),
+                value: b("v"),
+                ..Default::default()
+            })),
+        },
+        // Missing command (InvalidArgument) -> ErrorKind::InvalidArgument
+        PipelineRequest {
+            id: 3,
+            command: None,
+        },
+    ];
+    let mut stream = c
+        .pipeline(login(tokio_stream::iter(reqs), Some("reader"), "pw"))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut errors = Vec::new();
+    while let Some(item) = stream.message().await.unwrap() {
+        match item.result {
+            Some(PipeResult::Error(e)) => errors.push((item.id, e.kind, e.message)),
+            other => panic!("expected pipeline error for id {}, got {other:?}", item.id),
+        }
+    }
+    assert_eq!(errors.len(), 3);
+    assert_eq!(errors[0].0, 1);
+    assert_eq!(errors[0].1, proto::ErrorKind::WrongType as i32);
+    assert!(errors[0].2.starts_with("WRONGTYPE"), "{:?}", errors[0]);
+
+    assert_eq!(errors[1].0, 2);
+    assert_eq!(errors[1].1, proto::ErrorKind::Unspecified as i32);
+    assert!(errors[1].2.starts_with("NOPERM"), "{:?}", errors[1]);
+
+    assert_eq!(errors[2].0, 3);
+    assert_eq!(errors[2].1, proto::ErrorKind::InvalidArgument as i32);
+
+    // CLUSTERDOWN (Unavailable) -> ErrorKind::Unspecified (not Internal)
+    let (_cluster, mut cc) = start_with(ServerOptions {
+        cluster_enabled: true,
+        ..Default::default()
+    })
+    .await;
+    let cluster_resps = pipeline(
+        &mut cc,
+        vec![PipeCmd::Set(SetRequest {
+            key: "k".into(),
+            value: b("v"),
+            ..Default::default()
+        })],
+    )
+    .await;
+    assert_eq!(cluster_resps.len(), 1);
+    match &cluster_resps[0].result {
+        Some(PipeResult::Error(e)) => {
+            assert_eq!(e.kind, proto::ErrorKind::Unspecified as i32);
+            assert!(e.message.starts_with("CLUSTERDOWN"), "{e:?}");
+        }
+        other => panic!("expected CLUSTERDOWN error, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grpc_active_subscribe_and_pipeline_streams_do_not_stall_sigterm_shutdown() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::Instant;
+
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+    let pick_port = || {
+        let base = 64_000u16 + (std::process::id() as u16 % 500);
+        (0..1_000u16)
+            .map(|_| base + (NEXT_OFFSET.fetch_add(1, Ordering::Relaxed) % 1_000))
+            .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+            .expect("failed to find free port")
+    };
+
+    let resp_port = pick_port();
+    let grpc_port = pick_port();
+    let binary = crate::helpers::server_binary();
+    let child = Command::new(&binary)
+        .args([
+            "--port",
+            &resp_port.to_string(),
+            "--host",
+            "127.0.0.1",
+            "--shards",
+            "1",
+            "--grpc-port",
+            &grpc_port.to_string(),
+        ])
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn ember-server with gRPC");
+    let mut guard = Guard(child);
+
+    // Wait for both RESP and gRPC listeners to accept connections.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() <= deadline, "server failed to start");
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", resp_port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            if s.write_all(b"*1\r\n$4\r\nPING\r\n").is_ok() {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = s.read(&mut buf) {
+                    if n > 0 && buf[..n].starts_with(b"+PONG") {
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut client = loop {
+        assert!(Instant::now() <= deadline, "gRPC listener failed to start");
+        if let Ok(c) = EmberCacheClient::connect(format!("http://127.0.0.1:{grpc_port}")).await {
+            break c;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // 1. Open an active Subscribe stream.
+    let mut sub_stream = client
+        .subscribe(SubscribeRequest {
+            channels: strs(&["shutdown-ch"]),
+            patterns: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    // 2. Open an active bidirectional Pipeline stream and keep its request channel open.
+    let (pipe_tx, pipe_rx) = tokio::sync::mpsc::channel(8);
+    pipe_tx
+        .send(PipelineRequest {
+            id: 1,
+            command: Some(PipeCmd::Ping(PingRequest { message: None })),
+        })
+        .await
+        .unwrap();
+    let mut pipe_stream = client
+        .pipeline(tokio_stream::wrappers::ReceiverStream::new(pipe_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let pong = pipe_stream.message().await.unwrap().unwrap();
+    assert_eq!(pong.id, 1);
+
+    // Send SIGTERM while both streaming RPCs are open and idle.
+    let start = Instant::now();
+    let pid = guard.0.id();
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("failed to invoke kill -TERM");
+    assert!(kill_status.success());
+
+    // Both streams must terminate promptly (not hang until DRAIN_TIMEOUT).
+    let sub_end = tokio::time::timeout(Duration::from_secs(3), sub_stream.message())
+        .await
+        .expect("subscribe stream stalled during SIGTERM shutdown");
+    assert!(
+        matches!(sub_end, Ok(None))
+            || matches!(sub_end, Err(ref s) if s.code() == Code::Unavailable),
+        "unexpected subscribe shutdown result: {sub_end:?}"
+    );
+
+    let pipe_end = tokio::time::timeout(Duration::from_secs(3), pipe_stream.message())
+        .await
+        .expect("pipeline stream stalled during SIGTERM shutdown");
+    assert!(
+        matches!(pipe_end, Ok(None))
+            || matches!(pipe_end, Err(ref s) if s.code() == Code::Unavailable),
+        "unexpected pipeline shutdown result: {pipe_end:?}"
+    );
+    drop(pipe_tx);
+
+    // Wait for the server process to exit cleanly well under 2 * DRAIN_TIMEOUT (10s).
+    let exit_deadline = Instant::now() + Duration::from_secs(4);
+    let exit_status = loop {
+        if let Some(status) = guard.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "server stalled shutting down with active gRPC streams (elapsed {:?})",
+            start.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        exit_status.success(),
+        "expected clean exit 0 on SIGTERM, got {exit_status}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "graceful shutdown took too long: {:?}",
+        start.elapsed()
+    );
+}

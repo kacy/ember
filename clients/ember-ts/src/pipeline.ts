@@ -230,7 +230,7 @@ export class Pipeline {
       const pumpWrites = () => {
         try {
           while (!settled && writeIdx < entries.length) {
-            const payload = { id: writeIdx + 1, ...entries[writeIdx].command };
+            const payload = { ...entries[writeIdx].command, id: writeIdx + 1 };
             writeIdx++;
             if (!stream.write(payload)) {
               stream.once('drain', pumpWrites);

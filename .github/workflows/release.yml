@@ -40,20 +40,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: '28.x'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: install cross-compilation tools
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
+          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> $GITHUB_ENV
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
 
       - name: build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p ember-server --features grpc,encryption,protobuf,vector
+          cargo build --release --target ${{ matrix.target }} -p emberkv-cli
 
       - name: package
         run: |
@@ -161,6 +169,52 @@ jobs:
           npm run build
           npm test
           npm publish --access public --provenance
+
+  pypi:
+    name: publish ember-py
+    runs-on: ubuntu-latest
+    needs: release
+    permissions:
+      contents: read
+      id-token: write
+    environment: pypi
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: test
+        working-directory: clients/ember-py
+        run: |
+          pip install -e ".[dev]"
+          pytest
+
+      - name: stamp version and build
+        working-directory: clients/ember-py
+        run: |
+          python3 - "${GITHUB_REF_NAME#v}" <<'EOF'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          path = pathlib.Path("pyproject.toml")
+          text, count = re.subn(
+              r'(?m)^version = "[^"]+"$',
+              f'version = "{version}"',
+              path.read_text(),
+              count=1,
+          )
+          assert count == 1, "failed to stamp version in pyproject.toml"
+          path.write_text(text)
+          EOF
+          rm -rf dist ember_py.egg-info
+          pip install build
+          python -m build
+
+      - name: publish to pypi
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: clients/ember-py/dist/
 
   homebrew:
     name: update homebrew formula

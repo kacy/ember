@@ -308,7 +308,7 @@ where
                 let _ = self.stream.write_all(b"+OK\r\n").await;
                 return Ok(());
             }
-            if *self.kill_rx.borrow() {
+            if *self.kill_rx.borrow() || *self.shutdown.borrow() {
                 return Ok(());
             }
 
@@ -361,7 +361,7 @@ where
 
             if !self.out.is_empty() {
                 self.stream.write_all(&self.out).await?;
-                if *self.kill_rx.borrow() {
+                if *self.kill_rx.borrow() || (*self.shutdown.borrow() && !self.quit_requested) {
                     return Ok(());
                 }
                 self.skip_read |= try_nonblocking_read(&mut self.stream, &mut self.buf).await;
@@ -374,16 +374,17 @@ where
     ///
     /// Returns `Ok(false)` when the connection should close cleanly.
     async fn read_into_buf(&mut self) -> io::Result<bool> {
-        if *self.kill_rx.borrow() {
+        if *self.kill_rx.borrow() || *self.shutdown.borrow() {
             return Ok(false);
         }
         if !self.skip_read {
             // Read some data; returns 0 on clean disconnect, closes immediately
-            // if killed via CLIENT KILL, or times out after partial_frame_deadline /
-            // idle_timeout.
+            // if killed via CLIENT KILL or on phase-1 server shutdown, or times
+            // out after partial_frame_deadline / idle_timeout.
             let read_result = tokio::select! {
                 biased;
                 _ = crate::server::wait_killed(&mut self.kill_rx) => return Ok(false),
+                _ = crate::server::wait_shutdown(&mut self.shutdown) => return Ok(false),
                 res = async {
                     if let Some(deadline) = self.partial_frame_deadline {
                         tokio::time::timeout_at(deadline, self.stream.read_buf(&mut self.buf))
@@ -616,8 +617,8 @@ where
     }
 
     /// Dispatches a single routed request over the per-connection reusable
-    /// channel and awaits its reply, handling shard exit and server shutdown
-    /// without TOCTOU races.
+    /// channel and awaits its reply, handling shard exit and phase-2 shard
+    /// shutdown without TOCTOU races.
     async fn dispatch_reusable(
         &mut self,
         shard_idx: usize,
@@ -630,39 +631,15 @@ where
             .dispatch_reusable_to_shard(shard_idx, request, self.reusable_tx.clone())
             .await
         {
-            Ok(()) => loop {
-                if let Ok(resp) = self.reusable_rx.try_recv() {
-                    break response::resolve_shard_response(resp, tag);
-                }
-                let shard_exited = self.deps.ctx.shard_exit.notified();
-                tokio::pin!(shard_exited);
-                shard_exited.as_mut().enable();
-                // Check strong_count only BEFORE try_recv so a shard that
-                // sends and immediately drops its tx clone cannot be
-                // mistaken for a dropped request.
-                if self.reusable_tx.strong_count() == 1 {
-                    break match self.reusable_rx.try_recv() {
-                        Ok(resp) => response::resolve_shard_response(resp, tag),
-                        Err(_) => Frame::Error("ERR shard unavailable".into()),
-                    };
-                }
-                tokio::select! {
-                    biased;
-                    resp = self.reusable_rx.recv() => {
-                        break match resp {
-                            Some(resp) => response::resolve_shard_response(resp, tag),
-                            None => Frame::Error("ERR shard unavailable".into()),
-                        };
-                    }
-                    _ = crate::server::wait_shutdown(&mut self.shutdown) => {
-                        let (new_tx, new_rx) = mpsc::channel::<ShardResponse>(1);
-                        self.reusable_tx = new_tx;
-                        self.reusable_rx = new_rx;
-                        break Frame::Error("ERR server shutting down".into());
-                    }
-                    _ = shard_exited => {}
-                }
-            },
+            Ok(()) => {
+                await_reusable_reply(
+                    &mut self.reusable_tx,
+                    &mut self.reusable_rx,
+                    self.deps.ctx,
+                    tag,
+                )
+                .await
+            }
             Err(e) => Frame::Error(format!("ERR {e}")),
         }
     }
@@ -817,16 +794,21 @@ where
                     ctx,
                     client_id: self.deps.client_id,
                 };
-                let exit = handler::handle_subscriber_mode(
-                    &mut self.stream,
-                    &mut self.buf,
-                    &mut self.out,
-                    &self.deps,
-                    &mut self.session,
-                    &mut self.kill_rx,
-                    cmd,
-                )
-                .await?;
+                let exit = tokio::select! {
+                    biased;
+                    _ = crate::server::wait_shutdown(&mut self.shutdown) => {
+                        handler::SubscriberExit::Close
+                    }
+                    res = handler::handle_subscriber_mode(
+                        &mut self.stream,
+                        &mut self.buf,
+                        &mut self.out,
+                        &self.deps,
+                        &mut self.session,
+                        &mut self.kill_rx,
+                        cmd,
+                    ) => res?,
+                };
                 drop(_pubsub_guard);
                 if let handler::SubscriberExit::Close = exit {
                     return Ok(false);
@@ -855,6 +837,56 @@ where
                     handler::BlockingPopExit::Disconnected => Ok(false),
                 }
             }
+        }
+    }
+}
+
+/// Awaits a reply on the per-connection reusable channel after a request has
+/// already been dispatched to a shard.
+///
+/// Selects on phase-2 shard shutdown (`ctx.wait_shard_shutdown()`) rather than
+/// phase-1 connection shutdown so already-dispatched writes receive and return
+/// their real shard response instead of a false-negative
+/// `ERR server shutting down` while shards are still draining.
+async fn await_reusable_reply(
+    reusable_tx: &mut mpsc::Sender<ShardResponse>,
+    reusable_rx: &mut mpsc::Receiver<ShardResponse>,
+    ctx: &ServerContext,
+    tag: ResponseTag,
+) -> Frame {
+    let shard_shutdown = ctx.wait_shard_shutdown();
+    tokio::pin!(shard_shutdown);
+    loop {
+        if let Ok(resp) = reusable_rx.try_recv() {
+            return response::resolve_shard_response(resp, tag);
+        }
+        let shard_exited = ctx.shard_exit.notified();
+        tokio::pin!(shard_exited);
+        shard_exited.as_mut().enable();
+        // Check strong_count only BEFORE try_recv so a shard that sends and
+        // immediately drops its tx clone cannot be mistaken for a dropped
+        // request.
+        if reusable_tx.strong_count() == 1 {
+            return match reusable_rx.try_recv() {
+                Ok(resp) => response::resolve_shard_response(resp, tag),
+                Err(_) => Frame::Error("ERR shard unavailable".into()),
+            };
+        }
+        tokio::select! {
+            biased;
+            resp = reusable_rx.recv() => {
+                return match resp {
+                    Some(resp) => response::resolve_shard_response(resp, tag),
+                    None => Frame::Error("ERR shard unavailable".into()),
+                };
+            }
+            _ = &mut shard_shutdown => {
+                let (new_tx, new_rx) = mpsc::channel::<ShardResponse>(1);
+                *reusable_tx = new_tx;
+                *reusable_rx = new_rx;
+                return Frame::Error("ERR server shutting down".into());
+            }
+            _ = shard_exited => {}
         }
     }
 }
@@ -1081,5 +1113,116 @@ mod tests {
         let cap_before = busy.capacity();
         maybe_shrink_buf(&mut busy, 4096);
         assert_eq!(busy.capacity(), cap_before);
+    }
+
+    #[tokio::test]
+    async fn await_reusable_reply_survives_phase1_shutdown_and_unblocks_on_phase2() {
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx = ServerContext::test_with_shutdown(acl, shutdown_rx, shard_shutdown_rx);
+
+        // Fire phase-1 shutdown first (simulating SIGTERM arriving after a write
+        // was already dispatched to a shard).
+        shutdown_tx.send(true).unwrap();
+
+        let (mut tx, mut rx) = mpsc::channel::<ShardResponse>(1);
+        let shard_tx = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = shard_tx.send(ShardResponse::Ok).await;
+        });
+
+        let frame = tokio::time::timeout(
+            Duration::from_secs(1),
+            await_reusable_reply(&mut tx, &mut rx, &ctx, ResponseTag::Default),
+        )
+        .await
+        .expect("await_reusable_reply timed out after phase-1 shutdown");
+        assert_eq!(frame, Frame::Simple("OK".into()));
+
+        // Once phase-2 shard shutdown fires with a shard still holding a tx
+        // clone and no reply, await_reusable_reply unblocks and rotates the
+        // channel so any late response cannot leak into a later command.
+        let (mut tx2, mut rx2) = mpsc::channel::<ShardResponse>(1);
+        let _held_shard_tx = tx2.clone();
+        shard_shutdown_tx.send(true).unwrap();
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            await_reusable_reply(&mut tx2, &mut rx2, &ctx, ResponseTag::Default),
+        )
+        .await
+        .expect("phase-2 shutdown did not unblock await_reusable_reply");
+        assert_eq!(err, Frame::Error("ERR server shutting down".into()));
+        assert_eq!(tx2.strong_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_and_subscriber_connections_exit_promptly_on_phase1_shutdown() {
+        use crate::slowlog::SlowLogConfig;
+
+        let engine = Engine::new(1);
+        let slow_log = SlowLog::new(SlowLogConfig::default());
+        let pubsub = Arc::new(PubSubManager::new());
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+
+        // 1. Idle connection waiting in read_into_buf closes immediately on phase-1 shutdown.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx =
+            ServerContext::test_with_shutdown(Arc::clone(&acl), shutdown_rx, shard_shutdown_rx);
+        let (server_stream, _client_stream) = tokio::io::duplex(256);
+        let (_kill_tx, kill_rx) = watch::channel(false);
+        let args = ConnectionArgs {
+            peer_addr: "127.0.0.1:40001".parse().unwrap(),
+            engine: &engine,
+            ctx: &ctx,
+            slow_log: &slow_log,
+            pubsub: &pubsub,
+            client_id: 1,
+            kill_rx,
+        };
+        let shutdown_trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = shutdown_tx.send(true);
+        });
+        tokio::time::timeout(Duration::from_secs(1), handle(server_stream, args))
+            .await
+            .expect("idle connection stalled past phase-1 shutdown")
+            .unwrap();
+        shutdown_trigger.await.unwrap();
+
+        // 2. Active SUBSCRIBE connection exits promptly on phase-1 shutdown.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx = ServerContext::test_with_shutdown(acl, shutdown_rx, shard_shutdown_rx);
+        let (server_stream, mut client_stream) = tokio::io::duplex(1024);
+        let (_kill_tx, kill_rx) = watch::channel(false);
+        let args = ConnectionArgs {
+            peer_addr: "127.0.0.1:40002".parse().unwrap(),
+            engine: &engine,
+            ctx: &ctx,
+            slow_log: &slow_log,
+            pubsub: &pubsub,
+            client_id: 2,
+            kill_rx,
+        };
+        let client_task = tokio::spawn(async move {
+            client_stream
+                .write_all(b"*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n")
+                .await
+                .unwrap();
+            let mut reply = [0u8; 128];
+            let n = client_stream.read(&mut reply).await.unwrap();
+            assert!(n > 0);
+            let _ = shutdown_tx.send(true);
+            client_stream
+        });
+        tokio::time::timeout(Duration::from_secs(1), handle(server_stream, args))
+            .await
+            .expect("subscriber connection stalled past phase-1 shutdown")
+            .unwrap();
+        let _client = client_task.await.unwrap();
+        assert!(!pubsub.has_subscribers());
     }
 }

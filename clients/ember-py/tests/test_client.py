@@ -3,7 +3,9 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-from ember import EmberClient, PipelineError
+import grpc
+
+from ember import EmberClient, PipelineError, UnavailableError
 from ember.proto.ember.v1 import ember_pb2
 
 
@@ -417,6 +419,96 @@ class TestPipeline(unittest.TestCase):
         self.assertEqual(results[0], b"ok")
         self.assertIsInstance(results[1], PipelineError)
         self.assertEqual(results[1].kind, ember_pb2.ERROR_KIND_WRONG_TYPE)
+
+    def test_pipeline_cancels_stream_on_iteration_errors_only(self):
+        class _FakeRpcError(grpc.RpcError):
+            def __init__(self, code: grpc.StatusCode, details: str) -> None:
+                super().__init__(details)
+                self._code = code
+                self._details = details
+
+            def code(self) -> grpc.StatusCode:
+                return self._code
+
+            def details(self) -> str:
+                return self._details
+
+        class _CancellablePipelineStream:
+            def __init__(self, items, raise_after: Exception | None = None) -> None:
+                self._it = iter(items)
+                self._raise_after = raise_after
+                self.cancelled = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    if self._raise_after is not None:
+                        err = self._raise_after
+                        self._raise_after = None
+                        raise err
+                    raise
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        # 1. Unexpected response id cancels the stream.
+        client, stub = _make_client()
+        bad_id_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=99, get=ember_pb2.GetResponse(value=b"bad")
+                ),
+            ]
+        )
+        stub.Pipeline.return_value = bad_id_stream
+        with self.assertRaisesRegex(RuntimeError, "unexpected response id 99"):
+            client.pipeline().get("k").execute()
+        self.assertTrue(bad_id_stream.cancelled)
+
+        # 2. Mid-iteration RpcError cancels the stream and wraps the error.
+        rpc_err = _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "stream broken")
+        err_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=1, get=ember_pb2.GetResponse(value=b"ok")
+                ),
+            ],
+            raise_after=rpc_err,
+        )
+        stub.Pipeline.return_value = err_stream
+        with self.assertRaises(UnavailableError) as ctx:
+            client.pipeline().get("k1").get("k2").execute()
+        self.assertIs(ctx.exception.cause, rpc_err)
+        self.assertTrue(err_stream.cancelled)
+
+        # 3. Decoder mismatch error cancels the stream.
+        bad_decode_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=1, int_val=ember_pb2.IntResponse(value=42)
+                ),
+            ]
+        )
+        stub.Pipeline.return_value = bad_decode_stream
+        with self.assertRaisesRegex(RuntimeError, "expected 'get' response"):
+            client.pipeline().get("k").execute()
+        self.assertTrue(bad_decode_stream.cancelled)
+
+        # 4. Normal completion does not cancel the stream.
+        ok_stream = _CancellablePipelineStream(
+            [
+                ember_pb2.PipelineResponse(
+                    id=1, get=ember_pb2.GetResponse(value=b"ok")
+                ),
+            ]
+        )
+        stub.Pipeline.return_value = ok_stream
+        self.assertEqual(client.pipeline().get("k").execute(), [b"ok"])
+        self.assertFalse(ok_stream.cancelled)
 
 
 if __name__ == "__main__":

@@ -1573,6 +1573,7 @@ fn dispatch_accepted(
             kill_rx,
         };
         let mut conn_shutdown = h.ctx.shutdown.clone();
+        let mut conn_shard_shutdown = h.ctx.shard_shutdown.clone();
         let serve = async {
             match tls_acceptor {
                 None => {
@@ -1581,7 +1582,12 @@ fn dispatch_accepted(
                     }
                 }
                 Some(acceptor) => {
-                    if let Some(tls_stream) = tls_handshake(acceptor, stream, peer).await {
+                    let tls_stream = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut conn_shutdown) => None,
+                        res = tls_handshake(acceptor, stream, peer) => res,
+                    };
+                    if let Some(tls_stream) = tls_stream {
                         if let Err(e) = connection::handle(tls_stream, conn_args).await {
                             error!("TLS connection error from {peer}: {e}");
                         }
@@ -1589,14 +1595,14 @@ fn dispatch_accepted(
                 }
             }
         };
+        // Idle, monitor, pub/sub, and TLS-handshake connections exit promptly on
+        // phase-1 shutdown while in-flight commands finish and flush their
+        // replies within `DRAIN_TIMEOUT`. Phase-2 shard shutdown bounds any
+        // socket still wedged on a stalled client write.
         tokio::select! {
+            biased;
             _ = serve => {}
-            _ = async {
-                wait_shutdown(&mut conn_shutdown).await;
-                // Give active requests a brief window to finish writing replies
-                // before dropping idle sockets during graceful shutdown.
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            } => {}
+            _ = wait_shutdown(&mut conn_shard_shutdown) => {}
         }
     });
 }

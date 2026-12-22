@@ -37,15 +37,15 @@ let cmd = Command::from_frame(frame).unwrap();
 
 ## Supported commands
 
-Ember registers 183 top-level commands (223 with subcommands) covering strings, lists, sorted sets, hashes, sets, bitmaps, HyperLogLogs (`PFADD`, `PFCOUNT`, `PFMERGE`), key lifecycle, server/config/slowlog/client/memory introspection, transactions (`MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`), pub/sub, ACLs, and cluster management, plus optional `V*` vector and `PROTO.*` protobuf commands. See [docs/compatibility.md](../../docs/compatibility.md) for the complete command matrix.
+Ember registers 183 top-level commands (223 with subcommands) covering strings, lists, sorted sets, hashes, sets, bitmaps, HyperLogLogs (`PFADD`, `PFCOUNT`, `PFMERGE`), key lifecycle, server/config/slowlog/client/memory introspection, transactions (`MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`), pub/sub, ACLs, and cluster management, plus optional `V*` vector and `PROTO.*` protobuf commands. See [docs/compatibility.md](https://github.com/kacy/ember/blob/main/docs/compatibility.md) for the complete command matrix.
 
 ## Related crates
 
 | Crate | Description |
 |-------|-------------|
-| [emberkv-core](../ember-core/README.md) | Storage engine, keyspace, sharding |
-| [ember-persistence](../ember-persistence/README.md) | AOF, snapshots, and crash recovery |
-| [ember-server](../ember-server/README.md) | TCP server and connection handling |
-| [ember-cluster](../ember-cluster/README.md) | Distributed coordination |
-| [ember-client](../ember-client/README.md) | Async Rust RESP3 client library |
-| [emberkv-cli](../ember-cli/README.md) | Interactive CLI client (REPL, `doctor`, cluster subcommands, benchmark) |
+| [emberkv-core](https://github.com/kacy/ember/blob/main/crates/ember-core/README.md) | Storage engine, keyspace, sharding |
+| [ember-persistence](https://github.com/kacy/ember/blob/main/crates/ember-persistence/README.md) | AOF, snapshots, and crash recovery |
+| [ember-server](https://github.com/kacy/ember/blob/main/crates/ember-server/README.md) | TCP server and connection handling |
+| [ember-cluster](https://github.com/kacy/ember/blob/main/crates/ember-cluster/README.md) | Distributed coordination |
+| [ember-client](https://github.com/kacy/ember/blob/main/crates/ember-client/README.md) | Async Rust RESP3 client library |
+| [emberkv-cli](https://github.com/kacy/ember/blob/main/crates/ember-cli/README.md) | Interactive CLI client (REPL, `doctor`, cluster subcommands, benchmark) |
