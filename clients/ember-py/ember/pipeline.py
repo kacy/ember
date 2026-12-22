@@ -137,13 +137,20 @@ class Pipeline:
         cloned.CopyFrom(request)
         return self._queue(cloned, lambda resp: resp)
 
-    def execute(self, raise_on_error: bool = True) -> list[Any]:
+    def execute(
+        self,
+        raise_on_error: bool = True,
+        *,
+        timeout: float | None = None,
+    ) -> list[Any]:
         """Send all queued commands on a single Pipeline stream and return results in order.
 
         If ``raise_on_error`` is True (default), raises the first :class:`PipelineError`
         after draining the response stream. If False, :class:`PipelineError` instances
         are placed directly into the corresponding slots of the returned list.
+        ``timeout`` overrides the client's default timeout (in seconds) for this batch.
         """
+        effective_timeout = self._client._resolve_timeout(timeout)
         entries = self._entries
         self._entries = []
         if not entries:
@@ -158,13 +165,14 @@ class Pipeline:
         seen = [False] * len(entries)
         first_error: PipelineError | None = None
 
+        call_kwargs: dict[str, Any] = {"metadata": self._client._metadata()}
+        if effective_timeout is not None:
+            call_kwargs["timeout"] = effective_timeout
+
         stream = None
         completed = False
         try:
-            stream = self._client._stub.Pipeline(
-                iter(requests),
-                metadata=self._client._metadata(),
-            )
+            stream = self._client._stub.Pipeline(iter(requests), **call_kwargs)
             for resp in stream:
                 if resp.id == 0 or resp.id > len(entries):
                     raise RuntimeError(f"ember pipeline: unexpected response id {resp.id}")

@@ -1152,3 +1152,57 @@ async fn renamenx_behavior_and_ttl_preservation() {
     assert_eq!(c.get_int(&["RENAMENX", "{rn}:b", "{rn}:b"]).await, 0);
     assert_eq!(c.get_bulk(&["GET", "{rn}:b"]).await, Some("val-a".into()));
 }
+
+#[tokio::test]
+async fn monitor_and_pubsub_commands_inside_multi_abort_exec_cleanly() {
+    let server = TestServer::start();
+    let mut c = server.connect().await;
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["MONITOR"], "MONITOR"),
+        (&["SUBSCRIBE", "news"], "SUBSCRIBE"),
+        (&["PSUBSCRIBE", "news.*"], "PSUBSCRIBE"),
+        (&["UNSUBSCRIBE", "news"], "UNSUBSCRIBE"),
+        (&["UNSUBSCRIBE"], "UNSUBSCRIBE"),
+        (&["PUNSUBSCRIBE", "news.*"], "PUNSUBSCRIBE"),
+        (&["PUNSUBSCRIBE"], "PUNSUBSCRIBE"),
+    ];
+
+    for &(cmd, expected_name) in cases {
+        c.ok(&["MULTI"]).await;
+        let err = c.err(cmd).await;
+        assert!(
+            err.contains(&format!("{expected_name} inside MULTI is not allowed")),
+            "cmd={cmd:?}: unexpected error {err:?}"
+        );
+        assert_eq!(
+            c.cmd(&["SET", "tx_guard", "nope"]).await,
+            Frame::Simple("QUEUED".into())
+        );
+        let exec_err = c.err(&["EXEC"]).await;
+        assert!(
+            exec_err.starts_with("EXECABORT"),
+            "cmd={cmd:?}: expected EXECABORT, got {exec_err:?}"
+        );
+        assert_eq!(c.get_bulk(&["GET", "tx_guard"]).await, None);
+        assert_eq!(c.cmd(&["PING"]).await, Frame::Simple("PONG".into()));
+    }
+
+    // Also verify pipelined [MULTI, MONITOR, SET, EXEC, QUIT] in a single TCP write.
+    let request = [
+        resp(&["MULTI"]),
+        resp(&["MONITOR"]),
+        resp(&["SET", "tx_guard", "nope"]),
+        resp(&["EXEC"]),
+        resp(&["QUIT"]),
+    ]
+    .concat();
+    let reply = send_and_read_to_close(&server, &request).await;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        reply.contains("-ERR MONITOR inside MULTI is not allowed\r\n")
+            && reply.contains("-EXECABORT "),
+        "unexpected pipelined reply: {reply:?}"
+    );
+    assert_eq!(c.get_bulk(&["GET", "tx_guard"]).await, None);
+}

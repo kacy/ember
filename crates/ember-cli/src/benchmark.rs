@@ -16,9 +16,9 @@ use ember_client::{ClientConfig, TlsClientConfig};
 use ember_protocol::Frame;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use tokio::sync::Barrier;
+use tokio::sync::{watch, Barrier};
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 
 /// Read buffer capacity for benchmark connections (64 KiB).
 const BENCH_READ_BUF_CAPACITY: usize = 64 * 1024;
@@ -226,15 +226,36 @@ impl WorkloadKind {
     }
 }
 
+/// Parses and validates a comma-separated list of workload names.
+fn parse_workloads(tests: &str) -> Result<Vec<WorkloadKind>, String> {
+    let mut workloads = Vec::new();
+    for raw in tests.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(kind) = WorkloadKind::from_name(raw) else {
+            return Err(format!(
+                "unknown workload: {raw} (valid: {})",
+                WorkloadKind::VALID_NAMES
+            ));
+        };
+        workloads.push(kind);
+    }
+    if workloads.is_empty() {
+        return Err(format!(
+            "no workloads specified (valid: {})",
+            WorkloadKind::VALID_NAMES
+        ));
+    }
+    Ok(workloads)
+}
+
 /// Runs the benchmark with the given arguments.
 pub(crate) fn run_benchmark(
     args: &BenchmarkArgs,
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    connect::run_with_runtime(run_benchmark_async(args, host, port, password, tls))
+    connect::run_with_runtime(run_benchmark_async(args, host, port, auth, tls))
 }
 
 fn bench_client_config(tls: Option<&TlsClientConfig>) -> ClientConfig {
@@ -247,9 +268,17 @@ async fn run_benchmark_async(
     args: &BenchmarkArgs,
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
+    let workloads = match parse_workloads(&args.tests) {
+        Ok(w) => w,
+        Err(msg) => {
+            eprintln!("{}", msg.red());
+            return ExitCode::FAILURE;
+        }
+    };
+
     let client_cfg = bench_client_config(tls);
 
     println!();
@@ -261,24 +290,7 @@ async fn run_benchmark_async(
     println!("data size:  {} bytes", args.data_size);
     println!();
 
-    for raw in args
-        .tests
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some(kind) = WorkloadKind::from_name(raw) else {
-            eprintln!(
-                "{}",
-                format!(
-                    "unknown workload: {raw} (valid: {})",
-                    WorkloadKind::VALID_NAMES
-                )
-                .yellow()
-            );
-            continue;
-        };
-
+    for kind in workloads {
         if let Some(prep) = kind.prepopulate_kind() {
             if !args.quiet {
                 println!(
@@ -287,13 +299,13 @@ async fn run_benchmark_async(
                     prep.label()
                 );
             }
-            if let Err(e) = prepopulate(args, host, port, password, &client_cfg, prep).await {
+            if let Err(e) = prepopulate(args, host, port, auth, &client_cfg, prep).await {
                 eprintln!("{}", e.red());
                 return ExitCode::FAILURE;
             }
         }
 
-        if let Err(e) = run_workload(args, host, port, password, &client_cfg, kind).await {
+        if let Err(e) = run_workload(args, host, port, auth, &client_cfg, kind).await {
             eprintln!("{}", e.red());
             return ExitCode::FAILURE;
         }
@@ -349,10 +361,14 @@ async fn join_workers<T>(
     }
 }
 
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&cancelled| cancelled).await;
+}
+
 struct WorkerParams {
     host: String,
     port: u16,
-    password: Option<String>,
+    auth: Option<AuthCredentials>,
     client_cfg: ClientConfig,
     kind: WorkloadKind,
     count: u64,
@@ -361,25 +377,29 @@ struct WorkerParams {
     value: Bytes,
     max_samples: usize,
     barrier: Arc<Barrier>,
+    cancel_tx: Arc<watch::Sender<bool>>,
+    cancel_rx: watch::Receiver<bool>,
 }
 
-async fn run_worker(params: WorkerParams) -> Result<(u64, Vec<Duration>), String> {
-    let conn = connect::connect_raw(
-        &params.host,
-        params.port,
-        params.password.as_deref(),
-        &params.client_cfg,
-    )
-    .await
-    .map_err(|e| format!("connection failed: {e}"));
+async fn run_worker(mut params: WorkerParams) -> Result<(u64, Vec<Duration>), String> {
+    let connect_res = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut params.cancel_rx) => return Ok((0, Vec::new())),
+        res = connect::connect_raw_with_auth(
+            &params.host,
+            params.port,
+            params.auth.as_ref(),
+            &params.client_cfg,
+        ) => res,
+    };
 
-    // A failed setup still reaches the barrier so sibling workers and the
-    // coordinator never deadlock waiting for it.
-    let mut conn = match conn {
+    // Signal cancellation if setup fails so sibling workers and the
+    // coordinator exit immediately rather than running the workload.
+    let mut conn = match connect_res {
         Ok(c) => c,
         Err(e) => {
-            params.barrier.wait().await;
-            return Err(e);
+            params.cancel_tx.send_replace(true);
+            return Err(format!("connection failed: {e}"));
         }
     };
 
@@ -388,7 +408,14 @@ async fn run_worker(params: WorkerParams) -> Result<(u64, Vec<Duration>), String
     let mut batches_seen: usize = 0;
     let mut sent: u64 = 0;
 
-    params.barrier.wait().await;
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut params.cancel_rx) => {
+            conn.disconnect().await;
+            return Ok((0, Vec::new()));
+        }
+        _ = params.barrier.wait() => {}
+    }
 
     let mut rng = StdRng::from_os_rng();
     let mut ser_buf = BytesMut::new();
@@ -400,6 +427,10 @@ async fn run_worker(params: WorkerParams) -> Result<(u64, Vec<Duration>), String
     let mut cmds: Vec<Bytes> = Vec::with_capacity(cmds_cap);
 
     while sent < params.count {
+        if *params.cancel_rx.borrow() {
+            break;
+        }
+
         let batch = params.pipeline.min((params.count - sent) as usize);
         params.kind.fill_batch(
             &mut cmds,
@@ -411,13 +442,29 @@ async fn run_worker(params: WorkerParams) -> Result<(u64, Vec<Duration>), String
         );
 
         let start = Instant::now();
-        let frames = conn
-            .send_raw_batch(&cmds)
-            .await
-            .map_err(|e| format!("pipeline error: {e}"))?;
+        let batch_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut params.cancel_rx) => {
+                conn.disconnect().await;
+                return Ok((sent, latencies));
+            }
+            res = conn.send_raw_batch(&cmds) => res,
+        };
+        let frames = match batch_res {
+            Ok(f) => f,
+            Err(e) => {
+                params.cancel_tx.send_replace(true);
+                conn.disconnect().await;
+                return Err(format!("pipeline error: {e}"));
+            }
+        };
         let elapsed = start.elapsed();
 
-        check_batch_responses(&frames)?;
+        if let Err(e) = check_batch_responses(&frames) {
+            params.cancel_tx.send_replace(true);
+            conn.disconnect().await;
+            return Err(e);
+        }
 
         let per_cmd = elapsed / (batch as u32).max(1);
         batches_seen += 1;
@@ -444,7 +491,7 @@ async fn run_workload(
     args: &BenchmarkArgs,
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     client_cfg: &ClientConfig,
     kind: WorkloadKind,
 ) -> Result<(), String> {
@@ -456,6 +503,8 @@ async fn run_workload(
     // Only clients with requests participate in the barrier; the coordinator
     // is the extra participant so wall_start excludes connection setup time.
     let barrier = Arc::new(Barrier::new(workers + 1));
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let cancel_tx = Arc::new(cancel_tx);
     let max_samples = (MAX_TOTAL_LATENCY_SAMPLES / workers.max(1)).max(1024);
 
     let handles = shards
@@ -464,7 +513,7 @@ async fn run_workload(
             tokio::spawn(run_worker(WorkerParams {
                 host: host.to_string(),
                 port,
-                password: password.map(str::to_owned),
+                auth: auth.cloned(),
                 client_cfg: client_cfg.clone(),
                 kind,
                 count,
@@ -473,14 +522,23 @@ async fn run_workload(
                 value: value.clone(),
                 max_samples,
                 barrier: Arc::clone(&barrier),
+                cancel_tx: Arc::clone(&cancel_tx),
+                cancel_rx: cancel_tx.subscribe(),
             }))
         })
         .collect();
 
-    barrier.wait().await;
+    let setup_cancelled = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel_rx) => true,
+        _ = barrier.wait() => false,
+    };
     let wall_start = Instant::now();
 
     let worker_results = join_workers(handles, "task panicked").await?;
+    if setup_cancelled {
+        return Err("benchmark aborted during connection setup".into());
+    }
 
     let mut total_ops: u64 = 0;
     let mut all_latencies: Vec<Duration> = Vec::new();
@@ -522,32 +580,48 @@ async fn prepopulate(
     args: &BenchmarkArgs,
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     client_cfg: &ClientConfig,
     kind: PrepopulateKind,
 ) -> Result<(), String> {
     let value = generate_value(args.data_size);
     let pipeline = args.pipeline.max(1) as usize;
     let shards = shard_work(args.keyspace, args.clients.max(1) as usize);
+    let (cancel_tx, _) = watch::channel(false);
+    let cancel_tx = Arc::new(cancel_tx);
 
     let handles = shards
         .into_iter()
         .map(|(start, count)| {
             let host = host.to_string();
-            let password = password.map(str::to_owned);
+            let auth = auth.cloned();
             let value = value.clone();
             let client_cfg = client_cfg.clone();
+            let cancel_tx = Arc::clone(&cancel_tx);
+            let mut cancel_rx = cancel_tx.subscribe();
 
             tokio::spawn(async move {
-                let mut conn = connect::connect_raw(&host, port, password.as_deref(), &client_cfg)
-                    .await
-                    .map_err(|e| format!("prepopulate connect: {e}"))?;
+                let connect_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => return Ok::<(), String>(()),
+                    res = connect::connect_raw_with_auth(&host, port, auth.as_ref(), &client_cfg) => res,
+                };
+                let mut conn = match connect_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        cancel_tx.send_replace(true);
+                        return Err(format!("prepopulate connect: {e}"));
+                    }
+                };
 
                 let mut sent: u64 = 0;
                 let mut ser_buf = BytesMut::new();
                 let mut cmds = Vec::with_capacity(pipeline);
 
                 while sent < count {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
                     let batch = pipeline.min((count - sent) as usize);
                     cmds.clear();
                     for offset in 0..batch as u64 {
@@ -555,11 +629,27 @@ async fn prepopulate(
                         cmds.push(ser_buf.split().freeze());
                     }
 
-                    let frames = conn
-                        .send_raw_batch(&cmds)
-                        .await
-                        .map_err(|e| format!("prepopulate error: {e}"))?;
-                    check_batch_responses(&frames)?;
+                    let batch_res = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            conn.disconnect().await;
+                            return Ok(());
+                        }
+                        res = conn.send_raw_batch(&cmds) => res,
+                    };
+                    let frames = match batch_res {
+                        Ok(f) => f,
+                        Err(e) => {
+                            cancel_tx.send_replace(true);
+                            conn.disconnect().await;
+                            return Err(format!("prepopulate error: {e}"));
+                        }
+                    };
+                    if let Err(e) = check_batch_responses(&frames) {
+                        cancel_tx.send_replace(true);
+                        conn.disconnect().await;
+                        return Err(e);
+                    }
 
                     sent += batch as u64;
                 }
@@ -652,6 +742,9 @@ fn format_num(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::process::ExitCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use bytes::{Bytes, BytesMut};
@@ -659,11 +752,15 @@ mod tests {
     use ember_protocol::Frame;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     use super::{
-        check_batch_responses, format_duration, format_num, generate_value, percentile,
-        BenchmarkArgs, PrepopulateKind, WorkloadKind, EXEC_WIRE, MULTI_WIRE, PING_WIRE,
+        bench_client_config, check_batch_responses, format_duration, format_num, generate_value,
+        parse_workloads, percentile, run_benchmark_async, run_workload, BenchmarkArgs,
+        PrepopulateKind, WorkloadKind, EXEC_WIRE, MULTI_WIRE, PING_WIRE,
     };
+    use crate::connect::AuthCredentials;
 
     #[derive(Parser)]
     struct TestCli {
@@ -820,5 +917,97 @@ mod tests {
         assert_eq!(format_duration(Duration::from_micros(0)), "0us");
         assert_eq!(format_duration(Duration::from_micros(500)), "500us");
         assert_eq!(format_duration(Duration::from_micros(1500)), "1.50ms");
+    }
+
+    #[tokio::test]
+    async fn unknown_workload_returns_failure() {
+        assert!(parse_workloads("set,bogus").is_err());
+        assert!(parse_workloads("  , ").is_err());
+
+        let args = BenchmarkArgs {
+            requests: 10,
+            clients: 1,
+            pipeline: 1,
+            data_size: 16,
+            tests: "ping,not_a_workload".into(),
+            keyspace: 10,
+            quiet: true,
+        };
+        let code = run_benchmark_async(&args, "127.0.0.1", 1, None, None).await;
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[tokio::test]
+    async fn worker_setup_failure_cancels_siblings_without_running_workload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let workload_cmds_seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&workload_cmds_seen);
+
+        // First worker authenticates OK, second worker gets WRONGPASS.
+        let server = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await.unwrap();
+                if i == 0 {
+                    sock.write_all(b"+OK\r\n").await.unwrap();
+                    conns.push(sock);
+                } else {
+                    sock.write_all(b"-WRONGPASS bad credentials\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+            // Observe if the authenticated sibling mistakenly sends PING commands.
+            for mut sock in conns {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("PING") {
+                        seen_clone.fetch_add(1, Ordering::Relaxed);
+                        let _ = sock.write_all(b"+PONG\r\n").await;
+                    }
+                }
+            }
+        });
+
+        let args = BenchmarkArgs {
+            requests: 10_000,
+            clients: 2,
+            pipeline: 1,
+            data_size: 16,
+            tests: "ping".into(),
+            keyspace: 100,
+            quiet: true,
+        };
+        let auth = AuthCredentials::password_only("secret");
+        let cfg = bench_client_config(None);
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_workload(
+                &args,
+                "127.0.0.1",
+                port,
+                Some(&auth),
+                &cfg,
+                WorkloadKind::Ping,
+            ),
+        )
+        .await
+        .expect("benchmark should cancel siblings promptly instead of hanging");
+
+        assert!(res.is_err());
+        server.await.unwrap();
+        assert_eq!(
+            workload_cmds_seen.load(Ordering::Relaxed),
+            0,
+            "sibling worker must not send workload commands after another worker fails auth"
+        );
     }
 }

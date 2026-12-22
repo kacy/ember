@@ -98,38 +98,17 @@ pub(super) async fn v_add_batch(
     svc: &EmberService,
     request: Request<proto::VAddBatchRequest>,
 ) -> Result<Response<proto::IntResponse>, Status> {
-    if request.get_ref().entries.is_empty() {
-        let cmd = Command::VAddBatch {
-            key: request.get_ref().key.clone(),
-            entries: Vec::new(),
-            dim: 0,
-            metric: 0,
-            quantization: 0,
-            connectivity: 16,
-            expansion_add: 64,
-        };
-        #[cfg(not(feature = "vector"))]
-        {
-            svc.run(&super::session_of(&request), request.remote_addr(), cmd)
-                .await?;
-        }
-        #[cfg(feature = "vector")]
-        {
-            svc.authorize(&request, &cmd)?;
-        }
-        return Ok(Response::new(proto::IntResponse { value: 0 }));
-    }
     let frame = svc
         .try_call(request, |r| {
+            let Some(first) = r.entries.first() else {
+                return Err(Status::invalid_argument("entries must not be empty"));
+            };
             if r.entries.len() > MAX_VADD_BATCH_SIZE {
                 return Err(Status::invalid_argument(format!(
                     "batch size {} exceeds max {MAX_VADD_BATCH_SIZE}",
                     r.entries.len()
                 )));
             }
-            let Some(first) = r.entries.first() else {
-                return Err(Status::invalid_argument("entries must not be empty"));
-            };
             // every vector must have the first one's dimensions and finite components
             let dim = first.vector.len();
             if dim == 0 || dim > MAX_VECTOR_DIMS {
@@ -285,4 +264,39 @@ fn f32_of(frame: Frame) -> Result<f32, Status> {
     let text = reply::string(frame)?;
     text.parse()
         .map_err(|_| Status::internal(format!("not a number: {text}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ember_core::Engine;
+
+    use crate::acl::{Acl, AclState};
+    use crate::pubsub::PubSubManager;
+    use crate::server::ServerContext;
+    use crate::session::Session;
+    use crate::slowlog::{SlowLog, SlowLogConfig};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn v_add_batch_rejects_empty_entries() {
+        let acl = Arc::new(Acl::new(AclState::new(None)));
+        let ctx = ServerContext::test_default(acl);
+        let svc = EmberService::new(
+            Engine::new(1),
+            Arc::clone(&ctx),
+            Arc::new(SlowLog::new(SlowLogConfig::default())),
+            Arc::new(PubSubManager::new()),
+        );
+        let mut req = Request::new(proto::VAddBatchRequest {
+            key: "vecs".into(),
+            entries: vec![],
+            ..Default::default()
+        });
+        req.extensions_mut().insert(Session::new(&ctx));
+        let err = v_add_batch(&svc, req).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
 }

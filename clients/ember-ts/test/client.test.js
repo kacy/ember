@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
 
+const grpc = require('@grpc/grpc-js');
 const { EmberClient, EmberError, PipelineError, UnavailableError } = require('../dist');
 const { toBuffer } = require('../dist/client');
 
@@ -21,26 +22,41 @@ function createMockedClient(options = {}, handlers = {}) {
     {
       get(target, prop) {
         if (prop in target) return target[prop];
-        return (req, meta, cb) => {
-          calls.push({ method: prop, req, meta });
+        return (...args) => {
           const handler = handlers[prop];
-          if (typeof cb === 'function') {
+          const last = args[args.length - 1];
+          if (typeof last === 'function') {
+            const cb = last;
+            const req = args[0];
+            const meta = args[1];
+            const callOpts = args.length >= 4 ? args[2] : undefined;
+            calls.push({ method: prop, req, meta, callOpts });
             if (!handler) {
               cb(new Error(`unhandled mock rpc: ${String(prop)}`));
               return;
             }
             try {
-              const res = handler(req, meta);
+              const res = handler(req, meta, callOpts);
               cb(null, res);
             } catch (err) {
               cb(err);
             }
             return;
           }
+          if (prop === 'pipeline') {
+            const [meta, callOpts] = args;
+            calls.push({ method: prop, meta, callOpts });
+            if (!handler) {
+              throw new Error(`unhandled mock stream rpc: ${String(prop)}`);
+            }
+            return handler(meta, callOpts);
+          }
+          const [req, meta, callOpts] = args;
+          calls.push({ method: prop, req, meta, callOpts });
           if (!handler) {
             throw new Error(`unhandled mock stream rpc: ${String(prop)}`);
           }
-          return handler(req, meta);
+          return handler(req, meta, callOpts);
         };
       },
     },
@@ -95,12 +111,146 @@ test('constructor configures auth metadata and close delegates to stub', async (
     { ping: () => ({ message: 'PONG' }) },
   );
   await userWithoutPass.client.ping();
-  assert.deepEqual(userWithoutPass.calls[0].meta.getMap(), {});
+  assert.deepEqual(userWithoutPass.calls[0].meta.getMap(), { username: 'alice' });
+
+  const userEmptyPass = createMockedClient(
+    { username: 'alice', password: '' },
+    { ping: () => ({ message: 'PONG' }) },
+  );
+  await userEmptyPass.client.ping();
+  assert.deepEqual(userEmptyPass.calls[0].meta.getMap(), { username: 'alice' });
 });
 
-test('constructor accepts tls option without throwing', () => {
+test('constructor accepts tls and mTLS options and rejects unpaired clientCert/clientKey', () => {
   const client = new EmberClient('localhost:0', { tls: true });
   client.close();
+
+  assert.throws(
+    () => new EmberClient('localhost:0', { clientCert: Buffer.from('CERT') }),
+    /clientCert and clientKey must both be provided/,
+  );
+  assert.throws(
+    () => new EmberClient('localhost:0', { clientKey: Buffer.from('KEY') }),
+    /clientCert and clientKey must both be provided/,
+  );
+
+  // Verify createSsl receives (rootCerts, clientKey, clientCert) in exact order.
+  const origCreateSsl = grpc.credentials.createSsl;
+  const captured = [];
+  grpc.credentials.createSsl = (...args) => {
+    captured.push(args);
+    return origCreateSsl.call(grpc.credentials, null);
+  };
+  try {
+    const rootCerts = Buffer.from('CA');
+    const clientCert = Buffer.from('CERT');
+    const clientKey = Buffer.from('KEY');
+    const mtlsClient = new EmberClient('localhost:0', { rootCerts, clientCert, clientKey });
+    mtlsClient.close();
+    assert.equal(captured.length, 1);
+    assert.deepEqual(captured[0], [rootCerts, clientKey, clientCert]);
+
+    // clientCert + clientKey without rootCerts still enables TLS.
+    const mtlsNoRoot = new EmberClient('localhost:0', { clientCert, clientKey });
+    mtlsNoRoot.close();
+    assert.equal(captured.length, 2);
+    assert.deepEqual(captured[1], [null, clientKey, clientCert]);
+  } finally {
+    grpc.credentials.createSsl = origCreateSsl;
+  }
+});
+
+test('timeoutMs validates input and propagates deadline to unary and pipeline calls, not subscribe', async () => {
+  const { Duplex } = require('node:stream');
+
+  for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => new EmberClient('localhost:0', { timeoutMs: bad }), RangeError);
+  }
+
+  const makePipelineDuplex = () => {
+    const duplex = new Duplex({
+      objectMode: true,
+      write(_chunk, _enc, cb) {
+        cb();
+      },
+      final(cb) {
+        this.push({ id: 1, result: 'ping', ping: { message: 'PONG' } });
+        this.push(null);
+        cb();
+      },
+      read() {},
+    });
+    duplex.cancel = () => {};
+    return duplex;
+  };
+
+  const { client, calls, isClosed } = createMockedClient(
+    { timeoutMs: 2500 },
+    {
+      ping: () => ({ message: 'PONG' }),
+      pipeline: makePipelineDuplex,
+      subscribe: () => {
+        const s = new PassThrough({ objectMode: true });
+        s.cancel = () => {};
+        s.end();
+        return s;
+      },
+    },
+  );
+
+  // 1. Unary call receives deadline ~now + 2500ms.
+  const beforeUnary = Date.now();
+  await client.ping();
+  const afterUnary = Date.now();
+  assert.ok(calls[0].callOpts?.deadline instanceof Date);
+  const unaryMs = calls[0].callOpts.deadline.getTime();
+  assert.ok(unaryMs >= beforeUnary + 2500 && unaryMs <= afterUnary + 2500 + 50);
+
+  // 2. Pipeline inherits default timeoutMs and supports per-call override.
+  const beforePipe = Date.now();
+  await client.pipeline().ping().exec();
+  assert.ok(calls[1].callOpts?.deadline instanceof Date);
+  assert.ok(calls[1].callOpts.deadline.getTime() >= beforePipe + 2500);
+
+  const beforeOverride = Date.now();
+  await client.pipeline().ping().exec({ timeoutMs: 300 });
+  const afterOverride = Date.now();
+  assert.ok(calls[2].callOpts?.deadline instanceof Date);
+  const overrideMs = calls[2].callOpts.deadline.getTime();
+  assert.ok(overrideMs >= beforeOverride + 300 && overrideMs <= afterOverride + 300 + 50);
+
+  await assert.rejects(() => client.pipeline().ping().exec({ timeoutMs: -1 }), RangeError);
+
+  // 3. Long-lived subscribe does NOT inherit default timeoutMs unless explicitly passed.
+  for await (const _ of client.subscribe(['news'])) {
+    // empty
+  }
+  assert.equal(calls[3].callOpts, undefined);
+
+  const beforeSub = Date.now();
+  for await (const _ of client.subscribe(['news'], [], { timeoutMs: 1000 })) {
+    // empty
+  }
+  assert.ok(calls[4].callOpts?.deadline instanceof Date);
+  assert.ok(calls[4].callOpts.deadline.getTime() >= beforeSub + 1000);
+
+  // 4. withTimeout overrides or clears deadline without closing parent stub.
+  const fast = client.withTimeout(400);
+  const beforeFast = Date.now();
+  await fast.ping();
+  const afterFast = Date.now();
+  assert.ok(calls[5].callOpts?.deadline instanceof Date);
+  const fastMs = calls[5].callOpts.deadline.getTime();
+  assert.ok(fastMs >= beforeFast + 400 && fastMs <= afterFast + 400 + 50);
+
+  const unbounded = client.withTimeout(undefined);
+  await unbounded.ping();
+  assert.equal(calls[6].callOpts, undefined);
+
+  fast.close();
+  assert.equal(isClosed(), false);
+  client.close();
+  assert.equal(isClosed(), true);
 });
 
 test('set and get handle Buffer conversion, options, and missing keys', async () => {

@@ -32,6 +32,7 @@ import type {
   SlowLogEntry,
   SScanPage,
   SubscribeEvent,
+  SubscribeOptions,
   TimeResult,
   VAddBatchEntry,
   VAddBatchOptions,
@@ -57,11 +58,22 @@ type UnaryRpc<T> = (
   cb: (err: grpc.ServiceError | null, res: T) => void,
 ) => void;
 
+type UnaryRpcWithOpts<T> = (
+  req: object,
+  meta: grpc.Metadata,
+  options: grpc.CallOptions,
+  cb: (err: grpc.ServiceError | null, res: T) => void,
+) => void;
+
 interface EmberStub extends grpc.Client {
-  pipeline(meta: grpc.Metadata): grpc.ClientDuplexStream<Record<string, unknown>, any>;
+  pipeline(
+    meta: grpc.Metadata,
+    options?: grpc.CallOptions,
+  ): grpc.ClientDuplexStream<Record<string, unknown>, any>;
   subscribe(
     req: { channels: string[]; patterns: string[] },
     meta: grpc.Metadata,
+    options?: grpc.CallOptions,
   ): grpc.ClientReadableStream<{
     kind: string;
     channel: string;
@@ -69,6 +81,19 @@ interface EmberStub extends grpc.Client {
     pattern?: string;
   }>;
   [method: string]: unknown;
+}
+
+function validateTimeoutMs(timeoutMs: number | undefined): number | undefined {
+  if (timeoutMs === undefined) return undefined;
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(`timeoutMs must be a positive finite number, got ${timeoutMs}`);
+  }
+  return timeoutMs;
+}
+
+function deadlineCallOptions(timeoutMs: number | undefined): grpc.CallOptions | undefined {
+  if (timeoutMs === undefined) return undefined;
+  return { deadline: new Date(Date.now() + timeoutMs) };
 }
 
 let _stubCtor: grpc.ServiceClientConstructor | undefined;
@@ -99,48 +124,92 @@ function loadStub(): grpc.ServiceClientConstructor {
 export class EmberClient {
   private readonly stub: EmberStub;
   private readonly meta: grpc.Metadata;
+  private readonly timeoutMs: number | undefined;
+  private readonly ownsStub: boolean = true;
 
   /**
    * @param address - `host:port` of the ember server. Defaults to `localhost:6380`.
-   * @param options - Optional auth and TLS configuration.
+   * @param options - Optional auth, TLS/mTLS, and timeout configuration.
    */
   constructor(address = 'localhost:6380', options: ClientOptions = {}) {
+    const hasClientCert = options.clientCert != null;
+    const hasClientKey = options.clientKey != null;
+    if (hasClientCert !== hasClientKey) {
+      throw new Error('clientCert and clientKey must both be provided');
+    }
+    this.timeoutMs = validateTimeoutMs(options.timeoutMs);
+
     const Ctor = loadStub();
-    const credentials =
-      options.tls || options.rootCerts
-        ? grpc.credentials.createSsl(options.rootCerts ?? null)
-        : grpc.credentials.createInsecure();
+    const useTls = Boolean(options.tls || options.rootCerts || hasClientCert);
+    const credentials = useTls
+      ? grpc.credentials.createSsl(
+          options.rootCerts ?? null,
+          options.clientKey ?? null,
+          options.clientCert ?? null,
+        )
+      : grpc.credentials.createInsecure();
     this.stub = (
       options.channelOptions
         ? new Ctor(address, credentials, options.channelOptions)
         : new Ctor(address, credentials)
     ) as unknown as EmberStub;
     this.meta = new grpc.Metadata();
+    if (options.username) {
+      this.meta.set('username', options.username);
+    }
     if (options.password) {
-      if (options.username) {
-        this.meta.set('username', options.username);
-      }
       this.meta.set('authorization', options.password);
     }
   }
 
   /** Closes the underlying gRPC connection. */
   close(): void {
-    this.stub.close();
+    if (this.ownsStub) {
+      this.stub.close();
+    }
+  }
+
+  /**
+   * Returns a lightweight view sharing the same underlying gRPC channel with a
+   * per-call timeout override (in milliseconds). Pass `undefined` to disable
+   * the default timeout for a call. Closing the returned view is a no-op.
+   */
+  withTimeout(timeoutMs: number | undefined): EmberClient {
+    const validated = validateTimeoutMs(timeoutMs);
+    const view = Object.create(EmberClient.prototype) as EmberClient;
+    Object.assign(view, {
+      stub: this.stub,
+      meta: this.meta,
+      timeoutMs: validated,
+      ownsStub: false,
+    });
+    return view;
   }
 
   /** Creates a bidirectional streaming pipeline for batching commands. */
   pipeline(): Pipeline {
-    return new Pipeline(() => this.stub.pipeline(this.meta));
+    return new Pipeline((callOpts?: grpc.CallOptions) => {
+      const effectiveOpts = callOpts ?? deadlineCallOptions(this.timeoutMs);
+      return effectiveOpts
+        ? this.stub.pipeline(this.meta, effectiveOpts)
+        : this.stub.pipeline(this.meta);
+    });
   }
 
   private call<T>(method: string, req: object): Promise<T> {
+    const callOpts = deadlineCallOptions(this.timeoutMs);
     return new Promise((resolve, reject) => {
-      const rpc = this.stub[method] as UnaryRpc<T>;
-      rpc.call(this.stub, req, this.meta, (err: grpc.ServiceError | null, res: T) => {
+      const cb = (err: grpc.ServiceError | null, res: T) => {
         if (err) reject(wrapGrpcError(err));
         else resolve(res);
-      });
+      };
+      if (callOpts) {
+        const rpc = this.stub[method] as UnaryRpcWithOpts<T>;
+        rpc.call(this.stub, req, this.meta, callOpts, cb);
+      } else {
+        const rpc = this.stub[method] as UnaryRpc<T>;
+        rpc.call(this.stub, req, this.meta, cb);
+      }
     });
   }
 
@@ -880,9 +949,19 @@ export class EmberClient {
   /**
    * Subscribes to exact `channels` and/or glob `patterns`. Yields events until
    * the stream ends or the caller breaks out of the loop (which cancels the RPC).
+   *
+   * Long-lived subscriptions do not inherit the client's default `timeoutMs`;
+   * pass `opts.timeoutMs` explicitly to bound the stream lifetime.
    */
-  async *subscribe(channels: string[], patterns: string[] = []): AsyncIterable<SubscribeEvent> {
-    const call = this.stub.subscribe({ channels, patterns }, this.meta);
+  async *subscribe(
+    channels: string[],
+    patterns: string[] = [],
+    opts: SubscribeOptions = {},
+  ): AsyncIterable<SubscribeEvent> {
+    const callOpts = deadlineCallOptions(validateTimeoutMs(opts.timeoutMs));
+    const call = callOpts
+      ? this.stub.subscribe({ channels, patterns }, this.meta, callOpts)
+      : this.stub.subscribe({ channels, patterns }, this.meta);
 
     let ended = false;
     try {

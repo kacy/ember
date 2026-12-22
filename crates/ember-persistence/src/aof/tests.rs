@@ -1513,3 +1513,38 @@ fn aof_tmp_replaces_preexisting_0644_file_and_symlink_with_0600_regular_file() -
     assert_eq!(final_meta.permissions().mode() & 0o777, 0o600);
     Ok(())
 }
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_writer_reports_frame_limit_reached_and_clears_after_staged_install() -> Result {
+    use crate::encryption::EncryptionKey;
+
+    let dir = temp_dir();
+    let path = dir.path().join("shard-0.aof");
+    let key = EncryptionKey::from_bytes([0xAB; 32]);
+    let mut writer = AofWriter::open_encrypted_for_shard(&path, key, 0)?;
+
+    assert!(!writer.is_frame_limit_reached());
+    writer.codec.set_next_for_test(MAX_ENCRYPTED_FRAMES - 1);
+    assert!(!writer.is_frame_limit_reached());
+
+    writer.write_record(&AofRecord::Del { key: "last".into() })?;
+    assert!(writer.is_frame_limit_reached());
+    assert!(writer.needs_rekey());
+
+    // Further writes fail cleanly once the limit is reached.
+    assert!(writer
+        .write_record(&AofRecord::Del { key: "over".into() })
+        .is_err());
+
+    // Installing a freshly staged AOF resets the frame counter under a new salt.
+    let staged = writer.rewrite_target().stage(99, &[], &[])?;
+    writer.install_staged(staged, &[])?;
+    assert!(!writer.is_frame_limit_reached());
+    assert!(!writer.needs_rekey());
+    writer.write_record(&AofRecord::Del {
+        key: "after".into(),
+    })?;
+    writer.sync_all()?;
+    Ok(())
+}

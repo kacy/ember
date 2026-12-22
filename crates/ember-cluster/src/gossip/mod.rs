@@ -96,7 +96,7 @@ impl RateWindow {
 #[derive(Default)]
 struct SenderClaims {
     role: Option<(u64, PeerRole)>,
-    slots: Option<(u64, u64)>,
+    slots: Option<(u64, u64, Vec<SlotRange>)>,
 }
 
 /// Configuration for the SWIM gossip protocol.
@@ -192,6 +192,11 @@ pub enum GossipEvent {
         node: NodeId,
         slots: Vec<SlotRange>,
         config_epoch: u64,
+        /// `true` when accepted at a strictly higher incarnation despite a
+        /// lower `config_epoch` (a primary self-refuting a forged inflated
+        /// epoch), signaling [`ClusterState`](crate::ClusterState) to reset
+        /// the node's epoch downward instead of rejecting the claim.
+        authoritative_refutation: bool,
     },
     /// A node's role changed (primary ↔ replica).
     RoleChanged { node: NodeId, role: PeerRole },
@@ -598,7 +603,9 @@ impl GossipEngine {
         self.ensure_member(sender, from);
         let sender_claims = self.extract_sender_claims(sender, from, &updates);
         self.apply_updates(updates);
-        self.record_repl_offset(sender, repl_offset);
+        if self.members.get(&sender).is_some_and(|m| m.addr == from) {
+            self.record_repl_offset(sender, repl_offset);
+        }
 
         let mut response_updates = self.updates_for(sender);
         self.append_sender_refutation_hints(sender, sender_claims, &mut response_updates);
@@ -751,10 +758,17 @@ impl GossipEngine {
             return;
         }
         if info.id == self.local_id {
+            let config_epoch = info.config_epoch.min(MAX_CONFIG_EPOCH);
+            let slots_or_epoch_mismatch = if self.local_role.is_primary() {
+                info.slots != self.local_slots || config_epoch > self.local_config_epoch
+            } else {
+                !info.slots.is_empty()
+            };
             if info.incarnation > self.incarnation
                 || (info.incarnation == self.incarnation && info.role != self.local_role)
+                || slots_or_epoch_mismatch
             {
-                self.refute_self_state(info.incarnation, false);
+                self.refute_self_state(info.incarnation, true);
             }
             return;
         }
@@ -802,6 +816,7 @@ impl GossipEngine {
                     node: info.id,
                     slots: info.slots.clone(),
                     config_epoch,
+                    authoritative_refutation: false,
                 });
                 // Never relay SlotsChanged for a replica (e.g. a former primary
                 // after DELSLOTS + CLUSTER REPLICATE), since peers treat
@@ -1088,9 +1103,9 @@ impl GossipEngine {
                     node,
                     incarnation,
                     config_epoch,
-                    ..
+                    slots,
                 } if *node == sender => {
-                    claims.slots = Some((*incarnation, *config_epoch));
+                    claims.slots = Some((*incarnation, *config_epoch, slots.clone()));
                 }
                 _ => {}
             }
@@ -1145,9 +1160,12 @@ impl GossipEngine {
             }
         }
 
-        if let Some((claimed_inc, claimed_epoch)) = claims.slots {
+        if let Some((claimed_inc, claimed_epoch, claimed_slots)) = claims.slots {
             let clamped_epoch = claimed_epoch.min(MAX_CONFIG_EPOCH);
-            if claimed_inc <= slot_inc && clamped_epoch < member.config_epoch {
+            if claimed_inc <= slot_inc
+                && (clamped_epoch < member.config_epoch
+                    || (claimed_inc == slot_inc && claimed_slots != member.slots))
+            {
                 push_hint(NodeUpdate::SlotsChanged {
                     node: sender,
                     incarnation: slot_inc,
@@ -1226,7 +1244,7 @@ impl GossipEngine {
     fn apply_alive(&mut self, node: NodeId, addr: SocketAddr, incarnation: u64, now: Instant) {
         if node == self.local_id {
             if incarnation > self.incarnation {
-                self.refute_self_state(incarnation, false);
+                self.refute_self_state(incarnation, true);
             }
             return;
         }
@@ -1347,6 +1365,8 @@ impl GossipEngine {
         }
 
         let was_replica = !member.role.is_primary();
+        let authoritative_refutation =
+            incarnation > *slot_inc && config_epoch < member.config_epoch;
         let strictly_newer = config_epoch > member.config_epoch
             || incarnation > *slot_inc
             || incarnation > member.incarnation
@@ -1382,6 +1402,7 @@ impl GossipEngine {
             node,
             slots: slots.clone(),
             config_epoch,
+            authoritative_refutation,
         });
         // Re-queue only on strictly advancing claims so conflicting slot lists
         // at the same (incarnation, config_epoch) cannot oscillate.
@@ -1398,7 +1419,7 @@ impl GossipEngine {
     fn apply_role_changed(&mut self, node: NodeId, incarnation: u64, role: PeerRole) {
         if node == self.local_id {
             if role != self.local_role || incarnation > self.incarnation {
-                self.refute_self_state(incarnation, false);
+                self.refute_self_state(incarnation, true);
             }
             return;
         }

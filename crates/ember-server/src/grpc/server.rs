@@ -212,7 +212,7 @@ pub(super) async fn pipeline(
                 biased;
                 _ = tx.closed() => break,
                 _ = &mut shutdown => {
-                    let _ = tx.try_send(Err(Status::unavailable("server shutting down")));
+                    super::send_shutdown_status(&tx, &svc.ctx).await;
                     break;
                 }
                 msg = stream.message() => match msg {
@@ -562,5 +562,58 @@ mod tests {
             status_to_error_kind(&Status::unknown("something failed")),
             proto::ErrorKind::Internal
         );
+    }
+
+    #[tokio::test]
+    async fn send_shutdown_status_delivers_on_drain_and_unblocks_when_stalled() {
+        use std::time::Duration;
+        use tokio::sync::{mpsc, watch};
+
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx =
+            crate::server::ServerContext::test_with_shutdown(acl, shutdown_rx, shard_shutdown_rx);
+
+        // 1. Full channel that drains shortly after receives Status::unavailable.
+        let (tx, mut rx) = mpsc::channel::<Result<proto::PipelineResponse, Status>>(1);
+        tx.send(Ok(proto::PipelineResponse {
+            id: 1,
+            result: None,
+        }))
+        .await
+        .unwrap();
+        let sender = tokio::spawn({
+            let ctx = Arc::clone(&ctx);
+            async move {
+                super::super::send_shutdown_status(&tx, &ctx).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(rx.recv().await.unwrap().is_ok());
+        let shutdown_err = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timed out waiting for shutdown status")
+            .expect("channel closed without delivering shutdown status")
+            .unwrap_err();
+        assert_eq!(shutdown_err.code(), Code::Unavailable);
+        assert!(shutdown_err.message().contains("shutting down"));
+        sender.await.unwrap();
+
+        // 2. Full channel with a stalled receiver unblocks immediately on phase-2 shutdown.
+        let (tx2, _rx2) = mpsc::channel::<Result<proto::PipelineResponse, Status>>(1);
+        tx2.send(Ok(proto::PipelineResponse {
+            id: 2,
+            result: None,
+        }))
+        .await
+        .unwrap();
+        shard_shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            super::super::send_shutdown_status(&tx2, &ctx),
+        )
+        .await
+        .expect("send_shutdown_status did not unblock on phase-2 shard shutdown");
     }
 }

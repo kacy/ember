@@ -63,7 +63,9 @@ interface PipelineEntry {
   decode: (resp: RawPipelineResponse) => unknown;
 }
 
-type StreamOpener = () => grpc.ClientDuplexStream<Record<string, unknown>, RawPipelineResponse>;
+type StreamOpener = (
+  callOpts?: grpc.CallOptions,
+) => grpc.ClientDuplexStream<Record<string, unknown>, RawPipelineResponse>;
 
 function expectField<T>(resp: RawPipelineResponse, field: string): T {
   const active = resp.result;
@@ -146,6 +148,20 @@ export class Pipeline {
    * `PipelineError` instances inline in the returned array.
    */
   exec(opts: PipelineExecOptions = {}): Promise<unknown[]> {
+    let callOpts: grpc.CallOptions | undefined;
+    if (opts.timeoutMs !== undefined) {
+      if (
+        typeof opts.timeoutMs !== 'number' ||
+        !Number.isFinite(opts.timeoutMs) ||
+        opts.timeoutMs <= 0
+      ) {
+        return Promise.reject(
+          new RangeError(`timeoutMs must be a positive finite number, got ${opts.timeoutMs}`),
+        );
+      }
+      callOpts = { deadline: new Date(Date.now() + opts.timeoutMs) };
+    }
+
     const entries = this.entries;
     this.entries = [];
     if (entries.length === 0) {
@@ -155,7 +171,7 @@ export class Pipeline {
     const throwOnError = opts.throwOnError ?? true;
     let stream: grpc.ClientDuplexStream<Record<string, unknown>, RawPipelineResponse>;
     try {
-      stream = this.openStream();
+      stream = this.openStream(callOpts);
     } catch (err) {
       return Promise.reject(wrapGrpcError(err));
     }

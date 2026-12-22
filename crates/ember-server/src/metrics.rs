@@ -25,7 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::server::ServerContext;
+use crate::server::{BgOpKind, BgPersistenceState, ServerContext};
 
 /// Histogram buckets tuned for cache latency (10µs to 100ms).
 const HISTOGRAM_BUCKETS: &[f64] = &[
@@ -56,6 +56,8 @@ pub(crate) fn aggregate_keyspace_stats(responses: &[ShardResponse]) -> KeyspaceS
         oom_rejections: 0,
         keyspace_hits: 0,
         keyspace_misses: 0,
+        aof_failing: false,
+        aof_sync_failed: false,
     };
     for r in responses {
         if let ShardResponse::Stats(stats) = r {
@@ -67,6 +69,8 @@ pub(crate) fn aggregate_keyspace_stats(responses: &[ShardResponse]) -> KeyspaceS
             total.oom_rejections += stats.oom_rejections;
             total.keyspace_hits += stats.keyspace_hits;
             total.keyspace_misses += stats.keyspace_misses;
+            total.aof_failing |= stats.aof_failing;
+            total.aof_sync_failed |= stats.aof_sync_failed;
         }
     }
     total
@@ -287,6 +291,28 @@ fn update_counter(name: &'static str, current: u64, last: &mut u64) {
     *last = current;
 }
 
+/// Publishes persistence outcome and last-save timestamp gauges to Prometheus.
+pub(crate) fn record_persistence_gauges(bg: &BgPersistenceState) {
+    gauge!("ember_persistence_last_bgsave_ok").set(if bg.last_ok(BgOpKind::BgSave) {
+        1.0
+    } else {
+        0.0
+    });
+    gauge!("ember_persistence_last_bgrewriteaof_ok").set(if bg.last_ok(BgOpKind::BgRewriteAof) {
+        1.0
+    } else {
+        0.0
+    });
+    gauge!("ember_persistence_last_save_timestamp_seconds").set(bg.last_save_timestamp() as f64);
+}
+
+/// Publishes server-context memory limit and persistence health gauges to
+/// Prometheus. Called on stats poller startup/ticks and on live config updates.
+pub(crate) fn record_context_gauges(ctx: &ServerContext) {
+    gauge!("ember_memory_max_bytes").set(ctx.max_memory_limit.load(Ordering::Relaxed) as f64);
+    record_persistence_gauges(&ctx.bg_persistence);
+}
+
 /// Spawns a background task that polls shard stats and publishes them
 /// as prometheus gauges and counters. Stops when `shutdown` signals `true`.
 ///
@@ -304,6 +330,9 @@ pub(crate) fn spawn_stats_poller(
         let stop = crate::server::wait_shutdown(&mut shutdown);
         tokio::pin!(stop);
 
+        // Publish initial memory-limit and persistence gauges immediately on startup.
+        record_context_gauges(&ctx);
+
         // track cumulative shard totals from the previous poll so all
         // monotonic `*_total` metrics are published as Prometheus counters.
         let mut last_expired: u64 = 0;
@@ -318,6 +347,8 @@ pub(crate) fn spawn_stats_poller(
                 _ = &mut stop => break,
                 _ = interval.tick() => {}
             }
+
+            record_context_gauges(&ctx);
 
             match engine.broadcast(|| ShardRequest::Stats).await {
                 Ok(responses) => {
@@ -435,6 +466,8 @@ mod tests {
                 oom_rejections: 4,
                 keyspace_hits: 50,
                 keyspace_misses: 5,
+                aof_failing: false,
+                aof_sync_failed: false,
             })),
             ShardResponse::Stats(Box::new(KeyspaceStats {
                 key_count: 20,
@@ -445,6 +478,8 @@ mod tests {
                 oom_rejections: 1,
                 keyspace_hits: 70,
                 keyspace_misses: 15,
+                aof_failing: true,
+                aof_sync_failed: true,
             })),
             ShardResponse::Ok,
         ];
@@ -457,5 +492,45 @@ mod tests {
         assert_eq!(total.oom_rejections, 5);
         assert_eq!(total.keyspace_hits, 120);
         assert_eq!(total.keyspace_misses, 20);
+        assert!(total.aof_failing);
+        assert!(total.aof_sync_failed);
+    }
+
+    #[test]
+    fn record_context_gauges_exports_memory_and_persistence_metrics() {
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let ctx = ServerContext::test_default(acl);
+        ctx.max_memory_limit
+            .store(64 * 1024 * 1024, Ordering::Relaxed);
+        ctx.bg_persistence.record_completion(BgOpKind::BgSave, true);
+        ctx.bg_persistence
+            .record_completion(BgOpKind::BgRewriteAof, false);
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            record_context_gauges(&ctx);
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("ember_memory_max_bytes 67108864"),
+            "missing ember_memory_max_bytes in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("ember_persistence_last_bgsave_ok 1"),
+            "missing ember_persistence_last_bgsave_ok in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("ember_persistence_last_bgrewriteaof_ok 0"),
+            "missing ember_persistence_last_bgrewriteaof_ok in:\n{rendered}"
+        );
+        let expected_ts = ctx.bg_persistence.last_save_timestamp();
+        assert!(expected_ts > 0);
+        assert!(
+            rendered.contains(&format!(
+                "ember_persistence_last_save_timestamp_seconds {expected_ts}"
+            )),
+            "missing ember_persistence_last_save_timestamp_seconds in:\n{rendered}"
+        );
     }
 }

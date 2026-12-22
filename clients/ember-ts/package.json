@@ -19,7 +19,8 @@
   },
   "files": [
     "dist/",
-    "proto/"
+    "proto/",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=18"

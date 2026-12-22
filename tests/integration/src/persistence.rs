@@ -1124,3 +1124,67 @@ async fn sigterm_mid_bgsave_completes_snapshot_gracefully_with_zero_data_loss() 
         assert_eq!(c.get_bulk(&["GET", "post:counter"]).await, Some("2".into()));
     }
 }
+
+#[tokio::test]
+async fn post_snapshot_persist_and_expired_key_reuse_survive_restart() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let path = data_dir.path().to_path_buf();
+
+    {
+        let server = PersistenceServer::start(&path, true, Some("always"), None, 2);
+        let mut c = server.connect().await;
+
+        let info = c.get_bulk(&["INFO", "persistence"]).await.unwrap();
+        assert_eq!(parse_info_field(&info, "aof_failing"), Some("0"));
+        assert_eq!(parse_info_field(&info, "aof_sync_failed"), Some("0"));
+
+        // Short-TTL keys captured in BGSAVE, then extended/persisted in post-snapshot AOF.
+        c.ok(&["SET", "persisted_k", "keep_forever", "PX", "400"])
+            .await;
+        c.ok(&["SET", "extended_k", "keep_longer", "PX", "400"])
+            .await;
+        c.ok(&["SET", "ephemeral_k", "must_expire", "PX", "400"])
+            .await;
+        assert_eq!(
+            c.cmd(&["BGSAVE"]).await,
+            Frame::Simple("Background saving started".into())
+        );
+        let info = c.wait_flag_zero("rdb_bgsave_in_progress").await;
+        assert_eq!(
+            parse_info_field(&info, "rdb_last_bgsave_status"),
+            Some("ok")
+        );
+        assert_eq!(c.get_int(&["PERSIST", "persisted_k"]).await, 1);
+        assert_eq!(c.get_int(&["EXPIRE", "extended_k", "3600"]).await, 1);
+
+        // Keys that expire and are immediately reused with INCR / LPUSH.
+        c.ok(&["SET", "reuse_ctr", "41", "PX", "120"]).await;
+        c.ok(&["SET", "reuse_list", "old_string", "PX", "120"])
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(c.get_int(&["INCR", "reuse_ctr"]).await, 1);
+        assert_eq!(c.get_int(&["LPUSH", "reuse_list", "fresh"]).await, 1);
+    }
+
+    // Wait past the original 400ms snapshot TTL before restarting.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let server = PersistenceServer::start(&path, true, Some("always"), None, 2);
+    let mut c = server.connect().await;
+    assert_eq!(
+        c.get_bulk(&["GET", "persisted_k"]).await,
+        Some("keep_forever".into())
+    );
+    assert_eq!(
+        c.get_bulk(&["GET", "extended_k"]).await,
+        Some("keep_longer".into())
+    );
+    assert_eq!(c.get_bulk(&["GET", "ephemeral_k"]).await, None);
+    assert_eq!(c.get_bulk(&["GET", "reuse_ctr"]).await, Some("1".into()));
+    assert_eq!(
+        c.cmd(&["LRANGE", "reuse_list", "0", "-1"]).await,
+        Frame::Array(vec![Frame::Bulk(bytes::Bytes::from_static(b"fresh"))])
+    );
+
+    drop(data_dir);
+}

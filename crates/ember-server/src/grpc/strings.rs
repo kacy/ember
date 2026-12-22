@@ -20,12 +20,20 @@ pub(super) async fn set(
     request: Request<proto::SetRequest>,
 ) -> Result<Response<proto::SetResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::Set {
-            expire: set_expire(r.expire_seconds, r.expire_millis),
-            key: r.key,
-            value: Bytes::from(r.value),
-            nx: r.nx,
-            xx: r.xx,
+        .try_call(request, |r| {
+            if r.nx && r.xx {
+                return Err(Status::invalid_argument(
+                    "NX and XX options are mutually exclusive",
+                ));
+            }
+            let expire = set_expire(r.expire_seconds, r.expire_millis)?;
+            Ok(Command::Set {
+                expire,
+                key: r.key,
+                value: Bytes::from(r.value),
+                nx: r.nx,
+                xx: r.xx,
+            })
         })
         .await?;
     Ok(Response::new(proto::SetResponse {
@@ -153,9 +161,9 @@ pub(super) async fn get_ex(
     request: Request<proto::GetExRequest>,
 ) -> Result<Response<proto::GetResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::GetEx {
-            expire: getex_expiry(&r),
-            key: r.key,
+        .try_call(request, |r| {
+            let expire = getex_expiry(&r)?;
+            Ok(Command::GetEx { expire, key: r.key })
         })
         .await?;
     reply::get_response(frame)
@@ -163,23 +171,36 @@ pub(super) async fn get_ex(
 
 /// Maps the GETEX expiry fields to the command's convention: `None` leaves
 /// the TTL alone, `Some(None)` removes it, and `Some(Some(_))` sets it.
-fn getex_expiry(req: &proto::GetExRequest) -> Option<Option<SetExpire>> {
+///
+/// Rejects mutually exclusive option combinations (`persist` with a TTL, or
+/// both `expire_seconds` and `expire_millis`).
+fn getex_expiry(req: &proto::GetExRequest) -> Result<Option<Option<SetExpire>>, Status> {
+    if req.persist && (req.expire_seconds > 0 || req.expire_millis > 0) {
+        return Err(Status::invalid_argument(
+            "PERSIST and EX/PX options are mutually exclusive",
+        ));
+    }
     if req.persist {
-        Some(None)
+        Ok(Some(None))
     } else {
-        set_expire(req.expire_seconds, req.expire_millis).map(Some)
+        Ok(set_expire(req.expire_seconds, req.expire_millis)?.map(Some))
     }
 }
 
 /// The expiry for a pair of seconds and milliseconds fields, where 0 means
-/// unset and milliseconds take precedence.
-fn set_expire(seconds: u64, millis: u64) -> Option<SetExpire> {
+/// unset. Rejects requests that set both.
+fn set_expire(seconds: u64, millis: u64) -> Result<Option<SetExpire>, Status> {
+    if seconds > 0 && millis > 0 {
+        return Err(Status::invalid_argument(
+            "EX and PX options are mutually exclusive",
+        ));
+    }
     if millis > 0 {
-        Some(SetExpire::Px(millis))
+        Ok(Some(SetExpire::Px(millis)))
     } else if seconds > 0 {
-        Some(SetExpire::Ex(seconds))
+        Ok(Some(SetExpire::Ex(seconds)))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -279,9 +300,11 @@ pub(super) async fn bitcount(
     request: Request<proto::BitcountRequest>,
 ) -> Result<Response<proto::IntResponse>, Status> {
     let frame = svc
-        .call(request, |r| Command::BitCount {
-            range: bit_range(r.has_range, r.start, r.end, &r.unit),
-            key: r.key,
+        .try_call(request, |r| {
+            Ok(Command::BitCount {
+                range: bit_range(r.has_range, r.start, r.end, &r.unit)?,
+                key: r.key,
+            })
         })
         .await?;
     reply::int_response(frame)
@@ -295,7 +318,7 @@ pub(super) async fn bitpos(
         .try_call(request, |r| {
             Ok(Command::BitPos {
                 bit: bit(r.bit, "bit argument must be 0 or 1")?,
-                range: bit_range(r.has_range, r.start, r.end, &r.unit),
+                range: bit_range(r.has_range, r.start, r.end, &r.unit)?,
                 key: r.key,
             })
         })
@@ -345,16 +368,25 @@ fn bit(value: u32, msg: &'static str) -> Result<u8, Status> {
     }
 }
 
-fn bit_range(has_range: bool, start: i64, end: i64, unit: &str) -> Option<BitRange> {
-    has_range.then(|| BitRange {
-        start,
-        end,
-        unit: if unit == "BIT" {
-            BitRangeUnit::Bit
-        } else {
-            BitRangeUnit::Byte
-        },
-    })
+fn bit_range(
+    has_range: bool,
+    start: i64,
+    end: i64,
+    unit: &str,
+) -> Result<Option<BitRange>, Status> {
+    if !has_range {
+        return Ok(None);
+    }
+    let unit = if unit.is_empty() || unit.eq_ignore_ascii_case("BYTE") {
+        BitRangeUnit::Byte
+    } else if unit.eq_ignore_ascii_case("BIT") {
+        BitRangeUnit::Bit
+    } else {
+        return Err(Status::invalid_argument(format!(
+            "invalid bit range unit '{unit}', expected BYTE or BIT"
+        )));
+    };
+    Ok(Some(BitRange { start, end, unit }))
 }
 
 fn key_values(pairs: Vec<proto::KeyValue>) -> Vec<(String, Bytes)> {
@@ -374,7 +406,10 @@ mod tests {
             expire_seconds: u64::MAX,
             ..Default::default()
         };
-        assert_eq!(getex_expiry(&req), Some(Some(SetExpire::Ex(u64::MAX))));
+        assert_eq!(
+            getex_expiry(&req).unwrap(),
+            Some(Some(SetExpire::Ex(u64::MAX)))
+        );
     }
 
     #[test]
@@ -393,5 +428,87 @@ mod tests {
             keys: vec!["k1".into()],
         };
         assert!(parse_bitop_command(ok_req).is_ok());
+    }
+
+    #[test]
+    fn set_expire_and_getex_reject_mutually_exclusive_options() {
+        assert_eq!(set_expire(0, 0).unwrap(), None);
+        assert_eq!(set_expire(10, 0).unwrap(), Some(SetExpire::Ex(10)));
+        assert_eq!(set_expire(0, 500).unwrap(), Some(SetExpire::Px(500)));
+        assert_eq!(
+            set_expire(10, 500).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let persist_and_ex = proto::GetExRequest {
+            persist: true,
+            expire_seconds: 10,
+            ..Default::default()
+        };
+        assert_eq!(
+            getex_expiry(&persist_and_ex).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let persist_and_px = proto::GetExRequest {
+            persist: true,
+            expire_millis: 500,
+            ..Default::default()
+        };
+        assert_eq!(
+            getex_expiry(&persist_and_px).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let ex_and_px = proto::GetExRequest {
+            expire_seconds: 10,
+            expire_millis: 500,
+            ..Default::default()
+        };
+        assert_eq!(
+            getex_expiry(&ex_and_px).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn bit_range_validates_unit_case_insensitively() {
+        assert_eq!(bit_range(false, 0, 1, "BOGUS").unwrap(), None);
+        assert_eq!(
+            bit_range(true, 1, 2, "").unwrap(),
+            Some(BitRange {
+                start: 1,
+                end: 2,
+                unit: BitRangeUnit::Byte,
+            })
+        );
+        assert_eq!(
+            bit_range(true, 1, 2, "byte").unwrap(),
+            Some(BitRange {
+                start: 1,
+                end: 2,
+                unit: BitRangeUnit::Byte,
+            })
+        );
+        assert_eq!(
+            bit_range(true, 1, 2, "bit").unwrap(),
+            Some(BitRange {
+                start: 1,
+                end: 2,
+                unit: BitRangeUnit::Bit,
+            })
+        );
+        assert_eq!(
+            bit_range(true, 1, 2, "BiT").unwrap(),
+            Some(BitRange {
+                start: 1,
+                end: 2,
+                unit: BitRangeUnit::Bit,
+            })
+        );
+        assert_eq!(
+            bit_range(true, 1, 2, "BYTES").unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 }

@@ -152,10 +152,11 @@ impl GossipEngine {
     /// when this node currently believes `node` is dead so it can refute after
     /// healing.
     pub(super) fn updates_for(&mut self, node: NodeId) -> Vec<NodeUpdate> {
-        let local_slots_len = if self.local_slots.is_empty() {
-            0
-        } else {
+        let include_local_slots = self.local_role.is_primary() || !self.local_slots.is_empty();
+        let local_slots_len = if include_local_slots {
             slots_changed_encoded_len(&self.local_slots)
+        } else {
+            0
         };
         let local_role_update = NodeUpdate::RoleChanged {
             node: self.local_id,
@@ -178,7 +179,7 @@ impl GossipEngine {
             .dissemination
             .collect_within(budget, self.config.max_piggyback);
 
-        if !self.local_slots.is_empty() && !updates.iter().any(|u| self.matches_local_slots(u)) {
+        if include_local_slots && !updates.iter().any(|u| self.matches_local_slots(u)) {
             updates.push(NodeUpdate::SlotsChanged {
                 node: self.local_id,
                 incarnation: self.incarnation,

@@ -18,7 +18,7 @@ use colored::Colorize;
 use ember_client::{Client, TlsClientConfig};
 use ember_protocol::Frame;
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 
 use self::parse::{frame_to_string, is_ok, parse_host_port, parse_nodes_output, NodeInfo};
 
@@ -98,6 +98,12 @@ pub(crate) enum ClusterCommand {
     /// Make this node a replica of the given node.
     Replicate {
         /// Node ID to replicate.
+        node_id: String,
+    },
+
+    /// List replica nodes of the given primary node.
+    Replicas {
+        /// Primary node ID to inspect.
         node_id: String,
     },
 
@@ -353,6 +359,9 @@ impl ClusterCommand {
             Self::Replicate { node_id } => {
                 vec!["CLUSTER".into(), "REPLICATE".into(), node_id.clone()]
             }
+            Self::Replicas { node_id } => {
+                vec!["CLUSTER".into(), "REPLICAS".into(), node_id.clone()]
+            }
             Self::Failover { force, takeover } => {
                 let mut tokens = vec!["CLUSTER".into(), "FAILOVER".into()];
                 if *force {
@@ -386,7 +395,7 @@ pub(crate) fn run_cluster(
     cmd: &ClusterCommand,
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
     if let Err(msg) = cmd.validate() {
@@ -397,23 +406,23 @@ pub(crate) fn run_cluster(
     connect::run_with_runtime(async {
         match cmd {
             ClusterCommand::Create { nodes, replicas } => {
-                create::run_cluster_create(nodes, *replicas, password, tls).await
+                create::run_cluster_create(nodes, *replicas, auth, tls).await
             }
-            ClusterCommand::Check { node } => check::run_cluster_check(node, password, tls).await,
+            ClusterCommand::Check { node } => check::run_cluster_check(node, auth, tls).await,
             ClusterCommand::Reshard {
                 node,
                 slots,
                 from,
                 to,
-            } => reshard::run_cluster_reshard(node, *slots, from, to, password, tls).await,
+            } => reshard::run_cluster_reshard(node, *slots, from, to, auth, tls).await,
             ClusterCommand::Rebalance { node } => {
-                rebalance::run_cluster_rebalance(node, password, tls).await
+                rebalance::run_cluster_rebalance(node, auth, tls).await
             }
             _ => {
                 let Some(tokens) = cmd.to_tokens() else {
                     return ExitCode::FAILURE;
                 };
-                connect::exec_oneshot(host, port, password, tls, &tokens).await
+                connect::exec_oneshot(host, port, auth, tls, &tokens).await
             }
         }
     })
@@ -441,14 +450,14 @@ async fn send_string<S: AsRef<[u8]>>(conn: &mut Client, args: &[S]) -> Result<St
 /// Connects to `addr`, fetches `CLUSTER NODES`, disconnects, and parses the topology.
 async fn fetch_cluster_nodes(
     addr: &str,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> Result<Vec<NodeInfo>, ExitCode> {
     let (host, port) = parse_host_port(addr).map_err(|e| {
         eprintln!("{}", format!("invalid address '{addr}': {e}").red());
         ExitCode::FAILURE
     })?;
-    let mut conn = connect::connect_and_auth(host, port, password, tls).await?;
+    let mut conn = connect::connect_and_auth(host, port, auth, tls).await?;
     let res = send_string(&mut conn, &["CLUSTER", "NODES"]).await;
     conn.disconnect().await;
     match res {
@@ -539,6 +548,14 @@ mod tests {
             .to_tokens()
             .unwrap(),
             ["CLUSTER", "REPLICATE", "master-1"]
+        );
+        assert_eq!(
+            ClusterCommand::Replicas {
+                node_id: "master-1".into()
+            }
+            .to_tokens()
+            .unwrap(),
+            ["CLUSTER", "REPLICAS", "master-1"]
         );
         assert_eq!(
             ClusterCommand::Countkeysinslot { slot: 999 }

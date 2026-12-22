@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
+import math
 from typing import Any
 
 import grpc
@@ -31,6 +32,19 @@ from ember.pipeline import Pipeline
 from ember.proto.ember.v1 import ember_pb2, ember_pb2_grpc
 
 
+def _validate_timeout(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
+    return float(timeout)
+
+
 class EmberClient:
     """A gRPC client for the ember cache server.
 
@@ -54,29 +68,46 @@ class EmberClient:
         username: str | None = None,
         tls: bool = False,
         root_certificates: bytes | None = None,
+        client_cert: bytes | None = None,
+        client_key: bytes | None = None,
+        timeout: float | None = None,
         channel_options: Sequence[tuple[str, Any]] | None = None,
     ) -> None:
         """Connects to ``addr``.
 
-        ``username`` picks the ACL user the password belongs to; without it
-        the password is checked against the default user. ``tls`` connects
-        over TLS, which a server with ``tls-port`` set requires for gRPC.
-        ``root_certificates`` are PEM CA certificates to trust, and turn TLS
-        on; without them the system's are used. ``channel_options`` forwards
-        optional gRPC channel arguments to ``grpc.insecure_channel`` /
-        ``grpc.secure_channel``.
+        ``username`` picks the ACL user to authenticate as (sent whenever
+        non-empty, including for passwordless ``nopass`` ACL users). ``tls``
+        connects over TLS, which a server with ``tls-port`` set requires for
+        gRPC. ``root_certificates`` are PEM CA certificates to trust, and turn
+        TLS on; without them the system's are used. ``client_cert`` and
+        ``client_key`` provide PEM-encoded mTLS client credentials (must be
+        passed together; implies TLS). ``timeout`` sets the default per-RPC
+        timeout in seconds for unary and pipeline calls (not applied to
+        long-lived ``subscribe`` streams unless explicitly passed).
+        ``channel_options`` forwards optional gRPC channel arguments to
+        ``grpc.insecure_channel`` / ``grpc.secure_channel``.
         """
+        if (client_cert is None) != (client_key is None):
+            raise ValueError("client_cert and client_key must both be provided")
+        validated_timeout = _validate_timeout(timeout)
+
         kwargs: dict[str, Any] = (
             {"options": list(channel_options)} if channel_options is not None else {}
         )
-        if tls or root_certificates is not None:
-            credentials = grpc.ssl_channel_credentials(root_certificates)
+        if tls or root_certificates is not None or client_cert is not None:
+            credentials = grpc.ssl_channel_credentials(
+                root_certificates=root_certificates,
+                private_key=client_key,
+                certificate_chain=client_cert,
+            )
             self._channel = grpc.secure_channel(addr, credentials, **kwargs)
         else:
             self._channel = grpc.insecure_channel(addr, **kwargs)
         self._stub = ember_pb2_grpc.EmberCacheStub(self._channel)
         self._password = password
         self._username = username
+        self._timeout = validated_timeout
+        self._owns_channel = True
 
     def __enter__(self) -> EmberClient:
         return self
@@ -86,18 +117,56 @@ class EmberClient:
 
     def close(self) -> None:
         """Close the underlying gRPC channel."""
-        self._channel.close()
+        if self._owns_channel:
+            self._channel.close()
+
+    @property
+    def timeout(self) -> float | None:
+        """Default per-RPC timeout in seconds, or ``None`` if unset."""
+        return self._timeout
+
+    def with_timeout(self, timeout: float | None) -> EmberClient:
+        """Return a lightweight view sharing this channel with a different timeout.
+
+        Pass ``None`` to disable the default timeout for a single slow call.
+        Closing the returned view is a no-op and leaves the parent channel open.
+        """
+        validated = _validate_timeout(timeout)
+        view = EmberClient.__new__(EmberClient)
+        view._channel = self._channel
+        view._stub = self._stub
+        view._password = self._password
+        view._username = self._username
+        view._timeout = validated
+        view._owns_channel = False
+        return view
+
+    def _resolve_timeout(self, timeout: float | None) -> float | None:
+        if timeout is not None:
+            return _validate_timeout(timeout)
+        return self._timeout
 
     def _metadata(self) -> list[tuple[str, str]]:
-        if not self._password:
-            return []
+        md: list[tuple[str, str]] = []
         if self._username:
-            return [("username", self._username), ("authorization", self._password)]
-        return [("authorization", self._password)]
+            md.append(("username", self._username))
+        if self._password:
+            md.append(("authorization", self._password))
+        return md
 
-    def _call(self, rpc: Callable[..., Any], req: Any) -> Any:
+    def _call(
+        self,
+        rpc: Callable[..., Any],
+        req: Any,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        call_kwargs: dict[str, Any] = {"metadata": self._metadata()}
+        effective_timeout = self._resolve_timeout(timeout)
+        if effective_timeout is not None:
+            call_kwargs["timeout"] = effective_timeout
         try:
-            return rpc(req, metadata=self._metadata())
+            return rpc(req, **call_kwargs)
         except grpc.RpcError as exc:
             raise wrap_grpc_error(exc) from exc
 
@@ -1019,19 +1088,27 @@ class EmberClient:
         self,
         channels: list[str] | None = None,
         patterns: list[str] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Subscribe to channels/patterns. Returns an iterator of events.
 
         Each event is a dict with keys: kind, channel, data, pattern.
+        Long-lived subscriptions do not inherit the client's default timeout;
+        pass ``timeout`` explicitly to bound the stream lifetime.
         """
+        validated_timeout = _validate_timeout(timeout)
         req = ember_pb2.SubscribeRequest(
             channels=channels or [],
             patterns=patterns or [],
         )
+        call_kwargs: dict[str, Any] = {"metadata": self._metadata()}
+        if validated_timeout is not None:
+            call_kwargs["timeout"] = validated_timeout
         stream = None
         exhausted = False
         try:
-            stream = self._stub.Subscribe(req, metadata=self._metadata())
+            stream = self._stub.Subscribe(req, **call_kwargs)
             for event in stream:
                 yield {
                     "kind": event.kind,

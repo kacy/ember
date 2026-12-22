@@ -218,6 +218,30 @@ impl HyperLogLog {
         }
     }
 
+    /// Estimates the exact in-memory footprint [`from_dense_bytes`](Self::from_dense_bytes)
+    /// will occupy (sparse when at most `SPARSE_MAX_ENTRIES` registers are non-zero,
+    /// dense otherwise) without allocating.
+    pub(crate) fn estimated_memory_from_dense_bytes(bytes: &[u8]) -> usize {
+        let Ok(arr): Result<&[u8; HLL_DENSE_SIZE], _> = bytes.try_into() else {
+            return Self::MAX_MEMORY_USAGE;
+        };
+        let mut non_zero = 0usize;
+        for &chunk in arr.as_chunks::<3>().0 {
+            if (chunk[0] | chunk[1] | chunk[2]) == 0 {
+                continue;
+            }
+            for val in unpack_dense_quad(chunk) {
+                if val != 0 {
+                    non_zero += 1;
+                    if non_zero > SPARSE_MAX_ENTRIES {
+                        return Self::MAX_MEMORY_USAGE;
+                    }
+                }
+            }
+        }
+        std::mem::size_of::<Self>() + non_zero * std::mem::size_of::<u32>()
+    }
+
     /// Adds a single binary-safe element to the HyperLogLog.
     ///
     /// Returns `true` if at least one register was updated (cardinality estimate

@@ -295,6 +295,7 @@ fn a_welcome_updates_a_known_member_with_newer_role_and_slots() {
         node: b_id,
         slots: vec![SlotRange::new(0, 9)],
         config_epoch: 5,
+        authoritative_refutation: false,
     }));
 }
 
@@ -455,6 +456,7 @@ fn apply_slots_changed_updates_member() {
             node: remote,
             slots,
             config_epoch: 1,
+            authoritative_refutation: false,
         }]
     );
 }
@@ -1193,6 +1195,7 @@ fn welcome_and_slots_changed_enforce_incarnation_and_clamp_epochs() {
             node: existing,
             slots: vec![SlotRange::new(0, 5)],
             config_epoch: MAX_CONFIG_EPOCH,
+            authoritative_refutation: false,
         }]
     );
 }
@@ -1523,6 +1526,7 @@ fn slots_changed_is_relayed_multi_hop_without_anti_entropy_storm() {
         node: c_id,
         slots: slots.clone(),
         config_epoch: 1,
+        authoritative_refutation: false,
     }));
 
     let a_to_b = a.updates_for(b_id);
@@ -1548,6 +1552,7 @@ fn slots_changed_is_relayed_multi_hop_without_anti_entropy_storm() {
         node: c_id,
         slots,
         config_epoch: 1,
+        authoritative_refutation: false,
     }));
 
     // Repeated identical anti-entropy from C must not re-emit or re-queue on A.
@@ -2837,6 +2842,7 @@ fn legitimate_failover_promotion_converges_across_cluster_and_resists_stale_upda
         node: replica_id,
         slots: promoted_slots.clone(),
         config_epoch: 3,
+        authoritative_refutation: false,
     }));
     voter1.apply_updates(vec![role_promo.clone()]);
     assert_eq!(voter1.members[&replica_id].role, PeerRole::Primary);
@@ -3249,6 +3255,7 @@ fn slots_announce_rejects_unknown_and_spoofed_senders() {
             node: peer,
             slots,
             config_epoch: 10,
+            authoritative_refutation: false,
         }]
     );
 }
@@ -3444,6 +3451,7 @@ fn slots_announce_before_role_changed_promotes_cluster_state_even_when_slots_sup
                 node: promoted,
                 slots: slots.clone(),
                 config_epoch: 5,
+                authoritative_refutation: false,
             },
         ]
     );
@@ -3462,8 +3470,14 @@ fn slots_announce_before_role_changed_promotes_cluster_state_even_when_slots_sup
                 node,
                 slots,
                 config_epoch,
+                authoritative_refutation,
             } => {
-                let res = state.apply_slot_claim(node, &slots, config_epoch);
+                let res = state.apply_slot_claim_with_refutation(
+                    node,
+                    &slots,
+                    config_epoch,
+                    authoritative_refutation,
+                );
                 saw_slot_change |= res.changed;
             }
             _ => {}
@@ -3526,6 +3540,7 @@ fn slots_announce_before_role_changed_promotes_cluster_state_even_when_slots_sup
                 node: promoted2,
                 slots: slots.clone(),
                 config_epoch: 12,
+                authoritative_refutation: false,
             },
         ]
     );
@@ -3541,8 +3556,14 @@ fn slots_announce_before_role_changed_promotes_cluster_state_even_when_slots_sup
                 node,
                 slots,
                 config_epoch,
+                authoritative_refutation,
             } => {
-                let res = state.apply_slot_claim(node, &slots, config_epoch);
+                let res = state.apply_slot_claim_with_refutation(
+                    node,
+                    &slots,
+                    config_epoch,
+                    authoritative_refutation,
+                );
                 assert!(res.changed);
             }
             _ => {}
@@ -3552,4 +3573,174 @@ fn slots_announce_before_role_changed_promotes_cluster_state_even_when_slots_sup
     assert_eq!(state.nodes[&promoted2].replicates, None);
     assert_eq!(state.nodes[&promoted2].slots, slots);
     assert_eq!(state.slot_map.owner(0), Some(promoted2));
+}
+
+#[test]
+fn ping_from_spoofed_address_does_not_overwrite_repl_offset() {
+    let mut g = engine(7000);
+    let replica = NodeId::new();
+    g.add_seed(replica, test_addr(7001));
+
+    // Legitimate ping from replica's real address updates repl_offset.
+    g.handle_message(
+        GossipMessage::Ping {
+            seq: 1,
+            sender: replica,
+            repl_offset: 500,
+            updates: vec![],
+        },
+        test_addr(7001),
+    );
+    assert_eq!(g.members[&replica].repl_offset, 500);
+
+    // Spoofed ping claiming to be `replica` from an attacker address must NOT alter repl_offset.
+    g.handle_message(
+        GossipMessage::Ping {
+            seq: 2,
+            sender: replica,
+            repl_offset: 999_999,
+            updates: vec![],
+        },
+        test_addr(7999),
+    );
+    assert_eq!(g.members[&replica].repl_offset, 500);
+}
+
+#[test]
+fn welcome_with_poisoned_local_slots_or_epoch_triggers_self_refutation() {
+    let mut empty_primary = engine(7000);
+    let local_id = empty_primary.local_id();
+    let seed_id = NodeId::new();
+    empty_primary.add_seed(seed_id, test_addr(7001));
+
+    // Seed sends a Welcome claiming this empty-slot primary owns slots [0..=99] at epoch 50.
+    empty_primary.handle_message(
+        GossipMessage::Welcome {
+            sender: seed_id,
+            members: vec![MemberInfo {
+                id: local_id,
+                addr: test_addr(7000),
+                incarnation: 1,
+                role: PeerRole::Primary,
+                config_epoch: 50,
+                slots: vec![SlotRange::new(0, 99)],
+            }],
+        },
+        test_addr(7001),
+    );
+
+    assert_eq!(empty_primary.local_incarnation(), 2);
+    let queued = empty_primary.collect_updates();
+    assert!(queued.contains(&NodeUpdate::SlotsChanged {
+        node: local_id,
+        incarnation: 2,
+        config_epoch: 0,
+        slots: vec![],
+    }));
+}
+
+#[test]
+fn empty_slot_primary_clears_poisoned_slots_and_cluster_state_converges() {
+    let mut victim = engine(7000);
+    let mut peer = engine(7001);
+    let victim_id = victim.local_id();
+    let peer_id = peer.local_id();
+    victim.add_seed(peer_id, test_addr(7001));
+    peer.add_seed(victim_id, test_addr(7000));
+
+    let mut peer_state = ClusterState::new(peer_id);
+    let mut local_node = ClusterNode::new_primary(peer_id, test_addr(6380));
+    local_node.set_myself();
+    peer_state.add_node(local_node);
+    peer_state.add_node(ClusterNode::new_primary(victim_id, test_addr(6379)));
+
+    // Attacker poisons `peer` with forged slots + inflated epoch for empty-slot primary `victim`.
+    peer.apply_updates(vec![NodeUpdate::SlotsChanged {
+        node: victim_id,
+        incarnation: 5,
+        config_epoch: 999,
+        slots: vec![SlotRange::new(0, 100)],
+    }]);
+    for event in peer.take_events() {
+        if let GossipEvent::SlotsChanged {
+            node,
+            slots,
+            config_epoch,
+            authoritative_refutation,
+        } = event
+        {
+            peer_state.apply_slot_claim_with_refutation(
+                node,
+                &slots,
+                config_epoch,
+                authoritative_refutation,
+            );
+        }
+    }
+    assert_eq!(peer.members[&victim_id].config_epoch, 999);
+    assert_eq!(peer_state.nodes[&victim_id].config_epoch, 999);
+    assert_eq!(peer_state.slot_map.owner(50), Some(victim_id));
+
+    // Empty-slot primary `victim` probes `peer` via anti-entropy Ping (which now carries
+    // empty SlotsChanged); `peer` returns a unicast refutation hint in its Ack.
+    let ping_updates = victim.updates_for(peer_id);
+    assert!(ping_updates.iter().any(|u| matches!(
+        u,
+        NodeUpdate::SlotsChanged { node, slots, .. } if *node == victim_id && slots.is_empty()
+    )));
+    register_direct_probe(&mut victim, 42, peer_id, test_addr(7001));
+    let replies = peer.handle_message(
+        GossipMessage::Ping {
+            seq: 42,
+            sender: victim_id,
+            repl_offset: 0,
+            updates: ping_updates,
+        },
+        test_addr(7000),
+    );
+    assert_eq!(replies.len(), 1);
+
+    // `victim` handles Ack, refutes at incarnation 6 with empty slots & epoch 0.
+    victim.handle_message(replies[0].1.clone(), test_addr(7001));
+    assert_eq!(victim.local_incarnation(), 6);
+    let refutation = victim.collect_updates();
+    assert!(refutation.contains(&NodeUpdate::SlotsChanged {
+        node: victim_id,
+        incarnation: 6,
+        config_epoch: 0,
+        slots: vec![],
+    }));
+
+    // Deliver refutation to `peer`; `GossipEngine` emits authoritative_refutation: true
+    // so `ClusterState` resets `victim`'s config_epoch and unassigns poisoned slots too.
+    peer.apply_updates(refutation);
+    assert_eq!(peer.members[&victim_id].config_epoch, 0);
+    assert!(peer.members[&victim_id].slots.is_empty());
+    let events = peer.take_events();
+    assert!(events.contains(&GossipEvent::SlotsChanged {
+        node: victim_id,
+        slots: vec![],
+        config_epoch: 0,
+        authoritative_refutation: true,
+    }));
+    for event in events {
+        if let GossipEvent::SlotsChanged {
+            node,
+            slots,
+            config_epoch,
+            authoritative_refutation,
+        } = event
+        {
+            let res = peer_state.apply_slot_claim_with_refutation(
+                node,
+                &slots,
+                config_epoch,
+                authoritative_refutation,
+            );
+            assert!(res.changed);
+        }
+    }
+    assert_eq!(peer_state.nodes[&victim_id].config_epoch, 0);
+    assert!(peer_state.nodes[&victim_id].slots.is_empty());
+    assert_eq!(peer_state.slot_map.owner(50), None);
 }

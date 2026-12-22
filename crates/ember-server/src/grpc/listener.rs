@@ -125,23 +125,24 @@ pub(crate) async fn incoming(
     let listener = TcpListener::bind(addr).await?;
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
-        while !tx.is_closed() && !*shutdown.borrow() {
+        let handshake_shutdown_rx = shutdown.clone();
+        let stop = crate::server::wait_shutdown(&mut shutdown);
+        tokio::pin!(stop);
+        while !tx.is_closed() {
             let accepted = tokio::select! {
                 biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                    continue;
-                }
+                _ = &mut stop => break,
                 res = listener.accept() => res,
             };
             let (stream, peer) = match accepted {
                 Ok(conn) => conn,
                 Err(e) => {
                     warn!("gRPC accept error: {e}");
-                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
-                    continue;
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop => break,
+                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                    }
                 }
             };
             if crate::server::is_protected_mode_violation(&ctx, Some(peer.ip())) {
@@ -156,17 +157,34 @@ pub(crate) async fn incoming(
             let info = stream.connect_info();
             let Some(acceptor) = tls.clone() else {
                 let conn = Conn::new(Io::Plain(stream), info, permit, Arc::clone(&ctx));
-                if tx.send(Ok(conn)).await.is_err() {
+                let sent = tokio::select! {
+                    biased;
+                    _ = &mut stop => false,
+                    res = tx.send(Ok(conn)) => res.is_ok(),
+                };
+                if !sent {
                     break;
                 }
                 continue;
             };
             let tx = tx.clone();
             let ctx = Arc::clone(&ctx);
+            let mut handshake_shutdown = handshake_shutdown_rx.clone();
             tokio::spawn(async move {
-                if let Some(stream) = crate::server::tls_handshake(acceptor, stream, peer).await {
+                let handshake_stop = crate::server::wait_shutdown(&mut handshake_shutdown);
+                tokio::pin!(handshake_stop);
+                let tls_stream = tokio::select! {
+                    biased;
+                    _ = &mut handshake_stop => None,
+                    res = crate::server::tls_handshake(acceptor, stream, peer) => res,
+                };
+                if let Some(stream) = tls_stream {
                     let conn = Conn::new(Io::Tls(Box::new(stream)), info, permit, ctx);
-                    let _ = tx.send(Ok(conn)).await;
+                    tokio::select! {
+                        biased;
+                        _ = &mut handshake_stop => {}
+                        _ = tx.send(Ok(conn)) => {}
+                    }
                 }
             });
         }
@@ -226,5 +244,83 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), notified)
             .await
             .expect("dropping the last gRPC Conn must notify connections_drained");
+    }
+
+    #[tokio::test]
+    async fn wedged_tls_handshake_cancels_on_phase1_shutdown_and_releases_permit() {
+        use tokio_stream::StreamExt;
+
+        #[derive(Debug)]
+        struct NoopResolver;
+
+        impl rustls::server::ResolvesServerCert for NoopResolver {
+            fn resolve(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                None
+            }
+        }
+
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(NoopResolver));
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx = ServerContext::test_with_shutdown(acl, shutdown_rx.clone(), shard_shutdown_rx);
+        let sem = Arc::new(Semaphore::new(1));
+
+        // Reserve an ephemeral port and bind the gRPC listener to it.
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let mut incoming_stream = incoming(
+            addr,
+            Some(acceptor),
+            Arc::clone(&sem),
+            Arc::clone(&ctx),
+            shutdown_rx,
+        )
+        .await
+        .unwrap();
+
+        // Connect a raw TCP socket that never sends a TLS ClientHello so the
+        // spawned handshake task wedges holding the sole maxclients permit.
+        let _wedged_client = TcpStream::connect(addr).await.unwrap();
+        let wait_permit = async {
+            while sem.available_permits() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), wait_permit)
+            .await
+            .expect("wedged TLS client never acquired a maxclients permit");
+
+        // Firing phase-1 shutdown must cancel the handshake immediately,
+        // releasing the semaphore permit and closing the incoming stream well
+        // below the 10-second handshake timeout.
+        shutdown_tx.send(true).unwrap();
+
+        let wait_release = async {
+            while sem.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), wait_release)
+            .await
+            .expect("wedged TLS handshake did not release maxclients permit on shutdown");
+
+        let end = tokio::time::timeout(Duration::from_secs(1), incoming_stream.next())
+            .await
+            .expect("gRPC incoming stream stalled after phase-1 shutdown");
+        assert!(end.is_none());
     }
 }

@@ -20,7 +20,9 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
-use crate::commands::{command_names, commands_by_group, find_command, subcommands};
+use crate::commands::{
+    command_names, commands_by_group, find_command, find_subcommand_doc, subcommands,
+};
 use crate::connect::{self, AuthCredentials};
 use crate::format::{format_response, DIM, GREEN, RED, RESET};
 
@@ -36,7 +38,7 @@ const LOCAL_COMMANDS: &[&str] = &["HELP", "QUIT", "EXIT", "CLEAR"];
 pub(crate) fn run_repl(
     host: &str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
     let rt = match connect::create_runtime() {
@@ -44,7 +46,7 @@ pub(crate) fn run_repl(
         Err(code) => return code,
     };
 
-    let mut conn = match rt.block_on(connect::connect_and_auth(host, port, password, tls)) {
+    let mut conn = match rt.block_on(connect::connect_and_auth(host, port, auth, tls)) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -73,7 +75,7 @@ pub(crate) fn run_repl(
         host,
         port,
         conn,
-        reconnect_auth: password.map(AuthCredentials::password_only),
+        reconnect_auth: auth.cloned(),
         reconnect_cfg: connect::client_config(tls),
     };
 
@@ -161,10 +163,37 @@ struct ReplSession<'a> {
     reconnect_cfg: ClientConfig,
 }
 
+/// Returns the canonical command name if `tokens` would put the connection into
+/// streaming push mode (`SUBSCRIBE`, `PSUBSCRIBE`, or `MONITOR`), which cannot
+/// share the REPL's request/response loop without desynchronizing replies.
+fn unsupported_repl_streaming_cmd(tokens: &[String]) -> Option<&'static str> {
+    let cmd = tokens.first()?;
+    if cmd.eq_ignore_ascii_case("subscribe") {
+        Some("SUBSCRIBE")
+    } else if cmd.eq_ignore_ascii_case("psubscribe") {
+        Some("PSUBSCRIBE")
+    } else if cmd.eq_ignore_ascii_case("monitor") {
+        Some("MONITOR")
+    } else {
+        None
+    }
+}
+
 impl ReplSession<'_> {
     /// Sends `tokens` over the active connection, reconnecting if the socket broke.
     /// Returns `false` if reconnection failed and the REPL should exit.
     fn send_or_reconnect(&mut self, rt: &tokio::runtime::Runtime, tokens: &[String]) -> bool {
+        if let Some(cmd) = unsupported_repl_streaming_cmd(tokens) {
+            eprintln!(
+                "{}",
+                format!(
+                    "{cmd} is not supported in interactive REPL mode: streaming commands require a dedicated connection (use non-REPL mode or a client library)"
+                )
+                .yellow()
+            );
+            return true;
+        }
+
         match rt.block_on(self.conn.send(tokens)) {
             Ok(frame) => {
                 update_reconnect_auth(&mut self.reconnect_auth, tokens, &frame);
@@ -251,6 +280,21 @@ fn handle_help(input: &str) {
     let subs = subcommands(cmd.name);
     if let Some(sub) = parts.next() {
         if let Some(&matched) = subs.iter().find(|s| s.eq_ignore_ascii_case(sub)) {
+            if let Some(sub_doc) = find_subcommand_doc(cmd.name, matched) {
+                if sub_doc.args.is_empty() {
+                    println!("  {} {}", sub_doc.parent.bold(), sub_doc.name.bold());
+                } else {
+                    println!(
+                        "  {} {} {}",
+                        sub_doc.parent.bold(),
+                        sub_doc.name.bold(),
+                        sub_doc.args.dimmed()
+                    );
+                }
+                println!("  {}", sub_doc.summary);
+                println!("  group: {}", cmd.group);
+                return;
+            }
             println!("  {} {}", cmd.name.bold(), matched.bold());
             println!("  {} {}", cmd.name.dimmed(), cmd.args.dimmed());
             println!("  {}", cmd.summary);
@@ -638,10 +682,10 @@ mod tests {
     use rustyline::Context;
 
     use super::{
-        has_secret, push_highlighted_quotes, tokenize, update_reconnect_auth, EmberHelper,
-        BOLD_CYAN, GREEN, RED,
+        has_secret, push_highlighted_quotes, tokenize, unsupported_repl_streaming_cmd,
+        update_reconnect_auth, EmberHelper, ReplSession, BOLD_CYAN, GREEN, RED,
     };
-    use crate::connect::AuthCredentials;
+    use crate::connect::{self, AuthCredentials};
 
     #[test]
     fn commands_with_passwords_stay_out_of_history() {
@@ -941,5 +985,68 @@ mod tests {
 
         assert!(h.highlight("PROTO.SET k T d", 0).contains(BOLD_CYAN));
         assert!(h.highlight("VADD vec e 1 2", 0).contains(BOLD_CYAN));
+    }
+
+    #[test]
+    fn repl_rejects_streaming_commands_without_desynchronizing_connection() {
+        assert_eq!(
+            unsupported_repl_streaming_cmd(&["SUBSCRIBE".into(), "news".into()]),
+            Some("SUBSCRIBE")
+        );
+        assert_eq!(
+            unsupported_repl_streaming_cmd(&["psubscribe".into(), "u:*".into()]),
+            Some("PSUBSCRIBE")
+        );
+        assert_eq!(
+            unsupported_repl_streaming_cmd(&["Monitor".into()]),
+            Some("MONITOR")
+        );
+        assert_eq!(
+            unsupported_repl_streaming_cmd(&["PUBLISH".into(), "news".into(), "hi".into()]),
+            None
+        );
+        assert_eq!(
+            unsupported_repl_streaming_cmd(&["PUBSUB".into(), "CHANNELS".into()]),
+            None
+        );
+        assert_eq!(unsupported_repl_streaming_cmd(&[]), None);
+
+        // Verify streaming commands are rejected locally without writing to the
+        // wire, leaving subsequent request/response commands in sync.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 256];
+                let n = sock.read(&mut buf).await.unwrap();
+                let received = String::from_utf8_lossy(&buf[..n]).into_owned();
+                sock.write_all(b"+PONG\r\n").await.unwrap();
+                received
+            });
+            (port, server)
+        });
+
+        let conn = rt
+            .block_on(ember_client::Client::connect("127.0.0.1", port))
+            .unwrap();
+        let mut session = ReplSession {
+            host: "127.0.0.1",
+            port,
+            conn,
+            reconnect_auth: None,
+            reconnect_cfg: connect::client_config(None),
+        };
+
+        assert!(session.send_or_reconnect(&rt, &["SUBSCRIBE".into(), "ch".into()]));
+        assert!(session.send_or_reconnect(&rt, &["PSUBSCRIBE".into(), "ch:*".into()]));
+        assert!(session.send_or_reconnect(&rt, &["MONITOR".into()]));
+        assert!(session.send_or_reconnect(&rt, &["PING".into()]));
+
+        rt.block_on(session.conn.disconnect());
+        let received = rt.block_on(server).unwrap();
+        assert_eq!(received, "*1\r\n$4\r\nPING\r\n");
     }
 }

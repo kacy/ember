@@ -93,13 +93,14 @@ fn set_expire_to_duration(expire: SetExpire) -> Duration {
     }
 }
 
-fn set_condition(nx: bool, xx: bool) -> SetCondition {
-    if nx {
-        SetCondition::Nx
-    } else if xx {
-        SetCondition::Xx
-    } else {
-        SetCondition::Always
+fn set_condition(nx: bool, xx: bool) -> Result<SetCondition, Frame> {
+    match (nx, xx) {
+        (true, true) => Err(Frame::Error(
+            "ERR XX and NX options at the same time are not compatible".into(),
+        )),
+        (true, false) => Ok(SetCondition::Nx),
+        (false, true) => Ok(SetCondition::Xx),
+        (false, false) => Ok(SetCondition::Always),
     }
 }
 
@@ -178,8 +179,11 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
             nx,
             xx,
         } => {
+            let condition = match set_condition(nx, xx) {
+                Ok(c) => c,
+                Err(err) => return Routing::Reply(err),
+            };
             let expire = expire.map(set_expire_to_duration);
-            let condition = set_condition(nx, xx);
             shard!(
                 key,
                 ShardRequest::Set {
@@ -743,8 +747,11 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
                     return Routing::Reply(Frame::Error(format!("ERR {e}")));
                 }
             }
+            let condition = match set_condition(nx, xx) {
+                Ok(c) => c,
+                Err(err) => return Routing::Reply(err),
+            };
             let expire = expire.map(set_expire_to_duration);
-            let condition = set_condition(nx, xx);
             shard!(
                 key,
                 ShardRequest::ProtoSet(Box::new(ProtoSetRequest {
@@ -797,5 +804,38 @@ pub(crate) fn route(cmd: Command, engine: &Engine, notify: bool) -> Routing {
         }
 
         cmd => Routing::Other(cmd),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn set_condition_rejects_nx_and_xx_together() {
+        assert_eq!(set_condition(false, false), Ok(SetCondition::Always));
+        assert_eq!(set_condition(true, false), Ok(SetCondition::Nx));
+        assert_eq!(set_condition(false, true), Ok(SetCondition::Xx));
+        assert!(matches!(
+            set_condition(true, true),
+            Err(Frame::Error(msg)) if msg.contains("not compatible")
+        ));
+
+        let engine = Engine::new(1);
+        let routing = route(
+            Command::Set {
+                key: "k".into(),
+                value: bytes::Bytes::from_static(b"v"),
+                expire: None,
+                nx: true,
+                xx: true,
+            },
+            &engine,
+            false,
+        );
+        assert!(matches!(
+            routing,
+            Routing::Reply(Frame::Error(msg)) if msg.contains("not compatible")
+        ));
     }
 }

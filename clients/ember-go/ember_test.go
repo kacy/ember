@@ -3,10 +3,18 @@ package ember
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"testing"
+	"time"
 
 	pb "github.com/kacy/ember-go/proto/ember/v1"
 	"google.golang.org/grpc"
@@ -146,8 +154,15 @@ func TestAuthContextMetadata(t *testing.T) {
 
 	t.Run("username without password", func(t *testing.T) {
 		c := &Client{opts: clientOptions{username: "alice"}}
-		if _, ok := metadata.FromOutgoingContext(c.ctx(base)); ok {
-			t.Fatal("expected no outgoing metadata without password")
+		md, ok := metadata.FromOutgoingContext(c.ctx(base))
+		if !ok {
+			t.Fatal("expected outgoing metadata with username")
+		}
+		if got := md.Get("username"); len(got) != 1 || got[0] != "alice" {
+			t.Fatalf("unexpected username metadata: %v", got)
+		}
+		if got := md.Get("authorization"); len(got) != 0 {
+			t.Fatalf("expected no authorization metadata, got %v", got)
 		}
 	})
 
@@ -527,5 +542,71 @@ func TestExtendedParityRPCs(t *testing.T) {
 	tm, err := c.Time(ctx)
 	if err != nil || tm.Seconds != 1700 || tm.Microseconds != 42 {
 		t.Fatalf("Time: %+v err=%v", tm, err)
+	}
+}
+
+func generateTestCertPEM(t *testing.T) (certPEM, keyPEM []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "ember-go-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		IsCA:         true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
+
+func TestNewMutualTLSConfig(t *testing.T) {
+	certPEM, keyPEM := generateTestCertPEM(t)
+
+	cfg, err := NewMutualTLSConfig(certPEM, certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("NewMutualTLSConfig with CA failed: %v", err)
+	}
+	if len(cfg.Certificates) != 1 || cfg.RootCAs == nil || cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("unexpected mTLS config: certs=%d rootCAs=%v minVer=%x", len(cfg.Certificates), cfg.RootCAs != nil, cfg.MinVersion)
+	}
+
+	c, err := Dial("localhost:0", WithTLS(cfg))
+	if err != nil {
+		t.Fatalf("Dial with mTLS config failed: %v", err)
+	}
+	defer c.Close()
+	if c.opts.tls != cfg || len(c.opts.tls.Certificates) != 1 {
+		t.Fatalf("Dial did not retain mTLS client certificates")
+	}
+
+	// Nil CA falls back to system trust store while keeping client certs.
+	sysCfg, err := NewMutualTLSConfig(nil, certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("NewMutualTLSConfig without CA failed: %v", err)
+	}
+	if len(sysCfg.Certificates) != 1 || sysCfg.RootCAs != nil {
+		t.Fatalf("expected 1 cert and nil RootCAs, got certs=%d rootCAs=%v", len(sysCfg.Certificates), sysCfg.RootCAs != nil)
+	}
+
+	// Invalid keypair or CA PEM returns an error.
+	if _, err := NewMutualTLSConfig(certPEM, []byte("not-a-cert"), keyPEM); err == nil {
+		t.Fatal("expected error for invalid client cert PEM")
+	}
+	if _, err := NewMutualTLSConfig([]byte("not-a-ca"), certPEM, keyPEM); err == nil {
+		t.Fatal("expected error for invalid CA PEM")
 	}
 }

@@ -325,6 +325,14 @@ impl AofWriter {
         self.codec.needs_rekey()
     }
 
+    /// Whether this encrypted AOF has reached [`MAX_ENCRYPTED_FRAMES`] and
+    /// cannot seal any further frames until rewritten with a fresh salt via
+    /// [`truncate`](Self::truncate), [`truncate_with_records`](Self::truncate_with_records),
+    /// or [`install_staged`](Self::install_staged). Always `false` for plaintext writers.
+    pub fn is_frame_limit_reached(&self) -> bool {
+        self.codec.is_encrypted() && self.codec.position() >= MAX_ENCRYPTED_FRAMES
+    }
+
     /// Queues a record. It reaches the file on the next
     /// [`flush`](Self::flush) or [`sync`](Self::sync).
     pub fn write_record(&mut self, record: &AofRecord) -> Result<(), FormatError> {

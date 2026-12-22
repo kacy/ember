@@ -1276,3 +1276,51 @@ async fn cluster_replicas_lists_attached_replicas_and_validates_target() {
     let err = c1.err(&["CLUSTER", "REPLICAS", &replica_id]).await;
     assert!(err.contains("not a master"), "{err}");
 }
+
+#[tokio::test]
+async fn replica_replicates_expired_key_reuse_without_corruption() {
+    use std::time::{Duration, Instant};
+
+    let primary = cluster_server();
+    let replica = cluster_server_empty();
+    let mut c0 = primary.connect().await;
+    let mut c1 = replica.connect().await;
+
+    let primary_id = c0.get_bulk(&["CLUSTER", "MYID"]).await.unwrap();
+    c0.ok(&["CLUSTER", "MEET", "127.0.0.1", &replica.port.to_string()])
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !matches!(
+        c1.cmd(&["CLUSTER", "REPLICATE", &primary_id]).await,
+        Frame::Simple(_)
+    ) {
+        assert!(
+            Instant::now() <= deadline,
+            "replica never learned the primary"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    // Confirm replication link is live and full sync has completed.
+    c0.ok(&["SET", "sync_marker", "ready"]).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while c1.get_bulk(&["GET", "sync_marker"]).await.is_none() {
+        assert!(Instant::now() <= deadline, "full sync never arrived");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(c0.get_int(&["WAIT", "1", "10000"]).await, 1);
+
+    // Expire keys and immediately reuse with INCR and LPUSH.
+    c0.ok(&["SET", "exp_ctr", "41", "PX", "120"]).await;
+    c0.ok(&["SET", "exp_list", "not_a_list", "PX", "120"]).await;
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(c0.get_int(&["INCR", "exp_ctr"]).await, 1);
+    assert_eq!(c0.get_int(&["LPUSH", "exp_list", "elem"]).await, 1);
+
+    assert_eq!(c0.get_int(&["WAIT", "1", "10000"]).await, 1);
+    assert_eq!(c1.get_bulk(&["GET", "exp_ctr"]).await, Some("1".into()));
+    assert_eq!(
+        c1.cmd(&["LRANGE", "exp_list", "0", "-1"]).await,
+        Frame::Array(vec![Frame::Bulk(bytes::Bytes::from_static(b"elem"))])
+    );
+}

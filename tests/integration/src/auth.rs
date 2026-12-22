@@ -197,13 +197,85 @@ async fn a_transaction_in_the_same_batch_as_auth_is_queued() {
         "{replies:?}"
     );
 
-    // a transaction already open keeps queueing when AUTH arrives
+    // AUTH inside an already-open transaction is rejected at queue time and
+    // marks the transaction aborted instead of executing immediately.
     c.ok(&["MULTI"]).await;
     let replies = send_batch(&mut c, &[&["AUTH", "pass"], &["SET", "k", "w"]]).await;
+    assert!(
+        matches!(&replies[0], Frame::Error(msg) if msg.contains("AUTH inside MULTI is not allowed")),
+        "{replies:?}"
+    );
     assert_eq!(replies[1], Frame::Simple("QUEUED".into()), "{replies:?}");
     assert_eq!(c.cmd(&["GET", "k"]).await, Frame::Simple("QUEUED".into()));
-    assert!(matches!(c.cmd(&["EXEC"]).await, Frame::Array(r) if r.len() == 2));
-    assert_eq!(c.get_bulk(&["GET", "k"]).await, Some("w".into()));
+    assert!(c.err(&["EXEC"]).await.starts_with("EXECABORT"));
+    assert_eq!(c.get_bulk(&["GET", "k"]).await, Some("v".into()));
+}
+
+#[tokio::test]
+async fn auth_inside_multi_does_not_mutate_session_and_post_exec_auth_works() {
+    use ember_protocol::Frame;
+
+    let (server, _admin) = server_with_reader().await;
+    let mut c = server.connect().await;
+    c.ok(&["AUTH", "admin-pass"]).await;
+    assert_eq!(c.get_bulk(&["ACL", "WHOAMI"]).await, Some("default".into()));
+
+    // Pipelining MULTI + AUTH + SET + EXEC in one batch must reject AUTH at
+    // queue time without switching the connection's user, then abort EXEC.
+    let replies = send_batch(
+        &mut c,
+        &[
+            &["MULTI"],
+            &["AUTH", "reader", "reader-pass"],
+            &["SET", "cache:1", "should-not-write"],
+            &["EXEC"],
+        ],
+    )
+    .await;
+    assert_eq!(replies[0], Frame::Simple("OK".into()), "{replies:?}");
+    assert!(
+        matches!(&replies[1], Frame::Error(msg) if msg.contains("AUTH inside MULTI is not allowed")),
+        "{replies:?}"
+    );
+    assert_eq!(replies[2], Frame::Simple("QUEUED".into()), "{replies:?}");
+    assert!(
+        matches!(&replies[3], Frame::Error(msg) if msg.starts_with("EXECABORT")),
+        "{replies:?}"
+    );
+    assert_eq!(c.get_bulk(&["ACL", "WHOAMI"]).await, Some("default".into()));
+    assert_eq!(c.get_bulk(&["GET", "cache:1"]).await, None);
+
+    // AUTH pipelined *after* EXEC in the same batch runs cleanly once the
+    // transaction finishes.
+    c.ok(&["MULTI"]).await;
+    assert_eq!(
+        c.cmd(&["SET", "cache:1", "committed"]).await,
+        Frame::Simple("QUEUED".into())
+    );
+    let replies = send_batch(
+        &mut c,
+        &[
+            &["EXEC"],
+            &["AUTH", "reader", "reader-pass"],
+            &["ACL", "WHOAMI"],
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[0],
+        Frame::Array(vec![Frame::Simple("OK".into())]),
+        "{replies:?}"
+    );
+    assert_eq!(replies[1], Frame::Simple("OK".into()), "{replies:?}");
+    assert_eq!(
+        replies[2],
+        Frame::Bulk(bytes::Bytes::from_static(b"reader")),
+        "{replies:?}"
+    );
+    assert_eq!(
+        c.get_bulk(&["GET", "cache:1"]).await,
+        Some("committed".into())
+    );
 }
 
 #[tokio::test]

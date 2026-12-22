@@ -147,6 +147,34 @@ class TestEmberPool(unittest.TestCase):
                     [("grpc.use_local_subchannel_pool", 0)],
                 )
 
+    def test_mtls_and_timeout_forwarded_to_pooled_clients(self) -> None:
+        channels = [MagicMock() for _ in range(2)]
+        creds = MagicMock()
+        with patch("grpc.ssl_channel_credentials", return_value=creds) as mock_creds, patch(
+            "grpc.secure_channel", side_effect=channels
+        ) as mock_sec:
+            with EmberPool(
+                "cache.internal:6380",
+                size=2,
+                root_certificates=b"CA",
+                client_cert=b"CERT",
+                client_key=b"KEY",
+                timeout=3.5,
+            ) as pool:
+                self.assertEqual(mock_creds.call_count, 2)
+                for call in mock_creds.call_args_list:
+                    self.assertEqual(
+                        call.kwargs,
+                        {
+                            "root_certificates": b"CA",
+                            "private_key": b"KEY",
+                            "certificate_chain": b"CERT",
+                        },
+                    )
+                self.assertEqual(mock_sec.call_count, 2)
+                for _ in range(2):
+                    self.assertEqual(pool.client().timeout, 3.5)
+
 
 if __name__ == "__main__":
     unittest.main()

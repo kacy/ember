@@ -125,18 +125,25 @@ fn recover_shard_impl(
     let mut result = RecoveryResult::default();
 
     let snap_path = snapshot::snapshot_path(data_dir, shard_id);
+    let aof_path = aof::aof_path(data_dir, shard_id);
+    // Load expired snapshot entries provisionally when a non-empty AOF is present;
+    // once `scan_aof` determines whether non-stale post-snapshot records will
+    // replay, expired entries are either handed to `target` with `Duration::ZERO`
+    // (so `hold_expiry()` keeps them alive for post-snapshot PERSIST/EXPIRE/RENAME)
+    // or filtered out before restoring.
+    let maybe_has_aof = std::fs::metadata(&aof_path).is_ok_and(|m| m.len() > 0);
+    let mut loaded_entries = None;
     let mut snapshot_id = None;
     match std::fs::metadata(&snap_path) {
         Ok(_) => {
-            let (entries, id) = load_snapshot(&snap_path, shard_id, key).map_err(|source| {
-                RecoveryError::Snapshot {
-                    path: snap_path.clone(),
-                    source,
-                }
-            })?;
-            for (key, value, ttl) in entries {
-                target.restore(key, value, ttl);
-            }
+            let (entries, id) =
+                load_snapshot(&snap_path, shard_id, key, maybe_has_aof).map_err(|source| {
+                    RecoveryError::Snapshot {
+                        path: snap_path.clone(),
+                        source,
+                    }
+                })?;
+            loaded_entries = Some(entries);
             result.loaded_snapshot = true;
             snapshot_id = Some(id);
         }
@@ -153,7 +160,6 @@ fn recover_shard_impl(
     // reached disk, as a power loss right after creating it leaves; the writer
     // starts it over. Real I/O errors (e.g. permission denied) must fail
     // recovery rather than look empty.
-    let aof_path = aof::aof_path(data_dir, shard_id);
     let aof_error = |source| RecoveryError::Aof {
         path: aof_path.clone(),
         source,
@@ -163,8 +169,23 @@ fn recover_shard_impl(
     } else {
         crate::frame::HEADER_LEN as u64
     };
+    let restore_entries =
+        |entries: Option<Vec<LoadedEntry>>,
+         keep_expired: bool,
+         target: &mut dyn FnMut(String, SnapValue, Option<Duration>)| {
+            if let Some(entries) = entries {
+                for (k, v, ttl) in entries {
+                    if keep_expired || ttl != Some(Duration::ZERO) {
+                        target(k, v, ttl);
+                    }
+                }
+            }
+        };
     match std::fs::metadata(&aof_path) {
         Ok(m) if m.len() == 0 => {
+            restore_entries(loaded_entries, false, &mut |k, v, ttl| {
+                target.restore(k, v, ttl);
+            });
             result.unanchored_aof = true;
             return Ok(result);
         }
@@ -176,11 +197,17 @@ fn recover_shard_impl(
                     len = bytes.len(),
                     "aof contains only zeroed initial header bytes; treating as empty"
                 );
+                restore_entries(loaded_entries, false, &mut |k, v, ttl| {
+                    target.restore(k, v, ttl);
+                });
                 result.unanchored_aof = true;
                 return Ok(result);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            restore_entries(loaded_entries, false, &mut |k, v, ttl| {
+                target.restore(k, v, ttl);
+            });
             result.unanchored_aof = true;
             return Ok(result);
         }
@@ -196,6 +223,11 @@ fn recover_shard_impl(
         result.stale_aof = true;
     }
     result.unanchored_aof = !scan.anchored;
+    restore_entries(
+        loaded_entries,
+        scan.has_post_snapshot_records,
+        &mut |k, v, ttl| target.restore(k, v, ttl),
+    );
     let count = replay_aof(&aof_path, shard_id, scan.start, key, target).map_err(aof_error)?;
     result.replayed_aof = count > 0;
     Ok(result)
@@ -204,13 +236,19 @@ fn recover_shard_impl(
 /// A snapshot entry as (key, value, TTL left).
 type LoadedEntry = (String, SnapValue, Option<Duration>);
 
-/// Loads the live entries from a snapshot file, leaving out keys whose TTL
-/// ran out since it was written. Also returns the snapshot's 64-bit ID,
-/// which the AOF's checkpoint record refers to.
+/// Loads entries from a snapshot file.
+///
+/// When `keep_expired` is `false`, entries whose TTL ran out since the
+/// snapshot was written are skipped. When `keep_expired` is `true`, expired
+/// entries are loaded with `Some(Duration::ZERO)` so the caller can hold
+/// expiry across post-snapshot AOF replay (`PERSIST`/`EXPIRE`/`RENAME`) and
+/// purge any keys still expired afterwards. Also returns the snapshot's 64-bit
+/// ID, which the AOF's checkpoint record refers to.
 fn load_snapshot(
     path: &Path,
     expected_shard_id: u16,
     key: Option<&Key>,
+    keep_expired: bool,
 ) -> Result<(Vec<LoadedEntry>, u64), FormatError> {
     let mut reader = SnapshotReader::open_with(path, key)?;
 
@@ -227,6 +265,7 @@ fn load_snapshot(
             0 => None,
             at => match aof::ms_until(at) {
                 Some(ms) => Some(Duration::from_millis(ms)),
+                None if keep_expired => Some(Duration::ZERO),
                 None => continue, // expired since the snapshot was written
             },
         };
@@ -245,6 +284,8 @@ struct AofScan {
     stale: bool,
     /// The AOF starts with a checkpoint.
     anchored: bool,
+    /// At least one non-checkpoint record at or after `start` will be replayed.
+    has_post_snapshot_records: bool,
 }
 
 /// The first pass over the AOF: decodes every record without applying any,
@@ -257,6 +298,7 @@ fn scan_aof(
 ) -> Result<AofScan, FormatError> {
     let mut reader = AofReader::open_with(path, key, Some(shard_id))?;
     let (mut index, mut start, mut stale, mut anchored) = (0, 0, false, false);
+    let mut last_non_checkpoint = None;
     while let Some(record) = reader.read_record()? {
         if let AofRecord::Checkpoint { snapshot_id: id } = record {
             anchored |= index == 0;
@@ -268,10 +310,13 @@ fn scan_aof(
                 Some(_) if index == 0 => stale = true,
                 _ => {}
             }
+        } else {
+            last_non_checkpoint = Some(index);
         }
         index += 1;
     }
     truncate_torn_tail(path, reader.valid_len())?;
+    let has_post_snapshot_records = !stale && last_non_checkpoint.is_some_and(|i| i >= start);
     if stale {
         start = usize::MAX;
     }
@@ -279,6 +324,7 @@ fn scan_aof(
         start,
         stale,
         anchored,
+        has_post_snapshot_records,
     })
 }
 
@@ -856,5 +902,54 @@ mod tests {
         );
         assert!(target.restored.is_empty());
         assert!(target.applied.is_empty());
+    }
+
+    #[test]
+    fn expired_snapshot_entries_are_kept_with_zero_ttl_only_when_post_snapshot_aof_replays() {
+        let now = aof::unix_now_ms();
+
+        // 1. Non-stale AOF with post-snapshot record keeps expired snapshot entry with ZERO ttl.
+        let dir = temp_dir();
+        let snap_id = write_snapshot(dir.path(), &[("expired", now - 1_000), ("live", 0)]);
+        write_aof(
+            dir.path(),
+            &[
+                checkpoint(snap_id),
+                AofRecord::Persist {
+                    key: "expired".into(),
+                },
+            ],
+        );
+        let (target, result) = recover(dir.path());
+        assert!(result.loaded_snapshot && result.replayed_aof && !result.stale_aof);
+        assert_eq!(
+            target.restored,
+            [
+                ("expired".into(), Some(Duration::ZERO)),
+                ("live".into(), None),
+            ]
+        );
+        assert_eq!(
+            target.applied,
+            [AofRecord::Persist {
+                key: "expired".into()
+            }]
+        );
+
+        // 2. Stale AOF skips expired snapshot entries.
+        let dir_stale = temp_dir();
+        let snap_id2 = write_snapshot(dir_stale.path(), &[("expired", now - 1_000), ("live", 0)]);
+        write_aof(dir_stale.path(), &[checkpoint(snap_id2 ^ 1), del("other")]);
+        let (target_stale, result_stale) = recover(dir_stale.path());
+        assert!(result_stale.stale_aof);
+        assert_eq!(target_stale.restored, [("live".into(), None)]);
+
+        // 3. Anchored AOF with ONLY a checkpoint (no post-snapshot mutations) skips expired entries.
+        let dir_cp_only = temp_dir();
+        let snap_id3 = write_snapshot(dir_cp_only.path(), &[("expired", now - 1_000), ("live", 0)]);
+        write_aof(dir_cp_only.path(), &[checkpoint(snap_id3)]);
+        let (target_cp, result_cp) = recover(dir_cp_only.path());
+        assert!(!result_cp.stale_aof && !result_cp.replayed_aof);
+        assert_eq!(target_cp.restored, [("live".into(), None)]);
     }
 }

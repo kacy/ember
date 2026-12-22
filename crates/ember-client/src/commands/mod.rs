@@ -6,6 +6,7 @@
 
 mod bitmap;
 mod hashes;
+mod hyperloglog;
 mod keys;
 mod lists;
 mod pubsub;

@@ -328,11 +328,14 @@ where
             // handled after the rest of the batch
             let mode_frame = self.frames.pop_if(|f| is_mode_frame(f));
 
-            // before authentication, or when the batch contains AUTH, process
-            // frames serially so an AUTH takes effect for the frames after it.
-            // AUTH on an authenticated connection switches its user and counts
-            // toward the failure limit like any other AUTH.
-            if (!self.session.is_authenticated() || self.frames.iter().any(is_auth_frame))
+            // before authentication, or when the batch contains AUTH outside an
+            // active MULTI transaction, process frames serially so an AUTH takes
+            // effect for the frames after it. AUTH on an authenticated connection
+            // switches its user and counts toward the failure limit like any other
+            // AUTH. Inside MULTI, AUTH is routed through the transaction handler
+            // and rejected at queue time instead of mutating session state mid-tx.
+            if matches!(self.tx_state, TransactionState::None)
+                && (!self.session.is_authenticated() || self.frames.iter().any(is_auth_frame))
                 && !self.execute_auth_batch().await?
             {
                 return Ok(());
@@ -343,7 +346,9 @@ where
                     || self.frames.iter().any(is_transaction_frame);
 
                 if needs_serial {
-                    self.execute_serial_batch().await?;
+                    if !self.execute_serial_batch().await? {
+                        return Ok(());
+                    }
                 } else if self.frames.len() == 1 {
                     if let Some(frame) = self.frames.pop() {
                         self.execute_single_command(frame).await;
@@ -497,31 +502,53 @@ where
         Ok(true)
     }
 
-    /// Processes a batch serially when unauthenticated or when the batch
-    /// contains `AUTH`. Returns `Ok(false)` if max AUTH failures are exceeded.
-    async fn execute_auth_batch(&mut self) -> io::Result<bool> {
+    /// Executes a single top-level `AUTH` frame (outside `MULTI`) and updates
+    /// failure counters. Returns `Ok(false)` if max AUTH failures are exceeded.
+    async fn handle_auth_frame(&mut self, frame: Frame) -> io::Result<bool> {
+        let ctx = self.deps.ctx;
+        let max_reply_bytes = self.max_reply_bytes();
+        // AUTH uses up ASKING like any other command
+        self.asking = false;
+        let (reply, ok) = self
+            .session
+            .auth_audited(frame, self.deps.audit("toplevel"));
+        serialize_reply(&reply, &mut self.out, max_reply_bytes);
+        if !ok {
+            self.auth_failures = self.auth_failures.saturating_add(1);
+            if self.auth_failures >= ctx.limits.max_auth_failures {
+                Frame::Error("ERR too many AUTH failures, closing connection".into())
+                    .serialize(&mut self.out);
+                let _ = self.stream.write_all(&self.out).await;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Runs `self.frames` serially through auth and transaction handling,
+    /// preserving the `self.frames` allocation across batches. Returns
+    /// `Ok(false)` if max AUTH failures are exceeded.
+    async fn execute_serial_frames(&mut self) -> io::Result<bool> {
         let ctx = self.deps.ctx;
         let max_reply_bytes = self.max_reply_bytes();
         let buf_cap = ctx.limits.buf_capacity;
+        let mut frames = std::mem::take(&mut self.frames);
+        let mut result = Ok(true);
 
-        for frame in self.frames.drain(..) {
-            if is_auth_frame(&frame) {
-                // AUTH uses up ASKING like any other command
-                self.asking = false;
-                let (reply, ok) = self
-                    .session
-                    .auth_audited(frame, self.deps.audit("toplevel"));
-                serialize_reply(&reply, &mut self.out, max_reply_bytes);
-                if !ok {
-                    self.auth_failures = self.auth_failures.saturating_add(1);
-                    if self.auth_failures >= ctx.limits.max_auth_failures {
-                        Frame::Error("ERR too many AUTH failures, closing connection".into())
-                            .serialize(&mut self.out);
-                        let _ = self.stream.write_all(&self.out).await;
-                        return Ok(false);
+        for frame in frames.drain(..) {
+            self.session.refresh(ctx);
+            if is_auth_frame(&frame) && matches!(self.tx_state, TransactionState::None) {
+                match self.handle_auth_frame(frame).await {
+                    Ok(true) => {}
+                    other => {
+                        result = other;
+                        break;
                     }
                 }
-            } else if self.session.is_authenticated() || is_allowed_before_auth(&frame) {
+            } else if self.session.is_authenticated()
+                || !matches!(self.tx_state, TransactionState::None)
+                || is_allowed_before_auth(&frame)
+            {
                 // through the transaction handler, so MULTI, EXEC and
                 // WATCH work in a batch with AUTH as they do without
                 let response = handler::handle_frame_with_tx(
@@ -539,33 +566,29 @@ where
                 on_auth_failure("noauth");
                 Frame::Error("NOAUTH Authentication required.".into()).serialize(&mut self.out);
             }
-            flush_out_if_large(&mut self.stream, &mut self.out, buf_cap).await?;
+            if let Err(e) = flush_out_if_large(&mut self.stream, &mut self.out, buf_cap).await {
+                result = Err(e);
+                break;
+            }
         }
-        Ok(true)
+
+        frames.clear();
+        self.frames = frames;
+        result
+    }
+
+    /// Processes a batch serially when unauthenticated or when the batch
+    /// contains `AUTH`. Returns `Ok(false)` if max AUTH failures are exceeded.
+    async fn execute_auth_batch(&mut self) -> io::Result<bool> {
+        self.execute_serial_frames().await
     }
 
     /// Executes a batch serially while a transaction is active or when the
     /// batch contains transaction commands (`MULTI`, `EXEC`, `DISCARD`, `WATCH`).
-    async fn execute_serial_batch(&mut self) -> io::Result<()> {
-        let ctx = self.deps.ctx;
-        let max_reply_bytes = self.max_reply_bytes();
-        let buf_cap = ctx.limits.buf_capacity;
-
-        for frame in self.frames.drain(..) {
-            self.session.refresh(ctx);
-            let response = handler::handle_frame_with_tx(
-                frame,
-                &mut self.tx_state,
-                &mut self.watched_keys,
-                &self.deps,
-                &mut self.asking,
-                &mut self.session,
-            )
-            .await;
-            serialize_reply(&response, &mut self.out, max_reply_bytes);
-            flush_out_if_large(&mut self.stream, &mut self.out, buf_cap).await?;
-        }
-        Ok(())
+    /// Returns `Ok(false)` if a post-transaction `AUTH` in the same batch
+    /// exceeds `max_auth_failures`.
+    async fn execute_serial_batch(&mut self) -> io::Result<bool> {
+        self.execute_serial_frames().await
     }
 
     /// P=1 fast path: executes a single non-transactional command using the
@@ -736,7 +759,9 @@ where
             return Ok(true);
         }
         if !matches!(self.tx_state, TransactionState::None) {
-            // inside MULTI they are queued like any other command
+            // Inside MULTI, route through the transaction handler: blocking
+            // pops queue normally while MONITOR and (P)(UN)SUBSCRIBE are
+            // rejected at queue time.
             let resp = handler::handle_frame_with_tx(
                 frame,
                 &mut self.tx_state,

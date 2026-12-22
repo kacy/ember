@@ -18,7 +18,7 @@ services:
     ports:
       - "6379:6379"
     volumes:
-      - ./data:/data
+      - ember-data:/data
     environment:
       # persistence — aof with everysec fsync balances durability and throughput.
       # set EMBER_APPENDONLY=false to run purely in-memory.
@@ -58,7 +58,7 @@ services:
   #     - "6379:6379"
   #     - "9100:9100"          # prometheus scrape target
   #   volumes:
-  #     - ./data:/data
+  #     - ember-data:/data
   #   environment:
   #     EMBER_APPENDONLY: "true"
   #     EMBER_APPENDFSYNC: "everysec"
@@ -66,3 +66,6 @@ services:
   #     EMBER_EVICTION_POLICY: "allkeys-lru"
   #     EMBER_METRICS_PORT: "9100"
   #     EMBER_PROTECTED_MODE: "no"
+
+volumes:
+  ember-data:

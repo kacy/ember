@@ -6,7 +6,7 @@ use std::time::Duration;
 use colored::Colorize;
 use ember_client::{Client, TlsClientConfig};
 
-use crate::connect;
+use crate::connect::{self, AuthCredentials};
 
 use super::parse::{parse_cluster_info_field, parse_host_port, truncate_id};
 use super::{send_ok, send_string, SLOT_COUNT};
@@ -31,7 +31,7 @@ struct NodeConn<'a> {
 pub(super) async fn run_cluster_create(
     addrs: &[String],
     replicas: usize,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
     let parsed: Vec<(&str, &str, u16)> = match addrs
@@ -56,8 +56,7 @@ pub(super) async fn run_cluster_create(
     println!(">>> creating cluster with {primary_count} primaries and {replica_count} replicas");
 
     let mut nodes: Vec<NodeConn<'_>> = Vec::with_capacity(parsed.len());
-    let result =
-        connect_and_setup(&parsed, primary_count, replicas, password, tls, &mut nodes).await;
+    let result = connect_and_setup(&parsed, primary_count, replicas, auth, tls, &mut nodes).await;
 
     for mut node in nodes {
         node.conn.disconnect().await;
@@ -95,10 +94,10 @@ async fn connect_empty_node<'a>(
     addr: &'a str,
     host: &'a str,
     port: u16,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
 ) -> Result<NodeConn<'a>, ExitCode> {
-    let mut conn = connect::connect_and_auth(host, port, password, tls).await?;
+    let mut conn = connect::connect_and_auth(host, port, auth, tls).await?;
     match verify_empty_node(&mut conn, addr).await {
         Ok(node_id) => Ok(NodeConn {
             addr,
@@ -119,12 +118,12 @@ async fn connect_and_setup<'a>(
     parsed: &[(&'a str, &'a str, u16)],
     primary_count: usize,
     replicas: usize,
-    password: Option<&str>,
+    auth: Option<&AuthCredentials>,
     tls: Option<&TlsClientConfig>,
     nodes: &mut Vec<NodeConn<'a>>,
 ) -> Result<(), ExitCode> {
     for &(addr, host, port) in parsed {
-        let node = connect_empty_node(addr, host, port, password, tls).await?;
+        let node = connect_empty_node(addr, host, port, auth, tls).await?;
         println!("  {} {}", node.addr, node.node_id.dimmed());
         nodes.push(node);
     }

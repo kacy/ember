@@ -291,8 +291,22 @@ shard_request! {
         StartBackgroundSnapshot {
             done: Option<oneshot::Sender<Result<(), String>>>,
         },
+        /// Like [`StartBackgroundSnapshot`](Self::StartBackgroundSnapshot), but
+        /// requires AOF compaction to complete rather than skipping it when the
+        /// post-snapshot delta buffer hits its memory cap (`BGREWRITEAOF`).
+        StartBackgroundAofRewrite {
+            done: Option<oneshot::Sender<Result<(), String>>>,
+        },
         /// Serializes the current shard state to bytes in memory for replication.
         SerializeSnapshot,
+        /// Starts a cooperative point-in-time CoW snapshot stream for full
+        /// replication sync, replying with [`ShardResponse::SnapshotStream`].
+        StreamSnapshot,
+        /// Enables or disables temporary expiration suppression on this shard
+        /// (used by replicas while catching up after a full sync so post-T0
+        /// `PERSIST`/`EXPIRE` records do not race with expired snapshot keys).
+        /// Clearing `hold` to `false` immediately purges any remaining expired keys.
+        SetExpiryHold { hold: bool },
         /// Triggers a synchronous AOF rewrite (snapshot + truncate AOF).
         RewriteAof,
         /// Forgets clients blocked in BLPOP/BRPOP (used when becoming a replica).
@@ -345,6 +359,11 @@ shard_request! {
         FlushDbAsync,
         /// Restores a key from serialized bytes (received via MIGRATE/RESTORE).
         RestoreKey { key: String, ttl_ms: u64, data: Bytes, replace: bool },
+        /// Restores a key from replication (full-sync snapshot or replicated
+        /// `RESTORE`), replacing any existing value and bypassing `max_memory`
+        /// and LRU eviction so replicas with the same memory cap as their
+        /// primary never OOM-loop during sync.
+        ReplicateRestoreKey { key: String, ttl: Option<Duration>, data: Bytes },
 
         LPush { key: String, values: Vec<Bytes> },
         LPushX { key: String, values: Vec<Bytes> },
@@ -506,6 +525,18 @@ pub enum ShardResponse {
         shard_id: u16,
         offset: u64,
         data: Vec<u8>,
+    },
+    /// Cooperative point-in-time CoW snapshot stream for chunked full
+    /// replication sync.
+    ///
+    /// `offset` is the shard's settled replication offset at T0; `rx` yields
+    /// `Ok(Some(batch))` for entry batches, `Ok(None)` as an explicit clean
+    /// end-of-stream sentinel, or `Err(msg)` on abort. Seeing channel closure
+    /// before `Ok(None)` also indicates an aborted/truncated stream.
+    SnapshotStream {
+        shard_id: u16,
+        offset: u64,
+        rx: mpsc::Receiver<Result<Option<Vec<ember_persistence::snapshot::SnapEntry>>, String>>,
     },
     /// `HMGET` result: array of optional values.
     OptionalArray(Vec<Option<Bytes>>),

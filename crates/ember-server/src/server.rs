@@ -334,8 +334,13 @@ pub(crate) struct ServerContext {
     /// can drain connections promptly before stopping shard tasks.
     pub(crate) connections_drained: Arc<tokio::sync::Notify>,
     /// Notified whenever a shard task exits (cleanly or via panic) so connections
-    /// waiting on reusable shard channels wake immediately instead of deadlocking.
+    /// waiting on reusable shard channels or blocking pops wake immediately
+    /// instead of deadlocking.
     pub(crate) shard_exit: Arc<tokio::sync::Notify>,
+    /// Number of shard tasks that have exited (incremented alongside
+    /// [`shard_exit`](Self::shard_exit) so cold-path liveness checks need only
+    /// a single atomic load when all shards are healthy).
+    pub(crate) shards_exited: AtomicUsize,
     /// Caps concurrent plaintext protected-mode rejection tasks.
     pub(crate) reject_semaphore: Arc<Semaphore>,
 }
@@ -352,6 +357,13 @@ impl ServerContext {
     pub(crate) async fn wait_shard_shutdown(&self) {
         let mut rx = self.shard_shutdown.clone();
         wait_shutdown(&mut rx).await;
+    }
+
+    /// Records that a shard task exited (cleanly or via panic) and wakes any
+    /// waiters monitoring shard liveness.
+    pub(crate) fn record_shard_exited(&self) {
+        self.shards_exited.fetch_add(1, Ordering::AcqRel);
+        self.shard_exit.notify_waiters();
     }
 
     /// Acquires a `maxclients` semaphore permit, logging and counting a
@@ -557,6 +569,7 @@ impl ServerContext {
             shard_shutdown,
             connections_drained: Arc::new(tokio::sync::Notify::new()),
             shard_exit: Arc::new(tokio::sync::Notify::new()),
+            shards_exited: AtomicUsize::new(0),
             reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
         })
     }
@@ -742,14 +755,15 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// RAII guard notifying waiting connections if a shard task exits unexpectedly.
+/// RAII guard recording shard exit and notifying waiting connections if a
+/// shard task exits unexpectedly.
 struct ShardExitGuard {
-    notify: Arc<tokio::sync::Notify>,
+    ctx: Arc<ServerContext>,
 }
 
 impl Drop for ShardExitGuard {
     fn drop(&mut self) {
-        self.notify.notify_waiters();
+        self.ctx.record_shard_exited();
     }
 }
 
@@ -971,6 +985,7 @@ pub(crate) async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Erro
         shard_shutdown: shard_shutdown.clone(),
         connections_drained: Arc::new(tokio::sync::Notify::new()),
         shard_exit: Arc::new(tokio::sync::Notify::new()),
+        shards_exited: AtomicUsize::new(0),
         reject_semaphore: Arc::new(Semaphore::new(MAX_PROTECTED_MODE_REJECTS)),
     });
 
@@ -1015,24 +1030,12 @@ pub(crate) async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Erro
         );
     }
 
-    #[cfg(feature = "grpc")]
-    let grpc_handle = match grpc_addr {
-        Some(grpc_addr) => Some(spawn_grpc_server(
-            grpc_addr,
-            &handles,
-            tls.as_ref(),
-            &semaphore,
-            &shutdown_tx,
-        )?),
-        None => None,
-    };
-
     // Build the shared TLS acceptor (if configured); each worker clones it.
-    let tls_acceptor: Option<(SocketAddr, TlsAcceptor)> = match tls {
+    let tls_acceptor: Option<(SocketAddr, TlsAcceptor)> = match tls.as_ref() {
         Some((tls_addr, tls_config)) => {
-            let acceptor = crate::tls::load_tls_acceptor(&tls_config)?;
+            let acceptor = crate::tls::load_tls_acceptor(tls_config)?;
             info!("TLS on {tls_addr} (thread-per-core)");
-            Some((tls_addr, acceptor))
+            Some((*tls_addr, acceptor))
         }
         None => None,
     };
@@ -1050,6 +1053,25 @@ pub(crate) async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Erro
         },
     )
     .await?;
+
+    // Bind gRPC only after workers and shard persistence recovery succeed so
+    // gRPC never serves traffic against unrecovered state and bind failures
+    // fail server startup cleanly.
+    #[cfg(feature = "grpc")]
+    let grpc_handle = match grpc_addr {
+        Some(grpc_addr) => {
+            match start_grpc_server(grpc_addr, &handles, tls.as_ref(), &semaphore, &shutdown_tx)
+                .await
+            {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    abort_workers(workers, &shutdown_tx, &shard_shutdown_tx).await;
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
 
     match plain_addr {
         Some(addr) => info!(
@@ -1069,8 +1091,15 @@ pub(crate) async fn run(args: ServerArgs) -> Result<(), Box<dyn std::error::Erro
     // shard tasks so in-flight requests and background snapshots finish cleanly.
     const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
     #[cfg(feature = "grpc")]
-    if let Some(grpc_handle) = grpc_handle {
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, grpc_handle).await;
+    if let Some(mut grpc_handle) = grpc_handle {
+        if tokio::time::timeout(DRAIN_TIMEOUT, &mut grpc_handle)
+            .await
+            .is_err()
+        {
+            warn!("gRPC server did not drain within {DRAIN_TIMEOUT:?}, aborting");
+            grpc_handle.abort();
+            let _ = grpc_handle.await;
+        }
     }
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, acceptors_stopped.wait_all(shard_count)).await;
     wait_connections_drained(&ctx, DRAIN_TIMEOUT).await;
@@ -1221,9 +1250,9 @@ fn spawn_auto_snapshot_task(
     });
 }
 
-/// Builds and spawns the gRPC server task on the management runtime.
+/// Binds the gRPC listener and spawns the gRPC server task on the management runtime.
 #[cfg(feature = "grpc")]
-fn spawn_grpc_server(
+async fn start_grpc_server(
     grpc_addr: SocketAddr,
     handles: &ConnectionHandles,
     tls: Option<&(SocketAddr, TlsConfig)>,
@@ -1242,34 +1271,28 @@ fn spawn_grpc_server(
         Some((_, tls_config)) => Some(crate::tls::load_grpc_acceptor(tls_config)?),
         None => None,
     };
+    let with_tls = if tls.is_some() { " with TLS" } else { "" };
+    let incoming = crate::grpc::listener::incoming(
+        grpc_addr,
+        tls,
+        Arc::clone(semaphore),
+        Arc::clone(&handles.ctx),
+        shutdown_tx.subscribe(),
+    )
+    .await
+    .map_err(|e| {
+        std::io::Error::new(e.kind(), format!("failed to bind gRPC on {grpc_addr}: {e}"))
+    })?;
+    info!("gRPC listening on {grpc_addr}{with_tls}");
+
     let router = tonic::transport::Server::builder()
         .concurrency_limit_per_connection(256)
         .http2_keepalive_interval(Some(Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
         .add_service(svc.into_service());
-    let clients = Arc::clone(semaphore);
-    let grpc_ctx = Arc::clone(&handles.ctx);
-    let incoming_shutdown = shutdown_tx.subscribe();
     let mut serve_shutdown = shutdown_tx.subscribe();
 
     Ok(tokio::spawn(async move {
-        let with_tls = if tls.is_some() { " with TLS" } else { "" };
-        let incoming = match crate::grpc::listener::incoming(
-            grpc_addr,
-            tls,
-            clients,
-            grpc_ctx,
-            incoming_shutdown,
-        )
-        .await
-        {
-            Ok(incoming) => incoming,
-            Err(e) => {
-                error!("failed to bind gRPC on {grpc_addr}: {e}");
-                return;
-            }
-        };
-        info!("gRPC listening on {grpc_addr}{with_tls}");
         let signal = async move {
             let _ = serve_shutdown.wait_for(|&s| s).await;
         };
@@ -1447,9 +1470,9 @@ async fn worker_main(args: WorkerArgs) {
 
     // run the shard task on this worker's runtime, now that its
     // connections have somewhere to arrive
-    let shard_exit = Arc::clone(&ctx.shard_exit);
+    let exit_ctx = Arc::clone(&ctx);
     let shard_handle = tokio::spawn(async move {
-        let _exit_guard = ShardExitGuard { notify: shard_exit };
+        let _exit_guard = ShardExitGuard { ctx: exit_ctx };
         ember_core::shard::run_prepared_until(prepared, shard_shutdown).await;
     });
 

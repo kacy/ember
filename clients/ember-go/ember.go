@@ -7,6 +7,7 @@ package ember
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"strconv"
 
@@ -40,8 +41,8 @@ func WithPassword(password string) Option {
 	}
 }
 
-// WithUsername sets the ACL user to authenticate as. Without it the
-// password is checked against the default user.
+// WithUsername sets the ACL user to authenticate as. Sent in gRPC metadata
+// whenever non-empty, including for passwordless (nopass) ACL users.
 func WithUsername(username string) Option {
 	return func(o *clientOptions) {
 		o.username = username
@@ -50,11 +51,35 @@ func WithUsername(username string) Option {
 
 // WithTLS connects over TLS with the given configuration. A server with
 // tls-port set serves gRPC over TLS only. A nil RootCAs uses the system's
-// certificate authorities.
+// certificate authorities. For mutual TLS (mTLS), populate cfg.Certificates
+// or build the config with [NewMutualTLSConfig].
 func WithTLS(cfg *tls.Config) Option {
 	return func(o *clientOptions) {
 		o.tls = cfg
 	}
+}
+
+// NewMutualTLSConfig constructs a *tls.Config presenting the PEM-encoded client
+// certificate and private key for mutual TLS (mTLS). If caPEM is non-empty, it
+// is used as the root CA pool for verifying the server; otherwise the system
+// trust store is used.
+func NewMutualTLSConfig(caPEM, certPEM, keyPEM []byte) (*tls.Config, error) {
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("ember: load client keypair: %w", err)
+	}
+	cfg := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	if len(caPEM) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("ember: failed to parse CA certificate PEM")
+		}
+		cfg.RootCAs = pool
+	}
+	return cfg, nil
 }
 
 // Dial connects to an ember server at the given address.
@@ -88,15 +113,18 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// ctx adds auth metadata if a password is configured.
+// ctx adds auth metadata whenever username and/or password are configured.
 func (c *Client) ctx(parent context.Context) context.Context {
-	if c.opts.password == "" {
+	switch {
+	case c.opts.username != "" && c.opts.password != "":
+		return metadata.AppendToOutgoingContext(parent, "username", c.opts.username, "authorization", c.opts.password)
+	case c.opts.username != "":
+		return metadata.AppendToOutgoingContext(parent, "username", c.opts.username)
+	case c.opts.password != "":
+		return metadata.AppendToOutgoingContext(parent, "authorization", c.opts.password)
+	default:
 		return parent
 	}
-	if c.opts.username != "" {
-		return metadata.AppendToOutgoingContext(parent, "username", c.opts.username, "authorization", c.opts.password)
-	}
-	return metadata.AppendToOutgoingContext(parent, "authorization", c.opts.password)
 }
 
 // ScanOption configures SCAN, HSCAN, SSCAN, and ZSCAN requests.

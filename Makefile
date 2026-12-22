@@ -5,8 +5,9 @@
        helm-lint helm-template proto-gen proto-go proto-py proto-ts \
        cluster cluster-stop cluster-status cluster-clean
 
-# extract the workspace version from the root Cargo.toml
+# extract the workspace version from the root Cargo.toml and Helm chart version
 VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+CHART_VERSION = $(shell sed -n 's/^version: \(.*\)/\1/p' helm/ember/Chart.yaml)
 
 build:
 	cargo build
@@ -82,15 +83,20 @@ bench-full:
 #   make release-major   # 0.1.0 -> 1.0.0
 #
 # pushing the v* tag triggers .github/workflows/release.yml to build release
-# binaries, publish Docker images, create the GitHub Release, and publish emberdb.
+# binaries, publish multi-arch Docker images, create the GitHub Release,
+# publish emberdb (npm) and ember-py (PyPI), and update the Homebrew formula.
 
 define do-release
-	@echo "bumping version: $(VERSION) -> $(1)"
+	@git diff --quiet && git diff --cached --quiet || { echo "error: working tree has uncommitted changes; commit or stash them before releasing" >&2; exit 1; }
+	@branch=$$(git rev-parse --abbrev-ref HEAD); [ "$$branch" = "main" ] || { echo "error: releases must be cut from 'main' (currently on '$$branch')" >&2; exit 1; }
+	@echo "bumping version: $(VERSION) -> $(1) (helm chart: $(CHART_VERSION) -> $(2))"
 	@sed \
 		-e 's/^version = "[^"]*"/version = "$(1)"/' \
 		-e 's/^\([a-z0-9_-]* = { version = \)"[^"]*"\(, path = "crates\/\)/\1"$(1)"\2/' \
 		Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
-	@sed 's/^appVersion: "[^"]*"/appVersion: "$(1)"/' \
+	@sed \
+		-e 's/^version: .*/version: $(2)/' \
+		-e 's/^appVersion: "[^"]*"/appVersion: "$(1)"/' \
 		helm/ember/Chart.yaml > helm/ember/Chart.yaml.tmp && mv helm/ember/Chart.yaml.tmp helm/ember/Chart.yaml
 	@$(MAKE) check
 	git add Cargo.toml Cargo.lock helm/ember/Chart.yaml
@@ -103,15 +109,18 @@ endef
 
 release-patch:
 	$(eval V := $(subst ., ,$(VERSION)))
-	$(call do-release,$(word 1,$(V)).$(word 2,$(V)).$(shell expr $(word 3,$(V)) + 1))
+	$(eval CV := $(subst ., ,$(CHART_VERSION)))
+	$(call do-release,$(word 1,$(V)).$(word 2,$(V)).$(shell expr $(word 3,$(V)) + 1),$(word 1,$(CV)).$(word 2,$(CV)).$(shell expr $(word 3,$(CV)) + 1))
 
 release-minor:
 	$(eval V := $(subst ., ,$(VERSION)))
-	$(call do-release,$(word 1,$(V)).$(shell expr $(word 2,$(V)) + 1).0)
+	$(eval CV := $(subst ., ,$(CHART_VERSION)))
+	$(call do-release,$(word 1,$(V)).$(shell expr $(word 2,$(V)) + 1).0,$(word 1,$(CV)).$(shell expr $(word 2,$(CV)) + 1).0)
 
 release-major:
 	$(eval V := $(subst ., ,$(VERSION)))
-	$(call do-release,$(shell expr $(word 1,$(V)) + 1).0.0)
+	$(eval CV := $(subst ., ,$(CHART_VERSION)))
+	$(call do-release,$(shell expr $(word 1,$(V)) + 1).0.0,$(shell expr $(word 1,$(CV)) + 1).0.0)
 
 # --- crates.io publishing ---
 #
@@ -120,17 +129,19 @@ release-major:
 #   make publish          # publish all crates to crates.io (requires login)
 #
 # crates are published in dependency order:
-#   1. ember-persistence, ember-protocol, ember-cluster (no internal deps)
-#   2. emberkv-core (depends on persistence, protocol)
-#   3. ember-server (depends on core, protocol, persistence, cluster)
-#   4. ember-client (depends on protocol)
-#   5. emberkv-cli (depends on protocol, client)
+#   1. ember-persistence, ember-protocol (no internal deps)
+#   2. ember-cluster (depends on protocol)
+#   3. emberkv-core (depends on persistence, protocol)
+#   4. ember-server (depends on core, protocol, persistence, cluster)
+#   5. ember-client (depends on protocol)
+#   6. emberkv-cli (depends on protocol, client)
 
 CRATES_ORDER = ember-persistence ember-protocol ember-cluster emberkv-core ember-server ember-client emberkv-cli
 
 publish-dry-run:
 	@echo "dry run: checking all crates can be packaged..."
 	cargo publish --workspace --dry-run
+	cargo publish --workspace --dry-run --all-features
 	@echo "all crates passed dry run"
 
 publish:

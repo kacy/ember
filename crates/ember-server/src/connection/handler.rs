@@ -247,6 +247,10 @@ async fn handle_tx_queuing(
     // Validate the command parses correctly before queuing.
     match Command::from_frame(frame.clone()) {
         Ok(cmd) => {
+            if let Some(disallowed) = disallowed_in_multi(&cmd) {
+                *error = true;
+                return Frame::Error(format!("ERR {disallowed} inside MULTI is not allowed"));
+            }
             // UNWATCH is a transaction command: check ACL at queue time, as Redis does.
             if matches!(cmd, Command::Unwatch) {
                 if let Some(err) = tx.session.check_audited(&cmd, tx.deps.audit("multi")) {
@@ -262,6 +266,20 @@ async fn handle_tx_queuing(
             *error = true;
             Frame::Error(format!("ERR {e}"))
         }
+    }
+}
+
+/// Returns the canonical command name if `cmd` is a connection-scoped or
+/// mode-switching command that cannot be queued inside `MULTI`.
+fn disallowed_in_multi(cmd: &Command) -> Option<&'static str> {
+    match cmd {
+        Command::Auth { .. } => Some("AUTH"),
+        Command::Monitor => Some("MONITOR"),
+        Command::Subscribe { .. } => Some("SUBSCRIBE"),
+        Command::Unsubscribe { .. } => Some("UNSUBSCRIBE"),
+        Command::PSubscribe { .. } => Some("PSUBSCRIBE"),
+        Command::PUnsubscribe { .. } => Some("PUNSUBSCRIBE"),
+        _ => None,
     }
 }
 
@@ -529,6 +547,29 @@ async fn resolve_claimed_delivery<T>(
     }
 }
 
+/// Probes whether `shard_idx` is no longer serving requests.
+///
+/// Only called on the cold path after [`ServerContext::shards_exited`]
+/// indicates at least one shard task has exited, so normal empty-key
+/// blocking-pop registrations incur a single atomic load and zero extra
+/// shard round-trips.
+async fn is_shard_unavailable(engine: &Engine, shard_idx: usize) -> bool {
+    engine
+        .send_to_shard(shard_idx, ShardRequest::DbSize)
+        .await
+        .is_err()
+}
+
+/// Returns `true` if any shard in `shards` is no longer serving requests.
+async fn any_shard_unavailable(engine: &Engine, shards: &[usize]) -> bool {
+    for &idx in shards {
+        if is_shard_unavailable(engine, idx).await {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shared blocking-pop driver for both list (`BLPOP`/`BRPOP`) and sorted-set
 /// (`BZPOPMIN`/`BZPOPMAX`) operations.
 async fn run_blocking_pop<P, S>(
@@ -547,6 +588,7 @@ where
 
     let (waiter, mut rx) = P::new_waiter();
     let mut stop_with = None;
+    let mut watched_shards: Vec<usize> = Vec::with_capacity(keys.len());
     for key in keys {
         let idx = deps.engine.shard_for_key(key);
         let req = pop.register_request(key.clone(), waiter.clone());
@@ -564,12 +606,26 @@ where
                     stop_with = Some(super::exec::oom_error());
                     break;
                 }
-                _ => {}
+                Err(_) => {
+                    // `ember-core` intentionally drops `reply` after registering
+                    // a waiter on an empty key; only fail if a shard has exited
+                    // and this target shard is actually unavailable.
+                    if deps.ctx.shards_exited.load(Ordering::Acquire) > 0
+                        && is_shard_unavailable(deps.engine, idx).await
+                    {
+                        stop_with = Some(Frame::Error("ERR shard unavailable".into()));
+                        break;
+                    }
+                }
+                Ok(_) => {}
             },
             Err(e) => {
                 stop_with = Some(Frame::Error(format!("ERR {e}")));
                 break;
             }
+        }
+        if !watched_shards.contains(&idx) {
+            watched_shards.push(idx);
         }
         if !rx.is_empty() {
             break;
@@ -589,8 +645,28 @@ where
         let shutdown = deps.ctx.wait_shutdown();
         tokio::pin!(shutdown);
         let max_buf = deps.ctx.limits.max_buf_size;
+        let mut seen_exits = deps.ctx.shards_exited.load(Ordering::Acquire);
 
-        loop {
+        // Close any narrow race where a shard panicked and dropped `reply`
+        // just before `ShardExitGuard` incremented `shards_exited`.
+        if seen_exits > 0 && any_shard_unavailable(deps.engine, &watched_shards).await {
+            stop_with = Some(Frame::Error("ERR shard unavailable".into()));
+        }
+
+        while stop_with.is_none() {
+            let shard_exited = deps.ctx.shard_exit.notified();
+            tokio::pin!(shard_exited);
+            shard_exited.as_mut().enable();
+            let current_exits = deps.ctx.shards_exited.load(Ordering::Acquire);
+            if current_exits != seen_exits {
+                seen_exits = current_exits;
+                if any_shard_unavailable(deps.engine, &watched_shards).await {
+                    stop_with = Some(Frame::Error("ERR shard unavailable".into()));
+                    break;
+                }
+                continue;
+            }
+
             let can_read = conn.buf.len() < max_buf;
             tokio::select! {
                 biased;
@@ -607,6 +683,7 @@ where
                     shutting_down = true;
                     break;
                 }
+                _ = shard_exited => {}
                 _ = &mut sleep => {
                     break;
                 }
@@ -1382,5 +1459,114 @@ mod tests {
                 other => panic!("unexpected BZPOPMIN exit on iter {iter}: {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn blocking_pop_unblocks_with_shard_unavailable_when_target_shard_exits() {
+        use crate::pubsub::PubSubManager;
+        use crate::slowlog::{SlowLog, SlowLogConfig};
+
+        let (engine, mut prepared) = Engine::prepare(1, ember_core::EngineConfig::default());
+        let slow_log = SlowLog::new(SlowLogConfig::default());
+        let pubsub = Arc::new(PubSubManager::new());
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shard_shutdown_tx, shard_shutdown_rx) = watch::channel(false);
+        let ctx = ServerContext::test_with_shutdown(acl, shutdown_rx, shard_shutdown_rx.clone());
+
+        let shard = prepared.pop().unwrap();
+        let shard_ctx = Arc::clone(&ctx);
+        let shard_task = tokio::spawn(async move {
+            ember_core::shard::run_prepared_until(shard, shard_shutdown_rx).await;
+            shard_ctx.record_shard_exited();
+        });
+
+        let (mut server_stream, _client_stream) = tokio::io::duplex(256);
+        let mut buf = BytesMut::new();
+        let mut session = Session::new(&ctx);
+        let (_kill_tx, mut kill_rx) = watch::channel(false);
+        let mut asking = false;
+        let deps = ConnDeps {
+            engine: &engine,
+            ctx: &ctx,
+            slow_log: &slow_log,
+            pubsub: &pubsub,
+            peer_addr: "127.0.0.1:12349",
+            client_id: 9,
+        };
+        let cmd = Command::BLPop {
+            keys: vec!["empty_list".into()],
+            timeout_secs: 30.0,
+        };
+
+        // Stop the shard shortly after BLPOP registers on the empty key.
+        let engine_stop = engine.clone();
+        let stopper = tokio::spawn(async move {
+            let _ = engine_stop
+                .send_to_shard(
+                    0,
+                    ShardRequest::LLen {
+                        key: "empty_list".into(),
+                    },
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = shard_shutdown_tx.send(true);
+            shard_task.await.unwrap();
+        });
+
+        let exit = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_blocking_pop_cmd(
+                cmd,
+                &deps,
+                &mut asking,
+                &mut session,
+                &mut server_stream,
+                &mut buf,
+                &mut kill_rx,
+            ),
+        )
+        .await
+        .expect("BLPOP hung until timeout instead of waking when shard exited");
+        stopper.await.unwrap();
+
+        assert!(
+            matches!(exit, BlockingPopExit::Reply(Frame::Error(ref msg)) if msg == "ERR shard unavailable"),
+            "expected ERR shard unavailable, got {exit:?}"
+        );
+    }
+
+    #[test]
+    fn disallowed_in_multi_identifies_connection_and_mode_commands() {
+        assert_eq!(
+            disallowed_in_multi(&Command::Auth {
+                username: None,
+                password: "pw".into(),
+            }),
+            Some("AUTH")
+        );
+        assert_eq!(disallowed_in_multi(&Command::Monitor), Some("MONITOR"));
+        assert_eq!(
+            disallowed_in_multi(&Command::Subscribe {
+                channels: vec!["ch".into()],
+            }),
+            Some("SUBSCRIBE")
+        );
+        assert_eq!(
+            disallowed_in_multi(&Command::Unsubscribe { channels: vec![] }),
+            Some("UNSUBSCRIBE")
+        );
+        assert_eq!(
+            disallowed_in_multi(&Command::PSubscribe {
+                patterns: vec!["p*".into()],
+            }),
+            Some("PSUBSCRIBE")
+        );
+        assert_eq!(
+            disallowed_in_multi(&Command::PUnsubscribe { patterns: vec![] }),
+            Some("PUNSUBSCRIBE")
+        );
+        assert_eq!(disallowed_in_multi(&Command::Get { key: "k".into() }), None);
     }
 }

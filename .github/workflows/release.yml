@@ -3,6 +3,12 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and test all release targets without pushing or publishing"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -20,11 +26,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             artifact: ember-server-linux-amd64
             artifact_suffix: linux-amd64
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             artifact: ember-server-linux-arm64
             artifact_suffix: linux-arm64
           - target: x86_64-apple-darwin
@@ -37,9 +43,12 @@ jobs:
             artifact_suffix: darwin-arm64
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.93"
           targets: ${{ matrix.target }}
+      - name: add target
+        run: rustup target add ${{ matrix.target }}
       - uses: arduino/setup-protoc@v3
         with:
           version: '28.x'
@@ -50,9 +59,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> $GITHUB_ENV
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "AR=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -81,20 +93,27 @@ jobs:
           name: ember-cli-${{ matrix.artifact_suffix }}
           path: dist/ember-cli-${{ matrix.artifact_suffix }}
 
-  docker:
-    name: docker
-    runs-on: ubuntu-latest
+  docker-build:
+    name: docker build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-
-      - name: extract version
-        id: version
-        run: echo "tag=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
 
       - name: set up docker buildx
         uses: docker/setup-buildx-action@v3
 
       - name: login to ghcr
+        if: github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -102,23 +121,110 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: login to docker hub
+        if: github.event_name == 'push'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: build and push
+      - name: build and push by digest
+        id: build
+        if: github.event_name == 'push'
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.tag }}
-            ghcr.io/${{ github.repository }}:latest
-            kacy/ember:${{ steps.version.outputs.tag }}
-            kacy/ember:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: ${{ matrix.platform }}
+          outputs: |
+            type=image,"name=ghcr.io/${{ github.repository }},docker.io/kacy/ember",push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: build image (dry run)
+        if: github.event_name != 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: false
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: export digest
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: upload digest
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker:
+    name: docker merge
+    runs-on: ubuntu-latest
+    needs: docker-build
+    steps:
+      - name: download digests
+        if: github.event_name == 'push'
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: set up docker buildx
+        if: github.event_name == 'push'
+        uses: docker/setup-buildx-action@v3
+
+      - name: login to ghcr
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: login to docker hub
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: create multi-arch manifests
+        if: github.event_name == 'push'
+        env:
+          TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ contains(github.ref_name, '-') }}
+          GHCR_IMAGE: ghcr.io/${{ github.repository }}
+          DOCKERHUB_IMAGE: docker.io/kacy/ember
+        run: |
+          version="${TAG#v}"
+          ghcr_tags=(-t "${GHCR_IMAGE}:${version}")
+          dockerhub_tags=(-t "${DOCKERHUB_IMAGE}:${version}")
+          if [ "${IS_PRERELEASE}" != "true" ]; then
+            ghcr_tags+=(-t "${GHCR_IMAGE}:latest")
+            dockerhub_tags+=(-t "${DOCKERHUB_IMAGE}:latest")
+          fi
+
+          ghcr_sources=()
+          dockerhub_sources=()
+          for f in /tmp/digests/*; do
+            digest="sha256:$(basename "$f")"
+            ghcr_sources+=("${GHCR_IMAGE}@${digest}")
+            dockerhub_sources+=("${DOCKERHUB_IMAGE}@${digest}")
+          done
+
+          docker buildx imagetools create "${ghcr_tags[@]}" "${ghcr_sources[@]}"
+          docker buildx imagetools create "${dockerhub_tags[@]}" "${dockerhub_sources[@]}"
+          docker buildx imagetools inspect "${GHCR_IMAGE}:${version}"
+          docker buildx imagetools inspect "${DOCKERHUB_IMAGE}:${version}"
 
   release:
     name: github release
@@ -140,8 +246,10 @@ jobs:
           cd release && sha256sum * > checksums.txt
 
       - name: create release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: release/*
 
@@ -161,14 +269,31 @@ jobs:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
-      - name: build and publish
+      - name: build and test
         working-directory: clients/ember-ts
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           npm ci
-          npm version --no-git-tag-version "${GITHUB_REF_NAME#v}"
+          if [ "${EVENT_NAME}" = "push" ]; then
+            npm version --no-git-tag-version "${REF_NAME#v}"
+          fi
           npm run build
           npm test
-          npm publish --access public --provenance
+          npm pack --dry-run
+
+      - name: publish
+        if: github.event_name == 'push'
+        working-directory: clients/ember-ts
+        env:
+          IS_PRERELEASE: ${{ contains(github.ref_name, '-') }}
+        run: |
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            npm publish --access public --provenance --tag next
+          else
+            npm publish --access public --provenance
+          fi
 
   pypi:
     name: publish ember-py
@@ -191,7 +316,8 @@ jobs:
           pip install -e ".[dev]"
           pytest
 
-      - name: stamp version and build
+      - name: stamp version
+        if: github.event_name == 'push'
         working-directory: clients/ember-py
         run: |
           python3 - "${GITHUB_REF_NAME#v}" <<'EOF'
@@ -207,11 +333,16 @@ jobs:
           assert count == 1, "failed to stamp version in pyproject.toml"
           path.write_text(text)
           EOF
+
+      - name: build distributions
+        working-directory: clients/ember-py
+        run: |
           rm -rf dist ember_py.egg-info
           pip install build
           python -m build
 
       - name: publish to pypi
+        if: github.event_name == 'push'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: clients/ember-py/dist/
@@ -220,6 +351,7 @@ jobs:
     name: update homebrew formula
     runs-on: ubuntu-latest
     needs: release
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
     steps:
       - uses: mislav/bump-homebrew-formula-action@v3
         with:

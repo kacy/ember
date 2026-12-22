@@ -4,10 +4,12 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-// keep jemalloc off transparent huge pages. on hosts where THP is
+// keep jemalloc off transparent huge pages on Linux. on hosts where THP is
 // "always", each arena otherwise holds a 2 MB huge page, which adds about
 // 4 MB per thread at idle. `_RJEM_MALLOC_CONF` still overrides this.
-#[cfg(feature = "jemalloc")]
+// gated to Linux because macOS jemalloc prints `<jemalloc>: No THP support: thp:never`
+// to stderr on every invocation.
+#[cfg(all(feature = "jemalloc", target_os = "linux"))]
 #[export_name = "_rjem_malloc_conf"]
 static MALLOC_CONF: &[u8; 10] = b"thp:never\0";
 
@@ -235,8 +237,8 @@ struct Args {
     cluster_auth_pass_file: Option<PathBuf>,
 
     /// perform a health check against the running server and exit.
-    /// connects to the configured port, sends PING, expects PONG.
-    /// exits with code 0 on success, 1 on failure.
+    /// connects to the configured port (or tls-port when port is 0), sends PING,
+    /// expects PONG. exits with code 0 on success, 1 on failure.
     #[arg(long)]
     healthcheck: bool,
 }
@@ -467,15 +469,18 @@ fn resolve_cluster_secret(cfg: &EmberConfig, args: &Args) -> Option<Arc<ClusterS
     None
 }
 
-/// Parses a `host:port` pair into a `SocketAddr`. Exits with a message on failure.
-fn parse_bind_addr(host: &str, port: u16, label: &str) -> SocketAddr {
+/// Parses a bind host string (stripping optional IPv6 brackets) into an `IpAddr`.
+fn parse_bind_ip(host: &str) -> Result<IpAddr, std::net::AddrParseError> {
     // an IPv6 host such as `::` or `[::1]` can't go into a "host:port"
     // string, so parse the address alone
-    match host
-        .trim_start_matches('[')
+    host.trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<IpAddr>()
-    {
+}
+
+/// Parses a `host:port` pair into a `SocketAddr`. Exits with a message on failure.
+fn parse_bind_addr(host: &str, port: u16, label: &str) -> SocketAddr {
+    match parse_bind_ip(host) {
         Ok(ip) => SocketAddr::new(ip, port),
         Err(e) => {
             if label.is_empty() {
@@ -661,21 +666,54 @@ async fn init_cluster(
     Some(coordinator)
 }
 
-/// Resolves the target loopback/bound address for `--healthcheck`, connects
-/// with timeouts, sends PING, and exits with 0 on `+PONG\r\n` or 1 on failure.
-fn run_healthcheck(args: &Args) -> ! {
-    // Build config to find the port; ignore file errors and fall back to default.
-    let cfg = load_config(args, true);
-    if cfg.port == 0 {
-        exit_err("--healthcheck connects to the plaintext port, which port 0 turns off");
-    }
-    let bound = parse_bind_addr(&cfg.bind, cfg.port, "");
-    let target_ip = match bound.ip() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthcheckTarget {
+    Plain(SocketAddr),
+    Tls(SocketAddr),
+}
+
+/// Resolves the target loopback/bound address and transport for `--healthcheck`.
+///
+/// Connects to the plaintext port when enabled, or falls back to `tls-port`
+/// when plaintext is disabled (`port == 0`). Unspecified bind addresses
+/// (`0.0.0.0`, `::`) are mapped to the corresponding loopback address.
+fn resolve_healthcheck_target(cfg: &EmberConfig) -> Result<HealthcheckTarget, String> {
+    let (port, use_tls) = if cfg.port != 0 {
+        (cfg.port, false)
+    } else if let Some(tls_port) = cfg.tls_port() {
+        (tls_port, true)
+    } else {
+        return Err("--healthcheck requires either port or tls-port to be non-zero".into());
+    };
+
+    let bound_ip = parse_bind_ip(&cfg.bind)
+        .map_err(|e| format!("invalid bind address '{}:{port}': {e}", cfg.bind))?;
+    let target_ip = match bound_ip {
         IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
         ip => ip,
     };
-    std::process::exit(healthcheck(SocketAddr::new(target_ip, cfg.port)));
+    let addr = SocketAddr::new(target_ip, port);
+
+    if use_tls {
+        Ok(HealthcheckTarget::Tls(addr))
+    } else {
+        Ok(HealthcheckTarget::Plain(addr))
+    }
+}
+
+/// Resolves the target loopback/bound address for `--healthcheck`, connects
+/// with timeouts (over plaintext or TLS in TLS-only mode), sends PING, and
+/// exits with 0 on `+PONG\r\n` or 1 on failure.
+async fn run_healthcheck(args: &Args) -> ! {
+    // Build config to find the port; ignore file errors and fall back to default.
+    let cfg = load_config(args, true);
+    let target = resolve_healthcheck_target(&cfg).unwrap_or_else(|e| exit_err(e));
+    let code = match target {
+        HealthcheckTarget::Plain(addr) => healthcheck(addr),
+        HealthcheckTarget::Tls(addr) => healthcheck_tls(addr, &cfg).await,
+    };
+    std::process::exit(code);
 }
 
 /// Sends PING to `addr` with bounded connect/read/write timeouts and returns 0
@@ -705,6 +743,140 @@ fn healthcheck(addr: SocketAddr) -> i32 {
     } else {
         1
     }
+}
+
+/// Local-only certificate verifier for `--healthcheck`.
+///
+/// Accepts self-signed and non-localhost-SAN certificates when probing the
+/// local server over loopback while still validating TLS handshake signatures.
+#[derive(Debug)]
+struct HealthcheckCertVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for HealthcheckCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Loads the configured cert/key pair as a client identity when mTLS is active,
+/// so local `--healthcheck` can complete mutual TLS handshakes.
+fn load_healthcheck_client_identity(
+    cfg: &EmberConfig,
+) -> Option<(
+    Vec<rustls_pki_types::CertificateDer<'static>>,
+    rustls_pki_types::PrivateKeyDer<'static>,
+)> {
+    use rustls_pki_types::pem::PemObject;
+
+    let has_ca = !cfg.tls_ca_cert_file.is_empty();
+    let needs_client_auth =
+        config::resolve_tls_auth_clients(&cfg.tls_auth_clients, has_ca).unwrap_or(false);
+    if !needs_client_auth || cfg.tls_cert_file.is_empty() || cfg.tls_key_file.is_empty() {
+        return None;
+    }
+
+    let cert_file = std::fs::File::open(&cfg.tls_cert_file).ok()?;
+    let certs =
+        rustls_pki_types::CertificateDer::pem_reader_iter(std::io::BufReader::new(cert_file))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+    if certs.is_empty() {
+        return None;
+    }
+
+    let key_file = std::fs::File::open(&cfg.tls_key_file).ok()?;
+    let key =
+        rustls_pki_types::PrivateKeyDer::from_pem_reader(std::io::BufReader::new(key_file)).ok()?;
+    Some((certs, key))
+}
+
+/// Builds a `rustls::ClientConfig` for local TLS healthchecks.
+fn build_healthcheck_tls_config(cfg: &EmberConfig) -> std::io::Result<rustls::ClientConfig> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(HealthcheckCertVerifier { provider }));
+
+    match load_healthcheck_client_identity(cfg) {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs, key)
+            .map_err(std::io::Error::other),
+        None => Ok(builder.with_no_client_auth()),
+    }
+}
+
+/// Connects over TLS to `addr`, sends PING, and returns 0 on `+PONG\r\n` or 1
+/// on timeout, handshake error, or unexpected response.
+async fn healthcheck_tls(addr: SocketAddr, cfg: &EmberConfig) -> i32 {
+    match tokio::time::timeout(HEALTHCHECK_TIMEOUT, healthcheck_tls_inner(addr, cfg)).await {
+        Ok(Ok(true)) => 0,
+        _ => 1,
+    }
+}
+
+async fn healthcheck_tls_inner(addr: SocketAddr, cfg: &EmberConfig) -> std::io::Result<bool> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let client_config = build_healthcheck_tls_config(cfg)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let server_name = rustls_pki_types::ServerName::from(addr.ip());
+    let mut stream = connector.connect(server_name, tcp).await?;
+
+    stream.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
+    stream.flush().await?;
+
+    let mut buf = [0u8; 7];
+    stream.read_exact(&mut buf).await?;
+    Ok(&buf == b"+PONG\r\n")
 }
 
 /// Rotates at-rest encryption keys for an offline data directory and exits.
@@ -962,7 +1134,7 @@ async fn main() {
     let args = Args::parse();
 
     if args.healthcheck {
-        run_healthcheck(&args);
+        run_healthcheck(&args).await;
     }
 
     if args.config_template {
@@ -1087,9 +1259,183 @@ fn thp_always() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    use super::{acquire_data_dir_lock, Args};
+    use clap::Parser;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{
+        acquire_data_dir_lock, healthcheck_tls, resolve_healthcheck_target, tls, Args, EmberConfig,
+        HealthcheckTarget,
+    };
+
+    /// Test-only CA certificate (P-256, valid 2020–2120) for TLS healthcheck tests.
+    const TEST_CA_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBVjCB/aADAgECAhQ8qdmo5Omup1lsnihuLKnTKtFthTAKBggqhkjOPQQDAjAY
+MRYwFAYDVQQDDA1lbWJlci10ZXN0LWNhMCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAw
+MTAxMDAwMDAwWjAYMRYwFAYDVQQDDA1lbWJlci10ZXN0LWNhMFkwEwYHKoZIzj0C
+AQYIKoZIzj0DAQcDQgAEvh4TX5TcCX7GgePA612aM2+vwkzj32/nxaq7oUVWemMH
+vQQr4gCCm0OTjGO8TeDroLfDv8einVe+TwPvEc0ZqKMjMCEwDwYDVR0TAQH/BAUw
+AwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDSAAwRQIgAfJp1Gjtoaj4
+E+hheL3214qWhPOCOrQPPB+B3Z3L7CwCIQC1myB6KZMhdYkghejL41F2ubdGhlu/
+Ou79xeACdiGOgA==
+-----END CERTIFICATE-----
+";
+
+    /// Test-only leaf certificate signed by `TEST_CA_CERT_PEM` with a non-localhost
+    /// SAN (`ember-node.internal`) and both serverAuth and clientAuth EKUs.
+    const TEST_NODE_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBkzCCATmgAwIBAgIUXM4Ud8ZWiiOTNwoXjVetXq5si8wwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNZW1iZXItdGVzdC1jYTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIw
+MDEwMTAwMDAwMFowHjEcMBoGA1UEAwwTZW1iZXItbm9kZS5pbnRlcm5hbDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABPM4PbWWmwejUGRyiD/wMCj4RQtU4Hdu59yC
+Qq/qELQTO2E6wcy6/JKfojM0T9TTq+GSV/4yYujVV24eY7Q48/CjWTBXMAkGA1Ud
+EwQCMAAwCwYDVR0PBAQDAgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcD
+AjAeBgNVHREEFzAVghNlbWJlci1ub2RlLmludGVybmFsMAoGCCqGSM49BAMCA0gA
+MEUCIQDkhykcrqhe0pU63f9dxSVY+qCDSyQ12p5J9rN8Im4VqwIgJHyRtVGUHw2W
+lX5IqzrejCb8yc5Wfr9Bn+2hC7XQxr8=
+-----END CERTIFICATE-----
+";
+
+    /// Matching PKCS#8 P-256 private key for `TEST_NODE_CERT_PEM`.
+    const TEST_NODE_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQge2OKJyz5kKStG5Yc
+8Sy/T7J1UNVYKJ+yI2jDdMOAeZWhRANCAATzOD21lpsHo1Bkcog/8DAo+EULVOB3
+bufcgkKv6hC0EzthOsHMuvySn6IzNE/U06vhklf+MmLo1VduHmO0OPPw
+-----END PRIVATE KEY-----
+";
+
+    #[test]
+    fn healthcheck_target_resolution_covers_plain_tls_and_wildcards() {
+        let default_cfg = EmberConfig::default();
+        assert_eq!(
+            resolve_healthcheck_target(&default_cfg).unwrap(),
+            HealthcheckTarget::Plain(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6379))
+        );
+
+        let wildcard_v4 = EmberConfig {
+            bind: "0.0.0.0".into(),
+            port: 6381,
+            ..EmberConfig::default()
+        };
+        assert_eq!(
+            resolve_healthcheck_target(&wildcard_v4).unwrap(),
+            HealthcheckTarget::Plain(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6381))
+        );
+
+        let wildcard_v6 = EmberConfig {
+            bind: "[::]".into(),
+            port: 0,
+            tls_port: 6382,
+            ..EmberConfig::default()
+        };
+        assert_eq!(
+            resolve_healthcheck_target(&wildcard_v6).unwrap(),
+            HealthcheckTarget::Tls(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 6382))
+        );
+
+        let tls_only = EmberConfig {
+            bind: "0.0.0.0".into(),
+            port: 0,
+            tls_port: 6380,
+            ..EmberConfig::default()
+        };
+        assert_eq!(
+            resolve_healthcheck_target(&tls_only).unwrap(),
+            HealthcheckTarget::Tls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6380))
+        );
+
+        let dual = EmberConfig {
+            port: 6379,
+            tls_port: 6380,
+            ..EmberConfig::default()
+        };
+        assert_eq!(
+            resolve_healthcheck_target(&dual).unwrap(),
+            HealthcheckTarget::Plain(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 6379))
+        );
+
+        let neither = EmberConfig {
+            port: 0,
+            tls_port: 0,
+            ..EmberConfig::default()
+        };
+        assert!(resolve_healthcheck_target(&neither).is_err());
+    }
+
+    async fn spawn_tls_ping_listener(
+        tls_cfg: &tls::TlsConfig,
+        response: &'static [u8],
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let acceptor = tls::load_tls_acceptor(tls_cfg).expect("valid test TLS config");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            let mut req = [0u8; 14];
+            stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"*1\r\n$4\r\nPING\r\n");
+            stream.write_all(response).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn healthcheck_tls_succeeds_against_local_tls_and_mtls_listeners() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("node.crt");
+        let key_path = dir.path().join("node.key");
+        std::fs::write(&ca_path, TEST_CA_CERT_PEM).unwrap();
+        std::fs::write(&cert_path, TEST_NODE_CERT_PEM).unwrap();
+        std::fs::write(&key_path, TEST_NODE_KEY_PEM).unwrap();
+
+        // Plain TLS listener (non-localhost SAN, no client auth)
+        let server_tls = tls::TlsConfig {
+            cert_file: cert_path.to_string_lossy().into_owned(),
+            key_file: key_path.to_string_lossy().into_owned(),
+            ca_cert_file: None,
+            auth_clients: false,
+        };
+        let (addr, handle) = spawn_tls_ping_listener(&server_tls, b"+PONG\r\n").await;
+        let probe_cfg = EmberConfig {
+            port: 0,
+            tls_port: addr.port(),
+            ..EmberConfig::default()
+        };
+        assert_eq!(healthcheck_tls(addr, &probe_cfg).await, 0);
+        handle.await.unwrap();
+
+        // Mutual TLS listener (requires client certificate signed by CA)
+        let server_mtls = tls::TlsConfig {
+            cert_file: cert_path.to_string_lossy().into_owned(),
+            key_file: key_path.to_string_lossy().into_owned(),
+            ca_cert_file: Some(ca_path.to_string_lossy().into_owned()),
+            auth_clients: true,
+        };
+        let (mtls_addr, mtls_handle) = spawn_tls_ping_listener(&server_mtls, b"+PONG\r\n").await;
+        let mtls_probe_cfg = EmberConfig {
+            port: 0,
+            tls_port: mtls_addr.port(),
+            tls_cert_file: cert_path.to_string_lossy().into_owned(),
+            tls_key_file: key_path.to_string_lossy().into_owned(),
+            tls_ca_cert_file: ca_path.to_string_lossy().into_owned(),
+            tls_auth_clients: "auto".into(),
+            ..EmberConfig::default()
+        };
+        assert_eq!(healthcheck_tls(mtls_addr, &mtls_probe_cfg).await, 0);
+        mtls_handle.await.unwrap();
+
+        // Non-PONG response fails the healthcheck
+        let (bad_addr, bad_handle) = spawn_tls_ping_listener(&server_tls, b"-ERR no\r\n").await;
+        assert_eq!(healthcheck_tls(bad_addr, &probe_cfg).await, 1);
+        bad_handle.await.unwrap();
+    }
 
     #[test]
     fn data_dir_lock_is_exclusive_and_released_on_drop() {
