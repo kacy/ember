@@ -14,4 +14,4 @@ pub mod recovery;
 pub mod rotate;
 pub mod snapshot;
 
-pub use format::FormatError;
+pub use format::{FormatError, HLL_DENSE_SIZE};

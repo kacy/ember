@@ -11,14 +11,10 @@ import (
 // Publish sends a message to a channel. Returns the number of subscribers
 // that received the message.
 func (c *Client) Publish(ctx context.Context, channel string, message []byte) (int64, error) {
-	resp, err := c.rpc.Publish(c.ctx(ctx), &pb.PublishRequest{
+	return callInt(c, ctx, c.rpc.Publish, &pb.PublishRequest{
 		Channel: channel,
 		Message: message,
 	})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
 }
 
 // SubscribeEvent represents a message received on a subscription.
@@ -35,17 +31,19 @@ type SubscribeEvent struct {
 type Subscription struct {
 	// C receives events until the stream ends or the context is cancelled.
 	C    <-chan SubscribeEvent
-	errc <-chan error
+	done chan struct{}
+	err  error
 }
 
 // Err returns the first error that caused the subscription stream to close,
 // or nil if the stream ended cleanly (context cancellation or EOF).
-// Call Err only after C has been drained and closed.
+// Err may be called multiple times; subsequent calls return the same error.
 func (s *Subscription) Err() error {
-	if err, ok := <-s.errc; ok {
-		return err
+	if s == nil {
+		return nil
 	}
-	return nil
+	<-s.done
+	return s.err
 }
 
 // Subscribe opens a server-streaming subscription for the given channels
@@ -58,19 +56,19 @@ func (c *Client) Subscribe(ctx context.Context, channels []string, patterns []st
 		Patterns: patterns,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapErr(err)
 	}
 
 	ch := make(chan SubscribeEvent, 64)
-	errc := make(chan error, 1)
+	sub := &Subscription{C: ch, done: make(chan struct{})}
 	go func() {
 		defer close(ch)
-		defer close(errc)
+		defer close(sub.done)
 		for {
 			evt, recvErr := stream.Recv()
 			if recvErr != nil {
 				if !errors.Is(recvErr, io.EOF) && ctx.Err() == nil {
-					errc <- recvErr
+					sub.err = wrapErr(recvErr)
 				}
 				return
 			}
@@ -90,25 +88,17 @@ func (c *Client) Subscribe(ctx context.Context, channels []string, patterns []st
 		}
 	}()
 
-	return &Subscription{C: ch, errc: errc}, nil
+	return sub, nil
 }
 
 // PubSubChannels returns active channel names, optionally filtered by pattern.
 func (c *Client) PubSubChannels(ctx context.Context, pattern *string) ([]string, error) {
-	req := &pb.PubSubChannelsRequest{}
-	if pattern != nil {
-		req.Pattern = pattern
-	}
-	resp, err := c.rpc.PubSubChannels(c.ctx(ctx), req)
-	if err != nil {
-		return nil, err
-	}
-	return resp.Keys, nil
+	return callKeys(c, ctx, c.rpc.PubSubChannels, &pb.PubSubChannelsRequest{Pattern: pattern})
 }
 
 // PubSubNumSub returns subscriber counts for the given channels.
 func (c *Client) PubSubNumSub(ctx context.Context, channels ...string) (map[string]int64, error) {
-	resp, err := c.rpc.PubSubNumSub(c.ctx(ctx), &pb.PubSubNumSubRequest{Channels: channels})
+	resp, err := callRPC(c, ctx, c.rpc.PubSubNumSub, &pb.PubSubNumSubRequest{Channels: channels})
 	if err != nil {
 		return nil, err
 	}
@@ -121,9 +111,5 @@ func (c *Client) PubSubNumSub(ctx context.Context, channels ...string) (map[stri
 
 // PubSubNumPat returns the number of active pattern subscriptions across all clients.
 func (c *Client) PubSubNumPat(ctx context.Context) (int64, error) {
-	resp, err := c.rpc.PubSubNumPat(c.ctx(ctx), &pb.PubSubNumPatRequest{})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
+	return callInt(c, ctx, c.rpc.PubSubNumPat, &pb.PubSubNumPatRequest{})
 }

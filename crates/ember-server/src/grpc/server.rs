@@ -7,6 +7,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use ember_protocol::Command;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::server::TcpConnectInfo;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::session::Session;
@@ -185,6 +186,7 @@ pub(super) async fn pipeline(
     request: Request<Streaming<proto::PipelineRequest>>,
 ) -> Result<Response<ReceiverStream<Result<proto::PipelineResponse, Status>>>, Status> {
     let mut session = session_of(&request);
+    let conn_info = request.extensions().get::<TcpConnectInfo>().cloned();
     let mut stream = request.into_inner();
     let engine = svc.engine.clone();
     let ctx = Arc::clone(&svc.ctx);
@@ -197,10 +199,10 @@ pub(super) async fn pipeline(
         let svc = EmberService::new(engine, ctx, slow_log, pubsub);
         while let Ok(Some(req)) = stream.message().await {
             let id = req.id;
-            // a stream can outlive a change to its user, so each command
-            // sees the user as it is now
+            // A stream can outlive a change to its user, so each command
+            // sees the user as it is now.
             session.refresh(&svc.ctx);
-            let result = handle_pipeline_command(&svc, &session, req).await;
+            let result = handle_pipeline_command(&svc, &session, conn_info.as_ref(), req).await;
             let resp = match result {
                 Ok(pr) => pr,
                 Err(status) => proto::PipelineResponse {
@@ -225,15 +227,18 @@ pub(super) async fn pipeline(
 /// Dispatches a single pipeline command to the corresponding [`EmberCache`]
 /// method and wraps the reply in a [`proto::PipelineResponse`].
 macro_rules! pipeline_dispatch {
-    ($svc:expr, $session:expr, $id:expr, $cmd:expr, {
+    ($svc:expr, $session:expr, $conn_info:expr, $id:expr, $cmd:expr, {
         $( $Variant:ident => $method:ident => $Result:ident ),* $(,)?
     }) => {
         match $cmd {
             $(
                 proto::pipeline_request::Command::$Variant(r) => {
-                    // each command runs as the stream's caller
+                    // Each command runs as the stream's caller with its peer info.
                     let mut req = Request::new(r);
                     req.extensions_mut().insert($session.clone());
+                    if let Some(info) = $conn_info {
+                        req.extensions_mut().insert(info.clone());
+                    }
                     let resp = $svc.$method(req).await?;
                     Ok(proto::PipelineResponse {
                         id: $id,
@@ -248,6 +253,7 @@ macro_rules! pipeline_dispatch {
 async fn handle_pipeline_command(
     svc: &EmberService,
     session: &Session,
+    conn_info: Option<&TcpConnectInfo>,
     req: proto::PipelineRequest,
 ) -> Result<proto::PipelineResponse, Status> {
     let id = req.id;
@@ -255,7 +261,7 @@ async fn handle_pipeline_command(
         .command
         .ok_or_else(|| Status::invalid_argument("missing command"))?;
 
-    pipeline_dispatch!(svc, session, id, cmd, {
+    pipeline_dispatch!(svc, session, conn_info, id, cmd, {
         // string commands
         Get         => get           => Get,
         Set         => set           => Set,
@@ -341,7 +347,7 @@ async fn handle_pipeline_command(
         SlowlogLen   => slow_log_len   => IntVal,
         SlowlogReset => slow_log_reset => Status,
 
-        // pub/sub (unary only — Subscribe is streaming)
+        // pub/sub (unary only; Subscribe is streaming)
         Publish        => publish          => IntVal,
         PubsubChannels => pub_sub_channels => Keys,
         PubsubNumsub   => pub_sub_num_sub  => PubsubNumsub,

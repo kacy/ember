@@ -4646,3 +4646,91 @@ fn bzpopmin_and_bzpopmax_parsing() {
         ProtocolError::InvalidCommandFrame(_)
     ));
 }
+
+#[test]
+fn hyperloglog_command_parsing_and_attributes() {
+    // PFADD: 0 elements, 1 element, multiple binary-safe elements, missing key
+    assert_eq!(
+        Command::from_frame(cmd(&["PFADD", "hll"])).unwrap(),
+        Command::PfAdd {
+            key: "hll".into(),
+            elements: vec![],
+        }
+    );
+    let bin_frame = Frame::Array(vec![
+        Frame::Bulk(Bytes::from_static(b"pfadd")),
+        Frame::Bulk(Bytes::from_static(b"hll")),
+        Frame::Bulk(Bytes::from_static(b"a")),
+        Frame::Bulk(Bytes::from_static(b"\x00\xff")),
+    ]);
+    let pfadd = Command::from_frame(bin_frame).unwrap();
+    assert_eq!(
+        pfadd,
+        Command::PfAdd {
+            key: "hll".into(),
+            elements: vec![Bytes::from_static(b"a"), Bytes::from_static(b"\x00\xff")],
+        }
+    );
+    assert_eq!(pfadd.command_name(), "pfadd");
+    assert!(pfadd.is_write());
+    assert_eq!(
+        pfadd.acl_categories(),
+        category::WRITE | category::HYPERLOGLOG | category::FAST
+    );
+    assert_eq!(pfadd.keys().iter().collect::<Vec<_>>(), vec!["hll"]);
+    assert!(matches!(
+        Command::from_frame(cmd(&["PFADD"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+
+    // PFCOUNT: 1 key, multiple keys, missing key
+    let pfcount = Command::from_frame(cmd(&["pfcount", "k1", "k2"])).unwrap();
+    assert_eq!(
+        pfcount,
+        Command::PfCount {
+            keys: vec!["k1".into(), "k2".into()],
+        }
+    );
+    assert_eq!(pfcount.command_name(), "pfcount");
+    assert!(!pfcount.is_write());
+    assert_eq!(
+        pfcount.acl_categories(),
+        category::READ | category::HYPERLOGLOG | category::SLOW
+    );
+    assert_eq!(pfcount.keys().iter().collect::<Vec<_>>(), vec!["k1", "k2"]);
+    assert!(matches!(
+        Command::from_frame(cmd(&["PFCOUNT"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+
+    // PFMERGE: 0 sources, multiple sources, missing dest
+    assert_eq!(
+        Command::from_frame(cmd(&["PFMERGE", "dst"])).unwrap(),
+        Command::PfMerge {
+            dest: "dst".into(),
+            sources: vec![],
+        }
+    );
+    let pfmerge = Command::from_frame(cmd(&["pfmerge", "dst", "s1", "s2"])).unwrap();
+    assert_eq!(
+        pfmerge,
+        Command::PfMerge {
+            dest: "dst".into(),
+            sources: vec!["s1".into(), "s2".into()],
+        }
+    );
+    assert_eq!(pfmerge.command_name(), "pfmerge");
+    assert!(pfmerge.is_write());
+    assert_eq!(
+        pfmerge.acl_categories(),
+        category::WRITE | category::HYPERLOGLOG | category::SLOW
+    );
+    assert_eq!(
+        pfmerge.keys().iter().collect::<Vec<_>>(),
+        vec!["dst", "s1", "s2"]
+    );
+    assert!(matches!(
+        Command::from_frame(cmd(&["PFMERGE"])).unwrap_err(),
+        ProtocolError::WrongArity(_)
+    ));
+}

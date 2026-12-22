@@ -11,25 +11,9 @@ use crate::types::sorted_set::{AddOutcome, LexBound, ScoreBound, SortedSet, ZAdd
 use crate::types::Value;
 
 use super::{
-    Entry, IncrFloatError, Keyspace, RandomSampleError, WriteError, WrongType, ZAddError,
-    ZAddResult,
+    Entry, IncrFloatError, Keyspace, PopIfOutcome, RandomSampleError, WriteError, WrongType,
+    ZAddError, ZAddResult,
 };
-
-/// Outcome of [`Keyspace::pop_zset_if`].
-pub(crate) enum ZPopIfOutcome {
-    /// Key is missing, expired, or holds an empty sorted set.
-    Empty,
-    /// Sorted set has elements, but the caller declined to pop.
-    Skipped,
-    /// One `(member, score)` pair was popped, alongside the key's prior
-    /// monotonic expiry deadline (so a rolled-back pop on a 1-member set can
-    /// restore the key's TTL too).
-    Popped {
-        member: String,
-        score: f64,
-        expires_at_ms: u64,
-    },
-}
 
 fn empty_zset() -> Value {
     Value::SortedSet(Box::default())
@@ -358,49 +342,21 @@ impl Keyspace {
         key: &str,
         min: bool,
         can_pop: impl FnOnce() -> bool,
-    ) -> Result<ZPopIfOutcome, WrongType> {
-        let Some(idx) = self.live_index(key) else {
-            return Ok(ZPopIfOutcome::Empty);
-        };
-        let Some(zset) = self.entries[idx].value.as_zset_mut() else {
-            return Err(WrongType);
-        };
-        if zset.is_empty() {
-            return Ok(ZPopIfOutcome::Empty);
-        }
-        if !can_pop() {
-            return Ok(ZPopIfOutcome::Skipped);
-        }
-        let track_access = self.track_access;
-        let entry = &mut self.entries[idx];
-        let old_size = entry.entry_size(key);
-        let expires_at_ms = entry.expires_at_ms;
-        let zset = entry.value.as_zset_mut().ok_or(WrongType)?;
-        let mut popped = if min {
-            zset.pop_min(1)
-        } else {
-            zset.pop_max(1)
-        };
-        let Some((member, score)) = popped.pop() else {
-            return Ok(ZPopIfOutcome::Empty);
-        };
-        entry.touch(track_access);
-        if entry.value.is_empty_collection() {
-            if let Some((_, removed)) = self.entries.swap_remove_index(idx) {
-                self.untrack_expiry(key, &removed);
-            }
-            self.memory.remove_with_size(old_size);
-            self.remove_version(key);
-        } else {
-            let new_size = entry.entry_size(key);
-            self.memory.adjust(old_size, new_size);
-            self.bump_version(key);
-        }
-        Ok(ZPopIfOutcome::Popped {
-            member,
-            score,
-            expires_at_ms,
-        })
+    ) -> Result<PopIfOutcome<(String, f64)>, WrongType> {
+        self.pop_collection_if(
+            key,
+            Value::as_zset_mut,
+            SortedSet::is_empty,
+            |zset| {
+                if min {
+                    zset.pop_min(1)
+                } else {
+                    zset.pop_max(1)
+                }
+                .pop()
+            },
+            can_pop,
+        )
     }
 
     /// Restores a member popped by `BZPOPMIN`/`BZPOPMAX` after an AOF write/flush
@@ -475,43 +431,11 @@ impl Keyspace {
     /// Missing keys are treated as empty sets. All keys are checked for
     /// `WrongType`. Results are ordered by score then by member name.
     pub fn zdiff(&mut self, keys: &[String]) -> Result<Vec<(String, f64)>, WrongType> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        for key in keys {
-            self.remove_if_expired(key);
-        }
-
-        let first_idx = match self.entries.get_full(keys[0].as_str()) {
-            None => None,
-            Some((idx, _, entry)) => {
-                if entry.value.as_zset().is_none() {
-                    return Err(WrongType);
-                }
-                Some(idx)
-            }
-        };
-
-        let mut other_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len() - 1);
-        for key in &keys[1..] {
-            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
-                if entry.value.as_zset().is_none() {
-                    return Err(WrongType);
-                }
-                other_indices.push(idx);
-            }
-        }
-
-        let Some(first_idx) = first_idx else {
+        let Some((first_idx, other_indices)) =
+            self.resolve_multi_diff(keys, |v| v.as_zset().is_some())?
+        else {
             return Ok(Vec::new());
         };
-        if self.track_access {
-            self.entries[first_idx].touch(true);
-            for &idx in &other_indices {
-                self.entries[idx].touch(true);
-            }
-        }
-
         let Some(base) = self.entries[first_idx].value.as_zset() else {
             return Ok(Vec::new());
         };
@@ -532,35 +456,9 @@ impl Keyspace {
     /// If any key is missing the result is empty; all keys are still checked
     /// for `WrongType`. Results are ordered by score then member name.
     pub fn zinter(&mut self, keys: &[String]) -> Result<Vec<(String, f64)>, WrongType> {
-        if keys.is_empty() {
+        let Some(indices) = self.resolve_multi_all(keys, |v| v.as_zset().is_some())? else {
             return Ok(Vec::new());
-        }
-        for key in keys {
-            self.remove_if_expired(key);
-        }
-
-        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
-        let mut any_missing = false;
-        for key in keys {
-            match self.entries.get_full(key.as_str()) {
-                None => any_missing = true,
-                Some((idx, _, entry)) => {
-                    if entry.value.as_zset().is_none() {
-                        return Err(WrongType);
-                    }
-                    indices.push(idx);
-                }
-            }
-        }
-        if any_missing {
-            return Ok(Vec::new());
-        }
-        if self.track_access {
-            for &idx in &indices {
-                self.entries[idx].touch(true);
-            }
-        }
-
+        };
         let sets: SmallVec<[&SortedSet; 8]> = indices
             .iter()
             .filter_map(|&idx| self.entries[idx].value.as_zset())
@@ -593,29 +491,9 @@ impl Keyspace {
     /// Missing keys contribute no members. All keys are checked for `WrongType`.
     /// Results are ordered by score then member name.
     pub fn zunion(&mut self, keys: &[String]) -> Result<Vec<(String, f64)>, WrongType> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        for key in keys {
-            self.remove_if_expired(key);
-        }
-
-        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
-        for key in keys {
-            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
-                if entry.value.as_zset().is_none() {
-                    return Err(WrongType);
-                }
-                indices.push(idx);
-            }
-        }
+        let indices = self.resolve_multi_present(keys, |v| v.as_zset().is_some())?;
         if indices.is_empty() {
             return Ok(Vec::new());
-        }
-        if self.track_access {
-            for &idx in &indices {
-                self.entries[idx].touch(true);
-            }
         }
 
         let mut totals: AHashMap<&str, f64> = AHashMap::new();
@@ -809,7 +687,7 @@ mod tests {
         let mut ks = Keyspace::new();
         ks.zadd("z", &[(100.0, "alice".into())], &ZAddFlags::default())
             .unwrap();
-        // update score — default flags don't count updates
+        // update score (default flags don't count updates)
         let result = ks
             .zadd("z", &[(200.0, "alice".into())], &ZAddFlags::default())
             .unwrap();
@@ -1066,7 +944,7 @@ mod tests {
             &ZAddFlags::default(),
         )
         .unwrap();
-        // "a" exists, "ghost" doesn't — only "a" should be in the result
+        // "a" exists and "ghost" doesn't, so only "a" should be in the result
         let removed = ks.zrem("z", &["a".into(), "ghost".into()]).unwrap();
         assert_eq!(removed, vec!["a".to_owned()]);
     }

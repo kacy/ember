@@ -1,14 +1,14 @@
 # emberdb
 
-TypeScript gRPC client for [ember](https://github.com/kacy/ember). Implements all 130 RPCs in `proto/ember/v1/ember.proto`, connects on port `6380` by default, returns binary values as `Buffer`, exposes pub/sub streams as `AsyncIterable`, and supports bidirectional streaming `Pipeline`.
+TypeScript gRPC client for [Ember](https://github.com/kacy/ember). The client covers all 130 RPCs in `proto/ember/v1/ember.proto`, connects on port `6380` by default, returns binary values as `Buffer`, exposes pub/sub streams as `AsyncIterable`, and supports bidirectional streaming `Pipeline`.
 
-## install
+## Installation
 
 ```bash
 npm install emberdb
 ```
 
-## quickstart
+## Quick start
 
 ```ts
 import { EmberClient } from 'emberdb';
@@ -26,17 +26,32 @@ console.log(await client.get('counter')); // <Buffer 31> ("1")
 client.close();
 ```
 
-## authentication
+## Pipelining
+
+Batch multiple commands over one bidirectional gRPC `Pipeline` stream:
+
+```ts
+const [setOk, val, count] = await client
+  .pipeline()
+  .set('greeting', 'hello')
+  .get('greeting')
+  .incr('visits')
+  .exec();
+```
+
+Call `.raw({ copy: { source: 'a', destination: 'b', replace: true } })` to queue any raw `PipelineRequest` command. Pass `exec({ throwOnError: false })` to receive `PipelineError` instances inline instead of rejecting on the first failed command.
+
+## Authentication
 
 ```ts
 const client = new EmberClient('localhost:6380', { password: 'secret' });
 ```
 
-The password is sent as the `authorization` gRPC metadata header on every call. To authenticate as an ACL user, pass `username` as well.
+The password is sent in the `authorization` gRPC metadata header on every call. Pass `username` as well to authenticate as an ACL user.
 
-## tls
+## TLS
 
-A server with `tls-port` set serves gRPC over TLS only. Set `tls: true` to trust the system CAs, or pass `rootCerts` with a PEM buffer to trust a custom CA:
+When a server has `tls-port` set, gRPC listens over TLS only. Set `tls: true` to trust the system CAs, or pass `rootCerts` with a PEM buffer for a custom CA:
 
 ```ts
 import { readFileSync } from 'node:fs';
@@ -44,13 +59,52 @@ import { readFileSync } from 'node:fs';
 const client = new EmberClient('localhost:6380', { rootCerts: readFileSync('ca.crt') });
 ```
 
-## api
+## Typed errors
 
-All unary methods return `Promise<T>` and reject on gRPC errors. Option and result types are exported from `emberdb` (see [src/types.ts](src/types.ts) for full definitions).
+gRPC errors are wrapped in `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`), preserving `kind`, `grpcCode`, `details`, and `cause`:
 
-### strings
+```ts
+import { AclError, AuthError, EmberError, OutOfMemoryError, WrongTypeError } from 'emberdb';
 
-| method | args | returns |
+try {
+  await client.lPush('string-key', 'val');
+} catch (err) {
+  if (err instanceof WrongTypeError) {
+    console.error('wrong key type:', err.details);
+  } else if (err instanceof AuthError || err instanceof AclError || err instanceof OutOfMemoryError) {
+    console.error('server rejected request:', err.kind, err.grpcCode);
+  } else if (err instanceof EmberError) {
+    console.error('ember error:', err.kind, err.details);
+  }
+}
+```
+
+## Connection pooling
+
+Use `EmberPool` to distribute concurrent calls across `N` independent gRPC channels in round-robin order (default `size: 4`):
+
+```ts
+import { EmberPool } from 'emberdb';
+
+const pool = new EmberPool('localhost:6380', { size: 4, password: 'secret' });
+try {
+  await pool.client().set('greeting', 'hello');
+  const val = await pool.client().get('greeting');
+  console.log(val?.toString());
+} finally {
+  pool.close();
+}
+```
+
+`pool.size` returns the number of underlying channels, and `pool.close()` closes all of them.
+
+## API reference
+
+All unary methods return `Promise<T>` and reject with an `EmberError` on gRPC failures. Option and result types are exported from `emberdb` (see [src/types.ts](src/types.ts) for full definitions).
+
+### Strings
+
+| Method | Args | Returns |
 |--------|------|---------|
 | `get(key)` | `key: string` | `Buffer \| null` |
 | `set(key, value, opts?)` | `key`, `value: Buffer \| string`, `SetOptions` | `boolean` |
@@ -71,15 +125,15 @@ All unary methods return `Promise<T>` and reject on gRPC errors. Option and resu
 | `getRange(key, start, end)` | `key`, `start`, `end: number` | `Buffer` |
 | `setRange(key, offset, value)` | `key`, `offset: number`, `value: Buffer \| string` | `number` |
 
-### keys
+### Keys
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `exists(...keys)` | `...string` | `number` |
 | `expire(key, seconds)` | `key`, `seconds: number` | `boolean` |
 | `pExpire(key, ms)` | `key`, `ms: number` | `boolean` |
-| `expireat(key, timestamp)` | `key`, `timestamp: number` (unix seconds) | `boolean` |
-| `pexpireat(key, timestampMs)` | `key`, `timestampMs: number` (unix ms) | `boolean` |
+| `expireat(key, timestamp)` | `key`, `timestamp: number` (Unix seconds) | `boolean` |
+| `pexpireat(key, timestampMs)` | `key`, `timestampMs: number` (Unix ms) | `boolean` |
 | `persist(key)` | `key: string` | `boolean` |
 | `ttl(key)` | `key: string` | `number` |
 | `pTtl(key)` | `key: string` | `number` |
@@ -90,13 +144,13 @@ All unary methods return `Promise<T>` and reject on gRPC errors. Option and resu
 | `rename(key, newKey)` | `key`, `newKey: string` | `void` |
 | `scan(cursor, opts?)` | `cursor: number`, `ScanOptions` | `ScanPage` |
 | `copy(src, dst, replace?)` | `src`, `dst: string`, `replace?: boolean` | `boolean` |
-| `randomKey()` | — | `string \| null` |
+| `randomKey()` | (none) | `string \| null` |
 | `touch(...keys)` | `...string` | `number` |
 | `unlink(...keys)` | `...string` | `number` |
 
-### bitmaps
+### Bitmaps
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `getbit(key, offset)` | `key: string`, `offset: number` | `number` |
 | `setbit(key, offset, value)` | `key: string`, `offset: number`, `value: 0 \| 1` | `number` |
@@ -104,9 +158,9 @@ All unary methods return `Promise<T>` and reject on gRPC errors. Option and resu
 | `bitpos(key, bit, range?)` | `key: string`, `bit: 0 \| 1`, `BitRange` | `number` |
 | `bitop(op, dest, keys)` | `op: 'AND' \| 'OR' \| 'XOR' \| 'NOT'`, `dest: string`, `keys: string[]` | `number` |
 
-### lists
+### Lists
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `lPush(key, ...values)` | `key`, `...Buffer \| string` | `number` |
 | `rPush(key, ...values)` | `key`, `...Buffer \| string` | `number` |
@@ -123,9 +177,9 @@ All unary methods return `Promise<T>` and reject on gRPC errors. Option and resu
 | `lMove(src, dst, srcLeft, dstLeft)` | `src`, `dst: string`, `srcLeft`, `dstLeft: boolean` | `Buffer \| null` |
 | `lmpop(keys, left, count?)` | `keys: string[]`, `left: boolean`, `count?: number` | `{ key: string; elements: Buffer[] } \| null` |
 
-### hashes
+### Hashes
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `hSet(key, fields)` | `key`, `Record<string, Buffer \| string>` | `number` |
 | `hGet(key, field)` | `key`, `field: string` | `Buffer \| null` |
@@ -140,9 +194,9 @@ All unary methods return `Promise<T>` and reject on gRPC errors. Option and resu
 | `hScan(key, cursor, opts?)` | `key`, `cursor: number`, `ScanOptions` | `HScanPage` |
 | `hrandfield(key, count?, withValues?)` | `key`, `count?: number`, `withValues?: boolean` | `Buffer[]` |
 
-### sets
+### Sets
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `sAdd(key, ...members)` | `key`, `...string` | `number` |
 | `sRem(key, ...members)` | `key`, `...string` | `number` |
@@ -162,9 +216,9 @@ All unary methods return `Promise<T>` and reject on gRPC errors. Option and resu
 | `smove(source, destination, member)` | `source`, `destination`, `member: string` | `boolean` |
 | `sintercard(keys, limit?)` | `keys: string[]`, `limit?: number` | `number` |
 
-### sorted sets
+### Sorted sets
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `zAdd(key, members, opts?)` | `key`, `ScoreMember[]`, `ZAddOptions` | `number` |
 | `zRem(key, ...members)` | `key`, `...string` | `number` |
@@ -187,11 +241,11 @@ All unary methods return `Promise<T>` and reject on gRPC errors. Option and resu
 | `zmpop(keys, min, count?)` | `keys: string[]`, `min: boolean`, `count?: number` | `{ key: string; members: ScoreMember[] } \| null` |
 | `zrandmember(key, count?, withScores?)` | `key`, `count?: number`, `withScores?: boolean` | `Buffer[]` |
 
-### vectors
+### Vectors
 
-Requires the server to be built with the `vector` feature. `VAddBatchOptions` is an alias for `VAddOptions`.
+Vector commands require a server built with the `vector` feature. `VAddBatchOptions` is an alias for `VAddOptions`.
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `vAdd(key, element, vector, opts?)` | `key`, `element: string`, `number[]`, `VAddOptions` | `boolean` |
 | `vAddBatch(key, entries, opts?)` | `key`, `VAddBatchEntry[]`, `VAddOptions` | `number` |
@@ -202,7 +256,7 @@ Requires the server to be built with the `vector` feature. `VAddBatchOptions` is
 | `vDim(key)` | `key: string` | `number` |
 | `vInfo(key)` | `key: string` | `VInfoResult` |
 
-### pub/sub
+### Pub/sub
 
 ```ts
 await client.publish('news', 'breaking story');
@@ -217,52 +271,37 @@ for await (const evt of client.subscribe([], ['user:*'])) {
 }
 ```
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `publish(channel, message)` | `channel: string`, `message: Buffer \| string` | `number` |
 | `subscribe(channels, patterns?)` | `string[]`, `string[]` | `AsyncIterable<SubscribeEvent>` |
 | `pubSubChannels(pattern?)` | `pattern?: string` | `string[]` |
 | `pubSubNumSub(...channels)` | `...string` | `Map<string, number>` |
-| `pubSubNumPat()` | — | `number` |
+| `pubSubNumPat()` | (none) | `number` |
 
-### server
+### Server
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `ping(message?)` | `message?: string` | `string` |
 | `echo(message)` | `message: string` | `string` |
 | `flushDb(async?)` | `async?: boolean` | `void` |
-| `dbSize()` | — | `number` |
+| `dbSize()` | (none) | `number` |
 | `info(section?)` | `section?: string` | `string` |
-| `bgSave()` | — | `string` |
-| `bgRewriteAof()` | — | `string` |
-| `time()` | — | `TimeResult` |
-| `lastSave()` | — | `number` |
+| `bgSave()` | (none) | `string` |
+| `bgRewriteAof()` | (none) | `string` |
+| `time()` | (none) | `TimeResult` |
+| `lastSave()` | (none) | `number` |
 
-### slowlog
+### Slowlog
 
-| method | args | returns |
+| Method | Args | Returns |
 |--------|------|---------|
 | `slowLogGet(count?)` | `count?: number` | `SlowLogEntry[]` |
-| `slowLogLen()` | — | `number` |
-| `slowLogReset()` | — | `void` |
+| `slowLogLen()` | (none) | `number` |
+| `slowLogReset()` | (none) | `void` |
 
-### pipeline
-
-Batch commands over a single bidirectional gRPC `Pipeline` stream:
-
-```ts
-const [setOk, val, count] = await client
-  .pipeline()
-  .set('greeting', 'hello')
-  .get('greeting')
-  .incr('visits')
-  .exec();
-```
-
-Use `.raw({ copy: { source: 'a', destination: 'b', replace: true } })` to queue any raw `PipelineRequest` command. Pass `exec({ throwOnError: false })` to return `PipelineError` instances inline instead of rejecting on the first command error.
-
-## testing
+## Testing
 
 Run unit tests:
 
@@ -276,9 +315,9 @@ Run live-server integration tests against a running `ember-server --grpc-port 63
 EMBER_TEST_ADDR=127.0.0.1:6380 npm test
 ```
 
-## examples
+## Examples
 
-### scan
+### Scan
 
 ```ts
 let cursor = 0;
@@ -291,7 +330,7 @@ do {
 } while (cursor !== 0);
 ```
 
-### leaderboard
+### Leaderboard
 
 ```ts
 await client.zAdd('scores', [
@@ -306,8 +345,8 @@ top.forEach(({ member, score }) => console.log(member, score));
 const rank = await client.zRevRank('scores', 'carol'); // 0
 ```
 
-## connection details
+## Connection details
 
-- default address: `localhost:6380`
-- transport: gRPC over plaintext by default, or TLS via `tls: true` / `rootCerts`
-- the proto file is bundled in `proto/ember/v1/ember.proto` and loaded dynamically via `@grpc/proto-loader`
+- Default address: `localhost:6380`.
+- Transport: plaintext gRPC by default, or TLS via `tls: true` or `rootCerts`.
+- The proto definition is bundled in `proto/ember/v1/ember.proto` and loaded dynamically through `@grpc/proto-loader`.

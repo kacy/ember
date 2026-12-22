@@ -142,6 +142,17 @@ impl VectorIndexConfig {
     /// Bytes per graph edge stored by usearch HNSW.
     const GRAPH_EDGE_BYTES: usize = 16;
 
+    /// Constructs a config from wire-format / persistence numeric fields.
+    #[inline]
+    pub fn from_raw(metric: u8, quantization: u8, connectivity: u32, expansion_add: u32) -> Self {
+        Self {
+            metric: DistanceMetric::from_u8(metric),
+            quantization: QuantizationType::from_u8(quantization),
+            connectivity: connectivity as usize,
+            expansion_add: expansion_add as usize,
+        }
+    }
+
     /// Returns a copy with `connectivity == 0` normalized to
     /// [`VectorSet::DEFAULT_CONNECTIVITY`] (matching usearch's default).
     #[inline]
@@ -364,7 +375,7 @@ impl VectorSet {
     ///
     /// Splits the work into three phases:
     /// 1. **Sequential**: assign usearch keys, update element↔key maps, handle updates
-    /// 2. **Parallel**: `std::thread::scope` — partition `(key, &[f32])` pairs across
+    /// 2. **Parallel**: `std::thread::scope` partitions `(key, &[f32])` pairs across
     ///    threads, each calling `index.add()` concurrently (usearch `Index` is thread-safe)
     /// 3. **Sequential**: count the new elements, and remove the elements
     ///    whose vectors failed to go in, listing them in [`BatchResult::failed`]
@@ -632,7 +643,7 @@ impl VectorSet {
 
     /// Returns an iterator over all element names.
     ///
-    /// Used for snapshot serialization — the caller retrieves each vector
+    /// Used for snapshot serialization; the caller retrieves each vector
     /// via `get()`.
     pub fn elements(&self) -> impl Iterator<Item = &str> {
         self.elements.keys().map(AsRef::as_ref)
@@ -652,7 +663,7 @@ impl VectorSet {
 
     /// Estimates memory usage in bytes.
     ///
-    /// O(1) — combines actual native usearch index memory (covering reserved
+    /// O(1): combines actual native usearch index memory (covering reserved
     /// slots, graph links, and lazy `VREM` tombstones) with Rust map overhead
     /// and cached `data_bytes`.
     #[inline]
@@ -669,7 +680,7 @@ impl VectorSet {
 
     /// Returns the estimated per-element byte cost (vector storage + graph
     /// edges + hashmap overhead). Does NOT include the variable-length element
-    /// name — add that separately for incremental tracking.
+    /// name; add that separately for incremental tracking.
     #[inline]
     pub fn per_element_bytes(&self) -> usize {
         self.config.per_element_bytes(self.dim)
@@ -694,7 +705,7 @@ impl fmt::Debug for VectorSet {
 }
 
 impl VectorSet {
-    /// Fallible clone — rebuilds the HNSW index from scratch.
+    /// Fallible clone that rebuilds the HNSW index from scratch.
     ///
     /// Usearch's `Index` does not implement `Clone`, so we create a new index
     /// with the same configuration and re-insert every stored vector. Returns
@@ -991,7 +1002,7 @@ mod tests {
         vs.add("abc", &[1.0, 0.0, 0.0]).unwrap();
         assert_eq!(vs.data_bytes, 3);
 
-        // update same element — data_bytes unchanged
+        // updating the same element leaves data_bytes unchanged
         vs.add("abc", &[0.0, 1.0, 0.0]).unwrap();
         assert_eq!(vs.data_bytes, 3);
 

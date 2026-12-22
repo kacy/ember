@@ -4,10 +4,7 @@ use crate::command::Command;
 use crate::error::ProtocolError;
 use crate::types::Frame;
 
-use super::{
-    extract_raw_bytes, extract_string, parse_f32, parse_u64, uppercase_arg, wrong_arity,
-    MAX_KEYWORD_LEN,
-};
+use super::{extract_raw_bytes, extract_string, parse_f32, parse_u64, wrong_arity, Keyword};
 
 /// Maximum number of dimensions in a vector. 65,536 is generous for any
 /// real-world embedding model (OpenAI: 1536, Cohere: 4096) while preventing
@@ -22,7 +19,7 @@ const MAX_HNSW_PARAM: u64 = 1024;
 /// similarity search while preventing OOM from unbounded result allocation.
 const MAX_VSIM_COUNT: u64 = 10_000;
 
-/// Maximum search beam width for VSIM. Same cap as MAX_HNSW_PARAM —
+/// Maximum search beam width for VSIM. Same cap as MAX_HNSW_PARAM:
 /// larger values cause worst-case O(n) graph traversal with no accuracy gain.
 const MAX_VSIM_EF: u64 = MAX_HNSW_PARAM;
 
@@ -43,54 +40,45 @@ fn parse_vector_flags(
     let mut quantization: u8 = 0; // f32 default
     let mut connectivity: u32 = 16;
     let mut expansion_add: u32 = 64;
-    let mut idx = 0;
+    let mut iter = args.iter();
 
-    while idx < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let flag = uppercase_arg(&args[idx], &mut kw)?;
-        match flag {
-            "METRIC" | "QUANT" | "M" | "EF" => {}
-            _ => {
-                return Err(ProtocolError::InvalidCommandFrame(format!(
-                    "{cmd}: unexpected argument '{flag}'"
-                )));
-            }
-        }
-        idx += 1;
-        let val_frame = args.get(idx).ok_or_else(|| {
-            ProtocolError::InvalidCommandFrame(format!("{cmd}: {flag} requires a value"))
-        })?;
+    while let Some(arg) = iter.next() {
+        let kw = Keyword::from_frame(arg)?;
+        let flag = kw.as_str();
+        let mut next_val = || {
+            iter.next().ok_or_else(|| {
+                ProtocolError::InvalidCommandFrame(format!("{cmd}: {flag} requires a value"))
+            })
+        };
         match flag {
             "METRIC" => {
-                let mut kw2 = [0u8; MAX_KEYWORD_LEN];
-                let val = uppercase_arg(val_frame, &mut kw2)?;
-                metric = match val {
+                let val_kw = Keyword::from_frame(next_val()?)?;
+                metric = match val_kw.as_str() {
                     "COSINE" => 0,
                     "L2" => 1,
                     "IP" => 2,
-                    _ => {
+                    other => {
                         return Err(ProtocolError::InvalidCommandFrame(format!(
-                            "{cmd}: unknown metric '{val}'"
+                            "{cmd}: unknown metric '{other}'"
                         )));
                     }
                 };
             }
             "QUANT" => {
-                let mut kw2 = [0u8; MAX_KEYWORD_LEN];
-                let val = uppercase_arg(val_frame, &mut kw2)?;
-                quantization = match val {
+                let val_kw = Keyword::from_frame(next_val()?)?;
+                quantization = match val_kw.as_str() {
                     "F32" => 0,
                     "F16" => 1,
                     "I8" | "Q8" => 2,
-                    _ => {
+                    other => {
                         return Err(ProtocolError::InvalidCommandFrame(format!(
-                            "{cmd}: unknown quantization '{val}'"
+                            "{cmd}: unknown quantization '{other}'"
                         )));
                     }
                 };
             }
             "M" => {
-                let m = parse_u64(val_frame, cmd)?;
+                let m = parse_u64(next_val()?, cmd)?;
                 if m > MAX_HNSW_PARAM {
                     return Err(ProtocolError::InvalidCommandFrame(format!(
                         "{cmd}: M value {m} exceeds max {MAX_HNSW_PARAM}"
@@ -99,7 +87,7 @@ fn parse_vector_flags(
                 connectivity = m as u32;
             }
             "EF" => {
-                let ef = parse_u64(val_frame, cmd)?;
+                let ef = parse_u64(next_val()?, cmd)?;
                 if ef > MAX_HNSW_PARAM {
                     return Err(ProtocolError::InvalidCommandFrame(format!(
                         "{cmd}: EF value {ef} exceeds max {MAX_HNSW_PARAM}"
@@ -107,9 +95,12 @@ fn parse_vector_flags(
                 }
                 expansion_add = ef as u32;
             }
-            _ => unreachable!(),
+            _ => {
+                return Err(ProtocolError::InvalidCommandFrame(format!(
+                    "{cmd}: unexpected argument '{flag}'"
+                )));
+            }
         }
-        idx += 1;
     }
 
     Ok((metric, quantization, connectivity, expansion_add))
@@ -182,10 +173,9 @@ pub(super) fn parse_vadd(args: &[Frame]) -> Result<Command, ProtocolError> {
 
 /// Whether `arg` is one of the option keywords that end a vector command.
 fn is_vector_flag(arg: &Frame) -> bool {
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
     matches!(
-        uppercase_arg(arg, &mut kw),
-        Ok("METRIC" | "QUANT" | "M" | "EF")
+        Keyword::try_from_frame(arg),
+        Ok(Some(ref kw)) if matches!(kw.as_str(), "METRIC" | "QUANT" | "M" | "EF")
     )
 }
 
@@ -203,8 +193,7 @@ pub(super) fn parse_vadd_batch(args: &[Frame]) -> Result<Command, ProtocolError>
 
     let key = extract_string(&args[0])?;
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    if uppercase_arg(&args[1], &mut kw)? != "DIM" {
+    if !extract_raw_bytes(&args[1])?.eq_ignore_ascii_case(b"DIM") {
         return Err(ProtocolError::InvalidCommandFrame(
             "VADD_BATCH: expected DIM keyword".into(),
         ));
@@ -225,8 +214,7 @@ pub(super) fn parse_vadd_batch(args: &[Frame]) -> Result<Command, ProtocolError>
 
     let mut idx = 3;
     let binary_mode = args.get(idx).is_some_and(|arg| {
-        let mut kw2 = [0u8; MAX_KEYWORD_LEN];
-        matches!(uppercase_arg(arg, &mut kw2), Ok("BINARY"))
+        extract_raw_bytes(arg).is_ok_and(|bytes| bytes.eq_ignore_ascii_case(b"BINARY"))
     });
     if binary_mode {
         idx += 1;
@@ -351,8 +339,8 @@ pub(super) fn parse_vsim(args: &[Frame]) -> Result<Command, ProtocolError> {
     let mut idx = 1 + consumed;
 
     while idx < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let flag = uppercase_arg(&args[idx], &mut kw)?;
+        let kw = Keyword::from_frame(&args[idx])?;
+        let flag = kw.as_str();
         match flag {
             "COUNT" => {
                 idx += 1;

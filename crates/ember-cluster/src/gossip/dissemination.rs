@@ -62,7 +62,12 @@ impl DisseminationQueue {
         self.pending.push(PendingUpdate { update, sends_left });
 
         if self.pending.len() > MAX_PENDING_UPDATES {
-            if let Some(idx) = (0..self.pending.len()).min_by_key(|&i| self.pending[i].sends_left) {
+            if let Some((idx, _)) = self
+                .pending
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.sends_left)
+            {
                 self.pending.swap_remove(idx);
             }
         }
@@ -125,6 +130,22 @@ impl GossipEngine {
         self.dissemination.queue(update, self.members.len() + 1);
     }
 
+    /// Returns whether `update` is already identical to this node's local slot claim.
+    fn matches_local_slots(&self, update: &NodeUpdate) -> bool {
+        matches!(
+            update,
+            NodeUpdate::SlotsChanged {
+                node,
+                incarnation,
+                config_epoch,
+                slots,
+            } if *node == self.local_id
+                && *incarnation == self.incarnation
+                && *config_epoch == self.local_config_epoch
+                && *slots == self.local_slots
+        )
+    }
+
     /// Collects updates for an outgoing message to `node`: queued updates,
     /// the local slot claim (if non-empty), the local role (so peers converge
     /// even if an earlier `RoleChanged` burst was lost), and a `Dead` reminder
@@ -157,22 +178,7 @@ impl GossipEngine {
             .dissemination
             .collect_within(budget, self.config.max_piggyback);
 
-        if !self.local_slots.is_empty()
-            && !updates.iter().any(|u| {
-                matches!(
-                    u,
-                    NodeUpdate::SlotsChanged {
-                        node,
-                        incarnation,
-                        config_epoch,
-                        slots,
-                    } if *node == self.local_id
-                        && *incarnation == self.incarnation
-                        && *config_epoch == self.local_config_epoch
-                        && *slots == self.local_slots
-                )
-            })
-        {
+        if !self.local_slots.is_empty() && !updates.iter().any(|u| self.matches_local_slots(u)) {
             updates.push(NodeUpdate::SlotsChanged {
                 node: self.local_id,
                 incarnation: self.incarnation,

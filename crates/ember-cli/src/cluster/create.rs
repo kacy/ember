@@ -5,14 +5,11 @@ use std::time::Duration;
 
 use colored::Colorize;
 use ember_client::{Client, TlsClientConfig};
-use ember_protocol::Frame;
 
 use crate::connect;
 
-use super::parse::{
-    frame_to_string, is_ok, parse_cluster_info_field, parse_host_port, truncate_id,
-};
-use super::SLOT_COUNT;
+use super::parse::{parse_cluster_info_field, parse_host_port, truncate_id};
+use super::{send_ok, send_string, SLOT_COUNT};
 
 struct NodeConn<'a> {
     addr: &'a str,
@@ -75,6 +72,49 @@ pub(super) async fn run_cluster_create(
     }
 }
 
+async fn verify_empty_node(conn: &mut Client, addr: &str) -> Result<String, String> {
+    let info = send_string(conn, &["CLUSTER", "INFO"])
+        .await
+        .map_err(|e| format!("CLUSTER INFO failed on {addr}: {e}"))?;
+    if !info.contains("cluster_state:") {
+        return Err(format!("{addr} does not appear to be in cluster mode"));
+    }
+    if let Some(assigned) = parse_cluster_info_field(&info, "cluster_slots_assigned") {
+        if assigned != "0" {
+            return Err(format!(
+                "{addr} already has {assigned} slots assigned; node must be empty"
+            ));
+        }
+    }
+    send_string(conn, &["CLUSTER", "MYID"])
+        .await
+        .map_err(|e| format!("CLUSTER MYID failed on {addr}: {e}"))
+}
+
+async fn connect_empty_node<'a>(
+    addr: &'a str,
+    host: &'a str,
+    port: u16,
+    password: Option<&str>,
+    tls: Option<&TlsClientConfig>,
+) -> Result<NodeConn<'a>, ExitCode> {
+    let mut conn = connect::connect_and_auth(host, port, password, tls).await?;
+    match verify_empty_node(&mut conn, addr).await {
+        Ok(node_id) => Ok(NodeConn {
+            addr,
+            host,
+            port,
+            conn,
+            node_id,
+        }),
+        Err(msg) => {
+            eprintln!("{}", msg.red());
+            conn.disconnect().await;
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
 async fn connect_and_setup<'a>(
     parsed: &[(&'a str, &'a str, u16)],
     primary_count: usize,
@@ -84,72 +124,9 @@ async fn connect_and_setup<'a>(
     nodes: &mut Vec<NodeConn<'a>>,
 ) -> Result<(), ExitCode> {
     for &(addr, host, port) in parsed {
-        let mut conn = connect::connect_and_auth(host, port, password, tls).await?;
-
-        // Verify node is in cluster mode and has no slots assigned.
-        match conn.send(&["CLUSTER", "INFO"]).await {
-            Ok(Frame::Error(e)) => {
-                eprintln!("{}", format!("CLUSTER INFO failed on {addr}: {e}").red());
-                conn.disconnect().await;
-                return Err(ExitCode::FAILURE);
-            }
-            Ok(frame) => {
-                let info = frame_to_string(&frame);
-                if !info.contains("cluster_state:") {
-                    eprintln!(
-                        "{}",
-                        format!("{addr} does not appear to be in cluster mode").red()
-                    );
-                    conn.disconnect().await;
-                    return Err(ExitCode::FAILURE);
-                }
-                if let Some(assigned) = parse_cluster_info_field(&info, "cluster_slots_assigned") {
-                    if assigned != "0" {
-                        eprintln!(
-                            "{}",
-                            format!(
-                                "{addr} already has {assigned} slots assigned — node must be empty"
-                            )
-                            .red()
-                        );
-                        conn.disconnect().await;
-                        return Err(ExitCode::FAILURE);
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("{}", format!("CLUSTER INFO failed on {addr}: {e}").red());
-                conn.disconnect().await;
-                return Err(ExitCode::FAILURE);
-            }
-        }
-
-        let node_id = match conn.send(&["CLUSTER", "MYID"]).await {
-            Ok(Frame::Bulk(b)) => String::from_utf8_lossy(&b).into_owned(),
-            Ok(Frame::Simple(s)) => s,
-            Ok(frame) => {
-                eprintln!(
-                    "{}",
-                    format!("CLUSTER MYID failed on {addr}: {}", frame_to_string(&frame)).red()
-                );
-                conn.disconnect().await;
-                return Err(ExitCode::FAILURE);
-            }
-            Err(e) => {
-                eprintln!("{}", format!("CLUSTER MYID failed on {addr}: {e}").red());
-                conn.disconnect().await;
-                return Err(ExitCode::FAILURE);
-            }
-        };
-
-        println!("  {addr} {}", node_id.dimmed());
-        nodes.push(NodeConn {
-            addr,
-            host,
-            port,
-            conn,
-            node_id,
-        });
+        let node = connect_empty_node(addr, host, port, password, tls).await?;
+        println!("  {} {}", node.addr, node.node_id.dimmed());
+        nodes.push(node);
     }
 
     assign_slots(&mut nodes[..primary_count]).await?;
@@ -179,34 +156,19 @@ async fn assign_slots(primaries: &mut [NodeConn<'_>]) -> Result<(), ExitCode> {
 
         let start_s = start.to_string();
         let end_s = end.to_string();
-        match node
-            .conn
-            .send(&["CLUSTER", "ADDSLOTSRANGE", &start_s, &end_s])
-            .await
+        if let Err(e) = send_ok(
+            &mut node.conn,
+            &["CLUSTER", "ADDSLOTSRANGE", &start_s, &end_s],
+        )
+        .await
         {
-            Ok(frame) if is_ok(&frame) => {
-                println!("  {}: slots {start}-{end} ({count} slots)", node.addr);
-            }
-            Ok(frame) => {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "ADDSLOTSRANGE failed on {}: {}",
-                        node.addr,
-                        frame_to_string(&frame)
-                    )
-                    .red()
-                );
-                return Err(ExitCode::FAILURE);
-            }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    format!("ADDSLOTSRANGE failed on {}: {e}", node.addr).red()
-                );
-                return Err(ExitCode::FAILURE);
-            }
+            eprintln!(
+                "{}",
+                format!("ADDSLOTSRANGE failed on {}: {e}", node.addr).red()
+            );
+            return Err(ExitCode::FAILURE);
         }
+        println!("  {}: slots {start}-{end} ({count} slots)", node.addr);
     }
     Ok(())
 }
@@ -220,34 +182,14 @@ async fn meet_nodes(nodes: &mut [NodeConn<'_>]) -> Result<(), ExitCode> {
 
     for peer in rest.iter() {
         let port_s = peer.port.to_string();
-        match first
-            .conn
-            .send(&["CLUSTER", "MEET", peer.host, &port_s])
-            .await
-        {
-            Ok(frame) if is_ok(&frame) => {
-                println!("  {} -> {}", first.addr, peer.addr);
-            }
-            Ok(frame) => {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "CLUSTER MEET failed for {}: {}",
-                        peer.addr,
-                        frame_to_string(&frame)
-                    )
-                    .red()
-                );
-                return Err(ExitCode::FAILURE);
-            }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    format!("CLUSTER MEET failed for {}: {e}", peer.addr).red()
-                );
-                return Err(ExitCode::FAILURE);
-            }
+        if let Err(e) = send_ok(&mut first.conn, &["CLUSTER", "MEET", peer.host, &port_s]).await {
+            eprintln!(
+                "{}",
+                format!("CLUSTER MEET failed for {}: {e}", peer.addr).red()
+            );
+            return Err(ExitCode::FAILURE);
         }
+        println!("  {} -> {}", first.addr, peer.addr);
     }
 
     // Meet back from each peer to the first node to speed gossip convergence.
@@ -274,9 +216,8 @@ async fn wait_for_convergence(nodes: &mut [NodeConn<'_>]) {
 
         let mut converged = true;
         for node in nodes.iter_mut() {
-            match node.conn.send(&["CLUSTER", "INFO"]).await {
-                Ok(frame) => {
-                    let info = frame_to_string(&frame);
+            match send_string(&mut node.conn, &["CLUSTER", "INFO"]).await {
+                Ok(info) => {
                     let known = parse_cluster_info_field(&info, "cluster_known_nodes")
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(0);
@@ -306,7 +247,7 @@ async fn wait_for_convergence(nodes: &mut [NodeConn<'_>]) {
 
     eprintln!(
         "{}",
-        "warning: convergence timed out after 30s — some nodes may not see all peers yet".yellow()
+        "warning: convergence timed out after 30s; some nodes may not see all peers yet".yellow()
     );
 }
 
@@ -317,39 +258,24 @@ async fn assign_replicas(nodes: &mut [NodeConn<'_>], primary_count: usize) -> Re
     for (i, replica) in replicas.iter_mut().enumerate() {
         let primary = &primaries[i % primary_count];
 
-        match replica
-            .conn
-            .send(&["CLUSTER", "REPLICATE", &primary.node_id])
-            .await
+        if let Err(e) = send_ok(
+            &mut replica.conn,
+            &["CLUSTER", "REPLICATE", &primary.node_id],
+        )
+        .await
         {
-            Ok(frame) if is_ok(&frame) => {
-                println!(
-                    "  {} -> replica of {} ({})",
-                    replica.addr,
-                    primary.addr,
-                    truncate_id(&primary.node_id, 8)
-                );
-            }
-            Ok(frame) => {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "CLUSTER REPLICATE failed on {}: {}",
-                        replica.addr,
-                        frame_to_string(&frame)
-                    )
-                    .red()
-                );
-                return Err(ExitCode::FAILURE);
-            }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    format!("CLUSTER REPLICATE failed on {}: {e}", replica.addr).red()
-                );
-                return Err(ExitCode::FAILURE);
-            }
+            eprintln!(
+                "{}",
+                format!("CLUSTER REPLICATE failed on {}: {e}", replica.addr).red()
+            );
+            return Err(ExitCode::FAILURE);
         }
+        println!(
+            "  {} -> replica of {} ({})",
+            replica.addr,
+            primary.addr,
+            truncate_id(&primary.node_id, 8)
+        );
     }
     Ok(())
 }

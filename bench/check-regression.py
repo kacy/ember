@@ -20,10 +20,14 @@ Examples:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 import datetime as dt
 import json
 import math
 import os
+from pathlib import Path
 import platform
 import re
 import socket
@@ -32,28 +36,39 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
+IMPROVEMENT_THRESHOLD_PCT = 5.0
 
 DEFAULT_CRITERION_PACKAGES = ("emberkv-core", "ember-protocol")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+_DUR_NUM = r"[0-9]+(?:\.[0-9]+)?"
+_DUR_UNITS = r"ns|us|µs|ms|s"
+_DUR_TOKEN = rf"{_DUR_NUM}(?:{_DUR_UNITS})"
 
 # Matches lines emitted by `ember-cli benchmark`:
 #   SET: 4,719,379 rps    p50: 120us  p99: 1.50ms  p99.9: 2.10ms  max: 4.00ms
 CLI_BENCH_LINE_RE = re.compile(
     r"^(?P<label>[A-Z0-9/_-]+):\s+"
     r"(?P<ops>[0-9,]+(?:\.[0-9]+)?)\s+rps\s+"
-    r"p50:\s+(?P<p50>[0-9.]+(?:ns|us|µs|ms|s))\s+"
-    r"p99:\s+(?P<p99>[0-9.]+(?:ns|us|µs|ms|s))"
-    r"(?:\s+p99\.9:\s+(?P<p999>[0-9.]+(?:ns|us|µs|ms|s)))?"
-    r"(?:\s+max:\s+(?P<max>[0-9.]+(?:ns|us|µs|ms|s)))?"
+    rf"p50:\s+(?P<p50>{_DUR_TOKEN})\s+"
+    rf"p99:\s+(?P<p99>{_DUR_TOKEN})"
+    rf"(?:\s+p99\.9:\s+(?P<p999>{_DUR_TOKEN}))?"
+    rf"(?:\s+max:\s+(?P<max>{_DUR_TOKEN}))?"
 )
 
-DURATION_RE = re.compile(r"^(?P<num>[0-9]+(?:\.[0-9]+)?)(?P<unit>ns|us|µs|ms|s)$")
+DURATION_RE = re.compile(rf"^(?P<num>{_DUR_NUM})(?P<unit>{_DUR_UNITS})$")
+
+_DURATION_TO_US: dict[str, float] = {
+    "ns": 1e-3,
+    "us": 1.0,
+    "µs": 1.0,
+    "ms": 1e3,
+    "s": 1e6,
+}
 
 CATEGORY_SORT_ORDER = {
     "throughput": 0,
@@ -114,17 +129,7 @@ def parse_duration_us(raw: str) -> float:
     match = DURATION_RE.match(raw.strip())
     if not match:
         raise ValueError(f"invalid duration token: {raw!r}")
-    value = float(match.group("num"))
-    unit = match.group("unit")
-    if unit == "ns":
-        return value / 1_000.0
-    if unit in ("us", "µs"):
-        return value
-    if unit == "ms":
-        return value * 1_000.0
-    if unit == "s":
-        return value * 1_000_000.0
-    raise ValueError(f"unsupported duration unit: {unit!r}")
+    return float(match.group("num")) * _DURATION_TO_US[match.group("unit")]
 
 
 def parse_ember_cli_benchmark_output(output: str) -> dict[str, dict[str, float]]:
@@ -135,14 +140,11 @@ def parse_ember_cli_benchmark_output(output: str) -> dict[str, dict[str, float]]
     """
     results: dict[str, dict[str, float]] = {}
     for raw_line in output.splitlines():
-        line = strip_ansi(raw_line).strip()
-        match = CLI_BENCH_LINE_RE.match(line)
+        match = CLI_BENCH_LINE_RE.match(strip_ansi(raw_line).strip())
         if not match:
             continue
-        label = match.group("label")
-        ops_sec = float(match.group("ops").replace(",", ""))
         entry: dict[str, float] = {
-            "ops_sec": ops_sec,
+            "ops_sec": float(match.group("ops").replace(",", "")),
             "p50_us": parse_duration_us(match.group("p50")),
             "p99_us": parse_duration_us(match.group("p99")),
         }
@@ -150,8 +152,22 @@ def parse_ember_cli_benchmark_output(output: str) -> dict[str, dict[str, float]]
             entry["p999_us"] = parse_duration_us(match.group("p999"))
         if match.group("max"):
             entry["max_us"] = parse_duration_us(match.group("max"))
-        results[label] = entry
+        results[match.group("label")] = entry
     return results
+
+
+def _resolve_criterion_bench_id(estimates_path: Path, criterion_dir: Path) -> str:
+    bench_meta_path = estimates_path.parent / "benchmark.json"
+    if bench_meta_path.is_file():
+        try:
+            meta = json.loads(bench_meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            meta = None
+        if isinstance(meta, dict):
+            full_id = meta.get("full_id")
+            if isinstance(full_id, str) and full_id.strip():
+                return full_id.strip()
+    return estimates_path.parent.parent.relative_to(criterion_dir).as_posix()
 
 
 def parse_criterion_estimates(criterion_dir: Path) -> dict[str, dict[str, Any]]:
@@ -178,24 +194,9 @@ def parse_criterion_estimates(criterion_dir: Path) -> dict[str, dict[str, Any]]:
         if not isinstance(stat_block, dict) or "point_estimate" not in stat_block:
             continue
 
-        point_estimate = float(stat_block["point_estimate"])
-        bench_id: str | None = None
-        bench_meta_path = estimates_path.parent / "benchmark.json"
-        if bench_meta_path.is_file():
-            try:
-                meta = json.loads(bench_meta_path.read_text(encoding="utf-8"))
-                full_id = meta.get("full_id")
-                if isinstance(full_id, str) and full_id.strip():
-                    bench_id = full_id.strip()
-            except (OSError, json.JSONDecodeError):
-                bench_id = None
-
-        if not bench_id:
-            rel_dir = estimates_path.parent.parent.relative_to(criterion_dir)
-            bench_id = rel_dir.as_posix()
-
+        bench_id = _resolve_criterion_bench_id(estimates_path, criterion_dir)
         metric: dict[str, Any] = {
-            "value": point_estimate,
+            "value": float(stat_block["point_estimate"]),
             "unit": "ns",
             "direction": "lower_is_better",
             "category": "criterion",
@@ -228,9 +229,10 @@ def git_metadata(repo_root: Path) -> tuple[str, str]:
         except (OSError, subprocess.SubprocessError):
             return "unknown"
 
-    sha = _run(["rev-parse", "--short=12", "HEAD"])
-    ref = _run(["rev-parse", "--abbrev-ref", "HEAD"])
-    return sha, ref
+    return (
+        _run(["rev-parse", "--short=12", "HEAD"]),
+        _run(["rev-parse", "--abbrev-ref", "HEAD"]),
+    )
 
 
 def pick_free_port() -> int:
@@ -269,8 +271,7 @@ def wait_for_resp_ping(
             with socket.create_connection((host, port), timeout=0.5) as sock:
                 sock.settimeout(0.5)
                 sock.sendall(b"*1\r\n$4\r\nPING\r\n")
-                reply = sock.recv(64)
-                if b"PONG" in reply:
+                if b"PONG" in sock.recv(64):
                     return
         except OSError as exc:
             last_err = exc
@@ -320,18 +321,17 @@ def parse_bench_targets_from_metadata(
         name = pkg.get("name")
         if name not in wanted:
             continue
-        targets = [
+        by_pkg[name] = sorted(
             str(t["name"])
             for t in pkg.get("targets", [])
             if "bench" in t.get("kind", []) and t.get("name")
-        ]
-        by_pkg[name] = sorted(targets)
+        )
 
-    pairs: list[tuple[str, str]] = []
-    for pkg in packages:
-        for bench_name in by_pkg.get(pkg, []):
-            pairs.append((pkg, bench_name))
-    return pairs
+    return [
+        (pkg, bench_name)
+        for pkg in packages
+        for bench_name in by_pkg.get(pkg, [])
+    ]
 
 
 def discover_bench_targets(repo_root: Path, packages: list[str]) -> list[tuple[str, str]]:
@@ -341,8 +341,7 @@ def discover_bench_targets(repo_root: Path, packages: list[str]) -> list[tuple[s
         cwd=repo_root,
         text=True,
     )
-    metadata = json.loads(raw)
-    return parse_bench_targets_from_metadata(metadata, packages)
+    return parse_bench_targets_from_metadata(json.loads(raw), packages)
 
 
 def run_criterion_suite(
@@ -362,15 +361,21 @@ def run_criterion_suite(
             f"no [[bench]] targets found for packages: {', '.join(packages)}"
         )
 
-    temp_ctx: tempfile.TemporaryDirectory[str] | None = None
-    if criterion_dir is None:
-        temp_ctx = tempfile.TemporaryDirectory(prefix="ember-criterion-")
-        active_dir = Path(temp_ctx.name)
-    else:
-        active_dir = criterion_dir
-        active_dir.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        if criterion_dir is None:
+            active_dir = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="ember-criterion-"))
+            )
+        else:
+            active_dir = criterion_dir
+            if active_dir.exists() and any(active_dir.rglob("estimates.json")):
+                print(
+                    f"warning: reusing non-empty --criterion-dir {active_dir}; "
+                    "stale estimates.json files from previous runs may be included",
+                    file=sys.stderr,
+                )
+            active_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
         env = os.environ.copy()
         env["CRITERION_HOME"] = str(active_dir)
         env["NO_COLOR"] = "1"
@@ -379,22 +384,11 @@ def run_criterion_suite(
 
         for pkg, bench_name in bench_targets:
             cmd = [
-                "cargo",
-                "bench",
-                "-p",
-                pkg,
-                "--bench",
-                bench_name,
-                "--",
-                "--noplot",
-                "--color",
-                "never",
-                "--sample-size",
-                str(sample_size),
-                "--warm-up-time",
-                f"{warm_up_secs:g}",
-                "--measurement-time",
-                f"{measurement_secs:g}",
+                "cargo", "bench", "-p", pkg, "--bench", bench_name, "--",
+                "--noplot", "--color", "never",
+                "--sample-size", str(sample_size),
+                "--warm-up-time", f"{warm_up_secs:g}",
+                "--measurement-time", f"{measurement_secs:g}",
             ]
             if criterion_filter:
                 cmd.append(criterion_filter)
@@ -402,9 +396,90 @@ def run_criterion_suite(
             subprocess.run(cmd, cwd=repo_root, env=env, check=True)
 
         return parse_criterion_estimates(active_dir)
+
+
+@contextmanager
+def _managed_server(
+    server_bin: Path,
+    listen_port: int,
+    shards: int | None,
+    repo_root: Path,
+    env: dict[str, str],
+) -> Iterator[None]:
+    """Starts a local `ember-server`, waits for RESP PING, and terminates it on exit."""
+    server_cmd = [str(server_bin), "--host", "127.0.0.1", "--port", str(listen_port)]
+    if shards is not None:
+        server_cmd.extend(["--shards", str(shards)])
+    if server_supports_no_grpc(server_bin):
+        server_cmd.append("--no-grpc")
+
+    log_file = tempfile.NamedTemporaryFile(
+        mode="w+", prefix="ember-bench-server-", suffix=".log", delete=False
+    )
+    log_path = Path(log_file.name)
+    proc: subprocess.Popen[Any] | None = None
+    try:
+        print(f"Starting ember-server: {' '.join(server_cmd)}", file=sys.stderr)
+        proc = subprocess.Popen(
+            server_cmd,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            cwd=repo_root,
+            env=env,
+        )
+        try:
+            wait_for_resp_ping("127.0.0.1", listen_port, proc)
+        except RuntimeError as exc:
+            log_file.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            raise RuntimeError(
+                f"ember-server startup failed: {exc}\nServer log:\n{tail}"
+            ) from exc
+        yield
     finally:
-        if temp_ctx is not None:
-            temp_ctx.cleanup()
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        log_file.close()
+        log_path.unlink(missing_ok=True)
+
+
+def _run_cli_benchmark(
+    cli_bin: Path,
+    listen_port: int,
+    clients: int,
+    data_size: int,
+    pipeline: int,
+    requests: int,
+    repo_root: Path,
+    env: dict[str, str],
+) -> dict[str, dict[str, float]]:
+    cli_cmd = [
+        str(cli_bin),
+        "-H", "127.0.0.1", "-p", str(listen_port),
+        "benchmark",
+        "-n", str(requests), "-c", str(clients),
+        "-P", str(pipeline), "-d", str(data_size),
+        "-t", "set,get", "-q",
+    ]
+    completed = subprocess.run(
+        cli_cmd,
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    parsed = parse_ember_cli_benchmark_output(completed.stdout)
+    if not parsed:
+        raise RuntimeError(
+            f"failed to parse ember-cli benchmark output:\n{completed.stdout}\n{completed.stderr}"
+        )
+    return parsed
 
 
 def run_throughput_suite(
@@ -431,79 +506,19 @@ def run_throughput_suite(
     )
 
     listen_port = port if port > 0 else pick_free_port()
-    server_cmd = [str(server_bin), "--host", "127.0.0.1", "--port", str(listen_port)]
-    if shards is not None:
-        server_cmd.extend(["--shards", str(shards)])
-    if server_supports_no_grpc(server_bin):
-        server_cmd.append("--no-grpc")
-
     env = os.environ.copy()
     env["NO_COLOR"] = "1"
 
-    log_file = tempfile.NamedTemporaryFile(
-        mode="w+", prefix="ember-bench-server-", suffix=".log", delete=False
-    )
-    log_path = Path(log_file.name)
-    proc: subprocess.Popen[Any] | None = None
-
-    try:
-        print(f"Starting ember-server: {' '.join(server_cmd)}", file=sys.stderr)
-        proc = subprocess.Popen(
-            server_cmd,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            cwd=repo_root,
-            env=env,
-        )
-        try:
-            wait_for_resp_ping("127.0.0.1", listen_port, proc)
-        except RuntimeError:
-            log_file.flush()
-            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
-            raise RuntimeError(f"ember-server startup failed.\nServer log:\n{tail}")
-
-        def _invoke_cli(pipeline: int, requests: int) -> dict[str, dict[str, float]]:
-            cli_cmd = [
-                str(cli_bin),
-                "-H",
-                "127.0.0.1",
-                "-p",
-                str(listen_port),
-                "benchmark",
-                "-n",
-                str(requests),
-                "-c",
-                str(clients),
-                "-P",
-                str(pipeline),
-                "-d",
-                str(data_size),
-                "-t",
-                "set,get",
-                "-q",
-            ]
-            completed = subprocess.run(
-                cli_cmd,
-                cwd=repo_root,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            parsed = parse_ember_cli_benchmark_output(completed.stdout)
-            if not parsed:
-                raise RuntimeError(
-                    f"failed to parse ember-cli benchmark output:\n{completed.stdout}\n{completed.stderr}"
-                )
-            return parsed
-
+    with _managed_server(server_bin, listen_port, shards, repo_root, env):
         # Short warmup so allocator arenas and TCP buffers reach steady state.
         warmup_reqs = min(10_000, max(1_000, requests_p16 // 10))
         print(
             f"Warming up ember-server ({warmup_reqs} reqs, P=16, c={clients})...",
             file=sys.stderr,
         )
-        _invoke_cli(pipeline=16, requests=warmup_reqs)
+        _run_cli_benchmark(
+            cli_bin, listen_port, clients, data_size, 16, warmup_reqs, repo_root, env
+        )
 
         samples_ops: dict[tuple[int, str], list[float]] = {}
         samples_p99: dict[tuple[int, str], list[float]] = {}
@@ -515,50 +530,38 @@ def run_throughput_suite(
                     f"Throughput round {round_idx}/{rounds}: P={pipeline}, n={reqs}, c={clients}",
                     file=sys.stderr,
                 )
-                parsed = _invoke_cli(pipeline=pipeline, requests=reqs)
+                parsed = _run_cli_benchmark(
+                    cli_bin, listen_port, clients, data_size, pipeline, reqs, repo_root, env
+                )
                 for label, stats in parsed.items():
                     key = (pipeline, label)
                     samples_ops.setdefault(key, []).append(stats["ops_sec"])
                     samples_p99.setdefault(key, []).append(stats["p99_us"])
 
-        metrics: dict[str, dict[str, Any]] = {}
-        for (pipeline, label), ops_values in sorted(samples_ops.items()):
-            metrics[f"throughput/P{pipeline}/{label}/ops_sec"] = {
-                "value": float(statistics.median(ops_values)),
-                "unit": "ops/s",
-                "direction": "higher_is_better",
-                "category": "throughput",
-                "samples": ops_values,
-            }
-            p99_values = samples_p99[(pipeline, label)]
-            metrics[f"throughput/P{pipeline}/{label}/p99_us"] = {
-                "value": float(statistics.median(p99_values)),
-                "unit": "us",
-                "direction": "lower_is_better",
-                "category": "latency",
-                "samples": p99_values,
-            }
-        return metrics
-    finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        log_file.close()
-        log_path.unlink(missing_ok=True)
+    metrics: dict[str, dict[str, Any]] = {}
+    for (pipeline, label), ops_values in sorted(samples_ops.items()):
+        metrics[f"throughput/P{pipeline}/{label}/ops_sec"] = {
+            "value": float(statistics.median(ops_values)),
+            "unit": "ops/s",
+            "direction": "higher_is_better",
+            "category": "throughput",
+            "samples": ops_values,
+        }
+        p99_values = samples_p99[(pipeline, label)]
+        metrics[f"throughput/P{pipeline}/{label}/p99_us"] = {
+            "value": float(statistics.median(p99_values)),
+            "unit": "us",
+            "direction": "lower_is_better",
+            "category": "latency",
+            "samples": p99_values,
+        }
+    return metrics
 
 
 def collect_report(args: argparse.Namespace) -> dict[str, Any]:
     repo_root = Path(args.repo_root).resolve()
-    if args.target_dir:
-        target_dir: Path | None = Path(args.target_dir).resolve()
-    elif os.environ.get("CARGO_TARGET_DIR"):
-        target_dir = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
-    else:
-        target_dir = None
+    raw_target = args.target_dir or os.environ.get("CARGO_TARGET_DIR")
+    target_dir = Path(raw_target).resolve() if raw_target else None
 
     effective_target = target_dir or (repo_root / "target")
     server_bin = Path(args.server_bin).resolve() if args.server_bin else (
@@ -593,7 +596,6 @@ def collect_report(args: argparse.Namespace) -> dict[str, Any]:
             )
 
     if args.suite in ("all", "throughput"):
-        custom_binaries = bool(args.server_bin or args.cli_bin)
         metrics.update(
             run_throughput_suite(
                 repo_root=repo_root,
@@ -601,7 +603,7 @@ def collect_report(args: argparse.Namespace) -> dict[str, Any]:
                 server_bin=server_bin,
                 cli_bin=cli_bin,
                 allow_build=not args.no_build,
-                custom_binaries=custom_binaries,
+                custom_binaries=bool(args.server_bin or args.cli_bin),
                 port=args.port,
                 shards=args.shards,
                 clients=args.clients,
@@ -679,6 +681,33 @@ def infer_category(name: str, entry: dict[str, Any]) -> str:
     return "other"
 
 
+def _compute_metric_delta(
+    base_val: float, cand_val: float, direction: str
+) -> tuple[float | None, float]:
+    """Returns `(pct_change, regression_pct)` where positive `regression_pct` is worse."""
+    if base_val == 0.0:
+        if cand_val == 0.0:
+            return 0.0, 0.0
+        sign = 1.0 if direction == "lower_is_better" else -1.0
+        return None, (math.inf if cand_val > 0.0 else -math.inf) * sign
+    pct_change = ((cand_val - base_val) / base_val) * 100.0
+    regression_pct = pct_change if direction == "lower_is_better" else -pct_change
+    return pct_change, regression_pct
+
+
+def _extract_report_meta(report: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "git_sha": report.get("git_sha", "unknown"),
+        "git_ref": report.get("git_ref", "unknown"),
+        "timestamp_utc": report.get("timestamp_utc", "unknown"),
+    }
+
+
+def _require_non_negative_finite(name: str, value: float) -> None:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+
+
 def compare_reports(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
@@ -688,11 +717,17 @@ def compare_reports(
     min_latency_delta_us: float = 0.0,
 ) -> ComparisonResult:
     """Compares every metric present in both `baseline` and `candidate`."""
+    _require_non_negative_finite("max_regression_pct", max_regression_pct)
+    if p99_max_regression_pct is not None:
+        _require_non_negative_finite("p99_max_regression_pct", p99_max_regression_pct)
+    _require_non_negative_finite("min_criterion_delta_ns", min_criterion_delta_ns)
+    _require_non_negative_finite("min_latency_delta_us", min_latency_delta_us)
+
     base_metrics: dict[str, Any] = baseline.get("metrics", {})
     cand_metrics: dict[str, Any] = candidate.get("metrics", {})
 
-    base_keys = set(base_metrics.keys())
-    cand_keys = set(cand_metrics.keys())
+    base_keys = set(base_metrics)
+    cand_keys = set(cand_metrics)
     shared_keys = sorted(base_keys & cand_keys)
     added_keys = sorted(cand_keys - base_keys)
     removed_keys = sorted(base_keys - cand_keys)
@@ -714,20 +749,7 @@ def compare_reports(
         direction = infer_direction(name, base_entry)
         category = infer_category(name, base_entry)
 
-        if base_val == 0.0:
-            if cand_val == 0.0:
-                pct_change: float | None = 0.0
-                regression_pct = 0.0
-            else:
-                pct_change = None
-                if direction == "lower_is_better":
-                    regression_pct = math.inf if cand_val > 0.0 else -math.inf
-                else:
-                    regression_pct = -math.inf if cand_val > 0.0 else math.inf
-        else:
-            pct_change = ((cand_val - base_val) / base_val) * 100.0
-            regression_pct = pct_change if direction == "lower_is_better" else -pct_change
-
+        pct_change, regression_pct = _compute_metric_delta(base_val, cand_val, direction)
         threshold = effective_p99_threshold if category == "latency" else max_regression_pct
         abs_delta = abs(cand_val - base_val)
         min_delta = 0.0
@@ -738,7 +760,7 @@ def compare_reports(
 
         if regression_pct > threshold and abs_delta >= min_delta:
             status = "REGRESSION"
-        elif regression_pct <= -5.0 and abs_delta >= min_delta:
+        elif regression_pct <= -IMPROVEMENT_THRESHOLD_PCT and abs_delta >= min_delta:
             status = "improved"
         else:
             status = "ok"
@@ -761,16 +783,8 @@ def compare_reports(
     comparisons.sort(key=lambda c: (CATEGORY_SORT_ORDER.get(c.category, 99), c.name))
 
     return ComparisonResult(
-        baseline_meta={
-            "git_sha": baseline.get("git_sha", "unknown"),
-            "git_ref": baseline.get("git_ref", "unknown"),
-            "timestamp_utc": baseline.get("timestamp_utc", "unknown"),
-        },
-        candidate_meta={
-            "git_sha": candidate.get("git_sha", "unknown"),
-            "git_ref": candidate.get("git_ref", "unknown"),
-            "timestamp_utc": candidate.get("timestamp_utc", "unknown"),
-        },
+        baseline_meta=_extract_report_meta(baseline),
+        candidate_meta=_extract_report_meta(candidate),
         max_regression_pct=max_regression_pct,
         p99_max_regression_pct=effective_p99_threshold,
         min_criterion_delta_ns=min_criterion_delta_ns,
@@ -782,23 +796,22 @@ def compare_reports(
 
 
 def format_value(value: float, unit: str) -> str:
+    abs_val = abs(value)
     if unit == "ops/s":
         return f"{round(value):,} ops/s"
     if unit == "ns":
-        if value >= 1_000_000.0:
+        if abs_val >= 1_000_000.0:
             return f"{value / 1_000_000.0:.2f} ms"
-        if value >= 1_000.0:
+        if abs_val >= 1_000.0:
             return f"{value / 1_000.0:.2f} us"
         return f"{value:.2f} ns"
     if unit == "us":
-        if value >= 1_000.0:
+        if abs_val >= 1_000.0:
             return f"{value / 1_000.0:.2f} ms"
         if value.is_integer():
             return f"{int(value)} us"
         return f"{value:.1f} us"
-    if unit:
-        return f"{value:.2f} {unit}"
-    return f"{value:.2f}"
+    return f"{value:.2f} {unit}" if unit else f"{value:.2f}"
 
 
 def format_pct_change(pct_change: float | None) -> str:
@@ -807,6 +820,12 @@ def format_pct_change(pct_change: float | None) -> str:
     if abs(pct_change) < 0.05:
         return "0.0%"
     return f"{pct_change:+.1f}%"
+
+
+def _format_metric_list(label: str, names: list[str], limit: int = 10) -> str:
+    suffix = " ..." if len(names) > limit else ""
+    joined = ", ".join(f"`{m}`" for m in names[:limit])
+    return f"_{label} ({len(names)}, not gated):_ {joined}{suffix}"
 
 
 def render_markdown(result: ComparisonResult) -> str:
@@ -841,8 +860,7 @@ def render_markdown(result: ComparisonResult) -> str:
     ]
 
     if regressions:
-        lines.append("### Regressions")
-        lines.append("")
+        lines.extend(["### Regressions", ""])
         for item in regressions:
             lines.append(
                 f"- `{item.name}`: {format_value(item.baseline, item.unit)} -> "
@@ -869,17 +887,9 @@ def render_markdown(result: ComparisonResult) -> str:
     if result.added_metrics or result.removed_metrics:
         lines.append("")
         if result.added_metrics:
-            lines.append(
-                f"_New metrics in candidate ({len(result.added_metrics)}, not gated):_ "
-                + ", ".join(f"`{m}`" for m in result.added_metrics[:10])
-                + (" ..." if len(result.added_metrics) > 10 else "")
-            )
+            lines.append(_format_metric_list("New metrics in candidate", result.added_metrics))
         if result.removed_metrics:
-            lines.append(
-                f"_Missing metrics from baseline ({len(result.removed_metrics)}, not gated):_ "
-                + ", ".join(f"`{m}`" for m in result.removed_metrics[:10])
-                + (" ..." if len(result.removed_metrics) > 10 else "")
-            )
+            lines.append(_format_metric_list("Missing metrics from baseline", result.removed_metrics))
 
     lines.append("")
     return "\n".join(lines)
@@ -891,190 +901,167 @@ def build_parser() -> argparse.ArgumentParser:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
-        "--save-baseline",
-        metavar="OUT_JSON",
+        "--save-baseline", metavar="OUT_JSON",
         help="Run the benchmark suite and save structured JSON metrics to OUT_JSON.",
     )
     mode.add_argument(
-        "--compare",
-        nargs=2,
-        metavar=("BASELINE_JSON", "CANDIDATE_JSON"),
+        "--compare", nargs=2, metavar=("BASELINE_JSON", "CANDIDATE_JSON"),
         help="Compare two saved benchmark JSON files and exit non-zero on regression.",
     )
     mode.add_argument(
-        "--run-and-compare",
-        metavar="BASELINE_JSON",
+        "--run-and-compare", metavar="BASELINE_JSON",
         help="Run the benchmark suite and immediately compare against BASELINE_JSON.",
     )
 
-    parser.add_argument(
-        "--suite",
-        choices=("all", "criterion", "throughput"),
-        default="all",
+    cmp_group = parser.add_argument_group("comparison and output")
+    cmp_group.add_argument(
+        "--suite", choices=("all", "criterion", "throughput"), default="all",
         help="Which benchmark suite(s) to run (default: all).",
     )
-    parser.add_argument(
-        "--max-regression-pct",
-        type=float,
-        default=15.0,
+    cmp_group.add_argument(
+        "--max-regression-pct", type=float, default=15.0,
         help="Maximum allowed regression percentage before failing (default: 15).",
     )
-    parser.add_argument(
-        "--p99-max-regression-pct",
-        type=float,
-        default=None,
+    cmp_group.add_argument(
+        "--p99-max-regression-pct", type=float,
         help="Optional separate max regression percentage for p99 latency metrics.",
     )
-    parser.add_argument(
-        "--min-criterion-delta-ns",
-        type=float,
-        default=0.0,
+    cmp_group.add_argument(
+        "--min-criterion-delta-ns", type=float, default=0.0,
         help="Ignore Criterion regressions whose absolute delta is below this many ns (default: 0).",
     )
-    parser.add_argument(
-        "--min-latency-delta-us",
-        type=float,
-        default=0.0,
+    cmp_group.add_argument(
+        "--min-latency-delta-us", type=float, default=0.0,
         help="Ignore p99 latency regressions whose absolute delta is below this many us (default: 0).",
     )
-    parser.add_argument(
-        "--markdown-out",
-        metavar="PATH",
+    cmp_group.add_argument(
+        "--markdown-out", metavar="PATH",
         help="Write the Markdown comparison summary to PATH (e.g. $GITHUB_STEP_SUMMARY).",
     )
-    parser.add_argument(
-        "--candidate-out",
-        metavar="PATH",
+    cmp_group.add_argument(
+        "--candidate-out", metavar="PATH",
         help="With --run-and-compare, also persist the candidate JSON report to PATH.",
     )
 
-    # Paths & build options
-    parser.add_argument(
-        "--repo-root",
-        default=str(default_repo_root()),
+    paths_group = parser.add_argument_group("paths and build")
+    paths_group.add_argument(
+        "--repo-root", default=str(default_repo_root()),
         help="Path to the ember repository checkout (default: parent of bench/).",
     )
-    parser.add_argument(
+    paths_group.add_argument(
         "--target-dir",
-        default=None,
         help="Cargo target directory override (default: $CARGO_TARGET_DIR or <repo>/target).",
     )
-    parser.add_argument(
-        "--server-bin",
-        default=None,
-        help="Path to ember-server release binary.",
-    )
-    parser.add_argument(
-        "--cli-bin",
-        default=None,
-        help="Path to ember-cli release binary.",
-    )
-    parser.add_argument(
-        "--no-build",
-        action="store_true",
+    paths_group.add_argument("--server-bin", help="Path to ember-server release binary.")
+    paths_group.add_argument("--cli-bin", help="Path to ember-cli release binary.")
+    paths_group.add_argument(
+        "--no-build", action="store_true",
         help="Do not automatically build release binaries if missing.",
     )
 
-    # Criterion options
-    parser.add_argument(
-        "--criterion-packages",
-        nargs="+",
-        default=list(DEFAULT_CRITERION_PACKAGES),
+    crit_group = parser.add_argument_group("criterion")
+    crit_group.add_argument(
+        "--criterion-packages", nargs="+", default=list(DEFAULT_CRITERION_PACKAGES),
         help="Cargo packages to run Criterion benchmarks for (default: emberkv-core ember-protocol).",
     )
-    parser.add_argument(
+    crit_group.add_argument(
         "--criterion-dir",
-        default=None,
-        help="Directory for Criterion output (default: fresh temporary directory per run).",
+        help=(
+            "Directory for Criterion output (default: fresh temporary directory per run; "
+            "reusing an existing directory without --parse-criterion-only may include stale files)."
+        ),
     )
-    parser.add_argument(
-        "--parse-criterion-only",
-        action="store_true",
+    crit_group.add_argument(
+        "--parse-criterion-only", action="store_true",
         help="Parse existing estimates.json under --criterion-dir (or target/criterion) without running cargo bench.",
     )
-    parser.add_argument(
-        "--criterion-filter",
-        default=None,
-        help="Optional regex filter forwarded to Criterion.",
-    )
-    parser.add_argument(
-        "--criterion-sample-size",
-        type=int,
-        default=50,
+    crit_group.add_argument("--criterion-filter", help="Optional regex filter forwarded to Criterion.")
+    crit_group.add_argument(
+        "--criterion-sample-size", type=int, default=50,
         help="Criterion --sample-size (default: 50).",
     )
-    parser.add_argument(
-        "--criterion-warm-up-secs",
-        type=float,
-        default=1.0,
+    crit_group.add_argument(
+        "--criterion-warm-up-secs", type=float, default=1.0,
         help="Criterion --warm-up-time in seconds (default: 1.0).",
     )
-    parser.add_argument(
-        "--criterion-measurement-secs",
-        type=float,
-        default=2.0,
+    crit_group.add_argument(
+        "--criterion-measurement-secs", type=float, default=2.0,
         help="Criterion --measurement-time in seconds (default: 2.0).",
     )
 
-    # Throughput options
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=0,
+    tp_group = parser.add_argument_group("throughput")
+    tp_group.add_argument(
+        "--port", type=int, default=0,
         help="TCP port for local ember-server (0 picks a free ephemeral port; default: 0).",
     )
-    parser.add_argument(
-        "--shards",
-        type=int,
-        default=None,
-        help="Optional --shards count passed to ember-server.",
-    )
-    parser.add_argument(
-        "--clients",
-        type=int,
-        default=16,
+    tp_group.add_argument("--shards", type=int, help="Optional --shards count passed to ember-server.")
+    tp_group.add_argument(
+        "--clients", type=int, default=16,
         help="Concurrent clients for ember-cli benchmark (default: 16).",
     )
-    parser.add_argument(
-        "--data-size",
-        type=int,
-        default=64,
+    tp_group.add_argument(
+        "--data-size", type=int, default=64,
         help="Payload size in bytes for ember-cli benchmark (default: 64).",
     )
-    parser.add_argument(
-        "--requests-p1",
-        type=int,
-        default=50_000,
+    tp_group.add_argument(
+        "--requests-p1", type=int, default=50_000,
         help="Requests per round for P=1 benchmark (default: 50000).",
     )
-    parser.add_argument(
-        "--requests-p16",
-        type=int,
-        default=200_000,
+    tp_group.add_argument(
+        "--requests-p16", type=int, default=200_000,
         help="Requests per round for P=16 benchmark (default: 200000).",
     )
-    parser.add_argument(
-        "--rounds",
-        type=int,
-        default=3,
+    tp_group.add_argument(
+        "--rounds", type=int, default=3,
         help="Rounds per workload; median ops/sec and p99 are recorded (default: 3).",
     )
 
     return parser
 
 
+def _validate_args(args: argparse.Namespace) -> None:
+    non_negative_floats = [
+        ("--max-regression-pct", args.max_regression_pct),
+        ("--min-criterion-delta-ns", args.min_criterion_delta_ns),
+        ("--min-latency-delta-us", args.min_latency_delta_us),
+    ]
+    if args.p99_max_regression_pct is not None:
+        non_negative_floats.append(("--p99-max-regression-pct", args.p99_max_regression_pct))
+    for flag, val in non_negative_floats:
+        _require_non_negative_finite(flag, val)
+
+    for flag, val in (
+        ("--criterion-warm-up-secs", args.criterion_warm_up_secs),
+        ("--criterion-measurement-secs", args.criterion_measurement_secs),
+    ):
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"{flag} must be a finite positive number, got {val!r}")
+
+    positive_ints = [
+        ("--rounds", args.rounds),
+        ("--clients", args.clients),
+        ("--requests-p1", args.requests_p1),
+        ("--requests-p16", args.requests_p16),
+        ("--criterion-sample-size", args.criterion_sample_size),
+    ]
+    if args.shards is not None:
+        positive_ints.append(("--shards", args.shards))
+    for flag, val in positive_ints:
+        if val < 1:
+            raise ValueError(f"{flag} must be >= 1, got {val}")
+
+    if args.port < 0:
+        raise ValueError(f"--port must be >= 0, got {args.port}")
+    if args.data_size < 0:
+        raise ValueError(f"--data-size must be >= 0, got {args.data_size}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.max_regression_pct < 0:
-        print("error: --max-regression-pct must be non-negative", file=sys.stderr)
-        return 2
-    if args.rounds < 1:
-        print("error: --rounds must be >= 1", file=sys.stderr)
-        return 2
-
     try:
+        _validate_args(args)
         if args.save_baseline:
             report = collect_report(args)
             out_path = Path(args.save_baseline)

@@ -1,6 +1,6 @@
 //! Shared Tokio runtime, TLS configuration, and connection helpers.
 //!
-//! Centralises runtime creation, TLS preparation (caching the compiled
+//! Centralizes runtime creation, TLS preparation (caching the compiled
 //! `rustls::ClientConfig` across workers and cluster nodes), connecting via
 //! `ember_client::Client::connect_with_config`, and `AUTH` handshakes.
 
@@ -123,6 +123,27 @@ impl std::fmt::Debug for AuthCredentials {
     }
 }
 
+async fn connect_and_authenticate(
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    config: &ClientConfig,
+) -> Result<Client, ClientError> {
+    let mut conn = Client::connect_with_config(host, port, config).await?;
+    if let Some(pw) = password {
+        let res = match username {
+            Some(user) => conn.auth_user(user, pw).await,
+            None => conn.auth(pw).await,
+        };
+        if let Err(e) = res {
+            conn.disconnect().await;
+            return Err(e);
+        }
+    }
+    Ok(conn)
+}
+
 /// Connects using `config` and authenticates if `password` is provided.
 ///
 /// Disconnects cleanly if authentication fails so callers never leak a
@@ -133,14 +154,7 @@ pub(crate) async fn connect_raw(
     password: Option<&str>,
     config: &ClientConfig,
 ) -> Result<Client, ClientError> {
-    let mut conn = Client::connect_with_config(host, port, config).await?;
-    if let Some(pw) = password {
-        if let Err(e) = conn.auth(pw).await {
-            conn.disconnect().await;
-            return Err(e);
-        }
-    }
-    Ok(conn)
+    connect_and_authenticate(host, port, None, password, config).await
 }
 
 /// Connects using `config` and authenticates with `auth` if provided.
@@ -155,18 +169,9 @@ pub(crate) async fn connect_raw_with_auth(
     auth: Option<&AuthCredentials>,
     config: &ClientConfig,
 ) -> Result<Client, ClientError> {
-    let mut conn = Client::connect_with_config(host, port, config).await?;
-    if let Some(creds) = auth {
-        let res = match creds.username() {
-            Some(user) => conn.auth_user(user, creds.password()).await,
-            None => conn.auth(creds.password()).await,
-        };
-        if let Err(e) = res {
-            conn.disconnect().await;
-            return Err(e);
-        }
-    }
-    Ok(conn)
+    let username = auth.and_then(AuthCredentials::username);
+    let password = auth.map(AuthCredentials::password);
+    connect_and_authenticate(host, port, username, password, config).await
 }
 
 /// Connects to `host:port`, authenticates if needed, and prints a formatted
@@ -190,6 +195,34 @@ pub(crate) async fn connect_and_auth(
             eprintln!("{}", msg.red());
             ExitCode::FAILURE
         })
+}
+
+/// Connects, sends one command, prints the formatted response, and disconnects.
+pub(crate) async fn exec_oneshot(
+    host: &str,
+    port: u16,
+    password: Option<&str>,
+    tls: Option<&TlsClientConfig>,
+    command: &[String],
+) -> ExitCode {
+    let mut conn = match connect_and_auth(host, port, password, tls).await {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+
+    let exit_code = match conn.send(command).await {
+        Ok(frame) => {
+            println!("{}", crate::format::format_response(&frame));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{}", format!("error: {e}").red());
+            ExitCode::FAILURE
+        }
+    };
+
+    conn.disconnect().await;
+    exit_code
 }
 
 #[cfg(test)]

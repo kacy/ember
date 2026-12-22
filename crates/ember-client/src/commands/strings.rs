@@ -29,11 +29,7 @@ impl Client {
         value: impl AsRef<[u8]>,
         seconds: u64,
     ) -> Result<(), ClientError> {
-        let cmd = Cmd::with_capacity(b"SETEX", 3)
-            .arg(key)
-            .display_arg(seconds)
-            .arg(value)
-            .build();
+        let cmd = frame_builder::cmd_key_display_arg(b"SETEX", key, seconds, value);
         decode::ok(self.send_frame(cmd).await?)
     }
 
@@ -44,11 +40,7 @@ impl Client {
         value: impl AsRef<[u8]>,
         millis: u64,
     ) -> Result<(), ClientError> {
-        let cmd = Cmd::with_capacity(b"PSETEX", 3)
-            .arg(key)
-            .display_arg(millis)
-            .arg(value)
-            .build();
+        let cmd = frame_builder::cmd_key_display_arg(b"PSETEX", key, millis, value);
         decode::ok(self.send_frame(cmd).await?)
     }
 
@@ -59,11 +51,7 @@ impl Client {
         key: &str,
         value: impl AsRef<[u8]>,
     ) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"SET", 3)
-            .arg(key)
-            .arg(value)
-            .static_arg(b"NX")
-            .build();
+        let cmd = frame_builder::cmd_set_cond(key, value, b"NX");
         decode::ok_or_null(self.send_frame(cmd).await?)
     }
 
@@ -74,11 +62,7 @@ impl Client {
         key: &str,
         value: impl AsRef<[u8]>,
     ) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"SET", 3)
-            .arg(key)
-            .arg(value)
-            .static_arg(b"XX")
-            .build();
+        let cmd = frame_builder::cmd_set_cond(key, value, b"XX");
         decode::ok_or_null(self.send_frame(cmd).await?)
     }
 
@@ -96,34 +80,21 @@ impl Client {
         key: &str,
         option: Option<GetExOption>,
     ) -> Result<Option<Bytes>, ClientError> {
-        let cmd = match option {
-            None => frame_builder::cmd2(b"GETEX", key),
-            Some(GetExOption::Ex(secs)) => Cmd::with_capacity(b"GETEX", 3)
-                .arg(key)
-                .static_arg(b"EX")
-                .display_arg(secs)
-                .build(),
-            Some(GetExOption::Px(ms)) => Cmd::with_capacity(b"GETEX", 3)
-                .arg(key)
-                .static_arg(b"PX")
-                .display_arg(ms)
-                .build(),
-            Some(GetExOption::ExAt(ts)) => Cmd::with_capacity(b"GETEX", 3)
-                .arg(key)
-                .static_arg(b"EXAT")
-                .display_arg(ts)
-                .build(),
-            Some(GetExOption::PxAt(ts_ms)) => Cmd::with_capacity(b"GETEX", 3)
-                .arg(key)
-                .static_arg(b"PXAT")
-                .display_arg(ts_ms)
-                .build(),
-            Some(GetExOption::Persist) => Cmd::with_capacity(b"GETEX", 2)
-                .arg(key)
-                .static_arg(b"PERSIST")
-                .build(),
+        let extra = match option {
+            None => 1,
+            Some(GetExOption::Persist) => 2,
+            Some(_) => 3,
         };
-        decode::optional_bytes(self.send_frame(cmd).await?)
+        let mut cmd = Cmd::with_capacity(b"GETEX", extra).arg(key);
+        match option {
+            None => {}
+            Some(GetExOption::Ex(v)) => cmd = cmd.static_arg(b"EX").display_arg(v),
+            Some(GetExOption::Px(v)) => cmd = cmd.static_arg(b"PX").display_arg(v),
+            Some(GetExOption::ExAt(v)) => cmd = cmd.static_arg(b"EXAT").display_arg(v),
+            Some(GetExOption::PxAt(v)) => cmd = cmd.static_arg(b"PXAT").display_arg(v),
+            Some(GetExOption::Persist) => cmd = cmd.static_arg(b"PERSIST"),
+        }
+        decode::optional_bytes(self.send_frame(cmd.build()).await?)
     }
 
     /// Returns the substring of the string at `key` between `start` and `end`
@@ -134,11 +105,7 @@ impl Client {
         start: i64,
         end: i64,
     ) -> Result<Bytes, ClientError> {
-        let cmd = Cmd::with_capacity(b"GETRANGE", 3)
-            .arg(key)
-            .display_arg(start)
-            .display_arg(end)
-            .build();
+        let cmd = frame_builder::cmd_key_range(b"GETRANGE", key, start, end);
         decode::bulk_bytes(self.send_frame(cmd).await?, "GETRANGE")
     }
 
@@ -150,11 +117,7 @@ impl Client {
         offset: usize,
         value: impl AsRef<[u8]>,
     ) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"SETRANGE", 3)
-            .arg(key)
-            .display_arg(offset)
-            .arg(value)
-            .build();
+        let cmd = frame_builder::cmd_key_display_arg(b"SETRANGE", key, offset, value);
         decode::integer(self.send_frame(cmd).await?)
     }
 
@@ -198,28 +161,19 @@ impl Client {
 
     /// Increments the integer stored at `key` by `delta`. Returns the new value.
     pub async fn incrby(&mut self, key: &str, delta: i64) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"INCRBY", 2)
-            .arg(key)
-            .display_arg(delta)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"INCRBY", key, delta);
         decode::integer(self.send_frame(cmd).await?)
     }
 
     /// Decrements the integer stored at `key` by `delta`. Returns the new value.
     pub async fn decrby(&mut self, key: &str, delta: i64) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"DECRBY", 2)
-            .arg(key)
-            .display_arg(delta)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"DECRBY", key, delta);
         decode::integer(self.send_frame(cmd).await?)
     }
 
     /// Increments the float stored at `key` by `delta`. Returns the new value.
     pub async fn incr_by_float(&mut self, key: &str, delta: f64) -> Result<f64, ClientError> {
-        let cmd = Cmd::with_capacity(b"INCRBYFLOAT", 2)
-            .arg(key)
-            .display_arg(delta)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"INCRBYFLOAT", key, delta);
         decode::float_f64(self.send_frame(cmd).await?)
     }
 
@@ -233,9 +187,7 @@ impl Client {
 
     /// Sets multiple key-value pairs atomically.
     pub async fn mset<V: AsRef<[u8]>>(&mut self, pairs: &[(&str, V)]) -> Result<(), ClientError> {
-        let cmd = Cmd::with_capacity(b"MSET", pairs.len().saturating_mul(2))
-            .kv_args(pairs)
-            .build();
+        let cmd = frame_builder::cmd_pairs(b"MSET", pairs);
         decode::ok(self.send_frame(cmd).await?)
     }
 
@@ -245,9 +197,7 @@ impl Client {
         &mut self,
         pairs: &[(&str, V)],
     ) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"MSETNX", pairs.len().saturating_mul(2))
-            .kv_args(pairs)
-            .build();
+        let cmd = frame_builder::cmd_pairs(b"MSETNX", pairs);
         decode::bool_flag(self.send_frame(cmd).await?)
     }
 }

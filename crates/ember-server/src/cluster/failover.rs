@@ -123,8 +123,8 @@ impl ClusterCoordinator {
         // Reload offset in case incremental records were applied during sleep.
         let offset = self.repl_offset.load(Ordering::Acquire);
 
-        // Re-read cluster state — the primary may have recovered during our
-        // sleep, or another replica may already have taken over its slots.
+        // Re-read cluster state because the primary may have recovered during
+        // our sleep, or another replica may already have taken over its slots.
         let (epoch, voters, still_failed) = {
             let state = self.read_state();
             let epoch = state.config_epoch.saturating_add(round);
@@ -197,7 +197,7 @@ impl ClusterCoordinator {
         // Wait for promotion or timeout.
         let _ = tokio::time::timeout(Duration::from_secs(ELECTION_TIMEOUT_SECS), notified).await;
 
-        // Timed out without quorum — clear election state.
+        // Timed out without quorum; clear election state.
         let mut guard = self.lock_election();
         match *guard {
             Some(ref e) if e.inner.epoch == epoch && !e.inner.is_promoted() => {
@@ -255,63 +255,8 @@ impl ClusterCoordinator {
             return;
         }
 
-        {
-            let mut votes = self.lock_failover_votes();
-            if let Some((chosen, at)) = votes.get(&failed_primary) {
-                if *chosen != candidate && at.elapsed() < cooldown {
-                    debug!(
-                        "election: voted for {} to replace {}; not voting for {}",
-                        chosen.short(),
-                        failed_primary.short(),
-                        candidate.short()
-                    );
-                    return;
-                }
-            }
-            {
-                let mut state = self.write_state();
-                // as in Redis Cluster, only a primary serving slots votes, only
-                // for a known replica of the failed primary, and only while that
-                // primary is still a failed primary owning at least one slot
-                let is_voter = state.voting_primaries().any(|n| n.id == self.local_id);
-                let primary_failed = state.nodes.get(&failed_primary).is_some_and(|primary| {
-                    primary.flags.fail
-                        && primary.role == NodeRole::Primary
-                        && !state.slot_map.slots_for_node(failed_primary).is_empty()
-                });
-                let replicates_failed = state
-                    .nodes
-                    .get(&candidate)
-                    .is_some_and(|c| c.replicates == Some(failed_primary));
-                if !(is_voter && primary_failed && replicates_failed) {
-                    debug!(
-                        "election: not voting for {}; this node doesn't vote, or the \
-                         candidate isn't a replica of {}, which isn't a failed slot-owning primary",
-                        candidate.short(),
-                        failed_primary.short()
-                    );
-                    return;
-                }
-                // a request far ahead of every epoch seen here would use up the
-                // epochs that later elections need
-                if epoch > state.config_epoch.saturating_add(MAX_VOTE_EPOCH_AHEAD) {
-                    debug!(
-                        "election: not voting in epoch {epoch}, far past the current {}",
-                        state.config_epoch
-                    );
-                    return;
-                }
-                // one vote per epoch
-                if epoch <= state.last_vote_epoch {
-                    debug!(
-                        "election: already voted in epoch {} (requested {epoch}); ignoring",
-                        state.last_vote_epoch
-                    );
-                    return;
-                }
-                state.last_vote_epoch = epoch;
-            }
-            votes.insert(failed_primary, (candidate, Instant::now()));
+        if !self.try_record_vote(candidate, failed_primary, epoch, cooldown) {
+            return;
         }
 
         // The vote must reach disk before it is granted, so a restart can't
@@ -331,6 +276,76 @@ impl ClusterCoordinator {
 
         let grant = self.lock_gossip().vote_granted(candidate, epoch);
         self.send_direct(grant).await;
+    }
+
+    /// Validates voter eligibility and records a vote in memory under the
+    /// `failover_votes -> state` lock order. Returns `true` if the vote was
+    /// recorded and should be persisted before granting.
+    fn try_record_vote(
+        &self,
+        candidate: NodeId,
+        failed_primary: NodeId,
+        epoch: u64,
+        cooldown: Duration,
+    ) -> bool {
+        let mut votes = self.lock_failover_votes();
+        if let Some((chosen, at)) = votes.get(&failed_primary) {
+            if *chosen != candidate && at.elapsed() < cooldown {
+                debug!(
+                    "election: voted for {} to replace {}; not voting for {}",
+                    chosen.short(),
+                    failed_primary.short(),
+                    candidate.short()
+                );
+                return false;
+            }
+        }
+
+        let mut state = self.write_state();
+        // As in Redis Cluster, only a primary serving slots votes, only for a
+        // known replica of the failed primary, and only while that primary is
+        // still a failed primary owning at least one slot.
+        let is_voter = state.voting_primaries().any(|n| n.id == self.local_id);
+        let primary_failed = state.nodes.get(&failed_primary).is_some_and(|primary| {
+            primary.flags.fail
+                && primary.role == NodeRole::Primary
+                && !state.slot_map.slots_for_node(failed_primary).is_empty()
+        });
+        let replicates_failed = state
+            .nodes
+            .get(&candidate)
+            .is_some_and(|c| c.replicates == Some(failed_primary));
+        if !(is_voter && primary_failed && replicates_failed) {
+            debug!(
+                "election: not voting for {}; this node doesn't vote, or the \
+                 candidate isn't a replica of {}, which isn't a failed slot-owning primary",
+                candidate.short(),
+                failed_primary.short()
+            );
+            return false;
+        }
+        // A request far ahead of every epoch seen here would use up the
+        // epochs that later elections need.
+        if epoch > state.config_epoch.saturating_add(MAX_VOTE_EPOCH_AHEAD) {
+            debug!(
+                "election: not voting in epoch {epoch}, far past the current {}",
+                state.config_epoch
+            );
+            return false;
+        }
+        // One vote per epoch.
+        if epoch <= state.last_vote_epoch {
+            debug!(
+                "election: already voted in epoch {} (requested {epoch}); ignoring",
+                state.last_vote_epoch
+            );
+            return false;
+        }
+
+        state.last_vote_epoch = epoch;
+        drop(state);
+        votes.insert(failed_primary, (candidate, Instant::now()));
+        true
     }
 
     /// Handles an incoming `VoteGranted` gossip event.

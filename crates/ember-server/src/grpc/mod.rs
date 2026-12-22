@@ -9,7 +9,7 @@
 // tonic's Status is large, and it is the error type every handler returns
 #![allow(clippy::result_large_err)]
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::connection::exec::ExecCtx;
 use crate::pubsub::PubSubManager;
 use crate::server::ServerContext;
-use crate::session::{AclAuditContext, Session};
+use crate::session::{AclAuditContext, PeerAddr, Session};
 use crate::slowlog::SlowLog;
 
 pub mod proto {
@@ -83,7 +83,12 @@ impl EmberService {
     /// execution path as a RESP command: size limits, ACL, cluster slot and
     /// replica checks, keyspace notifications, metrics and the slowlog. An
     /// error reply becomes a gRPC status.
-    pub(super) async fn run(&self, session: &Session, cmd: Command) -> Result<Frame, Status> {
+    pub(super) async fn run(
+        &self,
+        session: &Session,
+        peer: Option<SocketAddr>,
+        cmd: Command,
+    ) -> Result<Frame, Status> {
         let cx = ExecCtx {
             engine: &self.engine,
             ctx: &self.ctx,
@@ -95,7 +100,7 @@ impl EmberService {
             ctx: &self.ctx,
             context: "grpc",
             client_id: 0,
-            peer_addr: "",
+            peer_addr: PeerAddr::Socket(peer),
         };
         let frame =
             crate::connection::dispatch::run_command(cmd, &cx, &mut false, 0, session, audit).await;
@@ -122,22 +127,19 @@ impl EmberService {
         to_cmd: impl FnOnce(T) -> Result<Command, Status>,
     ) -> Result<Frame, Status> {
         let session = session_of(&request);
+        let peer = request.remote_addr();
         let cmd = to_cmd(request.into_inner())?;
-        self.run(&session, cmd).await
+        self.run(&session, peer, cmd).await
     }
 
     /// Checks that the caller may run `cmd`, for handlers that answer from
     /// server state instead of running the command.
     pub(super) fn authorize<T>(&self, request: &Request<T>, cmd: &Command) -> Result<(), Status> {
-        let peer_str = request
-            .remote_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_default();
         let audit = AclAuditContext {
             ctx: &self.ctx,
             context: "grpc",
             client_id: 0,
-            peer_addr: &peer_str,
+            peer_addr: PeerAddr::Socket(request.remote_addr()),
         };
         match session_of(request).check_audited(cmd, audit) {
             Some(Frame::Error(msg)) => Err(error_status(msg)),
@@ -260,12 +262,11 @@ impl tonic::service::Interceptor for AuthInterceptor {
         let now = Instant::now();
         self.failures.check_lockout(peer_key, max_failures, now)?;
 
-        let peer_str = req.remote_addr().map(|a| a.to_string()).unwrap_or_default();
         let audit = AclAuditContext {
             ctx: &self.ctx,
             context: "grpc",
             client_id: 0,
-            peer_addr: &peer_str,
+            peer_addr: PeerAddr::Socket(req.remote_addr()),
         };
         let header = |name| req.metadata().get(name).and_then(|v| v.to_str().ok());
         let auth_result = match (header("username"), header("authorization")) {
@@ -561,5 +562,62 @@ mod tests {
         assert!(tracker
             .check_lockout(peer, 3, t0 + GRPC_AUTH_FAILURE_WINDOW)
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_records_peer_addr_in_acl_log_on_denial() {
+        let mut acl_state = crate::acl::AclState::new(None);
+        acl_state
+            .set_user(
+                "reader",
+                &[
+                    "on".into(),
+                    ">secret".into(),
+                    "+get".into(),
+                    "allkeys".into(),
+                ],
+            )
+            .unwrap();
+        let acl = Arc::new(crate::acl::Acl::new(acl_state));
+        let ctx = ServerContext::test_default(Arc::clone(&acl));
+        let engine = Engine::new(1);
+        let slow_log = Arc::new(SlowLog::new(crate::slowlog::SlowLogConfig::default()));
+        let pubsub = Arc::new(PubSubManager::new());
+        let svc = EmberService::new(engine, Arc::clone(&ctx), slow_log, pubsub);
+
+        let peer: SocketAddr = "10.1.2.3:4567".parse().unwrap();
+        let login_audit = AclAuditContext {
+            ctx: &ctx,
+            context: "grpc",
+            client_id: 0,
+            peer_addr: PeerAddr::Socket(Some(peer)),
+        };
+        let session = Session::login_audited("reader", "secret", login_audit).unwrap();
+
+        let status = svc
+            .run(
+                &session,
+                Some(peer),
+                Command::Set {
+                    key: "k".into(),
+                    value: bytes::Bytes::from_static(b"v"),
+                    expire: None,
+                    nx: false,
+                    xx: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+
+        let entries = acl.read().unwrap().log_entries(None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].context, "grpc");
+        assert_eq!(entries[0].username, "reader");
+        assert!(
+            entries[0].client_info.contains("addr=10.1.2.3:4567"),
+            "expected peer addr in ACL LOG client_info, got: {}",
+            entries[0].client_info
+        );
     }
 }

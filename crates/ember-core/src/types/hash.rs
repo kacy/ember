@@ -11,7 +11,7 @@
 //! [num_fields: u16][{name_len: u16, name: bytes, val_len: u32, val: bytes}...]
 //! ```
 //!
-//! All reads use checked accessors — a truncated or corrupt buffer causes
+//! All reads use checked accessors, so a truncated or corrupt buffer causes
 //! iteration to stop gracefully rather than panic.
 
 use std::collections::HashMap;
@@ -188,7 +188,7 @@ impl HashValue {
                         return false;
                     }
                 }
-                // New field — append in place.
+                // New field: append in place.
                 let name_bytes = field_str.as_bytes();
                 let name_len = name_bytes.len() as u16;
                 let val_len = value.len() as u32;
@@ -290,6 +290,33 @@ impl HashValue {
         }
     }
 
+    /// Computes `(per_field_overhead, promotion_cost)` for adding `added_count`
+    /// fields when `force_full` indicates an entry cannot stay in packed layout.
+    fn insert_overhead(
+        current: Option<&Self>,
+        added_count: usize,
+        force_full: bool,
+    ) -> (usize, usize) {
+        let (cur_len, is_packed) = match current {
+            Some(h) => (h.len(), h.is_packed()),
+            None => (0, true),
+        };
+        let will_be_full =
+            !is_packed || force_full || cur_len.saturating_add(added_count) > COMPACT_THRESHOLD;
+        let per_field = if will_be_full {
+            HASHMAP_ENTRY_OVERHEAD
+        } else {
+            PACKED_HASH_ENTRY_OVERHEAD
+        };
+        let promotion = if is_packed && will_be_full {
+            HASHMAP_BASE_OVERHEAD
+                + cur_len.saturating_mul(HASHMAP_ENTRY_OVERHEAD - PACKED_HASH_ENTRY_OVERHEAD)
+        } else {
+            0
+        };
+        (per_field, promotion)
+    }
+
     /// Estimates worst-case memory increase for inserting `fields` into a hash
     /// (or into a new empty hash when `current` is `None`). Accounts for full
     /// map overhead and packed-to-full promotion.
@@ -297,25 +324,9 @@ impl HashValue {
         current: Option<&Self>,
         fields: &[(String, Bytes)],
     ) -> usize {
-        let (cur_len, is_packed) = match current {
-            Some(h) => (h.len(), h.is_packed()),
-            None => (0, true),
-        };
-        let will_be_full = !is_packed
-            || cur_len.saturating_add(fields.len()) > COMPACT_THRESHOLD
-            || fields.iter().any(|(f, v)| !fits_packed(f, v));
-
-        let per_field_overhead = if will_be_full {
-            HASHMAP_ENTRY_OVERHEAD
-        } else {
-            PACKED_HASH_ENTRY_OVERHEAD
-        };
-        let promotion_cost = if is_packed && will_be_full {
-            HASHMAP_BASE_OVERHEAD
-                + cur_len.saturating_mul(HASHMAP_ENTRY_OVERHEAD - PACKED_HASH_ENTRY_OVERHEAD)
-        } else {
-            0
-        };
+        let force_full = fields.iter().any(|(f, v)| !fits_packed(f, v));
+        let (per_field_overhead, promotion_cost) =
+            Self::insert_overhead(current, fields.len(), force_full);
         let fields_cost: usize = fields.iter().fold(0usize, |acc, (f, v)| {
             acc.saturating_add(f.len())
                 .saturating_add(v.len())
@@ -331,24 +342,8 @@ impl HashValue {
         field: &str,
         max_val_len: usize,
     ) -> usize {
-        let (cur_len, is_packed) = match current {
-            Some(h) => (h.len(), h.is_packed()),
-            None => (0, true),
-        };
-        let will_be_full = !is_packed
-            || cur_len.saturating_add(1) > COMPACT_THRESHOLD
-            || field.len() > usize::from(u16::MAX);
-        let per_field_overhead = if will_be_full {
-            HASHMAP_ENTRY_OVERHEAD
-        } else {
-            PACKED_HASH_ENTRY_OVERHEAD
-        };
-        let promotion_cost = if is_packed && will_be_full {
-            HASHMAP_BASE_OVERHEAD
-                + cur_len.saturating_mul(HASHMAP_ENTRY_OVERHEAD - PACKED_HASH_ENTRY_OVERHEAD)
-        } else {
-            0
-        };
+        let (per_field_overhead, promotion_cost) =
+            Self::insert_overhead(current, 1, field.len() > usize::from(u16::MAX));
         promotion_cost
             .saturating_add(field.len())
             .saturating_add(max_val_len)
@@ -451,108 +446,43 @@ impl HashValue {
         if self.is_empty() {
             return Some(Vec::new());
         }
-        const ENTRY_OVERHEAD: usize = std::mem::size_of::<(String, Option<Bytes>)>();
-        let mut rng = rand::rng();
         match &self.0 {
-            HashRepr::Full(full) => {
-                let len = full.map.len();
-                let pick = |idx: usize, include_val: bool| {
+            HashRepr::Full(full) => sample_rand_fields(
+                full.map.len(),
+                count,
+                with_values,
+                max_bytes,
+                |idx| full.map.get_index(idx).map(|(f, v)| (f.len(), v.len())),
+                |idx, include_val| {
                     full.map.get_index(idx).map(|(f, v)| {
                         (
                             f.to_string(),
                             if include_val { Some(v.clone()) } else { None },
                         )
                     })
-                };
-                match count {
-                    None => Some(pick(rng.random_range(0..len), false).into_iter().collect()),
-                    Some(0) => Some(Vec::new()),
-                    Some(n) if n > 0 => {
-                        let n = (n as usize).min(len);
-                        Some(
-                            rand::seq::index::sample(&mut rng, len, n)
-                                .into_iter()
-                                .filter_map(|i| pick(i, with_values))
-                                .collect(),
-                        )
-                    }
-                    Some(n) => {
-                        let n = n.unsigned_abs() as usize;
-                        if n.saturating_mul(ENTRY_OVERHEAD) > max_bytes {
-                            return None;
-                        }
-                        let mut out = Vec::with_capacity(n.min(4096));
-                        let mut total_bytes = 0usize;
-                        for _ in 0..n {
-                            let idx = rng.random_range(0..len);
-                            if let Some((f, v)) = full.map.get_index(idx) {
-                                let item_bytes = ENTRY_OVERHEAD
-                                    .saturating_add(f.len())
-                                    .saturating_add(if with_values { v.len() } else { 0 });
-                                total_bytes = total_bytes.saturating_add(item_bytes);
-                                if total_bytes > max_bytes {
-                                    return None;
-                                }
-                                out.push((
-                                    f.to_string(),
-                                    if with_values { Some(v.clone()) } else { None },
-                                ));
-                            }
-                        }
-                        Some(out)
-                    }
-                }
-            }
+                },
+            ),
             HashRepr::Packed(buf) => {
                 let entries: SmallVec<[(&str, &[u8]); COMPACT_THRESHOLD]> =
                     PackedIter::new(buf).collect();
-                let len = entries.len();
-                if len == 0 {
-                    return Some(Vec::new());
-                }
-                let make = |(f, v): (&str, &[u8]), include_val: bool| {
-                    (
-                        f.to_owned(),
-                        if include_val {
-                            Some(Bytes::copy_from_slice(v))
-                        } else {
-                            None
-                        },
-                    )
-                };
-                match count {
-                    None => Some(vec![make(entries[rng.random_range(0..len)], false)]),
-                    Some(0) => Some(Vec::new()),
-                    Some(n) if n > 0 => {
-                        let n = (n as usize).min(len);
-                        Some(
-                            rand::seq::index::sample(&mut rng, len, n)
-                                .into_iter()
-                                .map(|i| make(entries[i], with_values))
-                                .collect(),
-                        )
-                    }
-                    Some(n) => {
-                        let n = n.unsigned_abs() as usize;
-                        if n.saturating_mul(ENTRY_OVERHEAD) > max_bytes {
-                            return None;
-                        }
-                        let mut out = Vec::with_capacity(n.min(4096));
-                        let mut total_bytes = 0usize;
-                        for _ in 0..n {
-                            let (f, v) = entries[rng.random_range(0..len)];
-                            let item_bytes = ENTRY_OVERHEAD
-                                .saturating_add(f.len())
-                                .saturating_add(if with_values { v.len() } else { 0 });
-                            total_bytes = total_bytes.saturating_add(item_bytes);
-                            if total_bytes > max_bytes {
-                                return None;
-                            }
-                            out.push(make((f, v), with_values));
-                        }
-                        Some(out)
-                    }
-                }
+                sample_rand_fields(
+                    entries.len(),
+                    count,
+                    with_values,
+                    max_bytes,
+                    |idx| Some((entries[idx].0.len(), entries[idx].1.len())),
+                    |idx, include_val| {
+                        let (f, v) = entries[idx];
+                        Some((
+                            f.to_owned(),
+                            if include_val {
+                                Some(Bytes::copy_from_slice(v))
+                            } else {
+                                None
+                            },
+                        ))
+                    },
+                )
             }
         }
     }
@@ -565,6 +495,61 @@ impl HashValue {
             out.insert(k.to_owned(), v);
         }
         out
+    }
+}
+
+/// Shared random-sampling loop for both `Full` and `Packed` hash layouts,
+/// checking the `max_bytes` reply budget before cloning on negative counts.
+fn sample_rand_fields(
+    len: usize,
+    count: Option<i64>,
+    with_values: bool,
+    max_bytes: usize,
+    sizes: impl Fn(usize) -> Option<(usize, usize)>,
+    pick: impl Fn(usize, bool) -> Option<(String, Option<Bytes>)>,
+) -> Option<Vec<(String, Option<Bytes>)>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    const ENTRY_OVERHEAD: usize = std::mem::size_of::<(String, Option<Bytes>)>();
+    let mut rng = rand::rng();
+    match count {
+        None => Some(pick(rng.random_range(0..len), false).into_iter().collect()),
+        Some(0) => Some(Vec::new()),
+        Some(n) if n > 0 => {
+            let n = (n as usize).min(len);
+            Some(
+                rand::seq::index::sample(&mut rng, len, n)
+                    .into_iter()
+                    .filter_map(|i| pick(i, with_values))
+                    .collect(),
+            )
+        }
+        Some(n) => {
+            let n = n.unsigned_abs() as usize;
+            if n.saturating_mul(ENTRY_OVERHEAD) > max_bytes {
+                return None;
+            }
+            let mut out = Vec::with_capacity(n.min(4096));
+            let mut total_bytes = 0usize;
+            for _ in 0..n {
+                let idx = rng.random_range(0..len);
+                let Some((f_len, v_len)) = sizes(idx) else {
+                    continue;
+                };
+                let item_bytes = ENTRY_OVERHEAD
+                    .saturating_add(f_len)
+                    .saturating_add(if with_values { v_len } else { 0 });
+                total_bytes = total_bytes.saturating_add(item_bytes);
+                if total_bytes > max_bytes {
+                    return None;
+                }
+                if let Some(item) = pick(idx, with_values) {
+                    out.push(item);
+                }
+            }
+            Some(out)
+        }
     }
 }
 
@@ -658,7 +643,7 @@ impl<'a> Iterator for HashBytesIter<'a> {
 
 /// Zero-copy iterator over the packed byte buffer.
 ///
-/// All reads use checked accessors — if a buffer is truncated or corrupt,
+/// All reads use checked accessors: if a buffer is truncated or corrupt,
 /// iteration stops gracefully rather than panicking. Because iteration may
 /// terminate early on malformed data, this iterator intentionally does NOT
 /// implement `ExactSizeIterator`.

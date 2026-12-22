@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::commands::{key_scan_frame, SetScanPage};
+use crate::commands::{scan_frame, SetScanPage};
 use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
@@ -95,13 +95,7 @@ impl Client {
         key: &str,
         count: Option<usize>,
     ) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = match count {
-            Some(n) => Cmd::with_capacity(b"SPOP", 2)
-                .arg(key)
-                .display_arg(n)
-                .build(),
-            None => frame_builder::cmd2(b"SPOP", key),
-        };
+        let cmd = frame_builder::cmd_key_opt_display(b"SPOP", key, count);
         decode::bytes_one_or_many(self.send_frame(cmd).await?, "SPOP")
     }
 
@@ -112,13 +106,7 @@ impl Client {
         key: &str,
         count: Option<i64>,
     ) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = match count {
-            Some(n) => Cmd::with_capacity(b"SRANDMEMBER", 2)
-                .arg(key)
-                .display_arg(n)
-                .build(),
-            None => frame_builder::cmd2(b"SRANDMEMBER", key),
-        };
+        let cmd = frame_builder::cmd_key_opt_display(b"SRANDMEMBER", key, count);
         decode::bytes_one_or_many(self.send_frame(cmd).await?, "SRANDMEMBER")
     }
 
@@ -186,7 +174,7 @@ impl Client {
         pattern: Option<&str>,
     ) -> Result<SetScanPage, ClientError> {
         let frame = self
-            .send_frame(key_scan_frame(b"SSCAN", key, cursor, count, pattern))
+            .send_frame(scan_frame(b"SSCAN", Some(key), cursor, count, pattern))
             .await?;
         decode::set_scan_page(frame)
     }

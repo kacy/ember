@@ -12,7 +12,7 @@ import unittest
 
 import grpc
 
-from ember import EmberClient, PipelineError
+from ember import EmberClient, EmberError, EmberPool, PipelineError, WrongTypeError
 from ember.proto.ember.v1 import ember_pb2
 
 TEST_ADDR = os.environ.get("EMBER_TEST_ADDR", "")
@@ -165,7 +165,7 @@ class TestLiveServerIntegration(unittest.TestCase):
                     received.append(evt)
                     if len(received) >= 2:
                         break
-            except grpc.RpcError:
+            except (EmberError, grpc.RpcError):
                 pass
 
         thread = threading.Thread(target=reader, daemon=True)
@@ -255,11 +255,56 @@ class TestLiveServerIntegration(unittest.TestCase):
         self.assertGreaterEqual(c.slowlog_len(), 0)
         self.assertIsInstance(c.slowlog_get(), list)
 
-        # Unary error handling
-        with self.assertRaises(grpc.RpcError):
+        # Unary typed error handling
+        with self.assertRaises(WrongTypeError) as wt_ctx:
             c.lpush("{py:p}:k", b"boom")
-        with self.assertRaises(grpc.RpcError):
+        self.assertEqual(wt_ctx.exception.code, grpc.StatusCode.FAILED_PRECONDITION)
+        self.assertIsInstance(wt_ctx.exception.__cause__, grpc.RpcError)
+
+        with self.assertRaises(EmberError) as nf_ctx:
             c.rename("{py:missing}:key", "{py:missing}:dst")
+        self.assertNotIsInstance(nf_ctx.exception, WrongTypeError)
+        self.assertEqual(nf_ctx.exception.code, grpc.StatusCode.NOT_FOUND)
+
+    def test_pool_concurrent_operations(self) -> None:
+        workers = 8
+        per_worker = 20
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        with EmberPool(TEST_ADDR, size=4) as pool:
+            self.assertEqual(len(pool), 4)
+            pool.client().flushdb()
+
+            def run_worker(worker_id: int) -> None:
+                try:
+                    for i in range(per_worker):
+                        key = f"py:pool:{worker_id}:{i}"
+                        val = f"v-{worker_id}-{i}".encode()
+                        self.assertTrue(pool.client().set(key, val))
+                        self.assertEqual(pool.client().get(key), val)
+                        pool.client().incr("py:pool:counter")
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    with lock:
+                        errors.append(exc)
+
+            threads = [
+                threading.Thread(target=run_worker, args=(w,)) for w in range(workers)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                pool.client().get("py:pool:counter"),
+                str(workers * per_worker).encode(),
+            )
+
+            # Typed error classification through pooled client
+            with self.assertRaises(WrongTypeError):
+                pool.client().lpush("py:pool:counter", b"x")
 
 
 if __name__ == "__main__":

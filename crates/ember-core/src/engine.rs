@@ -45,10 +45,13 @@ pub struct EngineConfig {
     pub shard_channel_buffer: usize,
 }
 
+/// Completion receiver for one shard's background snapshot task.
+pub type BgSaveReceiver = oneshot::Receiver<Result<(), String>>;
+
 /// The sharded engine. Owns handles to all shard tasks and routes requests by
 /// key hash.
 ///
-/// `Clone` is O(1) — the shard handle table is shared behind an `Arc`.
+/// `Clone` is O(1) because the shard handle table is shared behind an `Arc`.
 #[derive(Debug, Clone)]
 pub struct Engine {
     shards: Arc<[ShardHandle]>,
@@ -229,11 +232,8 @@ impl Engine {
     {
         let responses = self.broadcast(make_req).await?;
         for resp in responses {
-            match resp {
-                ShardResponse::Err(e) => return Err(BroadcastError::Command(e)),
-                ShardResponse::OutOfMemory => return Err(BroadcastError::OutOfMemory),
-                ShardResponse::WrongType => return Err(BroadcastError::WrongType),
-                _ => {}
+            if let Some(err) = response_error(resp) {
+                return Err(err);
             }
         }
         Ok(())
@@ -249,13 +249,11 @@ impl Engine {
     /// started so the caller can wait for them before starting another save.
     pub async fn start_background_snapshot(
         &self,
-    ) -> Result<
-        Vec<oneshot::Receiver<Result<(), String>>>,
-        (BroadcastError, Vec<oneshot::Receiver<Result<(), String>>>),
-    > {
+    ) -> Result<Vec<BgSaveReceiver>, (BroadcastError, Vec<BgSaveReceiver>)> {
         let shard_count = self.shards.len();
         let mut reply_rxs = Vec::with_capacity(shard_count);
         let mut done_rxs = Vec::with_capacity(shard_count);
+        let mut first_err = None;
 
         for shard in self.shards.iter() {
             let (done_tx, done_rx) = oneshot::channel();
@@ -270,42 +268,24 @@ impl Engine {
                     done_rxs.push(done_rx);
                 }
                 Err(e) => {
-                    let mut started = Vec::new();
-                    for (rx, done_rx) in reply_rxs.into_iter().zip(done_rxs) {
-                        if matches!(rx.await, Ok(ShardResponse::Ok)) {
-                            started.push(done_rx);
-                        }
-                    }
-                    return Err((BroadcastError::Shard(e), started));
+                    first_err = Some(BroadcastError::Shard(e));
+                    break;
                 }
             }
         }
 
-        let mut started = Vec::with_capacity(shard_count);
-        let mut first_err = None;
+        let mut started = Vec::with_capacity(reply_rxs.len());
         for (rx, done_rx) in reply_rxs.into_iter().zip(done_rxs) {
             match rx.await {
-                Ok(ShardResponse::Ok) => started.push(done_rx),
-                Ok(ShardResponse::Err(msg)) => {
-                    if first_err.is_none() {
-                        first_err = Some(BroadcastError::Command(msg));
+                Ok(resp) => {
+                    if let Some(err) = response_error(resp) {
+                        first_err.get_or_insert(err);
+                    } else {
+                        started.push(done_rx);
                     }
                 }
-                Ok(ShardResponse::OutOfMemory) => {
-                    if first_err.is_none() {
-                        first_err = Some(BroadcastError::OutOfMemory);
-                    }
-                }
-                Ok(ShardResponse::WrongType) => {
-                    if first_err.is_none() {
-                        first_err = Some(BroadcastError::WrongType);
-                    }
-                }
-                Ok(_) => started.push(done_rx),
                 Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(BroadcastError::Shard(ShardError::Unavailable));
-                    }
+                    first_err.get_or_insert(BroadcastError::Shard(ShardError::Unavailable));
                 }
             }
         }
@@ -322,22 +302,18 @@ impl Engine {
     /// Always waits for every shard to finish (never short-circuiting on the
     /// first error) so callers can safely clear in-progress state once this
     /// future resolves.
-    pub async fn wait_background_snapshots(
-        receivers: Vec<oneshot::Receiver<Result<(), String>>>,
-    ) -> Result<(), String> {
+    pub async fn wait_background_snapshots(receivers: Vec<BgSaveReceiver>) -> Result<(), String> {
         let mut first_err = None;
         for rx in receivers {
             match rx.await {
                 Ok(Ok(())) => {}
                 Ok(Err(msg)) => {
-                    if first_err.is_none() {
-                        first_err = Some(msg);
-                    }
+                    first_err.get_or_insert(msg);
                 }
                 Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some("ERR shard unavailable during background snapshot".into());
-                    }
+                    first_err.get_or_insert_with(|| {
+                        "ERR shard unavailable during background snapshot".into()
+                    });
                 }
             }
         }
@@ -453,6 +429,15 @@ fn shard_index(key: &str, shard_count: usize) -> usize {
         (hash as usize) & (shard_count - 1)
     } else {
         (hash % shard_count as u64) as usize
+    }
+}
+
+fn response_error(resp: ShardResponse) -> Option<BroadcastError> {
+    match resp {
+        ShardResponse::Err(e) => Some(BroadcastError::Command(e)),
+        ShardResponse::OutOfMemory => Some(BroadcastError::OutOfMemory),
+        ShardResponse::WrongType => Some(BroadcastError::WrongType),
+        _ => None,
     }
 }
 

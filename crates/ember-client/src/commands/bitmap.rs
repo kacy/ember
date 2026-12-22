@@ -13,14 +13,21 @@ fn bit_arg(bit: bool) -> &'static [u8] {
     }
 }
 
+fn with_bit_range(cmd: Cmd, range: Option<(i64, i64, BitUnit)>) -> Cmd {
+    match range {
+        Some((start, end, unit)) => cmd
+            .display_arg(start)
+            .display_arg(end)
+            .static_arg(unit.as_bytes()),
+        None => cmd,
+    }
+}
+
 impl Client {
     /// Returns the bit at `offset` in the string stored at `key` (`false` for
     /// 0 or missing keys, `true` for 1).
     pub async fn getbit(&mut self, key: &str, offset: u64) -> Result<bool, ClientError> {
-        let cmd = Cmd::with_capacity(b"GETBIT", 2)
-            .arg(key)
-            .display_arg(offset)
-            .build();
+        let cmd = frame_builder::cmd_key_display(b"GETBIT", key, offset);
         decode::bool_flag(self.send_frame(cmd).await?)
     }
 
@@ -47,15 +54,8 @@ impl Client {
         key: &str,
         range: Option<(i64, i64, BitUnit)>,
     ) -> Result<i64, ClientError> {
-        let cmd = match range {
-            Some((start, end, unit)) => Cmd::with_capacity(b"BITCOUNT", 4)
-                .arg(key)
-                .display_arg(start)
-                .display_arg(end)
-                .static_arg(unit.as_bytes())
-                .build(),
-            None => frame_builder::cmd2(b"BITCOUNT", key),
-        };
+        let extra = 1 + if range.is_some() { 3 } else { 0 };
+        let cmd = with_bit_range(Cmd::with_capacity(b"BITCOUNT", extra).arg(key), range).build();
         decode::integer(self.send_frame(cmd).await?)
     }
 
@@ -69,19 +69,14 @@ impl Client {
         bit: bool,
         range: Option<(i64, i64, BitUnit)>,
     ) -> Result<i64, ClientError> {
-        let cmd = match range {
-            Some((start, end, unit)) => Cmd::with_capacity(b"BITPOS", 5)
+        let extra = 2 + if range.is_some() { 3 } else { 0 };
+        let cmd = with_bit_range(
+            Cmd::with_capacity(b"BITPOS", extra)
                 .arg(key)
-                .static_arg(bit_arg(bit))
-                .display_arg(start)
-                .display_arg(end)
-                .static_arg(unit.as_bytes())
-                .build(),
-            None => Cmd::with_capacity(b"BITPOS", 2)
-                .arg(key)
-                .static_arg(bit_arg(bit))
-                .build(),
-        };
+                .static_arg(bit_arg(bit)),
+            range,
+        )
+        .build();
         decode::integer(self.send_frame(cmd).await?)
     }
 

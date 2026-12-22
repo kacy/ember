@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"strconv"
 
 	pb "github.com/kacy/ember-go/proto/ember/v1"
 	"google.golang.org/grpc"
@@ -81,6 +82,9 @@ func Dial(addr string, opts ...Option) (*Client, error) {
 
 // Close releases the underlying gRPC connection.
 func (c *Client) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
 	return c.conn.Close()
 }
 
@@ -179,4 +183,94 @@ func scoreMembersFromPB(members []*pb.ScoreMember) []ScoreMember {
 		result[i] = ScoreMember{Member: m.Member, Score: m.Score}
 	}
 	return result
+}
+
+func parseFloat(prefix, raw string) (float64, error) {
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: parse float %q: %w", prefix, raw, err)
+	}
+	return v, nil
+}
+
+func callRPC[Req, Resp any](
+	c *Client,
+	ctx context.Context,
+	fn func(context.Context, *Req, ...grpc.CallOption) (*Resp, error),
+	req *Req,
+) (*Resp, error) {
+	resp, err := fn(c.ctx(ctx), req)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	return resp, nil
+}
+
+func callInt[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.IntResponse, error), req *Req) (int64, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return 0, err
+	}
+	return resp.Value, nil
+}
+
+func callBool[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.BoolResponse, error), req *Req) (bool, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return false, err
+	}
+	return resp.Value, nil
+}
+
+func callBytes[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.GetResponse, error), req *Req) ([]byte, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Value, nil
+}
+
+func callArray[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.ArrayResponse, error), req *Req) ([][]byte, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Values, nil
+}
+
+func callKeys[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.KeysResponse, error), req *Req) ([]string, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Keys, nil
+}
+
+func callStatus[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.StatusResponse, error), req *Req) error {
+	_, err := callRPC(c, ctx, fn, req)
+	return err
+}
+
+func callStatusString[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.StatusResponse, error), req *Req) (string, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return "", err
+	}
+	return resp.Status, nil
+}
+
+func callOptInt[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.OptionalIntResponse, error), req *Req) (*int64, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Value, nil
+}
+
+func callFloat[Req any](c *Client, ctx context.Context, fn func(context.Context, *Req, ...grpc.CallOption) (*pb.FloatResponse, error), req *Req) (float64, error) {
+	resp, err := callRPC(c, ctx, fn, req)
+	if err != nil {
+		return 0, err
+	}
+	return parseFloat("ember", resp.Value)
 }

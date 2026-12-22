@@ -14,6 +14,7 @@ use super::{Command, LexBound, ScoreBound};
 
 mod cluster;
 mod hashes;
+mod hyperloglog;
 mod keys;
 mod lists;
 mod proto;
@@ -71,15 +72,14 @@ impl Command {
 
     #[inline(never)]
     fn from_frame_table(frames: &[Frame]) -> Result<Command, ProtocolError> {
-        // Command names are short ASCII keywords — uppercase on the stack to
+        // Command names are short ASCII keywords; uppercase on the stack to
         // avoid two heap allocations (extract_string + to_ascii_uppercase).
-        let mut upper = [0u8; MAX_KEYWORD_LEN];
-        let Some(name_upper) = try_uppercase_arg(&frames[0], &mut upper)? else {
+        let Some(name_upper) = Keyword::try_from_frame(&frames[0])? else {
             let name = extract_string(&frames[0])?;
             return Ok(Command::Unknown(name));
         };
 
-        table::parse_named(name_upper, frames)
+        table::parse_named(name_upper.as_str(), frames)
     }
 }
 
@@ -150,36 +150,50 @@ fn extract_raw_bytes(frame: &Frame) -> Result<&[u8], ProtocolError> {
     }
 }
 
-/// Uppercases a short frame's bytes into a stack buffer and returns `&str`,
-/// or `Ok(None)` when the frame is longer than [`MAX_KEYWORD_LEN`].
-#[inline]
-fn try_uppercase_arg<'b>(
-    frame: &Frame,
-    buf: &'b mut [u8; MAX_KEYWORD_LEN],
-) -> Result<Option<&'b str>, ProtocolError> {
-    let bytes = extract_raw_bytes(frame)?;
-    let len = bytes.len();
-    if len > MAX_KEYWORD_LEN {
-        return Ok(None);
-    }
-    buf[..len].copy_from_slice(bytes);
-    buf[..len].make_ascii_uppercase();
-    let s = std::str::from_utf8(&buf[..len])
-        .map_err(|_| ProtocolError::InvalidCommandFrame("keyword is not valid utf-8".into()))?;
-    Ok(Some(s))
+/// Stack-allocated uppercase ASCII keyword extracted from a [`Frame`].
+///
+/// Used for command names, subcommands, and option flags to avoid the heap
+/// allocations of `extract_string()?.to_ascii_uppercase()`.
+struct Keyword {
+    buf: [u8; MAX_KEYWORD_LEN],
+    len: u8,
 }
 
-/// Uppercases a frame's bytes into a stack buffer and returns the result as `&str`.
-///
-/// Used for command names, subcommands, and option flags where the value is always
-/// a short ASCII keyword. Avoids the two heap allocations that
-/// `extract_string()?.to_ascii_uppercase()` would require.
-fn uppercase_arg<'b>(
-    frame: &Frame,
-    buf: &'b mut [u8; MAX_KEYWORD_LEN],
-) -> Result<&'b str, ProtocolError> {
-    try_uppercase_arg(frame, buf)?
-        .ok_or_else(|| ProtocolError::InvalidCommandFrame("keyword too long".into()))
+impl Keyword {
+    /// Uppercases a short frame's bytes on the stack, or returns `Ok(None)`
+    /// when the frame is longer than [`MAX_KEYWORD_LEN`].
+    #[inline]
+    fn try_from_frame(frame: &Frame) -> Result<Option<Self>, ProtocolError> {
+        const { assert!(MAX_KEYWORD_LEN <= u8::MAX as usize) };
+        let bytes = extract_raw_bytes(frame)?;
+        let len = bytes.len();
+        if len > MAX_KEYWORD_LEN {
+            return Ok(None);
+        }
+        let mut buf = [0u8; MAX_KEYWORD_LEN];
+        buf[..len].copy_from_slice(bytes);
+        buf[..len].make_ascii_uppercase();
+        std::str::from_utf8(&buf[..len])
+            .map_err(|_| ProtocolError::InvalidCommandFrame("keyword is not valid utf-8".into()))?;
+        Ok(Some(Self {
+            buf,
+            len: len as u8,
+        }))
+    }
+
+    /// Uppercases a frame's bytes on the stack, rejecting inputs longer than
+    /// [`MAX_KEYWORD_LEN`].
+    #[inline]
+    fn from_frame(frame: &Frame) -> Result<Self, ProtocolError> {
+        Self::try_from_frame(frame)?
+            .ok_or_else(|| ProtocolError::InvalidCommandFrame("keyword too long".into()))
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..usize::from(self.len)])
+            .expect("Keyword bytes were validated as UTF-8 on construction")
+    }
 }
 
 /// Parses a frame's bytes directly as a non-negative `u64` without allocating.
@@ -428,6 +442,23 @@ fn parse_key_and_strings(
     ))
 }
 
+/// Parses `key [count]` with a default count of 1 (SPOP, ZPOPMIN, ZPOPMAX).
+fn parse_key_and_count(
+    args: &[Frame],
+    cmd: &'static str,
+    make: impl FnOnce(String, usize) -> Command,
+) -> Result<Command, ProtocolError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(wrong_arity(cmd));
+    }
+    let key = extract_string(&args[0])?;
+    let count = match args.get(1) {
+        Some(frame) => parse_usize(frame, cmd)?,
+        None => 1,
+    };
+    Ok(make(key, count))
+}
+
 /// Parses `key [count [WITHVALUES|WITHSCORES]]` shared by HRANDFIELD and ZRANDMEMBER.
 fn parse_rand_member_args(
     args: &[Frame],
@@ -443,8 +474,7 @@ fn parse_rand_member_args(
         2 => (Some(parse_i64(&args[1], cmd)?), false),
         3 => {
             let count = parse_i64(&args[1], cmd)?;
-            let mut kw = [0u8; MAX_KEYWORD_LEN];
-            if uppercase_arg(&args[2], &mut kw)? != with_flag {
+            if !extract_raw_bytes(&args[2])?.eq_ignore_ascii_case(with_flag.as_bytes()) {
                 return Err(ProtocolError::InvalidCommandFrame(format!(
                     "{cmd}: expected {with_flag}"
                 )));
@@ -478,8 +508,8 @@ fn parse_scan_options(
     let mut idx = 0;
 
     while idx < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let flag = uppercase_arg(&args[idx], &mut kw)?;
+        let kw = Keyword::from_frame(&args[idx])?;
+        let flag = kw.as_str();
         idx += 1;
         match flag {
             "MATCH" => {

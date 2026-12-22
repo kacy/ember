@@ -1,16 +1,16 @@
 # ember-protocol
 
-RESP3 wire protocol implementation for [ember](https://github.com/kacy/ember). handles zero-copy parsing, direct-to-buffer serialization, and typed command dispatch.
+`ember-protocol` implements the RESP3 wire protocol for [Ember](https://github.com/kacy/ember): zero-copy parsing, direct-to-buffer serialization, and typed command dispatch.
 
-## what's in here
+## Modules
 
-- `parse`: RESP3 frame and flat-command-array parser operating on byte slices, returning `(Frame, bytes_consumed)` for pipelining
-- `serialize`: writes frames directly into `BytesMut` with no intermediate allocations
-- `command`: converts raw frames into typed `Command` enums with argument validation, arity checks, flag parsing, and `COMMAND_TABLE` metadata
-- `slots`: CRC16 hash slot calculation and `{tag}` hash tag extraction shared by cluster routing and local sharding
-- `types`: `Frame` enum (`Simple`, `Error`, `Integer`, `Bulk`, `Null`, `Array`, `Map`)
+- `parse`: RESP3 frame and flat-command-array parser operating on byte slices, returning `(Frame, bytes_consumed)` for pipelining.
+- `serialize`: writes frames directly into `BytesMut` with no intermediate allocations.
+- `command`: converts raw frames into typed `Command` enums with argument validation, arity checks, flag parsing, and `COMMAND_TABLE` metadata.
+- `slots`: CRC16 hash slot calculation and `{tag}` hash tag extraction shared by cluster routing and local sharding.
+- `types`: `Frame` enum (`Simple`, `Error`, `Integer`, `Bulk`, `Null`, `Array`, `Map`).
 
-## quick start
+## Quick start
 
 ```rust
 use bytes::{Bytes, BytesMut};
@@ -35,17 +35,17 @@ let frame = Frame::Array(vec![
 let cmd = Command::from_frame(frame).unwrap();
 ```
 
-## supported commands
+## Supported commands
 
-171 top-level commands (210 with subcommands) covering strings, lists, sorted sets, hashes, sets, bitmaps, key lifecycle, server/config/slowlog/client/memory introspection, transactions (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`), pub/sub, ACLs, cluster management, plus optional `V*` vector and `PROTO.*` protobuf commands. see [docs/compatibility.md](../../docs/compatibility.md) for the complete matrix.
+Ember registers 183 top-level commands (223 with subcommands) covering strings, lists, sorted sets, hashes, sets, bitmaps, HyperLogLogs (`PFADD`, `PFCOUNT`, `PFMERGE`), key lifecycle, server/config/slowlog/client/memory introspection, transactions (`MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`), pub/sub, ACLs, and cluster management, plus optional `V*` vector and `PROTO.*` protobuf commands. See [docs/compatibility.md](../../docs/compatibility.md) for the complete command matrix.
 
-## related crates
+## Related crates
 
-| crate | what it does |
+| Crate | Description |
 |-------|-------------|
-| [emberkv-core](../ember-core) | storage engine, keyspace, sharding |
-| [ember-persistence](../ember-persistence) | AOF, snapshots, and crash recovery |
-| [ember-server](../ember-server) | TCP server and connection handling |
-| [ember-cluster](../ember-cluster) | distributed coordination |
-| [ember-client](../ember-client) | async Rust RESP3 client library |
-| [emberkv-cli](../ember-cli) | interactive CLI client (REPL, cluster subcommands, benchmark) |
+| [emberkv-core](../ember-core/README.md) | Storage engine, keyspace, sharding |
+| [ember-persistence](../ember-persistence/README.md) | AOF, snapshots, and crash recovery |
+| [ember-server](../ember-server/README.md) | TCP server and connection handling |
+| [ember-cluster](../ember-cluster/README.md) | Distributed coordination |
+| [ember-client](../ember-client/README.md) | Async Rust RESP3 client library |
+| [emberkv-cli](../ember-cli/README.md) | Interactive CLI client (REPL, `doctor`, cluster subcommands, benchmark) |

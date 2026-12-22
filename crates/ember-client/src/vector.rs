@@ -10,7 +10,7 @@ use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
 
-/// One result from a [`Client::vsim`] nearest-neighbour search.
+/// One result from a [`Client::vsim`] nearest-neighbor search.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SimResult {
@@ -70,7 +70,12 @@ fn vinfo_pairs(frame: Frame) -> Result<Vec<(Bytes, Bytes)>, ClientError> {
 }
 
 fn build_vadd_batch_frame(key: &str, entries: &[(&str, &[f32])]) -> Result<Frame, ClientError> {
-    let dim = entries[0].1.len();
+    let Some((_, first)) = entries.first() else {
+        return Err(ClientError::InvalidArgument(
+            "vadd_batch requires at least one entry".into(),
+        ));
+    };
+    let dim = first.len();
     if dim == 0 {
         return Err(ClientError::InvalidArgument(
             "vadd_batch vectors must be non-empty".into(),
@@ -131,7 +136,7 @@ impl Client {
         decode::integer(self.send_frame(cmd).await?)
     }
 
-    /// Searches the vector set at `key` for the `count` nearest neighbours of
+    /// Searches the vector set at `key` for the `count` nearest neighbors of
     /// `query`. Returns results sorted by distance (closest first).
     pub async fn vsim(
         &mut self,

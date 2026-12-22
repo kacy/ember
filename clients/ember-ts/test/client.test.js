@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
 
-const { EmberClient, PipelineError } = require('../dist');
+const { EmberClient, EmberError, PipelineError, UnavailableError } = require('../dist');
 const { toBuffer } = require('../dist/client');
 
 function createMockedClient(options = {}, handlers = {}) {
@@ -266,7 +266,7 @@ test('sorted sets, vectors, slowlog, and pop helpers map requests and responses'
   assert.deepEqual(await client.pubSubNumSub('news'), new Map([['news', 3]]));
 });
 
-test('unary RPC errors reject the returned promise', async () => {
+test('unary RPC errors reject the returned promise with typed EmberError', async () => {
   const boom = Object.assign(new Error('UNAVAILABLE'), { code: 14 });
   const { client } = createMockedClient(
     {},
@@ -277,7 +277,14 @@ test('unary RPC errors reject the returned promise', async () => {
     },
   );
 
-  await assert.rejects(() => client.get('k'), err => err === boom);
+  await assert.rejects(
+    () => client.get('k'),
+    err =>
+      err instanceof UnavailableError &&
+      err instanceof EmberError &&
+      err.grpcCode === 14 &&
+      err.cause === boom,
+  );
 });
 
 test('subscribe streams events cleanly and cancels on early break', async () => {
@@ -460,4 +467,66 @@ test('pipeline handles per-command errors in throw and inline modes and out-of-o
   assert.deepEqual(inline[0], Buffer.from('ok'));
   assert.ok(inline[1] instanceof PipelineError);
   assert.equal(inline[1].kind, 'ERROR_KIND_WRONG_TYPE');
+});
+
+test('pipeline rejects cleanly and cancels stream when stream.write throws synchronously or after drain', async () => {
+  const { EventEmitter } = require('node:events');
+
+  // Synchronous throw on first write.
+  let syncCancelled = false;
+  const syncBoom = Object.assign(new Error('write boom'), { code: 14 });
+  const syncClient = createMockedClient(
+    {},
+    {
+      pipeline: () => {
+        const fake = new EventEmitter();
+        fake.write = () => {
+          throw syncBoom;
+        };
+        fake.end = () => {};
+        fake.cancel = () => {
+          syncCancelled = true;
+        };
+        return fake;
+      },
+    },
+  ).client;
+
+  await assert.rejects(
+    () => syncClient.pipeline().ping().exec(),
+    err => err instanceof UnavailableError && err.cause === syncBoom,
+  );
+  assert.equal(syncCancelled, true);
+
+  // Throw inside async 'drain' resumption after backpressure.
+  let drainCancelled = false;
+  const drainBoom = new Error('write failed after drain');
+  const drainClient = createMockedClient(
+    {},
+    {
+      pipeline: () => {
+        const fake = new EventEmitter();
+        let calls = 0;
+        fake.write = () => {
+          calls++;
+          if (calls === 1) {
+            setImmediate(() => fake.emit('drain'));
+            return false;
+          }
+          throw drainBoom;
+        };
+        fake.end = () => {};
+        fake.cancel = () => {
+          drainCancelled = true;
+        };
+        return fake;
+      },
+    },
+  ).client;
+
+  await assert.rejects(
+    () => drainClient.pipeline().ping().ping().exec(),
+    err => err === drainBoom,
+  );
+  assert.equal(drainCancelled, true);
 });

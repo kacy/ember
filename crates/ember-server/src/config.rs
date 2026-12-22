@@ -92,7 +92,7 @@ pub fn per_shard_memory(total: usize, shard_count: usize) -> usize {
 
 /// Builds an `EngineConfig` from parsed server options.
 ///
-/// `max_memory` is the total server limit — it gets divided evenly
+/// `max_memory` is the total server limit; it gets divided evenly
 /// across shards so each shard enforces its own share.
 pub fn build_engine_config(
     max_memory: Option<usize>,
@@ -458,7 +458,7 @@ impl EmberConfig {
             parse_byte_size(&self.max_buffer_size)?
         };
 
-        // sanity checks — catch misconfiguration early rather than at runtime
+        // Sanity checks: catch misconfiguration early rather than at runtime.
         if max_buf_size < self.read_buffer_capacity {
             return Err(format!(
                 "max-buffer-size ({max_buf_size}) must be >= read-buffer-capacity ({})",
@@ -651,7 +651,7 @@ impl EmberConfig {
 /// Runtime limits derived from `EmberConfig` at startup.
 ///
 /// Stored on `ServerContext` and read by connection handlers on the
-/// hot path. All values are plain types — no allocations per-access.
+/// hot path. All values are plain types with no allocations per access.
 #[derive(Debug, Clone)]
 pub struct ConnectionLimits {
     pub buf_capacity: usize,
@@ -676,7 +676,7 @@ pub struct ConnectionLimits {
 /// Runtime configuration registry for CONFIG GET/SET.
 ///
 /// Stores all server parameters as strings (matching Redis convention).
-/// Only a small whitelist of parameters are mutable at runtime — the
+/// Only a small whitelist of parameters are mutable at runtime; the
 /// rest return an error on CONFIG SET.
 ///
 /// Clones share the underlying parameter map so background tasks like
@@ -717,7 +717,7 @@ impl ConfigRegistry {
     /// Returns all parameters matching the glob pattern.
     ///
     /// Supports `*` as a wildcard prefix/suffix/standalone. Simple glob
-    /// matching is sufficient — monitoring tools typically use `*` or
+    /// matching is sufficient because monitoring tools typically use `*` or
     /// exact names.
     pub fn get_matching(&self, pattern: &str) -> Vec<(String, String)> {
         let params = self.params.read().unwrap_or_else(|e| e.into_inner());
@@ -840,68 +840,9 @@ impl ConfigRegistry {
 
         let toml_str = cfg.to_toml()?;
 
-        write_private(config_path, toml_str.as_bytes())
+        crate::atomic_file::write_file_atomic(config_path, toml_str.as_bytes())
             .map_err(|e| format!("ERR failed to write config: {e}"))
     }
-}
-
-/// Replaces `path` with `contents` atomically, through a temp file and a
-/// rename. The file may hold requirepass, so the temp file is created
-/// readable by the owner only, then given the permissions `path` had.
-fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    struct TempFileGuard {
-        path: PathBuf,
-        armed: bool,
-    }
-
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
-    let permissions = std::fs::metadata(path)?.permissions();
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp_path = PathBuf::from(tmp_os);
-    // a temp file left by a crash keeps its old permissions when reopened
-    let _ = std::fs::remove_file(&tmp_path);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&tmp_path)?;
-    let mut guard = TempFileGuard {
-        path: tmp_path,
-        armed: true,
-    };
-
-    file.write_all(contents)?;
-    file.set_permissions(permissions)?;
-    file.sync_all()?;
-    drop(file);
-
-    std::fs::rename(&guard.path, path)?;
-    guard.armed = false;
-
-    // fsync parent directory so the rename is durable across power loss
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        let dir = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(dir_file) = std::fs::File::open(dir) {
-            let _ = dir_file.sync_all();
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -918,7 +859,7 @@ mod tests {
         std::fs::write(&path, "requirepass = \"old\"\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        write_private(&path, b"requirepass = \"new\"\n").unwrap();
+        crate::atomic_file::write_file_atomic(&path, b"requirepass = \"new\"\n").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert!(std::fs::read_to_string(&path).unwrap().contains("new"));

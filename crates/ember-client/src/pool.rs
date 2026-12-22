@@ -2,7 +2,7 @@
 //!
 //! Manages a bounded set of reusable connections to an ember server using
 //! [`tokio::sync::Semaphore`] for concurrency bounding and a
-//! [`tokio::sync::Mutex`]-guarded idle queue.
+//! [`std::sync::Mutex`]-guarded idle queue.
 //!
 //! # Example
 //!
@@ -29,11 +29,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 
 use crate::connection::{Client, ClientConfig, ClientError};
@@ -49,10 +48,6 @@ const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default maximum time an idle connection may remain in the pool before being
 /// discarded.
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Number of brief lock-retry spins in [`PooledClient::drop`] before falling
-/// back to an async return task.
-const DROP_SPIN_RETRIES: usize = 32;
 
 /// Configuration for an async [`Pool`].
 #[derive(Clone)]
@@ -241,18 +236,28 @@ impl IdleConnection {
     }
 }
 
+struct PoolState {
+    idle: VecDeque<IdleConnection>,
+    open: usize,
+}
+
 struct PoolInner {
     config: PoolConfig,
     effective_client_config: ClientConfig,
     semaphore: Arc<Semaphore>,
-    idle: Mutex<VecDeque<IdleConnection>>,
-    open_count: AtomicUsize,
-    idle_count: AtomicUsize,
+    state: Mutex<PoolState>,
+}
+
+impl PoolInner {
+    fn lock_state(&self) -> MutexGuard<'_, PoolState> {
+        // Recover from poisoning rather than panicking inside Drop.
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 /// Async connection pool for ember servers.
 ///
-/// Cheap to clone — clones share the same underlying pool state and limits so
+/// Cheap to clone: clones share the same underlying pool state and limits so
 /// a `Pool` can be distributed across concurrent Tokio tasks.
 #[derive(Clone)]
 pub struct Pool {
@@ -298,9 +303,10 @@ impl Pool {
                 config,
                 effective_client_config,
                 semaphore: Arc::new(Semaphore::new(max_size)),
-                idle: Mutex::new(VecDeque::with_capacity(max_size)),
-                open_count: AtomicUsize::new(0),
-                idle_count: AtomicUsize::new(0),
+                state: Mutex::new(PoolState {
+                    idle: VecDeque::with_capacity(max_size),
+                    open: 0,
+                }),
             }),
         }
     }
@@ -312,11 +318,10 @@ impl Pool {
 
     /// Returns a point-in-time snapshot of the pool's utilization.
     pub fn status(&self) -> PoolStatus {
-        let size = self.inner.open_count.load(Ordering::Acquire);
-        let available = self.inner.idle_count.load(Ordering::Acquire).min(size);
+        let state = self.inner.lock_state();
         PoolStatus {
-            size,
-            available,
+            size: state.open,
+            available: state.idle.len(),
             max_size: self.inner.config.max_size,
         }
     }
@@ -346,22 +351,24 @@ impl Pool {
 
         loop {
             let candidate = {
-                let mut idle = self.inner.idle.lock().await;
                 let mut expired = Vec::new();
-                while idle.front().is_some_and(|c| c.is_expired(idle_timeout)) {
-                    if let Some(conn) = idle.pop_front() {
-                        self.inner.idle_count.fetch_sub(1, Ordering::AcqRel);
-                        self.inner.open_count.fetch_sub(1, Ordering::AcqRel);
-                        expired.push(conn);
+                let popped = {
+                    let mut state = self.inner.lock_state();
+                    while state
+                        .idle
+                        .front()
+                        .is_some_and(|c| c.is_expired(idle_timeout))
+                    {
+                        if let Some(conn) = state.idle.pop_front() {
+                            state.open -= 1;
+                            expired.push(conn);
+                        }
                     }
-                }
-                // LIFO reuse keeps hot connections warm while letting excess
-                // connections age out naturally at the front of the queue.
-                let popped = idle.pop_back();
-                if popped.is_some() {
-                    self.inner.idle_count.fetch_sub(1, Ordering::AcqRel);
-                }
-                drop(idle);
+                    // LIFO reuse keeps hot connections warm while letting excess
+                    // connections age out naturally at the front of the queue.
+                    state.idle.pop_back()
+                };
+                // Drop expired sockets outside the mutex.
                 drop(expired);
                 popped
             };
@@ -370,31 +377,33 @@ impl Pool {
                 break;
             };
 
-            // Guard `open_count` before any `.await` so future cancellation
-            // during `PING` cannot leak the connection count.
+            // Guard `open` before any `.await` so future cancellation during
+            // `PING` cannot leak the connection count.
             let expired = idle_conn.is_expired(idle_timeout);
-            let mut guard = OpenConnectionGuard::new(idle_conn.client, &self.inner);
+            let mut guard = OpenConnectionGuard {
+                client: Some(idle_conn.client),
+                inner: &self.inner,
+            };
 
-            if guard.client().is_broken() || expired {
-                continue;
-            }
-
-            if self.inner.config.test_on_checkout {
-                if let Err(err) = guard.client_mut().ping().await {
-                    tracing::debug!(error = %err, "discarding unhealthy idle pooled connection");
+            if let Some(client) = guard.client.as_mut() {
+                if client.is_broken() || expired {
                     continue;
+                }
+                if self.inner.config.test_on_checkout {
+                    if let Err(err) = client.ping().await {
+                        tracing::debug!(error = %err, "discarding unhealthy idle pooled connection");
+                        continue;
+                    }
                 }
             }
 
-            return Ok(PooledClient::new(
-                guard.into_client(),
-                permit,
-                Arc::clone(&self.inner),
-            ));
+            if let Some(client) = guard.client.take() {
+                return Ok(PooledClient::new(client, permit, Arc::clone(&self.inner)));
+            }
         }
 
         let client = connect_fresh(&self.inner).await?;
-        self.inner.open_count.fetch_add(1, Ordering::AcqRel);
+        self.inner.lock_state().open += 1;
         Ok(PooledClient::new(client, permit, Arc::clone(&self.inner)))
     }
 }
@@ -448,7 +457,7 @@ impl PooledClient {
             .client
             .take()
             .expect("pooled client already detached or dropped");
-        self.inner.open_count.fetch_sub(1, Ordering::AcqRel);
+        self.inner.lock_state().open -= 1;
         drop(self.permit.take());
         client
     }
@@ -481,21 +490,6 @@ impl fmt::Debug for PooledClient {
     }
 }
 
-/// Ensures `open_count` is decremented if an async return task is cancelled
-/// before pushing the connection back into the idle queue.
-struct PendingReturn {
-    conn: Option<IdleConnection>,
-    inner: Arc<PoolInner>,
-}
-
-impl Drop for PendingReturn {
-    fn drop(&mut self) {
-        if self.conn.take().is_some() {
-            self.inner.open_count.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
 impl Drop for PooledClient {
     fn drop(&mut self) {
         let Some(client) = self.client.take() else {
@@ -504,86 +498,37 @@ impl Drop for PooledClient {
         let permit = self.permit.take();
 
         if self.discard || client.is_broken() {
-            self.inner.open_count.fetch_sub(1, Ordering::AcqRel);
+            self.inner.lock_state().open -= 1;
             drop(client);
             drop(permit);
             return;
         }
 
-        let idle_conn = IdleConnection {
-            client,
-            idle_since: Instant::now(),
-        };
-
-        for _ in 0..DROP_SPIN_RETRIES {
-            if let Ok(mut idle) = self.inner.idle.try_lock() {
-                idle.push_back(idle_conn);
-                self.inner.idle_count.fetch_add(1, Ordering::AcqRel);
-                drop(idle);
-                drop(permit);
-                return;
-            }
-            std::hint::spin_loop();
-        }
-
-        // Contended beyond brief spin — hand return off to the runtime while
-        // keeping `permit` alive so total live connections never exceed max_size.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let mut pending = PendingReturn {
-                conn: Some(idle_conn),
-                inner: Arc::clone(&self.inner),
-            };
-            handle.spawn(async move {
-                let mut idle = pending.inner.idle.lock().await;
-                if let Some(conn) = pending.conn.take() {
-                    idle.push_back(conn);
-                    pending.inner.idle_count.fetch_add(1, Ordering::AcqRel);
-                }
-                drop(idle);
-                drop(permit);
+        {
+            let mut state = self.inner.lock_state();
+            // Stamp `idle_since` under the lock so `idle` stays ordered from
+            // oldest (front) to newest (back).
+            state.idle.push_back(IdleConnection {
+                client,
+                idle_since: Instant::now(),
             });
-        } else {
-            let mut idle = self.inner.idle.blocking_lock();
-            idle.push_back(idle_conn);
-            self.inner.idle_count.fetch_add(1, Ordering::AcqRel);
-            drop(idle);
-            drop(permit);
         }
+        drop(permit);
     }
 }
 
-/// Decrements `open_count` if a popped idle connection is discarded or
-/// cancelled before being handed out as a [`PooledClient`].
+/// Decrements `open` if a popped idle connection is discarded or cancelled
+/// before being handed out as a [`PooledClient`].
 struct OpenConnectionGuard<'a> {
     client: Option<Client>,
     inner: &'a PoolInner,
 }
 
-impl<'a> OpenConnectionGuard<'a> {
-    fn new(client: Client, inner: &'a PoolInner) -> Self {
-        Self {
-            client: Some(client),
-            inner,
-        }
-    }
-
-    fn client(&self) -> &Client {
-        self.client.as_ref().expect("guard holds client")
-    }
-
-    fn client_mut(&mut self) -> &mut Client {
-        self.client.as_mut().expect("guard holds client")
-    }
-
-    fn into_client(mut self) -> Client {
-        self.client.take().expect("guard holds client")
-    }
-}
-
 impl Drop for OpenConnectionGuard<'_> {
     fn drop(&mut self) {
-        if self.client.take().is_some() {
-            self.inner.open_count.fetch_sub(1, Ordering::AcqRel);
+        if let Some(client) = self.client.take() {
+            self.inner.lock_state().open -= 1;
+            drop(client);
         }
     }
 }
@@ -949,5 +894,57 @@ mod tests {
             Err(ClientError::InvalidArgument(_))
         ));
         assert_eq!(bad_pool.status().size, 0);
+    }
+
+    #[tokio::test]
+    async fn test_on_checkout_disposes_on_server_error_and_cancellation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: first PING succeeds, second PING (checkout check) returns server error.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s1.read(&mut buf).await;
+            let _ = s1.write_all(b"+PONG\r\n").await;
+            let _ = s1.read(&mut buf).await;
+            let _ = s1.write_all(b"-ERR unhealthy\r\n").await;
+
+            // Connection 2: first PING succeeds, second PING (checkout check) stalls until cancelled.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let _ = s2.write_all(b"+PONG\r\n").await;
+            let _ = s2.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let pool = Pool::new(
+            PoolConfig::new("127.0.0.1", port)
+                .with_max_size(1)
+                .with_test_on_checkout(true),
+        );
+
+        // Put connection 1 into idle pool.
+        {
+            let mut c = pool.get().await.unwrap();
+            c.ping().await.unwrap();
+        }
+        assert_eq!(pool.status().size, 1);
+
+        // Next checkout gets -ERR on PING -> discards conn 1 and opens conn 2 without leaking open count.
+        {
+            let mut c = pool.get().await.unwrap();
+            c.ping().await.unwrap();
+        }
+        assert_eq!(pool.status().size, 1);
+        assert_eq!(pool.status().available, 1);
+
+        // Cancelling get() during stalled checkout PING drops OpenConnectionGuard -> size drops to 0.
+        let timed_out = tokio::time::timeout(Duration::from_millis(40), pool.get()).await;
+        assert!(timed_out.is_err());
+        assert_eq!(pool.status().size, 0);
+        assert_eq!(pool.status().available, 0);
+
+        server.abort();
     }
 }

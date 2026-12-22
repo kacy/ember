@@ -1,11 +1,11 @@
 package ember
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 
 	pb "github.com/kacy/ember-go/proto/ember/v1"
 )
@@ -18,7 +18,28 @@ type PipelineError struct {
 }
 
 func (e *PipelineError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
 	return fmt.Sprintf("ember pipeline (%s): %s", e.Kind.String(), e.Message)
+}
+
+// Is reports whether target matches the sentinel error corresponding to this
+// pipeline error's Kind.
+func (e *PipelineError) Is(target error) bool {
+	if e == nil || target == nil {
+		return false
+	}
+	switch e.Kind {
+	case pb.ErrorKind_ERROR_KIND_WRONG_TYPE:
+		return target == ErrWrongType
+	case pb.ErrorKind_ERROR_KIND_OUT_OF_MEMORY:
+		return target == ErrOutOfMemory
+	case pb.ErrorKind_ERROR_KIND_INVALID_ARGUMENT:
+		return target == ErrInvalidArgument
+	default:
+		return false
+	}
 }
 
 // Cmd holds the typed result of a single command queued in a [Pipeline].
@@ -68,6 +89,7 @@ func (p *Pipeline) Len() int {
 
 // Reset discards all queued commands so the pipeline can be reused.
 func (p *Pipeline) Reset() {
+	clear(p.cmds)
 	p.cmds = p.cmds[:0]
 }
 
@@ -89,6 +111,7 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 
 	stream, err := p.client.rpc.Pipeline(streamCtx)
 	if err != nil {
+		err = wrapErr(err)
 		for _, e := range entries {
 			e.fail(err)
 		}
@@ -103,12 +126,15 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 		for i, e := range entries {
 			e.req.Id = uint64(i + 1)
 			if err := stream.Send(e.req); err != nil {
-				sendErr = err
+				sendErr = wrapErr(err)
+				if !errors.Is(err, io.EOF) {
+					cancel()
+				}
 				break
 			}
 		}
 		if closeErr := stream.CloseSend(); sendErr == nil && closeErr != nil {
-			sendErr = closeErr
+			sendErr = wrapErr(closeErr)
 		}
 		sendErrCh <- sendErr
 	}()
@@ -123,7 +149,7 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 			break
 		}
 		if err != nil {
-			recvErr = err
+			recvErr = wrapErr(err)
 			cancel()
 			break
 		}
@@ -141,21 +167,13 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 
 	sendErr := <-sendErrCh
 
-	if recvErr != nil {
+	if streamErr := cmp.Or(recvErr, sendErr); streamErr != nil {
 		for i, e := range entries {
 			if !seen[i] {
-				e.fail(recvErr)
+				e.fail(streamErr)
 			}
 		}
-		return recvErr
-	}
-	if sendErr != nil {
-		for i, e := range entries {
-			if !seen[i] {
-				e.fail(sendErr)
-			}
-		}
-		return sendErr
+		return streamErr
 	}
 
 	var missingErr error
@@ -205,34 +223,24 @@ func queueCmd[T any](p *Pipeline, req *pb.PipelineRequest, parse func(*pb.Pipeli
 // Do queues any raw protobuf PipelineRequest and returns its raw PipelineResponse.
 // The request's Id field is assigned automatically by Exec.
 func (p *Pipeline) Do(req *pb.PipelineRequest) *Cmd[*pb.PipelineResponse] {
-	cloned := &pb.PipelineRequest{Command: req.Command}
+	cloned := &pb.PipelineRequest{}
+	if req != nil {
+		cloned.Command = req.Command
+	}
 	return queueCmd(p, cloned, func(resp *pb.PipelineResponse) (*pb.PipelineResponse, error) {
 		return resp, nil
 	})
 }
 
-func expectInt(resp *pb.PipelineResponse) (int64, error) {
-	r, ok := resp.Result.(*pb.PipelineResponse_IntVal)
-	if !ok {
-		return 0, fmt.Errorf("ember pipeline: expected IntVal response, got %T", resp.Result)
+func expectResp[R, T any](name string, extract func(R) T) func(*pb.PipelineResponse) (T, error) {
+	return func(resp *pb.PipelineResponse) (T, error) {
+		r, ok := resp.Result.(R)
+		if !ok {
+			var zero T
+			return zero, fmt.Errorf("ember pipeline: expected %s response, got %T", name, resp.Result)
+		}
+		return extract(r), nil
 	}
-	return r.IntVal.Value, nil
-}
-
-func expectBool(resp *pb.PipelineResponse) (bool, error) {
-	r, ok := resp.Result.(*pb.PipelineResponse_BoolVal)
-	if !ok {
-		return false, fmt.Errorf("ember pipeline: expected BoolVal response, got %T", resp.Result)
-	}
-	return r.BoolVal.Value, nil
-}
-
-func expectGet(resp *pb.PipelineResponse) ([]byte, error) {
-	r, ok := resp.Result.(*pb.PipelineResponse_Get)
-	if !ok {
-		return nil, fmt.Errorf("ember pipeline: expected Get response, got %T", resp.Result)
-	}
-	return r.Get.Value, nil
 }
 
 func expectFloat(resp *pb.PipelineResponse) (float64, error) {
@@ -240,28 +248,29 @@ func expectFloat(resp *pb.PipelineResponse) (float64, error) {
 	if !ok {
 		return 0, fmt.Errorf("ember pipeline: expected FloatVal response, got %T", resp.Result)
 	}
-	v, err := strconv.ParseFloat(r.FloatVal.Value, 64)
-	if err != nil {
-		return 0, fmt.Errorf("ember pipeline: parse float %q: %w", r.FloatVal.Value, err)
-	}
-	return v, nil
+	return parseFloat("ember pipeline", r.FloatVal.Value)
 }
 
-func expectKeys(resp *pb.PipelineResponse) ([]string, error) {
-	r, ok := resp.Result.(*pb.PipelineResponse_Keys)
-	if !ok {
-		return nil, fmt.Errorf("ember pipeline: expected Keys response, got %T", resp.Result)
-	}
-	return r.Keys.Keys, nil
-}
-
-func expectArray(resp *pb.PipelineResponse) ([][]byte, error) {
-	r, ok := resp.Result.(*pb.PipelineResponse_Array)
-	if !ok {
-		return nil, fmt.Errorf("ember pipeline: expected Array response, got %T", resp.Result)
-	}
-	return r.Array.Values, nil
-}
+var (
+	expectInt           = expectResp("IntVal", func(r *pb.PipelineResponse_IntVal) int64 { return r.IntVal.Value })
+	expectBool          = expectResp("BoolVal", func(r *pb.PipelineResponse_BoolVal) bool { return r.BoolVal.Value })
+	expectGet           = expectResp("Get", func(r *pb.PipelineResponse_Get) []byte { return r.Get.Value })
+	expectSet           = expectResp("Set", func(r *pb.PipelineResponse_Set) bool { return r.Set.Ok })
+	expectMGet          = expectResp("Mget", func(r *pb.PipelineResponse_Mget) [][]byte { return optValuesSlice(r.Mget.Values) })
+	expectMSet          = expectResp("Mset", func(*pb.PipelineResponse_Mset) struct{} { return struct{}{} })
+	expectDel           = expectResp("Del", func(r *pb.PipelineResponse_Del) int64 { return r.Del.Deleted })
+	expectTTL           = expectResp("Ttl", func(r *pb.PipelineResponse_Ttl) int64 { return r.Ttl.Value })
+	expectType          = expectResp("Type", func(r *pb.PipelineResponse_Type) string { return r.Type.TypeName })
+	expectKeys          = expectResp("Keys", func(r *pb.PipelineResponse_Keys) []string { return r.Keys.Keys })
+	expectArray         = expectResp("Array", func(r *pb.PipelineResponse_Array) [][]byte { return r.Array.Values })
+	expectHash          = expectResp("Hash", func(r *pb.PipelineResponse_Hash) map[string][]byte { return fieldValuesMap(r.Hash.Fields) })
+	expectOptionalFloat = expectResp("OptionalFloat", func(r *pb.PipelineResponse_OptionalFloat) *float64 { return r.OptionalFloat.Value })
+	expectOptionalInt   = expectResp("OptionalInt", func(r *pb.PipelineResponse_OptionalInt) *int64 { return r.OptionalInt.Value })
+	expectZRange        = expectResp("Zrange", func(r *pb.PipelineResponse_Zrange) []ScoreMember { return scoreMembersFromPB(r.Zrange.Members) })
+	expectVSim          = expectResp("Vsim", func(r *pb.PipelineResponse_Vsim) []VSimResult { return vSimResultsFromPB(r.Vsim.Results) })
+	expectPing          = expectResp("Ping", func(r *pb.PipelineResponse_Ping) string { return r.Ping.Message })
+	expectEcho          = expectResp("Echo", func(r *pb.PipelineResponse_Echo) string { return r.Echo.Message })
+)
 
 // --- strings ---
 
@@ -274,44 +283,23 @@ func (p *Pipeline) Get(key string) *Cmd[[]byte] {
 
 // Set queues a SET command.
 func (p *Pipeline) Set(key string, value []byte, opts ...SetOption) *Cmd[bool] {
-	req := &pb.SetRequest{Key: key, Value: value}
-	for _, opt := range opts {
-		opt(req)
-	}
 	return queueCmd(p, &pb.PipelineRequest{
-		Command: &pb.PipelineRequest_Set{Set: req},
-	}, func(resp *pb.PipelineResponse) (bool, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Set)
-		if !ok {
-			return false, fmt.Errorf("ember pipeline: expected Set response, got %T", resp.Result)
-		}
-		return r.Set.Ok, nil
-	})
+		Command: &pb.PipelineRequest_Set{Set: buildSetRequest(key, value, opts)},
+	}, expectSet)
 }
 
 // MGet queues an MGET command.
 func (p *Pipeline) MGet(keys ...string) *Cmd[[][]byte] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Mget{Mget: &pb.MGetRequest{Keys: keys}},
-	}, func(resp *pb.PipelineResponse) ([][]byte, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Mget)
-		if !ok {
-			return nil, fmt.Errorf("ember pipeline: expected Mget response, got %T", resp.Result)
-		}
-		return optValuesSlice(r.Mget.Values), nil
-	})
+	}, expectMGet)
 }
 
 // MSet queues an MSET command.
 func (p *Pipeline) MSet(pairs map[string][]byte) *Cmd[struct{}] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Mset{Mset: &pb.MSetRequest{Pairs: pbKeyValues(pairs)}},
-	}, func(resp *pb.PipelineResponse) (struct{}, error) {
-		if _, ok := resp.Result.(*pb.PipelineResponse_Mset); !ok {
-			return struct{}{}, fmt.Errorf("ember pipeline: expected Mset response, got %T", resp.Result)
-		}
-		return struct{}{}, nil
-	})
+	}, expectMSet)
 }
 
 // Incr queues an INCR command.
@@ -369,26 +357,14 @@ func (p *Pipeline) Strlen(key string) *Cmd[int64] {
 func (p *Pipeline) Del(keys ...string) *Cmd[int64] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Del{Del: &pb.DelRequest{Keys: keys}},
-	}, func(resp *pb.PipelineResponse) (int64, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Del)
-		if !ok {
-			return 0, fmt.Errorf("ember pipeline: expected Del response, got %T", resp.Result)
-		}
-		return r.Del.Deleted, nil
-	})
+	}, expectDel)
 }
 
 // Unlink queues an UNLINK command.
 func (p *Pipeline) Unlink(keys ...string) *Cmd[int64] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Unlink{Unlink: &pb.UnlinkRequest{Keys: keys}},
-	}, func(resp *pb.PipelineResponse) (int64, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Del)
-		if !ok {
-			return 0, fmt.Errorf("ember pipeline: expected Del response, got %T", resp.Result)
-		}
-		return r.Del.Deleted, nil
-	})
+	}, expectDel)
 }
 
 // Exists queues an EXISTS command.
@@ -423,39 +399,21 @@ func (p *Pipeline) Persist(key string) *Cmd[bool] {
 func (p *Pipeline) TTL(key string) *Cmd[int64] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Ttl{Ttl: &pb.TtlRequest{Key: key}},
-	}, func(resp *pb.PipelineResponse) (int64, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Ttl)
-		if !ok {
-			return 0, fmt.Errorf("ember pipeline: expected Ttl response, got %T", resp.Result)
-		}
-		return r.Ttl.Value, nil
-	})
+	}, expectTTL)
 }
 
 // PTTL queues a PTTL command.
 func (p *Pipeline) PTTL(key string) *Cmd[int64] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Pttl{Pttl: &pb.PTtlRequest{Key: key}},
-	}, func(resp *pb.PipelineResponse) (int64, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Ttl)
-		if !ok {
-			return 0, fmt.Errorf("ember pipeline: expected Ttl response, got %T", resp.Result)
-		}
-		return r.Ttl.Value, nil
-	})
+	}, expectTTL)
 }
 
 // Type queues a TYPE command.
 func (p *Pipeline) Type(key string) *Cmd[string] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Type{Type: &pb.TypeRequest{Key: key}},
-	}, func(resp *pb.PipelineResponse) (string, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Type)
-		if !ok {
-			return "", fmt.Errorf("ember pipeline: expected Type response, got %T", resp.Result)
-		}
-		return r.Type.TypeName, nil
-	})
+	}, expectType)
 }
 
 // --- lists ---
@@ -522,13 +480,7 @@ func (p *Pipeline) HGet(key, field string) *Cmd[[]byte] {
 func (p *Pipeline) HGetAll(key string) *Cmd[map[string][]byte] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Hgetall{Hgetall: &pb.HGetAllRequest{Key: key}},
-	}, func(resp *pb.PipelineResponse) (map[string][]byte, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Hash)
-		if !ok {
-			return nil, fmt.Errorf("ember pipeline: expected Hash response, got %T", resp.Result)
-		}
-		return fieldValuesMap(r.Hash.Fields), nil
-	})
+	}, expectHash)
 }
 
 // HDel queues an HDEL command.
@@ -602,26 +554,14 @@ func (p *Pipeline) ZRem(key string, members ...string) *Cmd[int64] {
 func (p *Pipeline) ZScore(key, member string) *Cmd[*float64] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Zscore{Zscore: &pb.ZScoreRequest{Key: key, Member: member}},
-	}, func(resp *pb.PipelineResponse) (*float64, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_OptionalFloat)
-		if !ok {
-			return nil, fmt.Errorf("ember pipeline: expected OptionalFloat response, got %T", resp.Result)
-		}
-		return r.OptionalFloat.Value, nil
-	})
+	}, expectOptionalFloat)
 }
 
 // ZRank queues a ZRANK command.
 func (p *Pipeline) ZRank(key, member string) *Cmd[*int64] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Zrank{Zrank: &pb.ZRankRequest{Key: key, Member: member}},
-	}, func(resp *pb.PipelineResponse) (*int64, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_OptionalInt)
-		if !ok {
-			return nil, fmt.Errorf("ember pipeline: expected OptionalInt response, got %T", resp.Result)
-		}
-		return r.OptionalInt.Value, nil
-	})
+	}, expectOptionalInt)
 }
 
 // ZCard queues a ZCARD command.
@@ -640,47 +580,23 @@ func (p *Pipeline) ZRange(key string, start, stop int64, withScores bool) *Cmd[[
 			Stop:       stop,
 			WithScores: withScores,
 		}},
-	}, func(resp *pb.PipelineResponse) ([]ScoreMember, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Zrange)
-		if !ok {
-			return nil, fmt.Errorf("ember pipeline: expected Zrange response, got %T", resp.Result)
-		}
-		return scoreMembersFromPB(r.Zrange.Members), nil
-	})
+	}, expectZRange)
 }
 
 // --- vectors ---
 
 // VAdd queues a VADD command.
 func (p *Pipeline) VAdd(key, element string, vector []float32, opts ...VAddOption) *Cmd[bool] {
-	req := &pb.VAddRequest{Key: key, Element: element, Vector: vector}
-	for _, opt := range opts {
-		opt(req)
-	}
 	return queueCmd(p, &pb.PipelineRequest{
-		Command: &pb.PipelineRequest_Vadd{Vadd: req},
+		Command: &pb.PipelineRequest_Vadd{Vadd: buildVAddRequest(key, element, vector, opts)},
 	}, expectBool)
 }
 
 // VSim queues a VSIM command.
 func (p *Pipeline) VSim(key string, query []float32, count uint32, opts ...VSimOption) *Cmd[[]VSimResult] {
-	req := &pb.VSimRequest{Key: key, Query: query, Count: count}
-	for _, opt := range opts {
-		opt(req)
-	}
 	return queueCmd(p, &pb.PipelineRequest{
-		Command: &pb.PipelineRequest_Vsim{Vsim: req},
-	}, func(resp *pb.PipelineResponse) ([]VSimResult, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Vsim)
-		if !ok {
-			return nil, fmt.Errorf("ember pipeline: expected Vsim response, got %T", resp.Result)
-		}
-		results := make([]VSimResult, len(r.Vsim.Results))
-		for i, item := range r.Vsim.Results {
-			results[i] = VSimResult{Element: item.Element, Distance: item.Distance}
-		}
-		return results, nil
-	})
+		Command: &pb.PipelineRequest_Vsim{Vsim: buildVSimRequest(key, query, count, opts)},
+	}, expectVSim)
 }
 
 // --- pub/sub & server ---
@@ -696,26 +612,14 @@ func (p *Pipeline) Publish(channel string, message []byte) *Cmd[int64] {
 func (p *Pipeline) Ping() *Cmd[string] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Ping{Ping: &pb.PingRequest{}},
-	}, func(resp *pb.PipelineResponse) (string, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Ping)
-		if !ok {
-			return "", fmt.Errorf("ember pipeline: expected Ping response, got %T", resp.Result)
-		}
-		return r.Ping.Message, nil
-	})
+	}, expectPing)
 }
 
 // Echo queues an ECHO command.
 func (p *Pipeline) Echo(message string) *Cmd[string] {
 	return queueCmd(p, &pb.PipelineRequest{
 		Command: &pb.PipelineRequest_Echo{Echo: &pb.EchoRequest{Message: message}},
-	}, func(resp *pb.PipelineResponse) (string, error) {
-		r, ok := resp.Result.(*pb.PipelineResponse_Echo)
-		if !ok {
-			return "", fmt.Errorf("ember pipeline: expected Echo response, got %T", resp.Result)
-		}
-		return r.Echo.Message, nil
-	})
+	}, expectEcho)
 }
 
 // DBSize queues a DBSIZE command.

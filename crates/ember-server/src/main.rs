@@ -12,6 +12,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 static MALLOC_CONF: &[u8; 10] = b"thp:never\0";
 
 mod acl;
+mod atomic_file;
 mod cluster;
 mod config;
 mod connection;
@@ -140,7 +141,7 @@ struct Args {
     tls_ca_cert_file: Option<String>,
 
     /// require client certificates when CA cert is configured.
-    /// accepts: yes, no, auto (default: auto — yes when tls-ca-cert-file is set)
+    /// accepts: yes, no, auto (default: auto; yes when tls-ca-cert-file is set)
     #[arg(long, env = "EMBER_TLS_AUTH_CLIENTS")]
     tls_auth_clients: Option<String>,
 
@@ -241,8 +242,8 @@ struct Args {
 }
 
 /// Applies CLI overrides to an `EmberConfig`. Only `Some` values from the
-/// CLI args take effect — this preserves the resolution order:
-/// defaults → TOML file → env vars → CLI flags.
+/// CLI args take effect, preserving the resolution order:
+/// defaults -> TOML file -> env vars -> CLI flags.
 fn apply_args(cfg: &mut EmberConfig, args: &Args) {
     if let Some(ref host) = args.host {
         cfg.bind = host.clone();
@@ -362,14 +363,23 @@ fn parse_yes_no(value: &str, option: &str) -> bool {
     }
 }
 
-/// Loads `EmberConfig` from defaults → optional TOML file → CLI/env overrides,
-/// validates compile-time feature requirements, and resolves `--requirepass-file`.
-fn resolve_config(args: &Args) -> EmberConfig {
+/// Loads `EmberConfig` from defaults, optional TOML file, and CLI/env overrides.
+/// When `allow_fallback` is true, unreadable or invalid config files fall back
+/// to defaults (used by `--healthcheck`).
+fn load_config(args: &Args, allow_fallback: bool) -> EmberConfig {
     let mut cfg = match &args.config {
+        Some(path) if allow_fallback => EmberConfig::from_file(path).unwrap_or_default(),
         Some(path) => EmberConfig::from_file(path).unwrap_or_else(|e| exit_err(e)),
         None => EmberConfig::default(),
     };
     apply_args(&mut cfg, args);
+    cfg
+}
+
+/// Loads `EmberConfig` from defaults, optional TOML file, and CLI/env overrides,
+/// validates compile-time feature requirements, and resolves `--requirepass-file`.
+fn resolve_config(args: &Args) -> EmberConfig {
+    let mut cfg = load_config(args, false);
     check_features(&cfg);
     resolve_password(&mut cfg, args);
     cfg
@@ -654,12 +664,8 @@ async fn init_cluster(
 /// Resolves the target loopback/bound address for `--healthcheck`, connects
 /// with timeouts, sends PING, and exits with 0 on `+PONG\r\n` or 1 on failure.
 fn run_healthcheck(args: &Args) -> ! {
-    // build config to find the correct port; ignore errors and fall back to default
-    let mut cfg = match &args.config {
-        Some(path) => EmberConfig::from_file(path).unwrap_or_default(),
-        None => EmberConfig::default(),
-    };
-    apply_args(&mut cfg, args);
+    // Build config to find the port; ignore file errors and fall back to default.
+    let cfg = load_config(args, true);
     if cfg.port == 0 {
         exit_err("--healthcheck connects to the plaintext port, which port 0 turns off");
     }
@@ -704,11 +710,7 @@ fn healthcheck(addr: SocketAddr) -> i32 {
 /// Rotates at-rest encryption keys for an offline data directory and exits.
 #[cfg(feature = "encryption")]
 fn run_rotate_key(args: &Args) -> ! {
-    let mut cfg = match &args.config {
-        Some(path) => EmberConfig::from_file(path).unwrap_or_else(|e| exit_err(e)),
-        None => EmberConfig::default(),
-    };
-    apply_args(&mut cfg, args);
+    let cfg = load_config(args, false);
 
     let data_dir = cfg
         .data_dir_path()
@@ -806,47 +808,14 @@ fn acquire_data_dir_lock(data_dir: &std::path::Path) -> Result<std::fs::File, St
     }
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ember=info".into()),
-        )
-        .init();
-
-    let args = Args::parse();
-
-    if args.healthcheck {
-        run_healthcheck(&args);
-    }
-
-    if args.config_template {
-        match EmberConfig::default().to_toml() {
-            Ok(toml) => {
-                println!("{toml}");
-                std::process::exit(0);
-            }
-            Err(e) => exit_err(format!("failed to generate config template: {e}")),
-        }
-    }
-
-    #[cfg(feature = "encryption")]
-    {
-        if args.new_encryption_key_file.is_some() && !args.rotate_key {
-            exit_err("error: --new-encryption-key-file requires --rotate-key");
-        }
-        if args.rotate_key {
-            run_rotate_key(&args);
-        }
-    }
-
-    let cfg = resolve_config(&args);
-    let cluster_secret = resolve_cluster_secret(&cfg, &args);
-
-    let addr = parse_bind_addr(&cfg.bind, cfg.port, "");
-    check_port_collisions(&cfg);
-
+/// Validates memory, shard count, persistence, and encryption settings,
+/// acquires the exclusive data-dir lock, and builds the [`EngineConfig`].
+///
+/// The returned lock file must stay open for the entire lifetime of the server.
+fn init_engine_config(
+    cfg: &EmberConfig,
+    shard_count: usize,
+) -> (EngineConfig, Option<std::fs::File>) {
     let max_memory = cfg
         .max_memory_bytes()
         .unwrap_or_else(|e| exit_err(format!("invalid maxmemory value: {e}")));
@@ -854,7 +823,6 @@ async fn main() {
     let eviction_policy = parse_eviction_policy(&cfg.maxmemory_policy)
         .unwrap_or_else(|e| exit_err(format!("invalid maxmemory-policy value: {e}")));
 
-    let shard_count = cfg.resolved_shard_count();
     if shard_count == 0 {
         exit_err("shards must be at least 1");
     }
@@ -880,13 +848,12 @@ async fn main() {
     }
 
     let persistence = build_persistence_config(
-        &cfg,
+        cfg,
         #[cfg(feature = "encryption")]
         encryption_key,
     );
 
-    // Keep the exclusive data-dir lock alive for the entire server lifetime.
-    let _data_dir_lock = persistence
+    let data_dir_lock = persistence
         .as_ref()
         .map(|pcfg| acquire_data_dir_lock(&pcfg.data_dir).unwrap_or_else(|e| exit_err(e)));
 
@@ -943,6 +910,89 @@ async fn main() {
         }
     }
 
+    (engine_config, data_dir_lock)
+}
+
+/// Validates listener, TLS, and cluster security invariants before starting the server.
+fn validate_startup_options(
+    cfg: &EmberConfig,
+    addr: SocketAddr,
+    has_cluster_secret: bool,
+    has_tls: bool,
+) {
+    if !cfg.requirepass.is_empty() {
+        info!("authentication enabled (requirepass set)");
+    }
+    if has_cluster_secret {
+        info!("cluster transport authentication enabled");
+    } else if cfg.cluster.enabled && !addr.ip().to_canonical().is_loopback() {
+        // Without a shared secret, gossip and replication would accept anyone
+        // who can reach them: slot takeovers, forced failovers, full data copies.
+        exit_err(
+            "error: cluster mode on a non-loopback address requires cluster-auth-pass \
+             (or --cluster-auth-pass-file). set the same secret on every node.",
+        );
+    }
+
+    // Port 0 turns the plaintext listener off, leaving nothing to serve without
+    // TLS. Cluster nodes reach each other on the plaintext port and gossip bus.
+    if cfg.port == 0 {
+        if !has_tls {
+            exit_err("port 0 turns off the plaintext listener, so tls-port must be set");
+        }
+        if cfg.cluster.enabled {
+            exit_err("cluster mode needs a plaintext port; port 0 is only for standalone servers");
+        }
+    }
+
+    if cfg.cluster.bootstrap && !cfg.cluster.enabled {
+        exit_err("error: cluster bootstrap requires cluster enabled");
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "ember=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    if args.healthcheck {
+        run_healthcheck(&args);
+    }
+
+    if args.config_template {
+        match EmberConfig::default().to_toml() {
+            Ok(toml) => {
+                println!("{toml}");
+                std::process::exit(0);
+            }
+            Err(e) => exit_err(format!("failed to generate config template: {e}")),
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    {
+        if args.new_encryption_key_file.is_some() && !args.rotate_key {
+            exit_err("error: --new-encryption-key-file requires --rotate-key");
+        }
+        if args.rotate_key {
+            run_rotate_key(&args);
+        }
+    }
+
+    let cfg = resolve_config(&args);
+    let cluster_secret = resolve_cluster_secret(&cfg, &args);
+    let addr = parse_bind_addr(&cfg.bind, cfg.port, "");
+    check_port_collisions(&cfg);
+
+    let shard_count = cfg.resolved_shard_count();
+    let (mut engine_config, _data_dir_lock) = init_engine_config(&cfg, shard_count);
+
     let limits = cfg
         .connection_limits()
         .unwrap_or_else(|e| exit_err(format!("invalid connection limit: {e}")));
@@ -972,41 +1022,12 @@ async fn main() {
         );
     }
 
-    if !cfg.requirepass.is_empty() {
-        info!("authentication enabled (requirepass set)");
-    }
-    if cluster_secret.is_some() {
-        info!("cluster transport authentication enabled");
-    } else if cfg.cluster.enabled && !addr.ip().to_canonical().is_loopback() {
-        // gossip and replication would accept anyone who can reach
-        // them: slot takeovers, forced failovers, a full copy of the data
-        exit_err(
-            "error: cluster mode on a non-loopback address requires cluster-auth-pass \
-             (or --cluster-auth-pass-file). set the same secret on every node.",
-        );
-    }
-
     let tls_config = init_tls(&cfg);
+    validate_startup_options(&cfg, addr, cluster_secret.is_some(), tls_config.is_some());
 
-    // port 0 turns the plaintext listener off, which leaves nothing to
-    // serve without TLS. cluster nodes reach each other on the plaintext
-    // port and the cluster bus next to it
-    if cfg.port == 0 {
-        if tls_config.is_none() {
-            exit_err("port 0 turns off the plaintext listener, so tls-port must be set");
-        }
-        if cfg.cluster.enabled {
-            exit_err("cluster mode needs a plaintext port; port 0 is only for standalone servers");
-        }
-    }
-
-    if cfg.cluster.bootstrap && !cfg.cluster.enabled {
-        exit_err("error: cluster bootstrap requires cluster enabled");
-    }
-
-    // set up the replication broadcast channel when cluster is enabled.
-    // the sender goes into engine_config so shards can publish mutations;
-    // replicas subscribe to it when they connect for full sync + streaming.
+    // Set up the replication broadcast channel when cluster mode is enabled.
+    // The sender goes into engine_config so shards publish mutations; replicas
+    // subscribe to it when they connect for full sync and streaming.
     if cfg.cluster.enabled {
         let (repl_tx, _) = tokio::sync::broadcast::channel::<ReplicationEvent>(
             cfg.engine.replication_broadcast_capacity,

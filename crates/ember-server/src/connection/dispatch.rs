@@ -81,7 +81,7 @@ fn pre_check(
         return PreCheck::Reply(err);
     }
 
-    // permission check — fast path skips when unrestricted; must run BEFORE
+    // Permission check (fast path skips when unrestricted). Must run before
     // connection-scoped commands like ACL WHOAMI so unauthorized or revoked
     // sessions cannot bypass ACLs.
     if let Some(err) = session.check_audited(&cmd, audit) {

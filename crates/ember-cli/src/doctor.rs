@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use colored::Colorize;
-use ember_client::{ClientError, TlsClientConfig};
+use colored::{ColoredString, Colorize};
+use ember_client::{Client, ClientError, TlsClientConfig};
 use ember_protocol::Frame;
 
 use crate::connect;
@@ -59,74 +59,84 @@ async fn run_doctor_async(
         Err(code) => return code,
     };
 
+    let result = collect_snapshot(&mut conn, host, port).await;
+    conn.disconnect().await;
+
+    let snapshot = match result {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let color = colored::control::SHOULD_COLORIZE.should_colorize();
+    let warnings = evaluate_warnings(&snapshot);
+    print!("{}", render_report(&snapshot, &warnings, color));
+
+    ExitCode::SUCCESS
+}
+
+/// Evaluates a non-critical diagnostic probe: aborts if the connection broke,
+/// otherwise degrades gracefully to `None`.
+fn check_probe<T>(
+    res: Result<T, ClientError>,
+    conn: &Client,
+    cmd: &str,
+    target: &str,
+    warn: bool,
+) -> Result<Option<T>, ExitCode> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(e) if conn.is_broken() => {
+            eprintln!("{}", format!("{cmd} failed on {target}: {e}").red());
+            Err(ExitCode::FAILURE)
+        }
+        Err(e) => {
+            if warn {
+                eprintln!("{}", format!("warning: {cmd} unavailable: {e}").yellow());
+            }
+            Ok(None)
+        }
+    }
+}
+
+async fn collect_snapshot(
+    conn: &mut Client,
+    host: &str,
+    port: u16,
+) -> Result<DoctorSnapshot, ExitCode> {
+    let target = format!("{host}:{port}");
+
     let ping_start = Instant::now();
     if let Err(e) = conn.ping().await {
-        eprintln!("{}", format!("PING failed on {host}:{port}: {e}").red());
-        conn.disconnect().await;
-        return ExitCode::FAILURE;
+        eprintln!("{}", format!("PING failed on {target}: {e}").red());
+        return Err(ExitCode::FAILURE);
     }
     let ping_latency = ping_start.elapsed();
 
-    let info_raw = match conn.info(None).await {
-        Ok(s) => s,
-        Err(e) if conn.is_broken() => {
-            eprintln!("{}", format!("INFO failed on {host}:{port}: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-        Err(e) => {
-            eprintln!("{}", format!("warning: INFO unavailable: {e}").yellow());
-            String::new()
-        }
-    };
-
-    let dbsize = match conn.dbsize().await {
-        Ok(n) => Some(n),
-        Err(e) if conn.is_broken() => {
-            eprintln!("{}", format!("DBSIZE failed on {host}:{port}: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-        Err(_) => None,
-    };
-
-    let slowlog_len = match conn.slowlog_len().await {
-        Ok(n) => Some(n),
-        Err(e) if conn.is_broken() => {
-            eprintln!(
-                "{}",
-                format!("SLOWLOG LEN failed on {host}:{port}: {e}").red()
-            );
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-        Err(ClientError::Server(_)) => None,
-        Err(_) => None,
-    };
+    let info_raw =
+        check_probe(conn.info(None).await, conn, "INFO", &target, true)?.unwrap_or_default();
+    let dbsize = check_probe(conn.dbsize().await, conn, "DBSIZE", &target, false)?;
+    let slowlog_len = check_probe(
+        conn.slowlog_len().await,
+        conn,
+        "SLOWLOG LEN",
+        &target,
+        false,
+    )?;
 
     let cluster = match conn.send(&["CLUSTER", "INFO"]).await {
         Ok(Frame::Bulk(b)) => parse_cluster_snapshot(&String::from_utf8_lossy(&b)),
         Ok(Frame::Simple(s)) => parse_cluster_snapshot(&s),
-        Ok(_) => ClusterSnapshot::Unavailable,
-        Err(_) => ClusterSnapshot::Unavailable,
+        Ok(_) | Err(_) => ClusterSnapshot::Unavailable,
     };
 
-    conn.disconnect().await;
-
-    let snapshot = DoctorSnapshot {
-        target: format!("{host}:{port}"),
+    Ok(DoctorSnapshot {
+        target,
         ping_latency,
         info: parse_info_map(&info_raw),
         dbsize,
         slowlog_len,
         cluster,
-    };
-
-    let color = colored::control::SHOULD_COLORIZE.should_colorize();
-    let (report, _warnings) = render_report(&snapshot, color);
-    print!("{report}");
-
-    ExitCode::SUCCESS
+    })
 }
 
 /// Parses `INFO` (`key:value` lines, skipping `#` section headers and blank lines).
@@ -192,25 +202,43 @@ fn format_latency(d: Duration) -> String {
     }
 }
 
-/// Evaluates warnings and renders the formatted health report.
-fn render_report(snap: &DoctorSnapshot, color: bool) -> (String, Vec<String>) {
-    let get = |k: &str| snap.info.get(k).map(String::as_str);
-    let get_u64 = |k: &str| get(k).and_then(|v| v.parse::<u64>().ok());
+struct InfoView<'a>(&'a HashMap<String, String>);
 
+impl<'a> InfoView<'a> {
+    fn str(&self, key: &str) -> Option<&'a str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    fn u64(&self, key: &str) -> Option<u64> {
+        self.str(key)?.parse().ok()
+    }
+}
+
+fn paint<'a>(text: &'a str, color: bool, style: impl FnOnce(&'a str) -> ColoredString) -> String {
+    if color {
+        style(text).to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Evaluates diagnostic warnings from a collected server snapshot.
+fn evaluate_warnings(snap: &DoctorSnapshot) -> Vec<String> {
+    let info = InfoView(&snap.info);
     let mut warnings = Vec::new();
 
-    if let Some(oom) = get_u64("oom_rejections") {
+    if let Some(oom) = info.u64("oom_rejections") {
         if oom > 0 {
             warnings.push(format!("{oom} OOM write rejections recorded"));
         }
     }
-    if get("rdb_last_bgsave_status") == Some("err") {
+    if info.str("rdb_last_bgsave_status") == Some("err") {
         warnings.push("last BGSAVE failed (rdb_last_bgsave_status:err)".into());
     }
-    if get("aof_last_bgrewrite_status") == Some("err") {
+    if info.str("aof_last_bgrewrite_status") == Some("err") {
         warnings.push("last BGREWRITEAOF failed (aof_last_bgrewrite_status:err)".into());
     }
-    if let (Some(connected), Some(max)) = (get_u64("connected_clients"), get_u64("max_clients")) {
+    if let (Some(connected), Some(max)) = (info.u64("connected_clients"), info.u64("max_clients")) {
         if max > 0 && connected.saturating_mul(10) >= max.saturating_mul(9) {
             warnings.push(format!("client connections near limit ({connected}/{max})"));
         }
@@ -221,25 +249,44 @@ fn render_report(snap: &DoctorSnapshot, color: bool) -> (String, Vec<String>) {
         }
     }
 
+    warnings
+}
+
+fn format_cluster_line(cluster: &ClusterSnapshot, color: bool) -> String {
+    match cluster {
+        ClusterSnapshot::Standalone => "disabled (standalone)".into(),
+        ClusterSnapshot::Enabled {
+            state,
+            slots_assigned,
+            known_nodes,
+        } => {
+            let state_fmt = if state == "ok" {
+                paint(state, color, Colorize::green)
+            } else {
+                paint(state, color, Colorize::red)
+            };
+            format!("{state_fmt} (slots: {slots_assigned}/16384, nodes: {known_nodes})")
+        }
+        ClusterSnapshot::Unavailable => "unavailable".into(),
+    }
+}
+
+/// Renders the formatted health report from a snapshot and its warnings.
+fn render_report(snap: &DoctorSnapshot, warnings: &[String], color: bool) -> String {
+    let info = InfoView(&snap.info);
     let mut out = String::with_capacity(512);
-    let title = if color {
-        "=== ember doctor ===".bold().to_string()
-    } else {
-        "=== ember doctor ===".to_string()
-    };
-    let _ = writeln!(out, "{title}");
+
+    let _ = writeln!(
+        out,
+        "{}",
+        paint("=== ember doctor ===", color, Colorize::bold)
+    );
     let _ = writeln!(out, "target:      {}", snap.target);
 
     let status_label = if warnings.is_empty() {
-        if color {
-            "OK".green().to_string()
-        } else {
-            "OK".to_string()
-        }
-    } else if color {
-        "WARN".yellow().to_string()
+        paint("OK", color, Colorize::green)
     } else {
-        "WARN".to_string()
+        paint("WARN", color, Colorize::yellow)
     };
     let _ = writeln!(
         out,
@@ -248,32 +295,32 @@ fn render_report(snap: &DoctorSnapshot, color: bool) -> (String, Vec<String>) {
     );
     let _ = writeln!(out);
 
-    // Server line
-    let version = get("ember_version")
-        .or_else(|| get("redis_version"))
+    let version = info
+        .str("ember_version")
+        .or_else(|| info.str("redis_version"))
         .unwrap_or("unknown");
-    let pid = get("process_id").unwrap_or("?");
-    let shards = get("shard_count").unwrap_or("?");
-    let uptime = get_u64("uptime_in_seconds")
+    let pid = info.str("process_id").unwrap_or("?");
+    let shards = info.str("shard_count").unwrap_or("?");
+    let uptime = info
+        .u64("uptime_in_seconds")
         .map(format_uptime)
         .unwrap_or_else(|| "?".into());
-    let role = get("role").unwrap_or("primary");
+    let role = info.str("role").unwrap_or("primary");
     let _ = writeln!(
         out,
         "server:      ember {version} (pid {pid}, shards {shards}, uptime {uptime}, role {role})"
     );
 
-    // Clients line
-    let connected = get("connected_clients").unwrap_or("?");
-    let max_clients = get("max_clients").unwrap_or("?");
+    let connected = info.str("connected_clients").unwrap_or("?");
+    let max_clients = info.str("max_clients").unwrap_or("?");
     let _ = writeln!(out, "clients:     {connected} / {max_clients} connected");
 
-    // Memory line
-    let used_mem = get("used_memory_human")
-        .or_else(|| get("used_memory"))
+    let used_mem = info
+        .str("used_memory_human")
+        .or_else(|| info.str("used_memory"))
         .unwrap_or("?");
-    let max_mem = get("max_memory_human").unwrap_or("unlimited");
-    if let Some(rss) = get("used_memory_rss_human") {
+    let max_mem = info.str("max_memory_human").unwrap_or("unlimited");
+    if let Some(rss) = info.str("used_memory_rss_human") {
         let _ = writeln!(
             out,
             "memory:      {used_mem} used (rss {rss}, limit {max_mem})"
@@ -282,7 +329,6 @@ fn render_report(snap: &DoctorSnapshot, color: bool) -> (String, Vec<String>) {
         let _ = writeln!(out, "memory:      {used_mem} used (limit {max_mem})");
     }
 
-    // Keyspace & slowlog line
     let keys_str = snap.dbsize.map_or_else(|| "?".into(), |n| n.to_string());
     let slowlog_str = snap
         .slowlog_len
@@ -292,87 +338,62 @@ fn render_report(snap: &DoctorSnapshot, color: bool) -> (String, Vec<String>) {
         "keyspace:    {keys_str} keys (slowlog: {slowlog_str} entries)"
     );
 
-    // Stats line
-    let total_cmds = get("total_commands_processed").unwrap_or("?");
-    let total_conns = get("total_connections_received").unwrap_or("?");
-    let hits = get_u64("keyspace_hits").unwrap_or(0);
-    let misses = get_u64("keyspace_misses").unwrap_or(0);
-    let hit_rate = if hits + misses > 0 {
-        format!("{:.1}%", hits as f64 / (hits + misses) as f64 * 100.0)
+    let total_cmds = info.str("total_commands_processed").unwrap_or("?");
+    let total_conns = info.str("total_connections_received").unwrap_or("?");
+    let hits = info.u64("keyspace_hits").unwrap_or(0);
+    let misses = info.u64("keyspace_misses").unwrap_or(0);
+    let total_lookups = hits.saturating_add(misses);
+    let hit_rate = if total_lookups > 0 {
+        format!("{:.1}%", hits as f64 / total_lookups as f64 * 100.0)
     } else {
         "n/a".into()
     };
-    let expired = get("expired_keys").unwrap_or("0");
-    let evicted = get("evicted_keys").unwrap_or("0");
-    let oom = get("oom_rejections").unwrap_or("0");
+    let expired = info.str("expired_keys").unwrap_or("0");
+    let evicted = info.str("evicted_keys").unwrap_or("0");
+    let oom = info.str("oom_rejections").unwrap_or("0");
     let _ = writeln!(
         out,
         "stats:       {total_cmds} cmds, {total_conns} conns, hit rate {hit_rate} ({hits}/{misses}), expired {expired}, evicted {evicted}, oom {oom}"
     );
 
-    // Persistence line
-    let persistence_on = get("persistence_enabled") == Some("1");
-    let aof_on = get("aof_enabled") == Some("1");
-    let rdb_status = get("rdb_last_bgsave_status").unwrap_or("unknown");
-    let aof_status = get("aof_last_bgrewrite_status").unwrap_or("unknown");
-    let persistence_state = if persistence_on {
+    let persistence_state = if info.str("persistence_enabled") == Some("1") {
         "enabled"
     } else {
         "disabled"
     };
-    let aof_state = if aof_on { "on" } else { "off" };
+    let aof_state = if info.str("aof_enabled") == Some("1") {
+        "on"
+    } else {
+        "off"
+    };
+    let rdb_status = info.str("rdb_last_bgsave_status").unwrap_or("unknown");
+    let aof_status = info.str("aof_last_bgrewrite_status").unwrap_or("unknown");
     let _ = writeln!(
         out,
         "persistence: {persistence_state} (aof: {aof_state}, rdb: {rdb_status}, aof_rewrite: {aof_status})"
     );
 
-    // Cluster line
-    match &snap.cluster {
-        ClusterSnapshot::Standalone => {
-            let _ = writeln!(out, "cluster:     disabled (standalone)");
-        }
-        ClusterSnapshot::Enabled {
-            state,
-            slots_assigned,
-            known_nodes,
-        } => {
-            let state_fmt = if !color {
-                state.clone()
-            } else if state == "ok" {
-                state.green().to_string()
-            } else {
-                state.red().to_string()
-            };
-            let _ = writeln!(
-                out,
-                "cluster:     {state_fmt} (slots: {slots_assigned}/16384, nodes: {known_nodes})"
-            );
-        }
-        ClusterSnapshot::Unavailable => {
-            let _ = writeln!(out, "cluster:     unavailable");
-        }
-    }
+    let _ = writeln!(
+        out,
+        "cluster:     {}",
+        format_cluster_line(&snap.cluster, color)
+    );
 
-    if !warnings.is_empty() {
+    if warnings.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            paint("all checks passed", color, Colorize::green)
+        );
+    } else {
         let _ = writeln!(out);
-        for w in &warnings {
-            let prefix = if color {
-                "[WARN]".yellow().to_string()
-            } else {
-                "[WARN]".to_string()
-            };
+        let prefix = paint("[WARN]", color, Colorize::yellow);
+        for w in warnings {
             let _ = writeln!(out, "{prefix} {w}");
         }
-    } else {
-        let ok_msg = if color {
-            "all checks passed".green().to_string()
-        } else {
-            "all checks passed".to_string()
-        };
-        let _ = writeln!(out, "\n{ok_msg}");
     }
 
-    (out, warnings)
+    out
 }
 
 #[cfg(test)]
@@ -384,8 +405,8 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::{
-        format_latency, format_uptime, parse_cluster_snapshot, parse_info_map, render_report,
-        run_doctor_async, ClusterSnapshot, DoctorSnapshot,
+        evaluate_warnings, format_latency, format_uptime, parse_cluster_snapshot, parse_info_map,
+        render_report, run_doctor_async, ClusterSnapshot, DoctorSnapshot,
     };
 
     const SAMPLE_INFO: &str = "\
@@ -476,7 +497,8 @@ role:primary\r\n";
             slowlog_len: Some(0),
             cluster: ClusterSnapshot::Standalone,
         };
-        let (out, warnings) = render_report(&healthy, false);
+        let warnings = evaluate_warnings(&healthy);
+        let out = render_report(&healthy, &warnings, false);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(out.contains("ember 0.4.10"));
         assert!(out.contains("42 keys"));
@@ -499,7 +521,8 @@ role:primary\r\n";
                 known_nodes: "2".into(),
             },
         };
-        let (out, warnings) = render_report(&degraded, false);
+        let warnings = evaluate_warnings(&degraded);
+        let out = render_report(&degraded, &warnings, false);
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(out.contains("[WARN] 7 OOM write rejections"));
         assert!(out.contains("[WARN] last BGSAVE failed"));

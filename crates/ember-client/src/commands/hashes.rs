@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::commands::{key_scan_frame, HashScanPage};
+use crate::commands::{scan_frame, HashScanPage};
 use crate::connection::{Client, ClientError};
 use crate::decode;
 use crate::frame_builder::{self, Cmd};
@@ -15,10 +15,7 @@ impl Client {
         key: &str,
         pairs: &[(&str, V)],
     ) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"HSET", 1 + pairs.len().saturating_mul(2))
-            .arg(key)
-            .kv_args(pairs)
-            .build();
+        let cmd = frame_builder::cmd_key_pairs(b"HSET", key, pairs);
         decode::integer(self.send_frame(cmd).await?)
     }
 
@@ -82,11 +79,7 @@ impl Client {
         field: &str,
         delta: i64,
     ) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"HINCRBY", 3)
-            .arg(key)
-            .arg(field)
-            .display_arg(delta)
-            .build();
+        let cmd = frame_builder::cmd_key_arg_display(b"HINCRBY", key, field, delta);
         decode::integer(self.send_frame(cmd).await?)
     }
 
@@ -112,13 +105,7 @@ impl Client {
         key: &str,
         count: Option<i64>,
     ) -> Result<Vec<Bytes>, ClientError> {
-        let cmd = match count {
-            Some(n) => Cmd::with_capacity(b"HRANDFIELD", 2)
-                .arg(key)
-                .display_arg(n)
-                .build(),
-            None => frame_builder::cmd2(b"HRANDFIELD", key),
-        };
+        let cmd = frame_builder::cmd_key_opt_display(b"HRANDFIELD", key, count);
         decode::bytes_one_or_many(self.send_frame(cmd).await?, "HRANDFIELD")
     }
 
@@ -146,11 +133,7 @@ impl Client {
         field: &str,
         delta: f64,
     ) -> Result<f64, ClientError> {
-        let cmd = Cmd::with_capacity(b"HINCRBYFLOAT", 3)
-            .arg(key)
-            .arg(field)
-            .display_arg(delta)
-            .build();
+        let cmd = frame_builder::cmd_key_arg_display(b"HINCRBYFLOAT", key, field, delta);
         decode::float_f64(self.send_frame(cmd).await?)
     }
 
@@ -166,7 +149,7 @@ impl Client {
         pattern: Option<&str>,
     ) -> Result<HashScanPage, ClientError> {
         let frame = self
-            .send_frame(key_scan_frame(b"HSCAN", key, cursor, count, pattern))
+            .send_frame(scan_frame(b"HSCAN", Some(key), cursor, count, pattern))
             .await?;
         decode::hash_scan_page(frame)
     }

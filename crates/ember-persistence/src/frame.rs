@@ -363,66 +363,53 @@ pub(crate) fn read_header_with_shard(
         return Err(FormatError::InvalidMagic);
     }
     let version = format::read_u8(r)?;
-    match version {
-        VERSION => {
-            let flags = format::read_u8(r)?;
-            if flags & !FLAG_ENCRYPTED != 0 {
-                return Err(FormatError::InvalidData(format!(
-                    "unknown header flags {flags:#04x}"
-                )));
-            }
-            match (flags & FLAG_ENCRYPTED != 0, key) {
-                (false, None) => Ok((Codec::Plain, HEADER_LEN, None)),
-                (false, Some(_)) => Err(FormatError::NotEncrypted),
-                (true, None) => Err(FormatError::EncryptionRequired),
-                #[cfg(feature = "encryption")]
-                (true, Some(key)) => {
-                    let header = bound_header(&found, version, flags);
-                    Ok((
-                        Codec::encrypted(key.read_file_cipher(r, &header)?),
-                        ENCRYPTED_HEADER_LEN,
-                        None,
-                    ))
-                }
-                #[cfg(not(feature = "encryption"))]
-                (true, Some(never)) => match *never {},
-            }
+    let is_shard_bound = match version {
+        VERSION => false,
+        VERSION_SHARD_BOUND if magic == format::AOF_MAGIC => true,
+        _ => return Err(FormatError::UnsupportedVersion(version)),
+    };
+    let flags = format::read_u8(r)?;
+    if flags & !FLAG_ENCRYPTED != 0 {
+        return Err(FormatError::InvalidData(format!(
+            "unknown header flags {flags:#04x}"
+        )));
+    }
+    let encrypted = flags & FLAG_ENCRYPTED != 0;
+    match (is_shard_bound, encrypted, key) {
+        (false, false, None) => Ok((Codec::Plain, HEADER_LEN, None)),
+        (_, false, Some(_)) => Err(FormatError::NotEncrypted),
+        (true, false, None) => Err(FormatError::InvalidData(
+            "shard-bound AOF header must be encrypted".into(),
+        )),
+        (_, true, None) => Err(FormatError::EncryptionRequired),
+        #[cfg(feature = "encryption")]
+        (false, true, Some(key)) => {
+            let header = bound_header(&found, version, flags);
+            Ok((
+                Codec::encrypted(key.read_file_cipher(r, &header)?),
+                ENCRYPTED_HEADER_LEN,
+                None,
+            ))
         }
-        VERSION_SHARD_BOUND if magic == format::AOF_MAGIC => {
-            let flags = format::read_u8(r)?;
-            if flags & !FLAG_ENCRYPTED != 0 {
-                return Err(FormatError::InvalidData(format!(
-                    "unknown header flags {flags:#04x}"
-                )));
-            }
-            match (flags & FLAG_ENCRYPTED != 0, key) {
-                (false, Some(_)) => Err(FormatError::NotEncrypted),
-                (false, None) => Err(FormatError::InvalidData(
-                    "shard-bound AOF header must be encrypted".into(),
-                )),
-                (true, None) => Err(FormatError::EncryptionRequired),
-                #[cfg(feature = "encryption")]
-                (true, Some(key)) => {
-                    let file_shard_id = format::read_u16(r)?;
-                    if let Some(expected) = expected_shard_id {
-                        if file_shard_id != expected {
-                            return Err(FormatError::InvalidData(format!(
-                                "AOF shard_id {file_shard_id} does not match expected {expected}"
-                            )));
-                        }
-                    }
-                    let header = bound_shard_header(&found, version, flags, file_shard_id);
-                    Ok((
-                        Codec::encrypted(key.read_file_cipher(r, &header)?),
-                        SHARD_BOUND_ENCRYPTED_HEADER_LEN,
-                        Some(file_shard_id),
-                    ))
+        #[cfg(feature = "encryption")]
+        (true, true, Some(key)) => {
+            let file_shard_id = format::read_u16(r)?;
+            if let Some(expected) = expected_shard_id {
+                if file_shard_id != expected {
+                    return Err(FormatError::InvalidData(format!(
+                        "AOF shard_id {file_shard_id} does not match expected {expected}"
+                    )));
                 }
-                #[cfg(not(feature = "encryption"))]
-                (true, Some(never)) => match *never {},
             }
+            let header = bound_shard_header(&found, version, flags, file_shard_id);
+            Ok((
+                Codec::encrypted(key.read_file_cipher(r, &header)?),
+                SHARD_BOUND_ENCRYPTED_HEADER_LEN,
+                Some(file_shard_id),
+            ))
         }
-        _ => Err(FormatError::UnsupportedVersion(version)),
+        #[cfg(not(feature = "encryption"))]
+        (_, true, Some(never)) => match *never {},
     }
 }
 

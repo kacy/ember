@@ -3,7 +3,7 @@
 //! Spawns multiple async tasks, each with its own pipelined `ember_client::Client`
 //! connection, to measure throughput and latency under controlled workloads.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{Cursor, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -82,11 +82,11 @@ impl PrepopulateKind {
         let mut key_buf = [0u8; 32];
         match self {
             Self::Strings => {
-                let key = format_key(&mut key_buf, "key", key_index);
+                let key = format_stack(&mut key_buf, format_args!("key:{key_index:012}"));
                 write_resp_cmd(dst, &[b"SET", key, value]);
             }
             Self::Hashes => {
-                let key = format_key(&mut key_buf, "hash", key_index);
+                let key = format_stack(&mut key_buf, format_args!("hash:{key_index:012}"));
                 write_resp_cmd(dst, &[b"HSET", key, b"field", value]);
             }
         }
@@ -98,7 +98,7 @@ enum WorkloadKind {
     Ping,
     Set,
     Get,
-    /// `MULTI` + `SET` + `EXEC` per operation — measures transaction overhead.
+    /// `MULTI` + `SET` + `EXEC` per operation (measures transaction overhead).
     Multi,
     LPush,
     SAdd,
@@ -168,11 +168,9 @@ impl WorkloadKind {
         }
 
         let mut key_buf = [0u8; 32];
-        let key = format_key(
-            &mut key_buf,
-            self.key_prefix(),
-            rng.random_range(0..keyspace),
-        );
+        let prefix = self.key_prefix();
+        let key_idx = rng.random_range(0..keyspace);
+        let key = format_stack(&mut key_buf, format_args!("{prefix}:{key_idx:012}"));
         match self {
             Self::Ping => unreachable!(),
             Self::Set | Self::Multi => write_resp_cmd(dst, &[b"SET", key, value]),
@@ -180,18 +178,50 @@ impl WorkloadKind {
             Self::LPush => write_resp_cmd(dst, &[b"LPUSH", key, value]),
             Self::SAdd => {
                 let mut mem_buf = [0u8; 32];
-                let member = format_member(&mut mem_buf, rng.random_range(0_u64..1_000_000));
+                let id = rng.random_range(0_u64..1_000_000);
+                let member = format_stack(&mut mem_buf, format_args!("m:{id}"));
                 write_resp_cmd(dst, &[b"SADD", key, member]);
             }
             Self::ZAdd => {
                 let mut score_buf = [0u8; 40];
-                let score = format_score(&mut score_buf, rng.random_range(0.0_f64..1_000_000.0));
+                let score_val = rng.random_range(0.0_f64..1_000_000.0);
+                let score = format_stack(&mut score_buf, format_args!("{score_val}"));
                 let mut mem_buf = [0u8; 32];
-                let member = format_member(&mut mem_buf, rng.random_range(0_u64..1_000_000));
+                let id = rng.random_range(0_u64..1_000_000);
+                let member = format_stack(&mut mem_buf, format_args!("m:{id}"));
                 write_resp_cmd(dst, &[b"ZADD", key, score, member]);
             }
             Self::HSet => write_resp_cmd(dst, &[b"HSET", key, b"field", value]),
             Self::HGet => write_resp_cmd(dst, &[b"HGET", key, b"field"]),
+        }
+    }
+
+    fn fill_batch(
+        self,
+        cmds: &mut Vec<Bytes>,
+        ser_buf: &mut BytesMut,
+        rng: &mut impl Rng,
+        batch: usize,
+        keyspace: u64,
+        value: &[u8],
+    ) {
+        cmds.clear();
+        match self {
+            Self::Ping => cmds.resize(batch, Bytes::from_static(PING_WIRE)),
+            Self::Multi => {
+                for _ in 0..batch {
+                    cmds.push(Bytes::from_static(MULTI_WIRE));
+                    self.encode_cmd(ser_buf, rng, keyspace, value);
+                    cmds.push(ser_buf.split().freeze());
+                    cmds.push(Bytes::from_static(EXEC_WIRE));
+                }
+            }
+            _ => {
+                for _ in 0..batch {
+                    self.encode_cmd(ser_buf, rng, keyspace, value);
+                    cmds.push(ser_buf.split().freeze());
+                }
+            }
         }
     }
 }
@@ -208,13 +238,9 @@ pub(crate) fn run_benchmark(
 }
 
 fn bench_client_config(tls: Option<&TlsClientConfig>) -> ClientConfig {
-    let mut cfg = ClientConfig::new()
+    connect::client_config(tls)
         .with_read_buf_capacity(BENCH_READ_BUF_CAPACITY)
-        .with_read_timeout(None);
-    if let Some(tls) = tls {
-        cfg = cfg.with_tls(tls.clone());
-    }
-    cfg
+        .with_read_timeout(None)
 }
 
 async fn run_benchmark_async(
@@ -277,6 +303,142 @@ async fn run_benchmark_async(
     ExitCode::SUCCESS
 }
 
+/// Splits `total` work items evenly across at most `clients` workers, returning
+/// `(start_offset, count)` for each non-empty worker.
+fn shard_work(total: u64, clients: usize) -> Vec<(u64, u64)> {
+    let workers = total.min(clients as u64) as usize;
+    if workers == 0 {
+        return Vec::new();
+    }
+    let per_worker = total / workers as u64;
+    let remainder = total % workers as u64;
+    (0..workers)
+        .map(|i| {
+            let idx = i as u64;
+            let start = per_worker * idx + idx.min(remainder);
+            let count = per_worker + u64::from(idx < remainder);
+            (start, count)
+        })
+        .collect()
+}
+
+/// Awaits every spawned worker handle to completion, returning all results or
+/// the first error encountered.
+async fn join_workers<T>(
+    handles: Vec<tokio::task::JoinHandle<Result<T, String>>>,
+    panic_label: &str,
+) -> Result<Vec<T>, String> {
+    let mut results = Vec::with_capacity(handles.len());
+    let mut first_err: Option<String> = None;
+
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(val)) => results.push(val),
+            Ok(Err(e)) => {
+                first_err.get_or_insert(e);
+            }
+            Err(e) => {
+                first_err.get_or_insert_with(|| format!("{panic_label}: {e}"));
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(results),
+    }
+}
+
+struct WorkerParams {
+    host: String,
+    port: u16,
+    password: Option<String>,
+    client_cfg: ClientConfig,
+    kind: WorkloadKind,
+    count: u64,
+    pipeline: usize,
+    keyspace: u64,
+    value: Bytes,
+    max_samples: usize,
+    barrier: Arc<Barrier>,
+}
+
+async fn run_worker(params: WorkerParams) -> Result<(u64, Vec<Duration>), String> {
+    let conn = connect::connect_raw(
+        &params.host,
+        params.port,
+        params.password.as_deref(),
+        &params.client_cfg,
+    )
+    .await
+    .map_err(|e| format!("connection failed: {e}"));
+
+    // A failed setup still reaches the barrier so sibling workers and the
+    // coordinator never deadlock waiting for it.
+    let mut conn = match conn {
+        Ok(c) => c,
+        Err(e) => {
+            params.barrier.wait().await;
+            return Err(e);
+        }
+    };
+
+    let estimated_batches = (params.count as usize).div_ceil(params.pipeline);
+    let mut latencies = Vec::with_capacity(estimated_batches.min(params.max_samples));
+    let mut batches_seen: usize = 0;
+    let mut sent: u64 = 0;
+
+    params.barrier.wait().await;
+
+    let mut rng = StdRng::from_os_rng();
+    let mut ser_buf = BytesMut::new();
+    let cmds_cap = if matches!(params.kind, WorkloadKind::Multi) {
+        params.pipeline * 3
+    } else {
+        params.pipeline
+    };
+    let mut cmds: Vec<Bytes> = Vec::with_capacity(cmds_cap);
+
+    while sent < params.count {
+        let batch = params.pipeline.min((params.count - sent) as usize);
+        params.kind.fill_batch(
+            &mut cmds,
+            &mut ser_buf,
+            &mut rng,
+            batch,
+            params.keyspace,
+            &params.value,
+        );
+
+        let start = Instant::now();
+        let frames = conn
+            .send_raw_batch(&cmds)
+            .await
+            .map_err(|e| format!("pipeline error: {e}"))?;
+        let elapsed = start.elapsed();
+
+        check_batch_responses(&frames)?;
+
+        let per_cmd = elapsed / (batch as u32).max(1);
+        batches_seen += 1;
+        if latencies.len() < params.max_samples {
+            latencies.push(per_cmd);
+        } else {
+            // Reservoir sampling keeps the latency distribution unbiased
+            // under bounded memory for very large runs.
+            let slot = rng.random_range(0..batches_seen);
+            if slot < params.max_samples {
+                latencies[slot] = per_cmd;
+            }
+        }
+
+        sent += batch as u64;
+    }
+
+    conn.disconnect().await;
+    Ok((sent, latencies))
+}
+
 /// Runs a single workload benchmark.
 async fn run_workload(
     args: &BenchmarkArgs,
@@ -286,149 +448,45 @@ async fn run_workload(
     client_cfg: &ClientConfig,
     kind: WorkloadKind,
 ) -> Result<(), String> {
-    let clients = args.clients as usize;
     let pipeline = args.pipeline.max(1) as usize;
-    let total = args.requests;
-
-    let per_client = total / clients as u64;
-    let remainder = total % clients as u64;
-
     let value = generate_value(args.data_size);
+    let shards = shard_work(args.requests, args.clients as usize);
+    let workers = shards.len();
 
     // Only clients with requests participate in the barrier; the coordinator
     // is the extra participant so wall_start excludes connection setup time.
-    let workers = (0..clients)
-        .filter(|&i| per_client + u64::from((i as u64) < remainder) > 0)
-        .count();
     let barrier = Arc::new(Barrier::new(workers + 1));
-    let max_samples_per_worker = (MAX_TOTAL_LATENCY_SAMPLES / workers.max(1)).max(1024);
+    let max_samples = (MAX_TOTAL_LATENCY_SAMPLES / workers.max(1)).max(1024);
 
-    let mut handles = Vec::with_capacity(workers);
-
-    for i in 0..clients {
-        let count = per_client + u64::from((i as u64) < remainder);
-        if count == 0 {
-            continue;
-        }
-
-        let host = host.to_string();
-        let password = password.map(str::to_owned);
-        let value = value.clone();
-        let barrier = Arc::clone(&barrier);
-        let keyspace = args.keyspace;
-        let client_cfg = client_cfg.clone();
-
-        let handle = tokio::spawn(async move {
-            let conn = connect::connect_raw(&host, port, password.as_deref(), &client_cfg)
-                .await
-                .map_err(|e| format!("connection failed: {e}"));
-
-            // A failed setup still reaches the barrier so sibling workers and
-            // the coordinator never deadlock waiting for it.
-            let mut conn = match conn {
-                Ok(c) => c,
-                Err(e) => {
-                    barrier.wait().await;
-                    return Err(e);
-                }
-            };
-
-            let estimated_batches = (count as usize).div_ceil(pipeline);
-            let mut latencies = Vec::with_capacity(estimated_batches.min(max_samples_per_worker));
-            let mut batches_seen: usize = 0;
-            let mut sent: u64 = 0;
-
-            barrier.wait().await;
-
-            let mut rng = StdRng::from_os_rng();
-            let mut ser_buf = BytesMut::new();
-            let cmds_cap = if matches!(kind, WorkloadKind::Multi) {
-                pipeline * 3
-            } else {
-                pipeline
-            };
-            let mut cmds: Vec<Bytes> = Vec::with_capacity(cmds_cap);
-
-            while sent < count {
-                let batch = pipeline.min((count - sent) as usize);
-                cmds.clear();
-
-                match kind {
-                    WorkloadKind::Ping => {
-                        cmds.resize(batch, Bytes::from_static(PING_WIRE));
-                    }
-                    WorkloadKind::Multi => {
-                        for _ in 0..batch {
-                            cmds.push(Bytes::from_static(MULTI_WIRE));
-                            kind.encode_cmd(&mut ser_buf, &mut rng, keyspace, &value);
-                            cmds.push(ser_buf.split().freeze());
-                            cmds.push(Bytes::from_static(EXEC_WIRE));
-                        }
-                    }
-                    _ => {
-                        for _ in 0..batch {
-                            kind.encode_cmd(&mut ser_buf, &mut rng, keyspace, &value);
-                            cmds.push(ser_buf.split().freeze());
-                        }
-                    }
-                }
-
-                let start = Instant::now();
-                let frames = conn
-                    .send_raw_batch(&cmds)
-                    .await
-                    .map_err(|e| format!("pipeline error: {e}"))?;
-                let elapsed = start.elapsed();
-
-                check_batch_responses(&frames)?;
-
-                let per_cmd = elapsed / (batch as u32).max(1);
-                batches_seen += 1;
-                if latencies.len() < max_samples_per_worker {
-                    latencies.push(per_cmd);
-                } else {
-                    // Reservoir sampling keeps latency distribution unbiased
-                    // under bounded memory for very large runs.
-                    let slot = rng.random_range(0..batches_seen);
-                    if slot < max_samples_per_worker {
-                        latencies[slot] = per_cmd;
-                    }
-                }
-
-                sent += batch as u64;
-            }
-
-            conn.disconnect().await;
-            Ok((sent, latencies))
-        });
-
-        handles.push(handle);
-    }
+    let handles = shards
+        .into_iter()
+        .map(|(_, count)| {
+            tokio::spawn(run_worker(WorkerParams {
+                host: host.to_string(),
+                port,
+                password: password.map(str::to_owned),
+                client_cfg: client_cfg.clone(),
+                kind,
+                count,
+                pipeline,
+                keyspace: args.keyspace,
+                value: value.clone(),
+                max_samples,
+                barrier: Arc::clone(&barrier),
+            }))
+        })
+        .collect();
 
     barrier.wait().await;
     let wall_start = Instant::now();
 
+    let worker_results = join_workers(handles, "task panicked").await?;
+
     let mut total_ops: u64 = 0;
     let mut all_latencies: Vec<Duration> = Vec::new();
-    let mut first_err: Option<String> = None;
-
-    for handle in handles {
-        match handle.await {
-            Ok(Ok((ops, lats))) => {
-                total_ops += ops;
-                all_latencies.extend(lats);
-            }
-            Ok(Err(e)) => {
-                first_err.get_or_insert(e);
-            }
-            Err(e) => {
-                first_err.get_or_insert_with(|| format!("task panicked: {e}"));
-            }
-        }
-    }
-
-    if let Some(err) = first_err {
-        return Err(err);
+    for (ops, lats) in worker_results {
+        total_ops += ops;
+        all_latencies.extend(lats);
     }
 
     let wall_elapsed = wall_start.elapsed();
@@ -469,75 +527,51 @@ async fn prepopulate(
     kind: PrepopulateKind,
 ) -> Result<(), String> {
     let value = generate_value(args.data_size);
-    let clients = args.clients.max(1) as usize;
-    let per_client = args.keyspace / clients as u64;
-    let remainder = args.keyspace % clients as u64;
     let pipeline = args.pipeline.max(1) as usize;
+    let shards = shard_work(args.keyspace, args.clients.max(1) as usize);
 
-    let mut handles = Vec::with_capacity(clients);
+    let handles = shards
+        .into_iter()
+        .map(|(start, count)| {
+            let host = host.to_string();
+            let password = password.map(str::to_owned);
+            let value = value.clone();
+            let client_cfg = client_cfg.clone();
 
-    for i in 0..clients {
-        let start = per_client * i as u64 + (i as u64).min(remainder);
-        let count = per_client + u64::from((i as u64) < remainder);
-        if count == 0 {
-            continue;
-        }
+            tokio::spawn(async move {
+                let mut conn = connect::connect_raw(&host, port, password.as_deref(), &client_cfg)
+                    .await
+                    .map_err(|e| format!("prepopulate connect: {e}"))?;
 
-        let host = host.to_string();
-        let password = password.map(str::to_owned);
-        let value = value.clone();
-        let client_cfg = client_cfg.clone();
+                let mut sent: u64 = 0;
+                let mut ser_buf = BytesMut::new();
+                let mut cmds = Vec::with_capacity(pipeline);
 
-        let handle = tokio::spawn(async move {
-            let mut conn = connect::connect_raw(&host, port, password.as_deref(), &client_cfg)
-                .await
-                .map_err(|e| format!("prepopulate connect: {e}"))?;
+                while sent < count {
+                    let batch = pipeline.min((count - sent) as usize);
+                    cmds.clear();
+                    for offset in 0..batch as u64 {
+                        kind.encode_cmd(&mut ser_buf, start + sent + offset, &value);
+                        cmds.push(ser_buf.split().freeze());
+                    }
 
-            let mut sent: u64 = 0;
-            let mut ser_buf = BytesMut::new();
-            let mut cmds = Vec::with_capacity(pipeline);
+                    let frames = conn
+                        .send_raw_batch(&cmds)
+                        .await
+                        .map_err(|e| format!("prepopulate error: {e}"))?;
+                    check_batch_responses(&frames)?;
 
-            while sent < count {
-                let batch = pipeline.min((count - sent) as usize);
-                cmds.clear();
-                for offset in 0..batch as u64 {
-                    kind.encode_cmd(&mut ser_buf, start + sent + offset, &value);
-                    cmds.push(ser_buf.split().freeze());
+                    sent += batch as u64;
                 }
 
-                let frames = conn
-                    .send_raw_batch(&cmds)
-                    .await
-                    .map_err(|e| format!("prepopulate error: {e}"))?;
-                check_batch_responses(&frames)?;
+                conn.disconnect().await;
+                Ok::<(), String>(())
+            })
+        })
+        .collect();
 
-                sent += batch as u64;
-            }
-
-            conn.disconnect().await;
-            Ok::<(), String>(())
-        });
-
-        handles.push(handle);
-    }
-
-    let mut first_err: Option<String> = None;
-    for handle in handles {
-        match handle.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                first_err.get_or_insert(e);
-            }
-            Err(e) => {
-                first_err.get_or_insert_with(|| format!("prepopulate panic: {e}"));
-            }
-        }
-    }
-
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    join_workers(handles, "prepopulate panic").await?;
+    Ok(())
 }
 
 /// Writes a RESP3 array of bulk strings directly into `dst` without allocating
@@ -551,23 +585,9 @@ fn write_resp_cmd(dst: &mut BytesMut, parts: &[&[u8]]) {
     }
 }
 
-fn format_key<'a>(buf: &'a mut [u8; 32], prefix: &str, idx: u64) -> &'a [u8] {
+fn format_stack<'a>(buf: &'a mut [u8], args: fmt::Arguments<'_>) -> &'a [u8] {
     let mut cur = Cursor::new(&mut buf[..]);
-    let _ = write!(cur, "{prefix}:{idx:012}");
-    let len = cur.position() as usize;
-    &buf[..len]
-}
-
-fn format_member(buf: &mut [u8; 32], id: u64) -> &[u8] {
-    let mut cur = Cursor::new(&mut buf[..]);
-    let _ = write!(cur, "m:{id}");
-    let len = cur.position() as usize;
-    &buf[..len]
-}
-
-fn format_score(buf: &mut [u8; 40], score: f64) -> &[u8] {
-    let mut cur = Cursor::new(&mut buf[..]);
-    let _ = write!(cur, "{score}");
+    let _ = cur.write_fmt(args);
     let len = cur.position() as usize;
     &buf[..len]
 }

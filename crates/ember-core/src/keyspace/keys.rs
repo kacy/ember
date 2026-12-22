@@ -16,38 +16,36 @@ use crate::types::Value;
 use super::{CopyError, Entry, Keyspace, RenameError, SortError};
 
 impl Keyspace {
+    /// Removes a live key and updates memory, expiry, and WATCH version tracking.
+    fn remove_live_entry(&mut self, key: &str) -> Option<Entry> {
+        let idx = self.live_index(key)?;
+        let (_, entry) = self.entries.swap_remove_index(idx)?;
+        self.memory.remove(key, &entry.value);
+        self.untrack_expiry(key, &entry);
+        self.remove_version(key);
+        Some(entry)
+    }
+
     /// Removes a key. Returns `true` if the key existed (and wasn't expired).
     ///
     /// When a drop handle is set, large values are dropped on the
     /// background thread instead of inline.
     pub fn del(&mut self, key: &str) -> bool {
-        let Some(idx) = self.live_index(key) else {
+        let Some(entry) = self.remove_live_entry(key) else {
             return false;
         };
-        let Some((_, entry)) = self.entries.swap_remove_index(idx) else {
-            return false;
-        };
-        self.memory.remove(key, &entry.value);
-        self.untrack_expiry(key, &entry);
-        self.remove_version(key);
         self.defer_drop(entry.value);
         true
     }
 
     /// Removes a key like `del`, but always defers the value's destructor
     /// to the background drop thread (when a drop handle is configured).
-    /// Semantically identical to DEL — the key is gone immediately, memory is
+    /// Semantically identical to DEL: the key is gone immediately, memory is
     /// accounted for immediately, and deallocation runs off the shard thread.
     pub fn unlink(&mut self, key: &str) -> bool {
-        let Some(idx) = self.live_index(key) else {
+        let Some(entry) = self.remove_live_entry(key) else {
             return false;
         };
-        let Some((_, entry)) = self.entries.swap_remove_index(idx) else {
-            return false;
-        };
-        self.memory.remove(key, &entry.value);
-        self.untrack_expiry(key, &entry);
-        self.remove_version(key);
         if let Some(ref handle) = self.drop_handle {
             handle.defer_value_always(entry.value);
         }
@@ -183,7 +181,7 @@ impl Keyspace {
 
     /// Counts live keys in this keyspace that hash to the given cluster slot.
     ///
-    /// O(n) scan over all entries — same cost as KEYS.
+    /// O(n) scan over all entries, same cost as KEYS.
     pub fn count_keys_in_slot(&self, slot: u16) -> usize {
         self.entries
             .iter()
@@ -194,7 +192,7 @@ impl Keyspace {
 
     /// Returns up to `count` live keys that hash to the given cluster slot.
     ///
-    /// O(n) scan over all entries — same cost as KEYS.
+    /// O(n) scan over all entries, same cost as KEYS.
     pub fn get_keys_in_slot(&self, slot: u16, count: usize) -> Vec<String> {
         self.entries
             .iter()
@@ -209,9 +207,23 @@ impl Keyspace {
     /// doesn't exist or if growing the key name would exceed `max_memory`.
     /// If the destination key already exists, it is overwritten.
     pub fn rename(&mut self, key: &str, newkey: &str) -> Result<(), RenameError> {
+        self.rename_impl(key, newkey, false).map(|_| ())
+    }
+
+    /// Renames `key` to `newkey` only if `newkey` does not already exist.
+    ///
+    /// Returns `Ok(true)` if the key was renamed, `Ok(false)` if `newkey`
+    /// already exists (including when `key == newkey` and `key` exists),
+    /// `Err(RenameError::NoSuchKey)` if `key` does not exist or is expired,
+    /// and `Err(RenameError::OutOfMemory)` if growing the key name exceeds `max_memory`.
+    pub fn renamenx(&mut self, key: &str, newkey: &str) -> Result<bool, RenameError> {
+        self.rename_impl(key, newkey, true)
+    }
+
+    fn rename_impl(&mut self, key: &str, newkey: &str, nx: bool) -> Result<bool, RenameError> {
         if key == newkey {
             return if self.live_index(key).is_some() {
-                Ok(())
+                Ok(!nx)
             } else {
                 Err(RenameError::NoSuchKey)
             };
@@ -223,6 +235,9 @@ impl Keyspace {
         let Some(src_idx) = self.live_index(key) else {
             return Err(RenameError::NoSuchKey);
         };
+        if nx && dest_idx.is_some() {
+            return Ok(false);
+        }
 
         let old_src_size = self.entries[src_idx].total_size(key);
         let old_dest_size = dest_idx.map_or(0, |i| self.entries[i].total_size(newkey));
@@ -233,13 +248,9 @@ impl Keyspace {
             return Err(RenameError::OutOfMemory);
         }
 
-        let src_idx = if self.evicted_total == evicted_before {
-            src_idx
-        } else {
-            self.entries
-                .get_index_of(key)
-                .ok_or(RenameError::NoSuchKey)?
-        };
+        let src_idx = self
+            .rebind_index(key, src_idx, evicted_before)
+            .ok_or(RenameError::NoSuchKey)?;
 
         let Some((_, entry)) = self.entries.swap_remove_index(src_idx) else {
             return Err(RenameError::NoSuchKey);
@@ -248,66 +259,13 @@ impl Keyspace {
         self.untrack_expiry(key, &entry);
         self.remove_version(key);
 
-        if let Some(old_dest) = self.entries.swap_remove(newkey) {
-            self.memory.remove(newkey, &old_dest.value);
-            self.untrack_expiry(newkey, &old_dest);
-            self.defer_drop(old_dest.value);
+        if !nx {
+            if let Some(old_dest) = self.entries.swap_remove(newkey) {
+                self.memory.remove(newkey, &old_dest.value);
+                self.untrack_expiry(newkey, &old_dest);
+                self.defer_drop(old_dest.value);
+            }
         }
-
-        self.memory.add(newkey, &entry.value);
-        self.track_expiry(newkey, false, entry.expires_at_ms != time::NO_EXPIRY);
-        self.entries.insert(CompactString::from(newkey), entry);
-        self.bump_version(newkey);
-        Ok(())
-    }
-
-    /// Renames `key` to `newkey` only if `newkey` does not already exist.
-    ///
-    /// Returns `Ok(true)` if the key was renamed, `Ok(false)` if `newkey`
-    /// already exists (including when `key == newkey` and `key` exists),
-    /// `Err(RenameError::NoSuchKey)` if `key` does not exist or is expired,
-    /// and `Err(RenameError::OutOfMemory)` if growing the key name exceeds `max_memory`.
-    pub fn renamenx(&mut self, key: &str, newkey: &str) -> Result<bool, RenameError> {
-        if key == newkey {
-            return if self.live_index(key).is_some() {
-                Ok(false)
-            } else {
-                Err(RenameError::NoSuchKey)
-            };
-        }
-
-        // Expire/resolve destination before source so expiring `newkey` via
-        // `swap_remove_index` cannot invalidate `src_idx`.
-        let dest_exists = self.live_index(newkey).is_some();
-        let Some(src_idx) = self.live_index(key) else {
-            return Err(RenameError::NoSuchKey);
-        };
-        if dest_exists {
-            return Ok(false);
-        }
-
-        let old_src_size = self.entries[src_idx].total_size(key);
-        let new_size = self.entries[src_idx].total_size(newkey);
-        let net_increase = new_size.saturating_sub(old_src_size);
-        let evicted_before = self.evicted_total;
-        if net_increase > 0 && !self.enforce_memory_limit_for(&[key, newkey], net_increase) {
-            return Err(RenameError::OutOfMemory);
-        }
-
-        let src_idx = if self.evicted_total == evicted_before {
-            src_idx
-        } else {
-            self.entries
-                .get_index_of(key)
-                .ok_or(RenameError::NoSuchKey)?
-        };
-
-        let Some((_, entry)) = self.entries.swap_remove_index(src_idx) else {
-            return Err(RenameError::NoSuchKey);
-        };
-        self.memory.remove(key, &entry.value);
-        self.untrack_expiry(key, &entry);
-        self.remove_version(key);
 
         self.memory.add(newkey, &entry.value);
         self.track_expiry(newkey, false, entry.expires_at_ms != time::NO_EXPIRY);
@@ -344,11 +302,10 @@ impl Keyspace {
             return Err(CopyError::OutOfMemory);
         }
 
-        let src_entry = if self.evicted_total == evicted_before {
-            &self.entries[src_idx]
-        } else {
-            self.entries.get(source).ok_or(CopyError::NoSuchKey)?
-        };
+        let src_idx = self
+            .rebind_index(source, src_idx, evicted_before)
+            .ok_or(CopyError::NoSuchKey)?;
+        let src_entry = &self.entries[src_idx];
         let cloned_value = src_entry
             .value
             .try_clone()
@@ -440,7 +397,7 @@ impl Keyspace {
     ///
     /// `ttl` is the remaining time-to-live. If `None`, the key has no expiry.
     /// This is used only during shard startup when loading from
-    /// snapshot/AOF — normal writes should go through `set()`.
+    /// snapshot/AOF; normal writes should go through `set()`.
     pub fn restore(&mut self, key: String, value: Value, ttl: Option<Duration>) {
         let expires_at_ms = time::expiry_from_duration(ttl);
         let has_expiry = expires_at_ms != time::NO_EXPIRY;

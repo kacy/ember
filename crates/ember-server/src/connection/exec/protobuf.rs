@@ -1,14 +1,31 @@
 //! Protobuf command handlers (`PROTO.REGISTER`, `PROTO.SCHEMAS`, `PROTO.DESCRIBE`,
 //! `PROTO.GETFIELD`, `PROTO.SCAN`, `PROTO.FIND`).
 
+use std::sync::RwLockReadGuard;
+
 use bytes::Bytes;
-use ember_core::{ProtoFindRequest, ShardRequest, ShardResponse};
+use ember_core::schema::{SchemaRegistry, SharedSchemaRegistry};
+use ember_core::{Engine, ProtoFindRequest, ShardRequest, ShardResponse};
 use ember_protocol::Frame;
 
 use super::ExecCtx;
 
-fn protobuf_disabled() -> Frame {
-    Frame::Error("ERR protobuf support is not enabled".into())
+/// Returns the shared schema registry, or an error frame if protobuf is disabled.
+pub(in crate::connection) fn require_schema_registry(
+    engine: &Engine,
+) -> Result<&SharedSchemaRegistry, Frame> {
+    engine
+        .schema_registry()
+        .ok_or_else(|| Frame::Error("ERR protobuf support is not enabled".into()))
+}
+
+/// Acquires a read lock on the schema registry, mapping lock poisoning to a RESP error.
+pub(in crate::connection) fn read_schema_registry(
+    registry: &SharedSchemaRegistry,
+) -> Result<RwLockReadGuard<'_, SchemaRegistry>, Frame> {
+    registry
+        .read()
+        .map_err(|_| Frame::Error("ERR schema registry lock poisoned".into()))
 }
 
 pub(in crate::connection) async fn proto_register(
@@ -16,8 +33,9 @@ pub(in crate::connection) async fn proto_register(
     descriptor: Bytes,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    let Some(registry) = cx.engine.schema_registry() else {
-        return protobuf_disabled();
+    let registry = match require_schema_registry(cx.engine) {
+        Ok(r) => r,
+        Err(err) => return err,
     };
     let result = {
         let mut reg = match registry.write() {
@@ -28,7 +46,7 @@ pub(in crate::connection) async fn proto_register(
     };
     match result {
         Ok(types) => {
-            // persist the registration to all shards' AOF and surface any error
+            // Persist the registration to all shards' AOF and surface any error.
             if let Err(e) = cx
                 .engine
                 .broadcast_ok(|| ShardRequest::ProtoRegisterAof {
@@ -52,12 +70,13 @@ pub(in crate::connection) async fn proto_register(
 }
 
 pub(in crate::connection) fn proto_schemas(cx: &ExecCtx<'_>) -> Frame {
-    let Some(registry) = cx.engine.schema_registry() else {
-        return protobuf_disabled();
-    };
-    let reg = match registry.read() {
+    let registry = match require_schema_registry(cx.engine) {
         Ok(r) => r,
-        Err(_) => return Frame::Error("ERR schema registry lock poisoned".into()),
+        Err(err) => return err,
+    };
+    let reg = match read_schema_registry(registry) {
+        Ok(r) => r,
+        Err(err) => return err,
     };
     Frame::Array(
         reg.schema_names()
@@ -68,12 +87,13 @@ pub(in crate::connection) fn proto_schemas(cx: &ExecCtx<'_>) -> Frame {
 }
 
 pub(in crate::connection) fn proto_describe(name: String, cx: &ExecCtx<'_>) -> Frame {
-    let Some(registry) = cx.engine.schema_registry() else {
-        return protobuf_disabled();
-    };
-    let reg = match registry.read() {
+    let registry = match require_schema_registry(cx.engine) {
         Ok(r) => r,
-        Err(_) => return Frame::Error("ERR schema registry lock poisoned".into()),
+        Err(err) => return err,
+    };
+    let reg = match read_schema_registry(registry) {
+        Ok(r) => r,
+        Err(err) => return err,
     };
     match reg.describe(&name) {
         Some(types) => Frame::Array(
@@ -91,17 +111,18 @@ pub(in crate::connection) async fn proto_get_field(
     field_path: String,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    let Some(registry) = cx.engine.schema_registry() else {
-        return protobuf_disabled();
+    let registry = match require_schema_registry(cx.engine) {
+        Ok(r) => r,
+        Err(err) => return err,
     };
     let idx = cx.engine.shard_for_key(&key);
     let req = ShardRequest::ProtoGet { key };
     match cx.engine.send_to_shard(idx, req).await {
         Ok(ShardResponse::ProtoValue(Some(boxed))) => {
             let (type_name, data, _ttl) = *boxed;
-            let reg = match registry.read() {
+            let reg = match read_schema_registry(registry) {
                 Ok(r) => r,
-                Err(_) => return Frame::Error("ERR schema registry lock poisoned".into()),
+                Err(err) => return err,
             };
             match reg.get_field(&type_name, &data, &field_path) {
                 Ok(frame) => frame,
@@ -123,8 +144,8 @@ pub(in crate::connection) async fn proto_scan(
     type_name: Option<String>,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    if cx.engine.schema_registry().is_none() {
-        return protobuf_disabled();
+    if let Err(err) = require_schema_registry(cx.engine) {
+        return err;
     }
     super::shard_scan_filtered(
         cursor,
@@ -150,8 +171,8 @@ pub(in crate::connection) async fn proto_find(
     count: Option<usize>,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    if cx.engine.schema_registry().is_none() {
-        return protobuf_disabled();
+    if let Err(err) = require_schema_registry(cx.engine) {
+        return err;
     }
     super::shard_scan_filtered(
         cursor,

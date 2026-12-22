@@ -1,7 +1,7 @@
 //! Sorted set data structure: dual-indexed by score and member.
 //!
 //! Each member has a unique name and an associated `f64` score. Members
-//! are ordered by (score, member) — ties in score are broken
+//! are ordered by (score, member), with ties in score broken
 //! lexicographically, matching Redis semantics.
 //!
 //! Members are kept in order in a [`BlockList`] of `(score, member)` pairs,
@@ -21,22 +21,7 @@ use ordered_float::OrderedFloat;
 
 use super::block_list::BlockList;
 
-pub use ember_protocol::command::{LexBound, ScoreBound};
-
-/// Flags that control ZADD behavior.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ZAddFlags {
-    /// Only add new members, don't update existing scores.
-    pub nx: bool,
-    /// Only update existing members, don't add new ones.
-    pub xx: bool,
-    /// Only update when new score > current score.
-    pub gt: bool,
-    /// Only update when new score < current score.
-    pub lt: bool,
-    /// Return count of changed members (added + updated) instead of just added.
-    pub ch: bool,
-}
+pub use ember_protocol::command::{LexBound, ScoreBound, ZAddFlags};
 
 /// Outcome of adding or updating a single sorted-set member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,13 +227,13 @@ impl SortedSet {
         }
         if self.all_scores_equal() {
             let (start, end) = self.lex_range(min, max);
-            collect_limited_members(
+            collect_limited(
                 self.sorted.range(start, end).map(|(_, m)| &**m),
                 offset,
                 count,
             )
         } else {
-            collect_limited_members(
+            collect_limited(
                 self.sorted
                     .iter()
                     .map(|(_, m)| &**m)
@@ -547,23 +532,11 @@ fn matches_lex(member: &str, min: &LexBound, max: &LexBound) -> bool {
     }
 }
 
-fn collect_limited_members<'a>(
-    iter: impl Iterator<Item = &'a str>,
+fn collect_limited<T>(
+    iter: impl Iterator<Item = T>,
     offset: usize,
     count: Option<usize>,
-) -> Vec<&'a str> {
-    let iter = iter.skip(offset);
-    match count {
-        Some(n) => iter.take(n).collect(),
-        None => iter.collect(),
-    }
-}
-
-fn collect_limited<'a>(
-    iter: impl Iterator<Item = (&'a str, f64)>,
-    offset: usize,
-    count: Option<usize>,
-) -> Vec<(&'a str, f64)> {
+) -> Vec<T> {
     let iter = iter.skip(offset);
     match count {
         Some(n) => iter.take(n).collect(),
@@ -727,12 +700,12 @@ mod tests {
             ..Default::default()
         };
 
-        // lower score — skip
+        // lower score: skip
         let result = ss.add_with_flags("alice", 50.0, &flags);
         assert_eq!(result, AddOutcome::Unchanged);
         assert_eq!(ss.score("alice"), Some(100.0));
 
-        // higher score — update
+        // higher score: update
         let result = ss.add_with_flags("alice", 200.0, &flags);
         assert_eq!(result, AddOutcome::Updated);
         assert_eq!(ss.score("alice"), Some(200.0));
@@ -748,12 +721,12 @@ mod tests {
             ..Default::default()
         };
 
-        // higher score — skip
+        // higher score: skip
         let result = ss.add_with_flags("alice", 200.0, &flags);
         assert_eq!(result, AddOutcome::Unchanged);
         assert_eq!(ss.score("alice"), Some(100.0));
 
-        // lower score — update
+        // lower score: update
         let result = ss.add_with_flags("alice", 50.0, &flags);
         assert_eq!(result, AddOutcome::Updated);
         assert_eq!(ss.score("alice"), Some(50.0));

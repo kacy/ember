@@ -49,28 +49,7 @@ impl Keyspace {
     /// `keyspace_hits` / `keyspace_misses`.
     #[inline]
     pub fn get(&mut self, key: &str) -> Result<Option<Value>, WrongType> {
-        let track_access = self.track_access;
-        match self.entries.get_mut(key) {
-            Some(e) if !e.is_expired() => {
-                if !matches!(e.value, Value::String(_)) {
-                    return Err(WrongType);
-                }
-                e.touch(track_access);
-                self.keyspace_hits = self.keyspace_hits.wrapping_add(1);
-                match &e.value {
-                    Value::String(b) => Ok(Some(Value::String(b.clone()))),
-                    _ => Err(WrongType),
-                }
-            }
-            Some(_) => {
-                self.expire_and_miss(key);
-                Ok(None)
-            }
-            None => {
-                self.keyspace_misses = self.keyspace_misses.wrapping_add(1);
-                Ok(None)
-            }
-        }
+        self.get_string(key).map(|v| v.map(Value::String))
     }
 
     /// Retrieves the raw `Bytes` for a string key, avoiding the `Value`
@@ -175,10 +154,11 @@ impl Keyspace {
         });
         let old_total_size = live_info.map_or(0, |(_, _, total, _)| total);
         let net_increase = new_total_size.saturating_sub(old_total_size);
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(&key, net_increase) {
+        let Some(resolved_idx) =
+            self.enforce_memory_and_rebind(&key, live_info.map(|(idx, ..)| idx), net_increase)
+        else {
             return SetResult::OutOfMemory;
-        }
+        };
 
         let new_value = Value::String(value);
         let last_access = if self.track_access {
@@ -187,22 +167,16 @@ impl Keyspace {
             0
         };
 
-        if let Some((idx, old_size, _, had_expiry)) = live_info {
-            let entry_opt = if self.evicted_total == evicted_before {
-                self.entries.get_index_mut(idx).map(|(_, e)| e)
-            } else {
-                self.entries.get_mut(key.as_str())
-            };
-            if let Some(entry) = entry_opt {
-                let old_value = std::mem::replace(&mut entry.value, new_value);
-                entry.expires_at_ms = expires_at_ms;
-                entry.last_access_secs = last_access;
-                self.memory.adjust(old_size, new_size);
-                self.track_expiry(&key, had_expiry, has_expiry);
-                self.bump_version(&key);
-                self.defer_drop(old_value);
-                return SetResult::Ok;
-            }
+        if let (Some((_, old_size, _, had_expiry)), Some(idx)) = (live_info, resolved_idx) {
+            let entry = &mut self.entries[idx];
+            let old_value = std::mem::replace(&mut entry.value, new_value);
+            entry.expires_at_ms = expires_at_ms;
+            entry.last_access_secs = last_access;
+            self.memory.adjust(old_size, new_size);
+            self.track_expiry(&key, had_expiry, has_expiry);
+            self.bump_version(&key);
+            self.defer_drop(old_value);
+            return SetResult::Ok;
         }
 
         self.memory.add(&key, &new_value);
@@ -333,28 +307,21 @@ impl Keyspace {
 
         let new_size = key.len() + value.len() + memory::ENTRY_OVERHEAD;
         let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(key));
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(key, new_size.saturating_sub(old_size)) {
-            return Err(WriteError::OutOfMemory);
-        }
+        let resolved_idx = self
+            .enforce_memory_and_rebind(key, existing_idx, new_size.saturating_sub(old_size))
+            .ok_or(WriteError::OutOfMemory)?;
 
         let new_value = Value::String(value);
-        if let Some(idx) = existing_idx {
-            let entry_opt = if self.evicted_total == evicted_before {
-                self.entries.get_index_mut(idx).map(|(_, e)| e)
-            } else {
-                self.entries.get_mut(key)
-            };
-            if let Some(entry) = entry_opt {
-                let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
-                entry.value = new_value;
-                entry.expires_at_ms = time::NO_EXPIRY;
-                entry.touch(self.track_access);
-                self.memory.adjust(old_size, new_size);
-                self.track_expiry(key, had_expiry, false);
-                self.bump_version(key);
-                return Ok(old);
-            }
+        if let Some(idx) = resolved_idx {
+            let entry = &mut self.entries[idx];
+            let had_expiry = entry.expires_at_ms != time::NO_EXPIRY;
+            entry.value = new_value;
+            entry.expires_at_ms = time::NO_EXPIRY;
+            entry.touch(self.track_access);
+            self.memory.adjust(old_size, new_size);
+            self.track_expiry(key, had_expiry, false);
+            self.bump_version(key);
+            return Ok(old);
         }
 
         self.memory.add(key, &new_value);
@@ -470,19 +437,12 @@ impl Keyspace {
             .checked_add(value.len())
             .filter(|&len| len <= max_len)
             .ok_or(AppendError::ExceedsMaxSize)?;
-        let evicted_before = self.evicted_total;
-        if !self.reserve_string_growth(key, existing_idx.is_some(), old_len, new_len) {
-            return Err(AppendError::OutOfMemory);
-        }
+        let resolved_idx = self
+            .reserve_string_growth(key, existing_idx, old_len, new_len)
+            .ok_or(AppendError::OutOfMemory)?;
 
-        if let Some(idx) = existing_idx {
-            let idx = if self.evicted_total == evicted_before {
-                idx
-            } else {
-                self.entries
-                    .get_index_of(key)
-                    .ok_or(AppendError::WrongType)?
-            };
+        if existing_idx.is_some() {
+            let idx = resolved_idx.ok_or(AppendError::WrongType)?;
             let entry = &mut self.entries[idx];
             let old_size = entry.entry_size(key);
             let Value::String(ref existing) = entry.value else {
@@ -566,16 +526,9 @@ impl Keyspace {
             .checked_add(value.len())
             .ok_or(WriteError::OutOfMemory)?;
         let new_len = old_len.max(needed);
-        let evicted_before = self.evicted_total;
-        if !self.reserve_string_growth(key, existing_idx.is_some(), old_len, new_len) {
-            return Err(WriteError::OutOfMemory);
-        }
-
-        let resolved_idx = match existing_idx {
-            Some(idx) if self.evicted_total == evicted_before => Some(idx),
-            Some(_) => self.entries.get_index_of(key),
-            None => None,
-        };
+        let resolved_idx = self
+            .reserve_string_growth(key, existing_idx, old_len, new_len)
+            .ok_or(WriteError::OutOfMemory)?;
 
         let mut buf = Vec::with_capacity(new_len);
         if let Some(idx) = resolved_idx {
@@ -611,15 +564,9 @@ impl Keyspace {
     ) -> Result<(), WriteError> {
         let old_size = existing_idx.map_or(0, |idx| self.entries[idx].entry_size(key));
         let new_size = key.len() + new_bytes.len() + memory::ENTRY_OVERHEAD;
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(key, new_size.saturating_sub(old_size)) {
-            return Err(WriteError::OutOfMemory);
-        }
-        let resolved_idx = match existing_idx {
-            Some(idx) if self.evicted_total == evicted_before => Some(idx),
-            Some(_) => self.entries.get_index_of(key),
-            None => None,
-        };
+        let resolved_idx = self
+            .enforce_memory_and_rebind(key, existing_idx, new_size.saturating_sub(old_size))
+            .ok_or(WriteError::OutOfMemory)?;
         self.apply_string_in_place(key, resolved_idx, new_bytes);
         Ok(())
     }
@@ -652,17 +599,17 @@ impl Keyspace {
         );
     }
 
-    /// Makes room for the string at `key` to grow from `old_len` to
-    /// `new_len` bytes, before the caller allocates it. Returns `false`
-    /// when it doesn't fit.
+    /// Makes room for the string at `key` to grow from `old_len` to `new_len`
+    /// bytes before the caller allocates it, rebinding `existing_idx` if
+    /// eviction shifted indices. Returns `None` on OOM.
     pub(super) fn reserve_string_growth(
         &mut self,
         key: &str,
-        exists: bool,
+        existing_idx: Option<usize>,
         old_len: usize,
         new_len: usize,
-    ) -> bool {
-        let new_key_overhead = if exists {
+    ) -> Option<Option<usize>> {
+        let new_key_overhead = if existing_idx.is_some() {
             0
         } else {
             key.len() + memory::ENTRY_OVERHEAD
@@ -670,7 +617,7 @@ impl Keyspace {
         let increase = new_len
             .saturating_sub(old_len)
             .saturating_add(new_key_overhead);
-        self.enforce_memory_limit(key, increase)
+        self.enforce_memory_and_rebind(key, existing_idx, increase)
     }
 }
 

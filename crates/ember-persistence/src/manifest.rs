@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::format;
 
-const MANIFEST_FILE: &str = "shards";
+pub(crate) const MANIFEST_FILE: &str = "shards";
 
 /// Errors returned when checking or persisting the shard-count manifest.
 #[derive(Debug, thiserror::Error)]

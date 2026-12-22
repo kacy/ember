@@ -1,228 +1,240 @@
-# troubleshooting
+# Troubleshooting
 
-common problems and how to diagnose or fix them.
+Common operational problems and how to diagnose or resolve them.
 
-## connection issues
+## Connection issues
 
-**"DENIED: protected mode is enabled"**
+### "DENIED: protected mode is enabled"
 
-ember enables protected mode when the `default` user has no password and the server binds to a non-loopback address such as `0.0.0.0`. in that state, RESP, gRPC, and metrics listeners only accept loopback connections so an unauthenticated instance is not exposed on a public interface by accident.
+Ember enables protected mode when the `default` user has no password and the server binds to a non-loopback address such as `0.0.0.0`. In that state, RESP, gRPC, and metrics listeners only accept loopback connections so an unauthenticated instance is not exposed on a public interface by accident.
 
-fix: give the `default` user a password via `requirepass` (or in your `--aclfile`), or bind to `127.0.0.1`. on a private container network where clients connect over the container bridge, set `protected-mode = "no"` (or `EMBER_PROTECTED_MODE=no`). the docker compose quickstart and Helm chart set this by default.
+To fix this, give the `default` user a password via `requirepass` (or in your `--aclfile`), or bind to `127.0.0.1`. On a private container network where clients connect over the container bridge, set `protected-mode = "no"` (or `EMBER_PROTECTED_MODE=no`). The Docker Compose quickstart and Helm chart set this by default.
 
-**connection refused**
+### Connection refused
 
-first, confirm the server is running and listening on the expected address and port (connection flags go before the command):
+First, confirm the server is running and listening on the expected address and port (connection flags go before the command):
 
 ```bash
 ember-cli --host 127.0.0.1 --port 6379 PING
 ```
 
-if the process is running, check:
+If the process is running, check these three settings:
 
-- `bind`: if set to `127.0.0.1`, remote hosts cannot connect
-- `port`: defaults to `6379` (`port = 0` disables the plaintext listener)
-- `maxclients`: if reached, new connections are rejected; compare `connected_clients` against `max_clients` in `INFO clients` and check `ember_connections_rejected` on `/metrics`
+- `bind`: if set to `127.0.0.1`, remote hosts cannot connect.
+- `port`: defaults to `6379` (`port = 0` disables the plaintext listener).
+- `maxclients`: if reached, new connections are rejected; compare `connected_clients` against `max_clients` in `INFO clients`, check `rejected_connections` in `INFO stats`, and check `ember_connections_rejected` on `/metrics`.
 
-**TLS handshake failure**
+### TLS handshake failure
 
-verify that the configured paths exist and are readable by the `ember-server` process:
+Verify that the configured paths exist and are readable by the `ember-server` process:
 
 - `tls-cert-file`: server certificate (PEM)
 - `tls-key-file`: private key (PEM)
 - `tls-ca-cert-file`: CA bundle for client verification (enables mTLS automatically when `tls-auth-clients = "auto"`)
 
-a mismatch between the server certificate's CN/SAN and the hostname the client connects to also fails verification. test the handshake directly with:
+A mismatch between the server certificate's CN/SAN and the hostname the client connects to also fails verification. Test the handshake directly with:
 
 ```bash
 openssl s_client -connect host:port -CAfile ca.pem
 ```
 
-also make sure you are connecting to `tls-port` (for RESP over TLS) or `grpc-port` (for gRPC over TLS), not the plaintext RESP `port`.
+Verify that clients connect to `tls-port` for RESP over TLS or `grpc-port` for gRPC over TLS; plaintext RESP remains on `port`.
 
-**"too many connections"**
+### "Too many connections"
 
-`INFO clients` reports `connected_clients` and `max_clients`. if you are hitting `maxclients` (default `10000`):
+`INFO clients` reports `connected_clients` and `max_clients`, and `INFO stats` tracks `rejected_connections`. If you hit `maxclients` (default `10000`):
 
-- increase `maxclients` in `ember.toml` or via `--maxclients`
-- check applications for connection leaks where clients open connections without closing or pooling them
-- use a bounded client-side connection pool and configure `idle-timeout-secs` so abandoned connections are closed
+- Increase `maxclients` in `ember.toml` or via `--maxclients`.
+- Check applications for connection leaks where clients open connections without closing or pooling them.
+- Use a bounded client-side connection pool and keep `idle-timeout-secs` configured so abandoned connections are closed.
+- Inspect active sessions with `CLIENT LIST` and drop stuck or leaked clients with `CLIENT KILL ID <id>` or `CLIENT KILL ADDR <ip:port>`.
 
-## memory issues
+## Memory issues
 
-**"ERR OOM command not allowed when used memory > 'maxmemory'"**
+### "ERR OOM command not allowed when used memory > 'maxmemory'"
 
-ember is rejecting writes because tracked memory reached the effective memory limit (90% of `maxmemory`).
+Ember is rejecting writes because tracked memory reached the effective memory limit (90% of `maxmemory`). You can raise `maxmemory` if the host has headroom, or switch `maxmemory-policy` to `allkeys-lru` so Ember evicts least-recently-used keys automatically (Ember supports `noeviction` and `allkeys-lru`).
 
-options:
-
-- raise `maxmemory` if the host has headroom
-- switch `maxmemory-policy` to `allkeys-lru` so ember evicts least-recently-used keys automatically (ember supports `noeviction` and `allkeys-lru`)
-
-both settings can be changed live:
+Both settings can be changed live:
 
 ```text
 CONFIG SET maxmemory 4gb
 CONFIG SET maxmemory-policy allkeys-lru
 ```
 
-**memory keeps growing**
+### Memory keeps growing
 
-the most common cause in cache workloads is keys written without a TTL.
-
-audit key patterns with `SCAN` (avoid `KEYS` in production because it scans the full keyspace):
+The most common cause in cache workloads is keys written without a TTL. Audit key patterns with `SCAN` (avoid `KEYS` in production because it scans the full keyspace):
 
 ```text
 SCAN 0 MATCH * COUNT 100
 ```
 
-check TTLs on sample keys:
+Check TTLs on sample keys:
 
 ```text
 TTL some-key
 ```
 
-if many keys return `-1` (no expiry), set TTLs in your application or switch `maxmemory-policy` to `allkeys-lru` so ember can reclaim space.
+If many keys return `-1` (no expiry), set TTLs in your application or switch `maxmemory-policy` to `allkeys-lru` so Ember can reclaim space.
 
-**high resident memory (RSS vs tracked memory)**
+### High resident memory (RSS vs tracked memory)
 
-compare `used_memory_rss` against `used_memory` in `INFO memory`. a large gap usually points to allocator fragmentation from workloads that allocate and delete values of varying sizes, or transparent huge pages on builds without jemalloc.
+Check `used_memory`, `used_memory_peak`, `used_memory_rss`, and `mem_fragmentation_ratio` in `INFO memory`. A `mem_fragmentation_ratio` well above `1.5` (or a wide gap between `used_memory_rss` and `used_memory`) usually points to allocator fragmentation from workloads that allocate and delete values of varying sizes, or transparent huge pages on builds without jemalloc.
 
-- a rolling restart compacts heap memory immediately
-- default builds use jemalloc with THP disabled (`thp:never`); if you built without the `jemalloc` feature, check that host THP is set to `madvise` or `never`
+A rolling restart compacts heap memory immediately. Default builds use jemalloc with THP disabled (`thp:never`); if you built without the `jemalloc` feature, verify that host THP is set to `madvise` or `never`.
 
-## persistence issues
+## Persistence issues
 
-**"ERR the aof can't be written"**
+### "ERR the aof can't be written"
 
-a shard failed to write or fsync its AOF, usually because the disk holding `data-dir` is full. the shard rejects writes until a retry succeeds (it retries once per second); reads continue to work.
+A shard failed to write or fsync its AOF, usually because the disk holding `data-dir` is full. The shard rejects writes until a retry succeeds (it retries once per second); reads continue to work. Free disk space on the volume (logs, old backups, etc.), or move `data-dir` to a larger volume and restart.
 
-1. free disk space on the volume (logs, old backups, etc.)
-2. or move `data-dir` to a larger volume and restart
+`BGSAVE` and `BGREWRITEAOF` run asynchronously in the background without blocking shards on disk or encryption I/O, and write temporary `.snap.tmp` files alongside existing data before renaming them into place. Leave sufficient disk headroom, and check `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, and `aof_last_bgrewrite_status` in `INFO persistence` if a save fails or returns `ERR Background save already in progress`.
 
-note that `BGREWRITEAOF` writes temporary snapshot files alongside existing data before replacing them, so leave sufficient disk headroom.
+### Slow startup
 
-**slow startup**
+Startup time scales with the size of the largest shard's snapshot and AOF tail. Run `BGREWRITEAOF` periodically to compact long AOF histories, and keep snapshots recent (via `BGSAVE` or `save-interval-secs`) so startup loads the snapshot and replays only the remaining AOF tail.
 
-startup time scales with the size of the largest shard's snapshot and AOF tail.
+### Server exits at startup with "failed to load snapshot" or "failed to read aof"
 
-- run `BGREWRITEAOF` periodically to compact long AOF histories
-- keep snapshots recent (via `BGSAVE` or `save-interval-secs`) so startup loads the snapshot and replays only the remaining AOF tail
+A shard could not read one of its files, so the server exited without modifying anything on disk. The error message names the file and reason:
 
-**server exits at startup with "failed to load snapshot" or "failed to read aof"**
+- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `encryption-key-file` that wrote those files. To switch to a new key, stop the server and rotate offline with `ember-server --rotate-key --data-dir <dir> --encryption-key-file <old> --new-encryption-key-file <new>` (`--rotate-key` requires all files in `data-dir` to be encrypted and acquires `data-dir/.lock` so it cannot run while the server is up).
+- `file is not encrypted but an encryption key was provided`: the files on disk are plaintext, and a server configured with an encryption key refuses plaintext files. Start without `encryption-key-file`, or move the files out of `data-dir`. To encrypt existing data, start an empty server with `--encryption-key-file` and `--appendonly` as a replica of the unencrypted instance so it writes all replicated data encrypted.
+- `unsupported format version`: another version of Ember wrote the files in an incompatible layout. Start that version again, or move the files out of `data-dir` to start clean.
+- `crc32 mismatch`, `frame length failed its check`, `invalid magic bytes`, or `unknown record tag`: the file is corrupted. Restore from a backup, or remove the file to start without it (which loses that shard's data).
 
-a shard could not read one of its files, so the server exited without modifying anything on disk. the error message names the file and reason:
+### Data loss after crash
 
-- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `encryption-key-file` that wrote those files
-- `file is not encrypted but an encryption key was provided`: the files on disk are plaintext, and a server configured with an encryption key refuses plaintext files. start without `encryption-key-file`, or move the files out of `data-dir`. to encrypt existing data, start an empty server with `--encryption-key-file` and `--appendonly` as a replica of the unencrypted instance so it writes all replicated data encrypted
-- `unsupported format version`: another version of ember wrote the files in an incompatible layout. start that version again, or move the files out of `data-dir` to start clean
-- `crc32 mismatch`, `frame length failed its check`, `invalid magic bytes`, or `unknown record tag`: the file is corrupted. restore from a backup, or remove the file to start without it (which loses that shard's data)
+Check your `appendfsync` setting:
 
-**data loss after crash**
-
-check your `appendfsync` setting:
-
-| setting | behavior | risk |
+| Setting | Behavior | Risk |
 |---|---|---|
-| `always` | fsync after every write | zero data loss, lower throughput |
-| `everysec` | fsync once per second | a machine crash can lose up to ~1 second |
-| `no` | OS decides when to fsync | a machine crash can lose more than a second |
+| `always` | Fsync after every write | Zero data loss, lower throughput |
+| `everysec` | Fsync once per second | A machine crash can lose up to ~1 second |
+| `no` | OS decides when to fsync | A machine crash can lose more than a second |
 
-a crash of the `ember-server` process alone loses no acknowledged write under any policy because each write reaches the OS before its reply is sent. use `appendfsync = "always"` if you cannot tolerate losing writes on a host crash or power loss.
+A crash of the `ember-server` process alone loses no acknowledged write under any policy because each write reaches the OS before its reply is sent. Use `appendfsync = "always"` if you cannot tolerate losing writes on a host crash or power loss.
 
-## performance issues
+## Performance issues
 
-**high p99 latency**
+### High p99 latency
 
-high tail latency usually points to an expensive O(N) command stalling a shard. check the slow log:
+High tail latency usually points to an expensive O(N) command stalling a shard. Check the slow log:
 
 ```text
 SLOWLOG GET 10
 ```
 
-common culprits:
+Common culprits include `KEYS *` scanning the entire keyspace (use `SCAN` instead), `SMEMBERS` on large sets (use `SSCAN`), `LRANGE` with wide bounds on long lists, and `SORT` without `LIMIT` on large collections.
 
-- `KEYS *` scanning the entire keyspace (use `SCAN` instead)
-- `SMEMBERS` on large sets (use `SSCAN`)
-- `LRANGE` with wide bounds on long lists
-- `SORT` without `LIMIT` on large collections
+### Throughput below expected
 
-**throughput below expected**
+Check three factors first:
 
-check these three factors first:
+- Pipeline depth: sending one command per round trip is network-bound; enable pipelining in your client (`-P` in `ember-cli benchmark`).
+- Shard count: defaults to logical CPU cores; setting `--shards` lower caps throughput proportionally.
+- Client concurrency: a single non-pipelined connection will not saturate a multi-shard server.
 
-- pipeline depth: sending one command per round trip is network-bound; enable pipelining in your client (`-P` in `ember-cli benchmark`)
-- shard count: defaults to logical CPU cores; setting `--shards` lower caps throughput proportionally
-- client concurrency: a single non-pipelined connection will not saturate a multi-shard server
+### CPU not fully utilized
 
-**CPU not fully utilized**
+Ember uses one worker thread per shard. If CPU usage stays low under load, verify that `shards` matches the cores allocated to the process (especially inside containers with CPU limits), and confirm clients are generating concurrent or pipelined traffic by checking `instantaneous_ops_per_sec` and `total_commands_processed` in `INFO stats`, or `rate(ember_commands_total[1m])` on `/metrics`.
 
-ember uses one worker thread per shard. if CPU usage stays low under load:
+## Cluster issues
 
-- verify `shards` matches the cores allocated to the process (especially inside containers with CPU limits)
-- verify clients are actually generating concurrent or pipelined traffic by checking `total_commands_processed` in `INFO stats` or `rate(ember_commands_total[1m])` on `/metrics`
+### `MOVED` errors in client
 
-## cluster issues
+`MOVED` tells the client which node owns a key's hash slot. This is normal cluster routing. Use a cluster-aware Redis client that caches the slot map and follows `MOVED` and `ASK` redirects automatically.
 
-**MOVED errors in client**
+### Cluster formation fails
 
-`MOVED` tells the client which node owns a key's hash slot. this is normal cluster routing, not a server bug. use a cluster-aware Redis client that caches the slot map and follows `MOVED` and `ASK` redirects automatically.
+When bringing up a cluster:
 
-**cluster formation fails**
+- Every node must be reachable on both its data port (default `6379`) and its gossip port (`port + cluster.port-offset`, `16379` by default).
+- If `cluster.auth-pass` is set (required off loopback), it must match on every node or gossip packets are dropped silently.
+- Keep system clocks within 30 seconds of each other via NTP (signed gossip messages older or newer than 30 seconds are dropped).
+- Inspect `CLUSTER INFO`, `CLUSTER NODES`, and `CLUSTER REPLICAS <primary-id>` on each node to check its topology view and replica attachment.
 
-when bringing up a cluster:
+### Split-brain
 
-- every node must be reachable on both its data port (default `6379`) and its gossip port (`port + cluster.port-offset`, `16379` by default)
-- if `cluster.auth-pass` is set (required off loopback), it must match on every node or gossip packets are dropped silently
-- keep system clocks within 30 seconds of each other via NTP (signed gossip messages older or newer than 30 seconds are dropped)
-- inspect `CLUSTER INFO` and `CLUSTER NODES` on each node to check its topology view
+If a network partition separates nodes, a replica can only win promotion with votes from a majority of all primaries (including the failed primary), so a minority partition cannot elect a new primary. A primary isolated from a majority rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` and serves reads only. Writes accepted before failure detection fired can still be lost when the majority promotes a replica.
 
-**split-brain**
+To recover:
 
-if a network partition separates nodes, a replica can only win promotion with votes from a majority of all primaries (including the failed primary), so a minority partition cannot elect a new primary. a primary isolated from a majority rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` and serves reads only. writes accepted before failure detection fired can still be lost when the majority promotes a replica.
+1. Restore network connectivity between partitions.
+2. Check `CLUSTER NODES` on each node until every node agrees on slot owners.
+3. Confirm `CLUSTER INFO` reports `cluster_state:ok`.
 
-to recover:
+If a primary is permanently lost and no replica can win an election, reassign its slots manually on the replacement node with `CLUSTER SETSLOT <slot> NODE <replacement-node-id>` (claiming them at a new config epoch), then run `CLUSTER FORGET <lost-node-id>` on every node. Do this only when the lost node will not return.
 
-1. restore network connectivity between partitions
-2. check `CLUSTER NODES` on each node until every node agrees on slot owners
-3. confirm `CLUSTER INFO` reports `cluster_state:ok`
+### Slot migration stuck
 
-if a primary is permanently lost and no replica can win an election, reassign its slots manually on the replacement node with `CLUSTER SETSLOT <slot> NODE <replacement-node-id>` (claiming them at a new config epoch), then run `CLUSTER FORGET <lost-node-id>` on every node. do this only when the lost node will not return.
+A migration can stall if the source or destination node becomes unreachable mid-transfer. Inspect cluster state with `CLUSTER NODES` and `ember-cli cluster check <host:port>`.
 
-**slot migration stuck**
-
-a migration can stall if the source or destination node becomes unreachable mid-transfer. inspect cluster state with `CLUSTER NODES` and `ember-cli cluster check <host:port>`.
-
-to clear an importing or migrating state for a stuck slot, run on both the source and destination nodes:
+To clear an importing or migrating state for a stuck slot, run on both the source and destination nodes:
 
 ```text
 CLUSTER SETSLOT <slot> STABLE
 ```
 
-this returns the slot to stable ownership so you can retry resharding once both nodes are healthy.
+This returns the slot to stable ownership so you can retry resharding once both nodes are healthy.
 
-## debugging tools
+## Debugging tools
 
-**INFO**
+### `ember-cli doctor`
 
-run `INFO` with no arguments for all seven sections, or pass a single section name:
+Run a quick server health snapshot from the CLI:
+
+```bash
+ember-cli -H 127.0.0.1 -p 6379 doctor
+```
+
+`doctor` measures `PING` latency, summarizes `INFO`, `DBSIZE`, `SLOWLOG LEN`, and `CLUSTER INFO`, and prints `[WARN]` lines for OOM rejections, failed `BGSAVE`/`BGREWRITEAOF` runs, near-limit client counts, and unhealthy cluster state.
+
+### `INFO`
+
+Run `INFO` with no arguments for all seven sections, or pass a single section name:
 
 - `INFO server`: version, PID, uptime, shard count, port, `hz`, config file path
 - `INFO clients`: `connected_clients`, `max_clients`
-- `INFO memory`: `used_memory`, `used_memory_rss`, `max_memory`, `max_memory_effective`
-- `INFO persistence`: `aof_enabled`, `aof_last_bgrewrite_status`, `rdb_last_save_time`
-- `INFO stats`: total connections/commands, expired/evicted keys, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
+- `INFO memory`: `used_memory`, `used_memory_peak`, `used_memory_rss`, `mem_fragmentation_ratio`, `max_memory`, `max_memory_effective`
+- `INFO persistence`: `persistence_enabled`, `aof_enabled`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`, `rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`
+- `INFO stats`: total connections and commands, `instantaneous_ops_per_sec`, `rejected_connections`, expired and evicted keys, `oom_rejections`, `keyspace_hits`, `keyspace_misses`
 - `INFO keyspace`: `db0` key count, expires, and `used_bytes`
 - `INFO replication`: role, connected replicas, `sync_full`, or primary link info
 
 ```text
 INFO
 INFO memory
+INFO persistence
 ```
 
-**SLOWLOG**
+### `ACL LOG`, `ACL LOAD`, and `ACL SAVE`
 
-records commands slower than `slowlog-log-slower-than` (default 10 ms):
+When clients hit `WRONGPASS` or `NOPERM` errors, inspect the bounded 128-entry ACL denial log (auth, command, key, and channel denials):
+
+```text
+ACL LOG 10
+ACL LOG RESET
+```
+
+When `--aclfile` is configured, reload updated rules from disk with `ACL LOAD` or flush in-memory `ACL SETUSER` edits back to disk with `ACL SAVE`.
+
+### `CLIENT LIST` and `CLIENT KILL`
+
+Inspect active connections and disconnect misbehaving clients without restarting:
+
+```text
+CLIENT LIST
+CLIENT KILL ID 42
+CLIENT KILL ADDR 10.0.1.50:48210
+CLIENT KILL TYPE pubsub SKIPME yes
+```
+
+### `SLOWLOG`
+
+Records commands slower than `slowlog-log-slower-than` (default 10 ms):
 
 ```text
 # last 25 slow commands
@@ -238,19 +250,19 @@ SLOWLOG RESET
 CONFIG SET slowlog-log-slower-than 5000
 ```
 
-**MONITOR**
+### `MONITOR`
 
-streams every command processed by the server in real time:
+Streams every command processed by the server in real time:
 
 ```text
 MONITOR
 ```
 
-use this sparingly in production because broadcasting every command adds overhead proportional to throughput.
+Use `MONITOR` sparingly in production because broadcasting every command adds overhead proportional to throughput.
 
-**CONFIG GET**
+### `CONFIG GET`
 
-inspect live configuration values without restarting:
+Inspect live configuration values without restarting:
 
 ```text
 CONFIG GET maxmemory
@@ -258,17 +270,18 @@ CONFIG GET appendfsync
 CONFIG GET "*"
 ```
 
-**Prometheus metrics**
+### Prometheus metrics
 
-when enabled with `--metrics-port` / `metrics-port` (disabled by default; `0`), ember serves `/metrics` (per-command counters and latency histograms, memory and key gauges, connection and auth counters, replication lag) and `/health`.
+When enabled with `--metrics-port` / `metrics-port` (disabled by default; `0`), Ember serves `/metrics` (per-command counters and latency histograms, memory and key gauges, connection and auth counters, replication lag) and `/health`.
 
-**CLUSTER INFO / CLUSTER NODES**
+### `CLUSTER INFO`, `CLUSTER NODES`, and `CLUSTER REPLICAS`
 
-for cluster deployments, start here:
+For cluster deployments, start here:
 
 ```text
 CLUSTER INFO
 CLUSTER NODES
+CLUSTER REPLICAS <primary-node-id>
 ```
 
-a healthy cluster reports `cluster_state:ok` and `cluster_slots_assigned:16384`.
+A healthy cluster reports `cluster_state:ok` and `cluster_slots_assigned:16384`.

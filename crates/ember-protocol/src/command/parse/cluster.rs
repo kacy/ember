@@ -5,18 +5,15 @@ use crate::error::ProtocolError;
 use crate::slots::SLOT_COUNT;
 use crate::types::Frame;
 
-use super::{
-    extract_string, parse_key_only, parse_no_args, parse_u64, uppercase_arg, wrong_arity,
-    MAX_KEYWORD_LEN,
-};
+use super::{extract_string, parse_key_only, parse_no_args, parse_u64, wrong_arity, Keyword};
 
 pub(super) fn parse_cluster(args: &[Frame]) -> Result<Command, ProtocolError> {
     let Some((subcmd_frame, rest)) = args.split_first() else {
         return Err(wrong_arity("CLUSTER"));
     };
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcommand = uppercase_arg(subcmd_frame, &mut kw)?;
+    let kw = Keyword::from_frame(subcmd_frame)?;
+    let subcommand = kw.as_str();
     match subcommand {
         "INFO" => parse_no_args("CLUSTER INFO", rest, Command::ClusterInfo),
         "NODES" => parse_no_args("CLUSTER NODES", rest, Command::ClusterNodes),
@@ -92,8 +89,8 @@ pub(super) fn parse_cluster(args: &[Frame]) -> Result<Command, ProtocolError> {
             let mut force = false;
             let mut takeover = false;
             for arg in rest {
-                let mut kw2 = [0u8; MAX_KEYWORD_LEN];
-                let opt = uppercase_arg(arg, &mut kw2)?;
+                let kw2 = Keyword::from_frame(arg)?;
+                let opt = kw2.as_str();
                 match opt {
                     "FORCE" => force = true,
                     "TAKEOVER" => takeover = true,
@@ -151,8 +148,8 @@ fn parse_cluster_setslot(args: &[Frame]) -> Result<Command, ProtocolError> {
 
     let slot = parse_slot(&args[0])?;
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let action = uppercase_arg(&args[1], &mut kw)?;
+    let kw = Keyword::from_frame(&args[1])?;
+    let action = kw.as_str();
     match action {
         "IMPORTING" => parse_key_only("CLUSTER SETSLOT IMPORTING", &args[2..], |node_id| {
             Command::ClusterSetSlotImporting { slot, node_id }
@@ -197,8 +194,8 @@ pub(super) fn parse_migrate(args: &[Frame]) -> Result<Command, ProtocolError> {
 
     let mut rest = args[5..].iter();
     while let Some(arg) = rest.next() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let opt = uppercase_arg(arg, &mut kw)?;
+        let kw = Keyword::from_frame(arg)?;
+        let opt = kw.as_str();
         let mut next = || {
             rest.next()
                 .ok_or_else(|| wrong_arity("MIGRATE"))

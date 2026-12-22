@@ -155,15 +155,19 @@ pub(in crate::connection) async fn mget(keys: Vec<String>, cx: &ExecCtx<'_>) -> 
     }
 }
 
-pub(in crate::connection) async fn mset(pairs: Vec<(String, Bytes)>, cx: &ExecCtx<'_>) -> Frame {
-    // Fan out individual SET requests — MSET always succeeds (or OOMs).
+/// Fans out individual `SET` requests for `pairs` (last-write-wins for
+/// duplicate keys), emits keyspace notifications, and returns `ok_reply`.
+async fn write_pairs(
+    pairs: Vec<(String, Bytes)>,
+    keys: &[String],
+    ok_reply: Frame,
+    cx: &ExecCtx<'_>,
+) -> Frame {
     // A HashMap keeps the last value for duplicate keys (Redis last-write-wins).
-    let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
     let values: HashMap<String, Bytes> = pairs.into_iter().collect();
-
     match cx
         .engine
-        .route_multi(&keys, |k| {
+        .route_multi(keys, |k| {
             let value = values.get(&k).cloned().unwrap_or_default();
             ShardRequest::Set {
                 key: k,
@@ -184,14 +188,19 @@ pub(in crate::connection) async fn mset(pairs: Vec<(String, Bytes)>, cx: &ExecCt
             }
             let flags = cx.ctx.keyspace_event_flags.load(Ordering::Relaxed);
             if flags != 0 {
-                for key in &keys {
+                for key in keys {
                     notify_keyspace_event(flags, FLAG_DOLLAR, "set", key, cx.pubsub);
                 }
             }
-            Frame::Simple("OK".into())
+            ok_reply
         }
         Err(e) => Frame::Error(format!("ERR {e}")),
     }
+}
+
+pub(in crate::connection) async fn mset(pairs: Vec<(String, Bytes)>, cx: &ExecCtx<'_>) -> Frame {
+    let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    write_pairs(pairs, &keys, Frame::Simple("OK".into()), cx).await
 }
 
 pub(in crate::connection) async fn msetnx(pairs: Vec<(String, Bytes)>, cx: &ExecCtx<'_>) -> Frame {
@@ -201,7 +210,7 @@ pub(in crate::connection) async fn msetnx(pairs: Vec<(String, Bytes)>, cx: &Exec
 
     let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
 
-    // phase 1: check existence across shards
+    // Phase 1: check existence across shards.
     let exists_responses = match cx
         .engine
         .route_multi(&keys, |k| ShardRequest::Exists { key: k })
@@ -218,37 +227,6 @@ pub(in crate::connection) async fn msetnx(pairs: Vec<(String, Bytes)>, cx: &Exec
         return Frame::Integer(0);
     }
 
-    // phase 2: write all pairs
-    let values: HashMap<String, Bytes> = pairs.into_iter().collect();
-    match cx
-        .engine
-        .route_multi(&keys, |k| {
-            let value = values.get(&k).cloned().unwrap_or_default();
-            ShardRequest::Set {
-                key: k,
-                value,
-                expire: None,
-                condition: SetCondition::Always,
-            }
-        })
-        .await
-    {
-        Ok(responses) => {
-            for r in &responses {
-                match r {
-                    ShardResponse::OutOfMemory => return super::oom_error(),
-                    ShardResponse::Err(msg) => return Frame::Error(msg.clone()),
-                    _ => {}
-                }
-            }
-            let flags = cx.ctx.keyspace_event_flags.load(Ordering::Relaxed);
-            if flags != 0 {
-                for key in &keys {
-                    notify_keyspace_event(flags, FLAG_DOLLAR, "set", key, cx.pubsub);
-                }
-            }
-            Frame::Integer(1)
-        }
-        Err(e) => Frame::Error(format!("ERR {e}")),
-    }
+    // Phase 2: write all pairs.
+    write_pairs(pairs, &keys, Frame::Integer(1), cx).await
 }

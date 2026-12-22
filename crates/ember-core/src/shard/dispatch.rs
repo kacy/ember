@@ -9,8 +9,8 @@ use ember_persistence::snapshot::{self, SnapValue};
 
 use crate::keyspace::{
     AppendError, CopyError, ExpiryUpdate, IncrError, IncrFloatError, InsertPosition, Keyspace,
-    ListSide, LsetError, RandomSampleError, RenameError, SetCondition, SetResult, SortError,
-    WriteError, WrongType, ZAddError, MAX_STRING_LEN,
+    ListSide, LsetError, PfRegistersError, RandomSampleError, RenameError, SetCondition, SetResult,
+    SortError, WriteError, WrongType, ZAddError, MAX_STRING_LEN,
 };
 #[cfg(feature = "vector")]
 use crate::keyspace::{VectorSearchError, VectorWriteError};
@@ -48,112 +48,57 @@ impl From<WriteError> for ShardResponse {
     }
 }
 
-impl From<IncrError> for ShardResponse {
-    fn from(err: IncrError) -> Self {
-        match err {
-            IncrError::WrongType => Self::WrongType,
-            IncrError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
+/// Generates `From<Error> for ShardResponse` impls that map `WrongType` and/or
+/// `OutOfMemory` to dedicated response variants and everything else to `Err`.
+macro_rules! impl_response_from {
+    (wrong_type_oom: $($err:ty),+ $(,)?) => {
+        $(impl From<$err> for ShardResponse {
+            fn from(err: $err) -> Self {
+                match err {
+                    <$err>::WrongType => Self::WrongType,
+                    <$err>::OutOfMemory => Self::OutOfMemory,
+                    other => Self::Err(other.to_string()),
+                }
+            }
+        })+
+    };
+    (wrong_type: $($err:ty),+ $(,)?) => {
+        $(impl From<$err> for ShardResponse {
+            fn from(err: $err) -> Self {
+                match err {
+                    <$err>::WrongType => Self::WrongType,
+                    other => Self::Err(other.to_string()),
+                }
+            }
+        })+
+    };
+    (oom: $($err:ty),+ $(,)?) => {
+        $(impl From<$err> for ShardResponse {
+            fn from(err: $err) -> Self {
+                match err {
+                    <$err>::OutOfMemory => Self::OutOfMemory,
+                    other => Self::Err(other.to_string()),
+                }
+            }
+        })+
+    };
 }
 
-impl From<IncrFloatError> for ShardResponse {
-    fn from(err: IncrFloatError) -> Self {
-        match err {
-            IncrFloatError::WrongType => Self::WrongType,
-            IncrFloatError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
-impl From<RenameError> for ShardResponse {
-    fn from(err: RenameError) -> Self {
-        match err {
-            RenameError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
-impl From<ZAddError> for ShardResponse {
-    fn from(err: ZAddError) -> Self {
-        match err {
-            ZAddError::WrongType => Self::WrongType,
-            ZAddError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
-impl From<AppendError> for ShardResponse {
-    fn from(err: AppendError) -> Self {
-        match err {
-            AppendError::WrongType => Self::WrongType,
-            AppendError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
-impl From<RandomSampleError> for ShardResponse {
-    fn from(err: RandomSampleError) -> Self {
-        match err {
-            RandomSampleError::WrongType => Self::WrongType,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
-impl From<CopyError> for ShardResponse {
-    fn from(err: CopyError) -> Self {
-        match err {
-            CopyError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
-impl From<LsetError> for ShardResponse {
-    fn from(err: LsetError) -> Self {
-        match err {
-            LsetError::WrongType => Self::WrongType,
-            LsetError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
-impl From<SortError> for ShardResponse {
-    fn from(err: SortError) -> Self {
-        match err {
-            SortError::WrongType => Self::WrongType,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
+impl_response_from!(
+    wrong_type_oom: IncrError,
+    IncrFloatError,
+    ZAddError,
+    AppendError,
+    LsetError,
+    PfRegistersError,
+);
+impl_response_from!(wrong_type: RandomSampleError, SortError);
+impl_response_from!(oom: RenameError, CopyError);
 
 #[cfg(feature = "vector")]
-impl From<VectorWriteError> for ShardResponse {
-    fn from(err: VectorWriteError) -> Self {
-        match err {
-            VectorWriteError::WrongType => Self::WrongType,
-            VectorWriteError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
-
+impl_response_from!(wrong_type_oom: VectorWriteError);
 #[cfg(feature = "vector")]
-impl From<VectorSearchError> for ShardResponse {
-    fn from(err: VectorSearchError) -> Self {
-        match err {
-            VectorSearchError::WrongType => Self::WrongType,
-            other => Self::Err(other.to_string()),
-        }
-    }
-}
+impl_response_from!(wrong_type: VectorSearchError);
 
 /// Maps a keyspace `Result` into a [`ShardResponse`] via `From<E>`.
 #[inline]
@@ -620,15 +565,24 @@ pub(super) fn dispatch(
         ShardRequest::ZUnion { keys } => respond(ks.zunion(&keys), ShardResponse::ScoredArray),
         ShardRequest::ZDiffStore { dest, keys } => {
             let res = ks.zdiffstore(&dest, &keys);
-            dispatch_zstore(res, dest, aof)
+            dispatch_store_result(res, dest, aof, |key, members| AofRecord::ZAdd {
+                key,
+                members,
+            })
         }
         ShardRequest::ZInterStore { dest, keys } => {
             let res = ks.zinterstore(&dest, &keys);
-            dispatch_zstore(res, dest, aof)
+            dispatch_store_result(res, dest, aof, |key, members| AofRecord::ZAdd {
+                key,
+                members,
+            })
         }
         ShardRequest::ZUnionStore { dest, keys } => {
             let res = ks.zunionstore(&dest, &keys);
-            dispatch_zstore(res, dest, aof)
+            dispatch_store_result(res, dest, aof, |key, members| AofRecord::ZAdd {
+                key,
+                members,
+            })
         }
         ShardRequest::ZRandMember {
             key,
@@ -763,15 +717,24 @@ pub(super) fn dispatch(
         ShardRequest::SDiff { keys } => respond(ks.sdiff(&keys), ShardResponse::StringArray),
         ShardRequest::SUnionStore { dest, keys } => {
             let res = ks.sunionstore(&dest, &keys);
-            dispatch_set_store(res, dest, aof)
+            dispatch_store_result(res, dest, aof, |key, members| AofRecord::SAdd {
+                key,
+                members,
+            })
         }
         ShardRequest::SInterStore { dest, keys } => {
             let res = ks.sinterstore(&dest, &keys);
-            dispatch_set_store(res, dest, aof)
+            dispatch_store_result(res, dest, aof, |key, members| AofRecord::SAdd {
+                key,
+                members,
+            })
         }
         ShardRequest::SDiffStore { dest, keys } => {
             let res = ks.sdiffstore(&dest, &keys);
-            dispatch_set_store(res, dest, aof)
+            dispatch_store_result(res, dest, aof, |key, members| AofRecord::SAdd {
+                key,
+                members,
+            })
         }
         ShardRequest::SRandMember { key, count } => {
             if count.unsigned_abs() > MAX_RANDOM_COUNT {
@@ -837,6 +800,37 @@ pub(super) fn dispatch(
                 items: members.into_iter().map(Bytes::from).collect(),
             },
         ),
+
+        // HyperLogLog operations
+        ShardRequest::PfAdd { key, elements } => respond(ks.pfadd(&key, &elements), |modified| {
+            if modified {
+                record_aof(aof, || AofRecord::PfAdd { key, elements });
+            }
+            ShardResponse::Bool(modified)
+        }),
+        ShardRequest::PfCount { key } => respond(ks.pfcount(&key), |n| {
+            ShardResponse::Integer(n.min(i64::MAX as u64) as i64)
+        }),
+        ShardRequest::PfCountMulti { keys } => respond(ks.pfcount_multi(&keys), |n| {
+            ShardResponse::Integer(n.min(i64::MAX as u64) as i64)
+        }),
+        ShardRequest::PfMergeRead { keys } => respond(ks.pfmerge_read(&keys), |opt| {
+            ShardResponse::Value(opt.map(|hll| Value::HyperLogLog(Box::new(hll))))
+        }),
+        ShardRequest::PfMerge { dest, sources } => {
+            let res = ks.pfmerge(&dest, &sources);
+            dispatch_pfmerge_result(ks, dest, res, aof)
+        }
+        ShardRequest::PfMergeRegisters { key, registers } => {
+            let res = ks.pfmerge_registers(&key, &registers);
+            dispatch_pfmerge_result(ks, key, res, aof)
+        }
+        ShardRequest::PfSetRegisters { key, registers } => {
+            respond(ks.pfset_registers(&key, &registers), |()| {
+                record_aof(aof, || AofRecord::PfSetRegisters { key, registers });
+                ShardResponse::Ok
+            })
+        }
 
         // Vector operations
         #[cfg(feature = "vector")]
@@ -1064,15 +1058,9 @@ fn estimate_snap_value_size(snap: &SnapValue) -> usize {
             dim,
             elements,
         } => {
-            use crate::types::vector::{
-                DistanceMetric, QuantizationType, VectorIndexConfig, VectorSet,
-            };
-            let config = VectorIndexConfig {
-                metric: DistanceMetric::from_u8(*metric),
-                quantization: QuantizationType::from_u8(*quantization),
-                connectivity: *connectivity as usize,
-                expansion_add: *expansion_add as usize,
-            };
+            use crate::types::vector::{VectorIndexConfig, VectorSet};
+            let config =
+                VectorIndexConfig::from_raw(*metric, *quantization, *connectivity, *expansion_add);
             let dim_usize = *dim as usize;
             let per_elem = config.per_element_bytes(dim_usize);
             let names_bytes = elements
@@ -1088,6 +1076,7 @@ fn estimate_snap_value_size(snap: &SnapValue) -> usize {
             .len()
             .saturating_add(data.len())
             .saturating_add(48),
+        SnapValue::HyperLogLog(_) => crate::types::hyperloglog::HyperLogLog::MAX_MEMORY_USAGE,
     }
 }
 
@@ -1130,6 +1119,12 @@ fn validate_snap_for_restore(
                     crate::schema::MAX_PROTO_VALUE_BYTES
                 ));
             }
+        }
+        SnapValue::HyperLogLog(data) if data.len() != crate::types::hyperloglog::HLL_DENSE_SIZE => {
+            return Err(format!(
+                "ERR DUMP payload corrupted: invalid hyperloglog register length {}",
+                data.len()
+            ));
         }
         _ => {}
     }
@@ -1316,37 +1311,39 @@ fn dispatch_zpop(
     })
 }
 
-fn dispatch_zstore(
-    result: Result<(usize, Vec<(f64, String)>), WriteError>,
+fn dispatch_store_result<T>(
+    result: Result<(usize, T), WriteError>,
     dest: String,
     aof: Option<&mut aof::AofBatch>,
+    make_add: impl FnOnce(String, T) -> AofRecord,
 ) -> ShardResponse {
     respond(result, |(count, members)| {
         if let Some(records) = aof {
             let add_key = (count > 0).then(|| dest.clone());
             records.push(AofRecord::Del { key: dest });
             if let Some(key) = add_key {
-                records.push(AofRecord::ZAdd { key, members });
+                records.push(make_add(key, members));
             }
         }
         ShardResponse::Len(count)
     })
 }
 
-fn dispatch_set_store(
-    result: Result<(usize, Vec<String>), WriteError>,
-    dest: String,
+fn dispatch_pfmerge_result<E: Into<ShardResponse>>(
+    ks: &Keyspace,
+    key: String,
+    result: Result<bool, E>,
     aof: Option<&mut aof::AofBatch>,
 ) -> ShardResponse {
-    respond(result, |(count, members)| {
-        if let Some(records) = aof {
-            let add_key = (count > 0).then(|| dest.clone());
-            records.push(AofRecord::Del { key: dest });
-            if let Some(key) = add_key {
-                records.push(AofRecord::SAdd { key, members });
+    respond(result, |modified| {
+        if modified {
+            if let Some(records) = aof {
+                if let Some(registers) = ks.hll_dense_bytes(&key) {
+                    records.push(AofRecord::PfSetRegisters { key, registers });
+                }
             }
         }
-        ShardResponse::Len(count)
+        ShardResponse::Ok
     })
 }
 
@@ -1356,7 +1353,7 @@ fn dispatch_vadd(
     req: VAddRequest,
     aof: Option<&mut aof::AofBatch>,
 ) -> ShardResponse {
-    use crate::types::vector::{DistanceMetric, QuantizationType, VectorIndexConfig};
+    use crate::types::vector::VectorIndexConfig;
 
     let VAddRequest {
         key,
@@ -1367,12 +1364,7 @@ fn dispatch_vadd(
         connectivity,
         expansion_add,
     } = req;
-    let config = VectorIndexConfig {
-        metric: DistanceMetric::from_u8(metric),
-        quantization: QuantizationType::from_u8(quantization),
-        connectivity: connectivity as usize,
-        expansion_add: expansion_add as usize,
-    };
+    let config = VectorIndexConfig::from_raw(metric, quantization, connectivity, expansion_add);
     let aof_elem = aof.as_ref().map(|_| element.clone());
     match ks.vadd(&key, element, vector, config) {
         Ok(result) => {
@@ -1403,7 +1395,7 @@ fn dispatch_vadd_batch(
     req: VAddBatchRequest,
     aof: Option<&mut aof::AofBatch>,
 ) -> ShardResponse {
-    use crate::types::vector::{DistanceMetric, QuantizationType, VectorIndexConfig};
+    use crate::types::vector::VectorIndexConfig;
 
     let VAddBatchRequest {
         key,
@@ -1413,12 +1405,7 @@ fn dispatch_vadd_batch(
         connectivity,
         expansion_add,
     } = req;
-    let config = VectorIndexConfig {
-        metric: DistanceMetric::from_u8(metric),
-        quantization: QuantizationType::from_u8(quantization),
-        connectivity: connectivity as usize,
-        expansion_add: expansion_add as usize,
-    };
+    let config = VectorIndexConfig::from_raw(metric, quantization, connectivity, expansion_add);
     respond(ks.vadd_batch(&key, entries, config), |result| {
         if let Some(records) = aof {
             records.reserve(result.applied.len() + result.removed.len());

@@ -4,15 +4,14 @@ use std::process::ExitCode;
 
 use colored::Colorize;
 use ember_client::TlsClientConfig;
-use ember_protocol::Frame;
 
 use crate::connect;
 
 use super::parse::{
-    find_uncovered_ranges, format_slot_ranges, frame_to_string, parse_cluster_info_field,
-    parse_host_port, parse_nodes_output, truncate_id,
+    find_uncovered_ranges, format_slot_ranges, parse_cluster_info_field, parse_host_port,
+    parse_nodes_output, truncate_id,
 };
-use super::SLOT_COUNT;
+use super::{send_string, SLOT_COUNT};
 
 /// Connects to a node, fetches `CLUSTER INFO` and `CLUSTER NODES`, and
 /// verifies full 16384-slot coverage with no FAIL/PFAIL nodes.
@@ -34,35 +33,26 @@ pub(super) async fn run_cluster_check(
         Err(code) => return code,
     };
 
-    let cluster_info = match conn.send(&["CLUSTER", "INFO"]).await {
-        Ok(Frame::Error(e)) => {
-            eprintln!("{}", format!("CLUSTER INFO failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-        Ok(frame) => frame_to_string(&frame),
-        Err(e) => {
-            eprintln!("{}", format!("CLUSTER INFO failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let nodes_output = match conn.send(&["CLUSTER", "NODES"]).await {
-        Ok(Frame::Error(e)) => {
-            eprintln!("{}", format!("CLUSTER NODES failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-        Ok(frame) => frame_to_string(&frame),
-        Err(e) => {
-            eprintln!("{}", format!("CLUSTER NODES failed: {e}").red());
-            conn.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-    };
+    let fetched = async {
+        let info = send_string(&mut conn, &["CLUSTER", "INFO"])
+            .await
+            .map_err(|e| format!("CLUSTER INFO failed: {e}"))?;
+        let nodes = send_string(&mut conn, &["CLUSTER", "NODES"])
+            .await
+            .map_err(|e| format!("CLUSTER NODES failed: {e}"))?;
+        Ok::<_, String>((info, nodes))
+    }
+    .await;
 
     conn.disconnect().await;
+
+    let (cluster_info, nodes_output) = match fetched {
+        Ok(pair) => pair,
+        Err(msg) => {
+            eprintln!("{}", msg.red());
+            return ExitCode::FAILURE;
+        }
+    };
 
     let report = evaluate_cluster_health(&cluster_info, &nodes_output);
 

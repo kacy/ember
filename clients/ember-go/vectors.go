@@ -61,9 +61,7 @@ func WithEfConstruction(ef uint32) VAddOption {
 	}
 }
 
-// VAdd adds a vector to a vector set. The vector is passed as raw float32
-// values — no string parsing overhead.
-func (c *Client) VAdd(ctx context.Context, key, element string, vector []float32, opts ...VAddOption) (bool, error) {
+func buildVAddRequest(key, element string, vector []float32, opts []VAddOption) *pb.VAddRequest {
 	req := &pb.VAddRequest{
 		Key:     key,
 		Element: element,
@@ -72,11 +70,33 @@ func (c *Client) VAdd(ctx context.Context, key, element string, vector []float32
 	for _, opt := range opts {
 		opt(req)
 	}
-	resp, err := c.rpc.VAdd(c.ctx(ctx), req)
-	if err != nil {
-		return false, err
+	return req
+}
+
+func buildVSimRequest(key string, query []float32, count uint32, opts []VSimOption) *pb.VSimRequest {
+	req := &pb.VSimRequest{
+		Key:   key,
+		Query: query,
+		Count: count,
 	}
-	return resp.Value, nil
+	for _, opt := range opts {
+		opt(req)
+	}
+	return req
+}
+
+func vSimResultsFromPB(items []*pb.VSimResult) []VSimResult {
+	results := make([]VSimResult, len(items))
+	for i, r := range items {
+		results[i] = VSimResult{Element: r.Element, Distance: r.Distance}
+	}
+	return results
+}
+
+// VAdd adds a vector to a vector set. The vector is passed as raw float32
+// values with no string parsing overhead.
+func (c *Client) VAdd(ctx context.Context, key, element string, vector []float32, opts ...VAddOption) (bool, error) {
+	return callBool(c, ctx, c.rpc.VAdd, buildVAddRequest(key, element, vector, opts))
 }
 
 // VAddBatch adds multiple vectors to a vector set in a single RPC.
@@ -90,7 +110,7 @@ func (c *Client) VAddBatch(ctx context.Context, key string, entries []VAddBatchE
 	for i, e := range entries {
 		pbEntries[i] = &pb.VAddBatchEntry{Element: e.Element, Vector: e.Vector}
 	}
-	resp, err := c.rpc.VAddBatch(c.ctx(ctx), &pb.VAddBatchRequest{
+	return callInt(c, ctx, c.rpc.VAddBatch, &pb.VAddBatchRequest{
 		Key:            key,
 		Entries:        pbEntries,
 		Metric:         cfg.Metric,
@@ -98,10 +118,6 @@ func (c *Client) VAddBatch(ctx context.Context, key string, entries []VAddBatchE
 		Connectivity:   cfg.Connectivity,
 		EfConstruction: cfg.EfConstruction,
 	})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
 }
 
 // VSimOption configures a VSIM command.
@@ -116,37 +132,21 @@ func WithEfSearch(ef uint32) VSimOption {
 
 // VSim searches for the nearest neighbors to a query vector.
 func (c *Client) VSim(ctx context.Context, key string, query []float32, count uint32, opts ...VSimOption) ([]VSimResult, error) {
-	req := &pb.VSimRequest{
-		Key:   key,
-		Query: query,
-		Count: count,
-	}
-	for _, opt := range opts {
-		opt(req)
-	}
-	resp, err := c.rpc.VSim(c.ctx(ctx), req)
+	resp, err := callRPC(c, ctx, c.rpc.VSim, buildVSimRequest(key, query, count, opts))
 	if err != nil {
 		return nil, err
 	}
-	results := make([]VSimResult, len(resp.Results))
-	for i, r := range resp.Results {
-		results[i] = VSimResult{Element: r.Element, Distance: r.Distance}
-	}
-	return results, nil
+	return vSimResultsFromPB(resp.Results), nil
 }
 
 // VRem removes an element from a vector set. Returns true if removed.
 func (c *Client) VRem(ctx context.Context, key, element string) (bool, error) {
-	resp, err := c.rpc.VRem(c.ctx(ctx), &pb.VRemRequest{Key: key, Element: element})
-	if err != nil {
-		return false, err
-	}
-	return resp.Value, nil
+	return callBool(c, ctx, c.rpc.VRem, &pb.VRemRequest{Key: key, Element: element})
 }
 
 // VGet returns the stored vector for element in a vector set.
 func (c *Client) VGet(ctx context.Context, key, element string) (*VGetResult, error) {
-	resp, err := c.rpc.VGet(c.ctx(ctx), &pb.VGetRequest{Key: key, Element: element})
+	resp, err := callRPC(c, ctx, c.rpc.VGet, &pb.VGetRequest{Key: key, Element: element})
 	if err != nil {
 		return nil, err
 	}
@@ -156,25 +156,17 @@ func (c *Client) VGet(ctx context.Context, key, element string) (*VGetResult, er
 
 // VCard returns the number of elements in a vector set.
 func (c *Client) VCard(ctx context.Context, key string) (int64, error) {
-	resp, err := c.rpc.VCard(c.ctx(ctx), &pb.VCardRequest{Key: key})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
+	return callInt(c, ctx, c.rpc.VCard, &pb.VCardRequest{Key: key})
 }
 
 // VDim returns the dimensionality of vectors in the vector set.
 func (c *Client) VDim(ctx context.Context, key string) (int64, error) {
-	resp, err := c.rpc.VDim(c.ctx(ctx), &pb.VDimRequest{Key: key})
-	if err != nil {
-		return 0, err
-	}
-	return resp.Value, nil
+	return callInt(c, ctx, c.rpc.VDim, &pb.VDimRequest{Key: key})
 }
 
 // VInfo returns metadata about a vector set.
 func (c *Client) VInfo(ctx context.Context, key string) (*VInfoResult, error) {
-	resp, err := c.rpc.VInfo(c.ctx(ctx), &pb.VInfoRequest{Key: key})
+	resp, err := callRPC(c, ctx, c.rpc.VInfo, &pb.VInfoRequest{Key: key})
 	if err != nil {
 		return nil, err
 	}

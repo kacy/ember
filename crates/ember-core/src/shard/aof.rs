@@ -1,6 +1,5 @@
 //! AOF record translation, buffered AOF writer state, and replication log batching.
 
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -216,6 +215,10 @@ pub fn from_aof_record(record: AofRecord) -> Option<ShardRequest> {
         AofRecord::ProtoRegister { name, descriptor } => {
             Some(ShardRequest::ProtoRegisterAof { name, descriptor })
         }
+        AofRecord::PfAdd { key, elements } => Some(ShardRequest::PfAdd { key, elements }),
+        AofRecord::PfSetRegisters { key, registers } => {
+            Some(ShardRequest::PfSetRegisters { key, registers })
+        }
     }
 }
 
@@ -264,20 +267,6 @@ impl AofBackend for AofWriter {
     }
 }
 
-/// Error returned by [`AofLog::reset_after_snapshot`].
-#[derive(Debug)]
-pub(super) enum SnapshotAofError {
-    Truncate(FormatError),
-}
-
-impl fmt::Display for SnapshotAofError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Truncate(e) => write!(f, "aof truncate failed: {e}"),
-        }
-    }
-}
-
 /// The shard's AOF writer and durability failure state.
 ///
 /// Records reach the file in three steps: [`append`](Self::append) encodes
@@ -288,7 +277,7 @@ impl fmt::Display for SnapshotAofError {
 ///
 /// Write failures and sync failures are tracked independently:
 /// - A vacuous `flush()` with no pending bytes never clears any failure.
-/// - A real `flush()` clears `write_errors` only — never `sync_errors`.
+/// - A real `flush()` clears `write_errors` only, never `sync_errors`.
 /// - Once `sync()` fails (`fsyncgate`), `sync_failed_latched` is latched until
 ///   [`reset_after_snapshot`](Self::reset_after_snapshot) atomically replaces
 ///   the AOF file, because on Linux a subsequent `fsync()` on the same fd can
@@ -327,12 +316,6 @@ impl<W: AofBackend> AofLog<W> {
         self.write_errors > 0 || self.sync_errors > 0 || self.sync_failed_latched
     }
 
-    /// Whether writes are currently rejected due to an active AOF error or
-    /// latched fsync failure.
-    pub(super) fn is_rejecting_writes(&self) -> bool {
-        self.failing()
-    }
-
     /// Whether the underlying AOF file requires a snapshot rewrite before appending.
     pub(super) fn needs_rewrite(&self) -> bool {
         self.writer.needs_rewrite()
@@ -340,7 +323,7 @@ impl<W: AofBackend> AofLog<W> {
 
     /// Whether the underlying encrypted AOF has reached its rekey threshold
     /// and should be rotated via a snapshot + truncate.
-    pub fn needs_rekey(&self) -> bool {
+    pub(super) fn needs_rekey(&self) -> bool {
         self.writer.needs_rekey()
     }
 
@@ -450,7 +433,7 @@ impl<W: AofBackend> AofLog<W> {
         &mut self,
         snapshot_id: u64,
         post_truncate: &[AofRecord],
-    ) -> Result<(), SnapshotAofError> {
+    ) -> Result<(), FormatError> {
         if let Err(e) = self
             .writer
             .truncate_with_records(snapshot_id, post_truncate)
@@ -469,7 +452,7 @@ impl<W: AofBackend> AofLog<W> {
                 );
             }
             self.record_write_error(&e);
-            return Err(SnapshotAofError::Truncate(e));
+            return Err(e);
         }
 
         self.has_pending = false;
@@ -766,7 +749,6 @@ mod tests {
         // Periodic tick fails sync_data() -> latches fsyncgate.
         log.tick();
         assert!(log.failing());
-        assert!(log.is_rejecting_writes());
         assert!(log.sync_failed_latched);
         assert_eq!(log.writer.flush_calls, 0);
         assert_eq!(log.writer.sync_calls, 1);
@@ -893,7 +875,7 @@ mod tests {
         // Truncate failure writes fallback checkpoint + post-truncate records and marks log failing.
         log.writer.fail_truncate = true;
         let err = log.reset_after_snapshot(456, &[]).unwrap_err();
-        assert!(matches!(err, SnapshotAofError::Truncate(_)));
+        assert!(matches!(err, FormatError::Io(_)));
         assert!(log.failing());
         assert!(matches!(
             log.writer.records.last(),
@@ -903,7 +885,7 @@ mod tests {
         // Non-empty post-truncate delta records are preserved after the fallback checkpoint.
         let delta = [sample_del()];
         let err = log.reset_after_snapshot(789, &delta).unwrap_err();
-        assert!(matches!(err, SnapshotAofError::Truncate(_)));
+        assert!(matches!(err, FormatError::Io(_)));
         let tail = &log.writer.records[log.writer.records.len() - 2..];
         assert!(matches!(
             tail[0],

@@ -5,7 +5,6 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -41,11 +40,7 @@ impl Conn {
         permit: OwnedSemaphorePermit,
         ctx: Arc<ServerContext>,
     ) -> Self {
-        ctx.connections_accepted.fetch_add(1, Ordering::Relaxed);
-        ctx.connections_active.fetch_add(1, Ordering::Relaxed);
-        if ctx.metrics_enabled {
-            crate::metrics::on_connection_accepted();
-        }
+        ctx.record_connection_accepted();
         Self {
             io,
             info,
@@ -57,10 +52,7 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        self.ctx.connections_active.fetch_sub(1, Ordering::Relaxed);
-        if self.ctx.metrics_enabled {
-            crate::metrics::on_connection_closed();
-        }
+        self.ctx.record_connection_closed();
     }
 }
 
@@ -155,12 +147,7 @@ pub(crate) async fn incoming(
             if crate::server::is_protected_mode_violation(&ctx, Some(peer.ip())) {
                 continue;
             }
-            let Ok(permit) = Arc::clone(&clients).try_acquire_owned() else {
-                warn!("connection limit reached, dropping gRPC connection from {peer}");
-                ctx.connections_rejected.fetch_add(1, Ordering::Relaxed);
-                if ctx.metrics_enabled {
-                    crate::metrics::on_connection_rejected();
-                }
+            let Some(permit) = ctx.try_acquire_connection(&clients, peer, "gRPC connection") else {
                 continue;
             };
             let _ = stream.set_nodelay(true);
@@ -185,4 +172,59 @@ pub(crate) async fn incoming(
         }
     });
     Ok(ReceiverStream::new(rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn conn_drop_notifies_connections_drained_on_last_close() {
+        let acl = Arc::new(crate::acl::Acl::new(crate::acl::AclState::new(None)));
+        let ctx = ServerContext::test_default(acl);
+        let sem = Arc::new(Semaphore::new(2));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (c1, s1) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (_client1, (stream1, peer1)) = (c1.unwrap(), s1.unwrap());
+        let (c2, s2) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (_client2, (stream2, peer2)) = (c2.unwrap(), s2.unwrap());
+
+        let p1 = ctx
+            .try_acquire_connection(&sem, peer1, "gRPC connection")
+            .unwrap();
+        let p2 = ctx
+            .try_acquire_connection(&sem, peer2, "gRPC connection")
+            .unwrap();
+        // A 3rd acquisition fails and increments connections_rejected.
+        assert!(ctx
+            .try_acquire_connection(&sem, peer1, "gRPC connection")
+            .is_none());
+        assert_eq!(ctx.connections_rejected.load(Ordering::Relaxed), 1);
+
+        let info1 = stream1.connect_info();
+        let info2 = stream2.connect_info();
+        let conn1 = Conn::new(Io::Plain(stream1), info1, p1, Arc::clone(&ctx));
+        let conn2 = Conn::new(Io::Plain(stream2), info2, p2, Arc::clone(&ctx));
+        assert_eq!(ctx.connections_active.load(Ordering::Acquire), 2);
+
+        let notified = ctx.connections_drained.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        // Dropping the first of two connections does not drain yet.
+        drop(conn1);
+        assert_eq!(ctx.connections_active.load(Ordering::Acquire), 1);
+
+        // Dropping the last connection wakes the shutdown drain waiter immediately.
+        drop(conn2);
+        assert_eq!(ctx.connections_active.load(Ordering::Acquire), 0);
+        tokio::time::timeout(Duration::from_millis(100), notified)
+            .await
+            .expect("dropping the last gRPC Conn must notify connections_drained");
+    }
 }

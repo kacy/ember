@@ -8,7 +8,7 @@ use crate::types::Frame;
 
 use super::{
     extract_bytes, extract_string, extract_strings, parse_f64, parse_i64, parse_positive_expire,
-    parse_u64, parse_usize, take_bytes, uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+    parse_u64, parse_usize, take_bytes, wrong_arity, Keyword,
 };
 
 /// Parses NX / XX / EX / PX options from a slice of command arguments.
@@ -25,8 +25,8 @@ pub(super) fn parse_set_options(
     let mut idx = 0;
 
     while idx < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let flag = uppercase_arg(&args[idx], &mut kw)?;
+        let kw = Keyword::from_frame(&args[idx])?;
+        let flag = kw.as_str();
         match flag {
             "NX" => {
                 nx = true;
@@ -67,17 +67,11 @@ pub(super) fn parse_set_options(
 }
 
 #[inline]
-pub(super) fn parse_set_mut(args: &mut [Frame]) -> Result<Command, ProtocolError> {
-    if args.len() < 2 {
-        return Err(wrong_arity("SET"));
-    }
-
-    let key = extract_string(&args[0])?;
-    let value = take_bytes(&mut args[1])?;
-    let (expire, nx, xx) = if args.len() == 2 {
+fn finish_parse_set(key: String, value: Bytes, rest: &[Frame]) -> Result<Command, ProtocolError> {
+    let (expire, nx, xx) = if rest.is_empty() {
         (None, false, false)
     } else {
-        parse_set_options(&args[2..], "SET")?
+        parse_set_options(rest, "SET")?
     };
 
     Ok(Command::Set {
@@ -89,6 +83,17 @@ pub(super) fn parse_set_mut(args: &mut [Frame]) -> Result<Command, ProtocolError
     })
 }
 
+#[inline]
+pub(super) fn parse_set_mut(args: &mut [Frame]) -> Result<Command, ProtocolError> {
+    if args.len() < 2 {
+        return Err(wrong_arity("SET"));
+    }
+
+    let key = extract_string(&args[0])?;
+    let value = take_bytes(&mut args[1])?;
+    finish_parse_set(key, value, &args[2..])
+}
+
 pub(super) fn parse_set(args: &[Frame]) -> Result<Command, ProtocolError> {
     if args.len() < 2 {
         return Err(wrong_arity("SET"));
@@ -96,19 +101,7 @@ pub(super) fn parse_set(args: &[Frame]) -> Result<Command, ProtocolError> {
 
     let key = extract_string(&args[0])?;
     let value = extract_bytes(&args[1])?;
-    let (expire, nx, xx) = if args.len() == 2 {
-        (None, false, false)
-    } else {
-        parse_set_options(&args[2..], "SET")?
-    };
-
-    Ok(Command::Set {
-        key,
-        value,
-        expire,
-        nx,
-        xx,
-    })
+    finish_parse_set(key, value, &args[2..])
 }
 
 pub(super) fn parse_incrbyfloat(args: &[Frame]) -> Result<Command, ProtocolError> {
@@ -182,8 +175,8 @@ fn parse_bit_range(args: &[Frame], cmd: &str) -> Result<Option<BitRange>, Protoc
             let start = parse_i64(&args[0], cmd)?;
             let end = parse_i64(&args[1], cmd)?;
             let unit = if args.len() == 3 {
-                let mut kw = [0u8; MAX_KEYWORD_LEN];
-                match uppercase_arg(&args[2], &mut kw)? {
+                let kw = Keyword::from_frame(&args[2])?;
+                match kw.as_str() {
                     "BYTE" => BitRangeUnit::Byte,
                     "BIT" => BitRangeUnit::Bit,
                     other => {
@@ -254,8 +247,8 @@ pub(super) fn parse_bitop(args: &[Frame]) -> Result<Command, ProtocolError> {
     if args.len() < 3 {
         return Err(wrong_arity("BITOP"));
     }
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let op = match uppercase_arg(&args[0], &mut kw)? {
+    let kw = Keyword::from_frame(&args[0])?;
+    let op = match kw.as_str() {
         "AND" => BitOpKind::And,
         "OR" => BitOpKind::Or,
         "XOR" => BitOpKind::Xor,
@@ -301,8 +294,8 @@ pub(super) fn parse_getex(args: &[Frame]) -> Result<Command, ProtocolError> {
     let expire = match rest {
         [] => None,
         [opt] => {
-            let mut kw = [0u8; MAX_KEYWORD_LEN];
-            match uppercase_arg(opt, &mut kw)? {
+            let kw = Keyword::from_frame(opt)?;
+            match kw.as_str() {
                 "PERSIST" => Some(None),
                 "EX" | "PX" | "EXAT" | "PXAT" => return Err(wrong_arity("GETEX")),
                 other => {
@@ -313,8 +306,8 @@ pub(super) fn parse_getex(args: &[Frame]) -> Result<Command, ProtocolError> {
             }
         }
         [opt, val] => {
-            let mut kw = [0u8; MAX_KEYWORD_LEN];
-            let exp = match uppercase_arg(opt, &mut kw)? {
+            let kw = Keyword::from_frame(opt)?;
+            let exp = match kw.as_str() {
                 "EX" => SetExpire::Ex(parse_positive_expire(val, "GETEX")?),
                 "PX" => SetExpire::Px(parse_positive_expire(val, "GETEX")?),
                 "EXAT" => SetExpire::ExAt(parse_u64(val, "GETEX")?),

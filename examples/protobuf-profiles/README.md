@@ -1,23 +1,21 @@
-# protobuf profiles
+# Protobuf profiles
 
-a user profile service that demonstrates client-side protobuf serialization stored in ember via standard gRPC **SET** and **HSET** commands, exposing field-level reads and updates without deserializing the full blob on every access.
+A user profile service storing client-serialized protobuf messages in Ember through standard gRPC `SET` and `HSET` calls, with field-level reads and updates that avoid deserializing the full payload on every access.
 
-> note: this example serializes and deserializes `UserProfile` messages on the client over gRPC (`SET`/`GET`/`HSET`/`HGET`). it does not use ember's server-side `PROTO.*` commands (`PROTO.SET`, `PROTO.GETFIELD`, etc.), which are available over RESP3 when `ember-server` is built with `--features protobuf` and started with `--protobuf`.
+> Note: this example serializes and deserializes `UserProfile` messages on the client over gRPC (`SET`, `GET`, `HSET`, `HGET`). It does not use Ember's server-side `PROTO.*` commands (`PROTO.SET`, `PROTO.GETFIELD`, etc.), which are available over RESP3 when `ember-server` is built with `--features protobuf` and started with `--protobuf`.
 
-## the pattern
+## Storage layout
 
-two keys per user:
+Each user is stored across two keys with a shared 1-hour TTL:
 
-- **`profile:{id}`** — the full client-serialized `UserProfile` protobuf blob stored with `SET` and a TTL
-- **`profile:{id}:idx`** — a hash (`HSET`) of the frequently-accessed fields (name, email, subscription_tier, last_seen)
+- `profile:{id}` holds the full client-serialized `UserProfile` protobuf blob written with `SET`.
+- `profile:{id}:idx` holds a hash (`HSET`) of frequently read fields (`name`, `email`, `subscription_tier`, and `last_seen`).
 
-reading `subscription_tier` for an authorization check costs a single **HGET** on the index — no deserialization, no schema coupling between the reading service and the writing service. updating a field patches the index immediately, then re-serializes the full blob once.
+Checking `subscription_tier` during authorization takes a single `HGET` on the index hash, without deserializing the protobuf blob or coupling the reader to the message schema. Updating a field patches the index immediately and re-serializes the full blob once while keeping the remaining TTL.
 
-this gives you the compactness and schema enforcement of protobuf without the read-amplification of always fetching and deserializing the full message.
+## Running the example
 
-## run it
-
-compile the proto bindings once:
+Generate the Python protobuf bindings once, then run the script:
 
 ```sh
 cd examples/protobuf-profiles
@@ -26,11 +24,11 @@ python generate.py
 python main.py
 ```
 
-## what to look for
+## Expected output
 
-the field-level reads show subscription tier for each user without touching the full blob. the upgrade from `free` to `pro` is reflected in both the field index and the full deserialized message:
+The initial reads print each user's subscription tier from the hash index, and the upgrade from `free` to `pro` updates both the index and the full serialized message:
 
-```
+```text
 stored Marisol Vega (u1001)
 stored Tomas Andersson (u1002)
 stored Priya Nair (u1003)

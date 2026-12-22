@@ -9,9 +9,9 @@ use ember_protocol::Frame;
 use crate::connect;
 
 use super::parse::{
-    find_node, frame_to_string, frame_to_string_list, is_ok, parse_host_port, parse_nodes_output,
-    result_msg, truncate_id, NodeInfo,
+    find_node, frame_to_string, frame_to_string_list, parse_host_port, truncate_id, NodeInfo,
 };
+use super::{fetch_cluster_nodes, send_ok};
 
 /// Moves `slot_count` slots from `from_id` to `to_id`.
 ///
@@ -25,35 +25,10 @@ pub(super) async fn run_cluster_reshard(
     password: Option<&str>,
     tls: Option<&TlsClientConfig>,
 ) -> ExitCode {
-    let (host, port) = match parse_host_port(addr) {
-        Ok(hp) => hp,
-        Err(e) => {
-            eprintln!("{}", format!("invalid address '{addr}': {e}").red());
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut seed = match connect::connect_and_auth(host, port, password, tls).await {
-        Ok(c) => c,
+    let all_nodes = match fetch_cluster_nodes(addr, password, tls).await {
+        Ok(nodes) => nodes,
         Err(code) => return code,
     };
-
-    let nodes_output = match seed.send(&["CLUSTER", "NODES"]).await {
-        Ok(Frame::Error(e)) => {
-            eprintln!("{}", format!("CLUSTER NODES failed: {e}").red());
-            seed.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-        Ok(frame) => frame_to_string(&frame),
-        Err(e) => {
-            eprintln!("{}", format!("CLUSTER NODES failed: {e}").red());
-            seed.disconnect().await;
-            return ExitCode::FAILURE;
-        }
-    };
-    seed.disconnect().await;
-
-    let all_nodes = parse_nodes_output(&nodes_output);
 
     let source = match find_node(&all_nodes, from_id) {
         Ok(n) => n,
@@ -125,6 +100,166 @@ pub(super) async fn run_cluster_reshard(
     migrate_slots(&all_nodes, source, target, &slots_to_move, password, tls).await
 }
 
+struct MigrationClients<'a> {
+    source: Client,
+    target: Client,
+    target_host: &'a str,
+    target_port_s: String,
+    others: Vec<(&'a str, Client)>,
+}
+
+impl MigrationClients<'_> {
+    async fn disconnect(mut self) {
+        self.source.disconnect().await;
+        self.target.disconnect().await;
+        for (_, mut conn) in self.others {
+            conn.disconnect().await;
+        }
+    }
+}
+
+async fn connect_migration_clients<'a>(
+    all_nodes: &'a [NodeInfo],
+    source: &'a NodeInfo,
+    target: &'a NodeInfo,
+    password: Option<&str>,
+    tls: Option<&TlsClientConfig>,
+) -> Result<MigrationClients<'a>, ExitCode> {
+    let (source_host, source_port) = parse_host_port(&source.addr).map_err(|e| {
+        eprintln!(
+            "{}",
+            format!("invalid source address '{}': {e}", source.addr).red()
+        );
+        ExitCode::FAILURE
+    })?;
+    let (target_host, target_port) = parse_host_port(&target.addr).map_err(|e| {
+        eprintln!(
+            "{}",
+            format!("invalid target address '{}': {e}", target.addr).red()
+        );
+        ExitCode::FAILURE
+    })?;
+
+    let mut source_conn =
+        connect::connect_and_auth(source_host, source_port, password, tls).await?;
+    let target_conn = match connect::connect_and_auth(target_host, target_port, password, tls).await
+    {
+        Ok(c) => c,
+        Err(code) => {
+            source_conn.disconnect().await;
+            return Err(code);
+        }
+    };
+
+    let mut clients = MigrationClients {
+        source: source_conn,
+        target: target_conn,
+        target_host,
+        target_port_s: target_port.to_string(),
+        others: Vec::new(),
+    };
+
+    // Connect to all remaining healthy primary nodes so SETSLOT NODE updates
+    // propagate across the whole cluster immediately.
+    for node in other_healthy_primaries(all_nodes, &source.id, &target.id) {
+        let (h, p) = match parse_host_port(&node.addr) {
+            Ok(hp) => hp,
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    format!("invalid primary address '{}': {e}", node.addr).red()
+                );
+                clients.disconnect().await;
+                return Err(ExitCode::FAILURE);
+            }
+        };
+        match connect::connect_and_auth(h, p, password, tls).await {
+            Ok(c) => clients.others.push((node.addr.as_str(), c)),
+            Err(code) => {
+                clients.disconnect().await;
+                return Err(code);
+            }
+        }
+    }
+
+    Ok(clients)
+}
+
+async fn migrate_one_slot(
+    clients: &mut MigrationClients<'_>,
+    source: &NodeInfo,
+    target: &NodeInfo,
+    slot: u16,
+    password: Option<&str>,
+) -> bool {
+    let slot_s = slot.to_string();
+
+    // 1. SETSLOT IMPORTING on target.
+    if let Err(e) = send_ok(
+        &mut clients.target,
+        &["CLUSTER", "SETSLOT", &slot_s, "IMPORTING", &source.id],
+    )
+    .await
+    {
+        eprintln!(
+            "{}",
+            format!("SETSLOT IMPORTING failed for slot {slot}: {e}").red()
+        );
+        return false;
+    }
+
+    // 2. SETSLOT MIGRATING on source.
+    if let Err(e) = send_ok(
+        &mut clients.source,
+        &["CLUSTER", "SETSLOT", &slot_s, "MIGRATING", &target.id],
+    )
+    .await
+    {
+        eprintln!(
+            "{}",
+            format!("SETSLOT MIGRATING failed for slot {slot}: {e}").red()
+        );
+        // No key has moved yet, so revert the target's importing state.
+        let _ = clients
+            .target
+            .send(&["CLUSTER", "SETSLOT", &slot_s, "STABLE"])
+            .await;
+        return false;
+    }
+
+    // 3. Migrate keys. A key that fails to move stays in the slot, so stop
+    //    rather than looping forever and leave the slot owned by source.
+    if !migrate_slot_keys(
+        &mut clients.source,
+        slot,
+        &slot_s,
+        clients.target_host,
+        &clients.target_port_s,
+        password,
+    )
+    .await
+    {
+        eprintln!(
+            "{}",
+            format!("slot {slot} is still migrating; fix the error and run reshard again").red()
+        );
+        return false;
+    }
+
+    // 4. Commit ownership on target first; abort immediately if target
+    //    rejects SETSLOT NODE so source and peers never point at target
+    //    while target still points at source (preventing MOVED ping-pong).
+    broadcast_setslot_node(
+        slot,
+        &slot_s,
+        &target.id,
+        (target.addr.as_str(), &mut clients.target),
+        (source.addr.as_str(), &mut clients.source),
+        &mut clients.others,
+    )
+    .await
+}
+
 /// Migrates the exact `slots_to_move` from `source` to `target`.
 ///
 /// For each slot:
@@ -148,150 +283,24 @@ pub(super) async fn migrate_slots(
         truncate_id(&target.id, 8)
     );
 
-    let (source_host, source_port) = match parse_host_port(&source.addr) {
-        Ok(hp) => hp,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                format!("invalid source address '{}': {e}", source.addr).red()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let (target_host, target_port) = match parse_host_port(&target.addr) {
-        Ok(hp) => hp,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                format!("invalid target address '{}': {e}", target.addr).red()
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut source_conn =
-        match connect::connect_and_auth(source_host, source_port, password, tls).await {
+    let mut clients =
+        match connect_migration_clients(all_nodes, source, target, password, tls).await {
             Ok(c) => c,
             Err(code) => return code,
         };
-    let mut target_conn =
-        match connect::connect_and_auth(target_host, target_port, password, tls).await {
-            Ok(c) => c,
-            Err(code) => {
-                source_conn.disconnect().await;
-                return code;
-            }
-        };
 
-    // Connect to all remaining healthy primary nodes so SETSLOT NODE updates
-    // propagate across the whole cluster immediately.
-    let mut other_primaries: Vec<(&str, Client)> = Vec::new();
-    for node in other_healthy_primaries(all_nodes, &source.id, &target.id) {
-        let (h, p) = match parse_host_port(&node.addr) {
-            Ok(hp) => hp,
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    format!("invalid primary address '{}': {e}", node.addr).red()
-                );
-                disconnect_clients(&mut source_conn, &mut target_conn, &mut other_primaries).await;
-                return ExitCode::FAILURE;
-            }
-        };
-        match connect::connect_and_auth(h, p, password, tls).await {
-            Ok(c) => other_primaries.push((node.addr.as_str(), c)),
-            Err(code) => {
-                disconnect_clients(&mut source_conn, &mut target_conn, &mut other_primaries).await;
-                return code;
-            }
-        }
-    }
-
-    let target_port_s = target_port.to_string();
     let mut moved = 0usize;
-
     for &slot in slots_to_move {
-        let slot_s = slot.to_string();
-
-        // 1. SETSLOT IMPORTING on target.
-        let r = target_conn
-            .send(&["CLUSTER", "SETSLOT", &slot_s, "IMPORTING", &source.id])
-            .await;
-        if !matches!(&r, Ok(f) if is_ok(f)) {
-            eprintln!(
-                "{}",
-                format!(
-                    "SETSLOT IMPORTING failed for slot {slot}: {}",
-                    result_msg(&r)
-                )
-                .red()
-            );
+        if !migrate_one_slot(&mut clients, source, target, slot, password).await {
             break;
         }
-
-        // 2. SETSLOT MIGRATING on source.
-        let r = source_conn
-            .send(&["CLUSTER", "SETSLOT", &slot_s, "MIGRATING", &target.id])
-            .await;
-        if !matches!(&r, Ok(f) if is_ok(f)) {
-            eprintln!(
-                "{}",
-                format!(
-                    "SETSLOT MIGRATING failed for slot {slot}: {}",
-                    result_msg(&r)
-                )
-                .red()
-            );
-            // No key has moved yet, so revert the target's importing state.
-            let _ = target_conn
-                .send(&["CLUSTER", "SETSLOT", &slot_s, "STABLE"])
-                .await;
-            break;
-        }
-
-        // 3. Migrate keys. A key that fails to move stays in the slot, so stop
-        //    rather than looping forever and leave the slot owned by source.
-        if !migrate_slot_keys(
-            &mut source_conn,
-            slot,
-            &slot_s,
-            target_host,
-            &target_port_s,
-            password,
-        )
-        .await
-        {
-            eprintln!(
-                "{}",
-                format!("slot {slot} is still migrating; fix the error and run reshard again")
-                    .red()
-            );
-            break;
-        }
-
-        // 4. Commit ownership on target first; abort immediately if target
-        //    rejects SETSLOT NODE so source and peers never point at target
-        //    while target still points at source (preventing MOVED ping-pong).
-        if !broadcast_setslot_node(
-            slot,
-            &slot_s,
-            &target.id,
-            (target.addr.as_str(), &mut target_conn),
-            (source.addr.as_str(), &mut source_conn),
-            &mut other_primaries,
-        )
-        .await
-        {
-            break;
-        }
-
         moved += 1;
         if moved.is_multiple_of(100) || moved == slots_to_move.len() {
             println!("  moved {moved}/{} slots", slots_to_move.len());
         }
     }
 
-    disconnect_clients(&mut source_conn, &mut target_conn, &mut other_primaries).await;
+    clients.disconnect().await;
 
     if moved == slots_to_move.len() {
         println!(
@@ -364,33 +373,29 @@ async fn migrate_slot_keys(
             if let Some(pw) = password {
                 args.extend(["AUTH", pw]);
             }
-            let r = source_conn.send(&args).await;
-            // NOKEY means the key expired or was deleted after GETKEYSINSLOT.
-            let ok = matches!(&r, Ok(Frame::Simple(s)) if s == "OK" || s == "NOKEY");
-            if !ok {
-                eprintln!(
-                    "{}",
-                    format!(
-                        "MIGRATE failed for key '{key}' in slot {slot}: {}",
-                        result_msg(&r)
-                    )
-                    .red()
-                );
-                return false;
+            match source_conn.send(&args).await {
+                // NOKEY means the key expired or was deleted after GETKEYSINSLOT.
+                Ok(Frame::Simple(s)) if s == "OK" || s == "NOKEY" => {}
+                Ok(frame) => {
+                    eprintln!(
+                        "{}",
+                        format!(
+                            "MIGRATE failed for key '{key}' in slot {slot}: {}",
+                            frame_to_string(&frame)
+                        )
+                        .red()
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        format!("MIGRATE failed for key '{key}' in slot {slot}: {e}").red()
+                    );
+                    return false;
+                }
             }
         }
-    }
-}
-
-async fn disconnect_clients(
-    source: &mut Client,
-    target: &mut Client,
-    others: &mut [(&str, Client)],
-) {
-    source.disconnect().await;
-    target.disconnect().await;
-    for (_, conn) in others {
-        conn.disconnect().await;
     }
 }
 
@@ -420,17 +425,15 @@ async fn broadcast_setslot_node(
     (source_addr, source_conn): (&str, &mut Client),
     other_primaries: &mut [(&str, Client)],
 ) -> bool {
-    let r = target_conn
-        .send(&["CLUSTER", "SETSLOT", slot_s, "NODE", target_id])
-        .await;
-    if !matches!(&r, Ok(f) if is_ok(f)) {
+    if let Err(e) = send_ok(
+        target_conn,
+        &["CLUSTER", "SETSLOT", slot_s, "NODE", target_id],
+    )
+    .await
+    {
         eprintln!(
             "{}",
-            format!(
-                "SETSLOT NODE failed for slot {slot} on target {target_addr}: {}",
-                result_msg(&r)
-            )
-            .red()
+            format!("SETSLOT NODE failed for slot {slot} on target {target_addr}: {e}").red()
         );
         return false;
     }
@@ -439,17 +442,10 @@ async fn broadcast_setslot_node(
     for (addr, conn) in std::iter::once((source_addr, source_conn))
         .chain(other_primaries.iter_mut().map(|(a, c)| (*a, c)))
     {
-        let r = conn
-            .send(&["CLUSTER", "SETSLOT", slot_s, "NODE", target_id])
-            .await;
-        if !matches!(&r, Ok(f) if is_ok(f)) {
+        if let Err(e) = send_ok(conn, &["CLUSTER", "SETSLOT", slot_s, "NODE", target_id]).await {
             eprintln!(
                 "{}",
-                format!(
-                    "SETSLOT NODE failed for slot {slot} on {addr}: {}",
-                    result_msg(&r)
-                )
-                .red()
+                format!("SETSLOT NODE failed for slot {slot} on {addr}: {e}").red()
             );
             assigned = false;
         }

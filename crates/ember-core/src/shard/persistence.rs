@@ -225,8 +225,8 @@ pub(super) fn handle_snapshot(
         Ok((count, snapshot_id)) => {
             if let Some(aof) = aof {
                 if let Err(e) = aof.reset_after_snapshot(snapshot_id, &schema_records) {
-                    warn!(shard_id, "{e}");
-                    return ShardResponse::Err(format!("ERR {e}"));
+                    warn!(shard_id, "aof truncate failed: {e}");
+                    return ShardResponse::Err(format!("ERR aof truncate failed: {e}"));
                 }
             }
             info!(shard_id, entries = count, "snapshot written");
@@ -251,7 +251,7 @@ enum SnapshotMsg {
 
 /// Per-shard state for an in-flight forkless point-in-time background snapshot.
 ///
-/// At snapshot start ($T_0$), every currently live key is inserted into
+/// At snapshot start (T0), every currently live key is inserted into
 /// `unemitted`. While the snapshot is active:
 /// - Any mutating/deleting command targeting a key still in `unemitted` captures
 ///   the key's pre-mutation [`SnapEntry`] (and marks it emitted) before mutating
@@ -265,7 +265,7 @@ enum SnapshotMsg {
 ///   `post_snapshot_aof` so completing the snapshot atomically re-anchors the
 ///   AOF with `[Checkpoint(snapshot_id), ...schema_records, ...post_snapshot_aof]`.
 pub(super) struct BgSaveState {
-    /// Keys that existed at $T_0$ and have not yet been captured.
+    /// Keys that existed at T0 and have not yet been captured.
     /// `IndexSet` gives O(1) `swap_remove` on CoW writes and O(1) `pop` during
     /// cooperative chunked draining with no duplicate key storage.
     unemitted: IndexSet<CompactString, ahash::RandomState>,
@@ -283,9 +283,9 @@ pub(super) struct BgSaveState {
     /// Receives the final `(entry_count, snapshot_id)` or I/O error from the
     /// `spawn_blocking` writer task.
     writer_done: oneshot::Receiver<Result<(u32, u64), FormatError>>,
-    /// Protobuf schema registration records captured at $T_0$ (empty when no AOF).
+    /// Protobuf schema registration records captured at T0 (empty when no AOF).
     schema_records: Vec<AofRecord>,
-    /// All AOF mutation records applied between $T_0$ and completion ($T_1$).
+    /// All AOF mutation records applied between T0 and completion (T1).
     post_snapshot_aof: Vec<AofRecord>,
     /// Optional completion notifier supplied by `StartBackgroundSnapshot`.
     done: Option<oneshot::Sender<Result<(), String>>>,
@@ -369,6 +369,21 @@ pub(super) fn start_bg_save(
     Ok(state)
 }
 
+/// Creates an encrypted or plaintext [`SnapshotWriter`] based on configuration.
+fn create_snapshot_writer(
+    path: &Path,
+    shard_id: u16,
+    #[cfg(feature = "encryption")] encryption_key: Option<
+        &ember_persistence::encryption::EncryptionKey,
+    >,
+) -> Result<SnapshotWriter, FormatError> {
+    #[cfg(feature = "encryption")]
+    if let Some(key) = encryption_key {
+        return SnapshotWriter::create_encrypted(path, shard_id, key);
+    }
+    SnapshotWriter::create(path, shard_id)
+}
+
 /// Runs on Tokio's blocking thread pool: receives entry batches over `rx`,
 /// encodes/encrypts them into a temp snapshot file, and only fsyncs and
 /// atomically renames into `path` after receiving [`SnapshotMsg::Finish`].
@@ -380,14 +395,12 @@ fn run_snapshot_writer(
     >,
     rx: &mut mpsc::Receiver<SnapshotMsg>,
 ) -> Result<(u32, u64), FormatError> {
-    #[cfg(feature = "encryption")]
-    let mut writer = if let Some(key) = encryption_key {
-        SnapshotWriter::create_encrypted(path, shard_id, key)?
-    } else {
-        SnapshotWriter::create(path, shard_id)?
-    };
-    #[cfg(not(feature = "encryption"))]
-    let mut writer = SnapshotWriter::create(path, shard_id)?;
+    let mut writer = create_snapshot_writer(
+        path,
+        shard_id,
+        #[cfg(feature = "encryption")]
+        encryption_key,
+    )?;
 
     let mut count = 0u32;
     let mut finished = false;
@@ -425,11 +438,11 @@ fn run_snapshot_writer(
 impl BgSaveState {
     /// Pre-mutation CoW hook for a single key.
     ///
-    /// If `key` was live at $T_0$ and has not yet been emitted, removes it from
+    /// If `key` was live at T0 and has not yet been emitted, removes it from
     /// `unemitted` and captures its current (pre-mutation) live entry into the
     /// outgoing batch. Always removes `key` from `unemitted` even if it expired
-    /// since $T_0$ so a subsequent write recreating `key` can never leak into
-    /// the $T_0$ snapshot.
+    /// since T0 so a subsequent write recreating `key` can never leak into
+    /// the T0 snapshot.
     #[inline]
     pub(super) fn capture_key(&mut self, key: &str, keyspace: &Keyspace) {
         if self.writer_failed || !self.unemitted.swap_remove(key) {
@@ -479,26 +492,8 @@ impl BgSaveState {
             self.try_send_finish();
             return;
         }
-        if let Some(batch) = self.ready_batches.pop_front() {
-            self.try_send_or_requeue_front(batch);
-            self.finish_feeding_if_done();
-            return;
-        }
-
-        let limit = BG_SAVE_CHUNK_SIZE.saturating_sub(self.batch.len());
-        for _ in 0..limit {
-            let Some(key) = self.unemitted.pop() else {
-                break;
-            };
-            if let Some((value, expires_at_ms)) = keyspace.get_live_entry_ref(key.as_str()) {
-                self.batch
-                    .push(to_snap_entry(key.as_str(), value, expires_at_ms));
-            }
-        }
-
-        if !self.batch.is_empty() {
-            let batch = std::mem::take(&mut self.batch);
-            self.try_send_or_requeue_front(batch);
+        if let Some(batch) = self.take_next_batch(keyspace) {
+            self.try_send_batch(batch, true);
         }
         self.finish_feeding_if_done();
     }
@@ -513,7 +508,7 @@ impl BgSaveState {
         self.ready_batches.clear();
     }
 
-    /// Appends a single AOF record to the post-$T_0$ delta buffer and returns
+    /// Appends a single AOF record to the post-T0 delta buffer and returns
     /// its index (for rollback if a held blocking-pop delivery is cancelled).
     pub(super) fn push_post_aof_record(&mut self, record: AofRecord) -> usize {
         let idx = self.post_snapshot_aof.len();
@@ -521,7 +516,7 @@ impl BgSaveState {
         idx
     }
 
-    /// Appends an iterator of AOF records to the post-$T_0$ delta buffer.
+    /// Appends an iterator of AOF records to the post-T0 delta buffer.
     pub(super) fn extend_post_aof(&mut self, records: impl IntoIterator<Item = AofRecord>) {
         self.post_snapshot_aof.extend(records);
     }
@@ -544,37 +539,15 @@ impl BgSaveState {
     ) {
         if !self.writer_failed {
             if let Some(tx) = self.writer_tx.take() {
-                while let Some(batch) = self.ready_batches.pop_front() {
-                    if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
-                        self.on_writer_channel_closed();
-                        break;
-                    }
-                }
-                while !self.writer_failed && !self.unemitted.is_empty() {
-                    let limit = BG_SAVE_CHUNK_SIZE.saturating_sub(self.batch.len());
-                    for _ in 0..limit {
-                        let Some(key) = self.unemitted.pop() else {
-                            break;
-                        };
-                        if let Some((value, expires_at_ms)) =
-                            keyspace.get_live_entry_ref(key.as_str())
-                        {
-                            self.batch
-                                .push(to_snap_entry(key.as_str(), value, expires_at_ms));
-                        }
-                    }
-                    if !self.batch.is_empty() {
-                        let batch = std::mem::take(&mut self.batch);
+                while !self.ready_batches.is_empty()
+                    || !self.unemitted.is_empty()
+                    || !self.batch.is_empty()
+                {
+                    if let Some(batch) = self.take_next_batch(keyspace) {
                         if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
                             self.on_writer_channel_closed();
                             break;
                         }
-                    }
-                }
-                if !self.writer_failed && !self.batch.is_empty() {
-                    let batch = std::mem::take(&mut self.batch);
-                    if tx.send(SnapshotMsg::Batch(batch)).await.is_err() {
-                        self.on_writer_channel_closed();
                     }
                 }
                 if !self.writer_failed && tx.send(SnapshotMsg::Finish).await.is_err() {
@@ -585,6 +558,25 @@ impl BgSaveState {
         }
         let result = (&mut self.writer_done).await;
         complete_bg_save(self, result, aof, shard_id);
+    }
+
+    /// Returns the next pending batch (queued overflow first, otherwise up to
+    /// one [`BG_SAVE_CHUNK_SIZE`] chunk drained from `unemitted`).
+    fn take_next_batch(&mut self, keyspace: &Keyspace) -> Option<Vec<SnapEntry>> {
+        if let Some(batch) = self.ready_batches.pop_front() {
+            return Some(batch);
+        }
+        let limit = BG_SAVE_CHUNK_SIZE.saturating_sub(self.batch.len());
+        for _ in 0..limit {
+            let Some(key) = self.unemitted.pop() else {
+                break;
+            };
+            if let Some((value, expires_at_ms)) = keyspace.get_live_entry_ref(key.as_str()) {
+                self.batch
+                    .push(to_snap_entry(key.as_str(), value, expires_at_ms));
+            }
+        }
+        (!self.batch.is_empty()).then(|| std::mem::take(&mut self.batch))
     }
 
     fn push_entry(&mut self, entry: SnapEntry) {
@@ -600,33 +592,28 @@ impl BgSaveState {
         }
         let batch = std::mem::take(&mut self.batch);
         if self.ready_batches.is_empty() {
-            if let Some(ref tx) = self.writer_tx {
-                match tx.try_send(SnapshotMsg::Batch(batch)) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(SnapshotMsg::Batch(batch))) => {
-                        self.ready_batches.push_back(batch);
-                    }
-                    Err(mpsc::error::TrySendError::Full(SnapshotMsg::Finish)) => {}
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        self.on_writer_channel_closed();
-                    }
-                }
-            }
+            self.try_send_batch(batch, false);
         } else {
             self.ready_batches.push_back(batch);
         }
     }
 
-    fn try_send_or_requeue_front(&mut self, batch: Vec<SnapEntry>) {
+    fn try_send_batch(&mut self, batch: Vec<SnapEntry>, requeue_front: bool) {
         let Some(ref tx) = self.writer_tx else {
             return;
         };
         match tx.try_send(SnapshotMsg::Batch(batch)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(SnapshotMsg::Batch(batch))) => {
-                self.ready_batches.push_front(batch);
+                if requeue_front {
+                    self.ready_batches.push_front(batch);
+                } else {
+                    self.ready_batches.push_back(batch);
+                }
             }
-            Err(mpsc::error::TrySendError::Full(SnapshotMsg::Finish)) => {}
+            Err(mpsc::error::TrySendError::Full(SnapshotMsg::Finish)) => {
+                unreachable!("sent SnapshotMsg::Batch")
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.on_writer_channel_closed();
             }
@@ -689,7 +676,7 @@ pub(super) async fn next_bg_save_event(bg: &mut BgSaveState) -> BgSaveEvent {
 /// Finalizes a background snapshot once the writer task resolves.
 ///
 /// On writer success, atomically resets the AOF with the new `snapshot_id`,
-/// any T_0 protobuf schemas, and every post-snapshot mutation recorded in
+/// any T0 protobuf schemas, and every post-snapshot mutation recorded in
 /// `post_snapshot_aof`. On writer error, the existing snapshot and AOF remain
 /// untouched.
 pub(super) fn complete_bg_save(
@@ -725,8 +712,8 @@ pub(super) fn complete_bg_save(
                     Ok(())
                 }
                 Err(e) => {
-                    warn!(shard_id, "{e}");
-                    Err(format!("ERR {e}"))
+                    warn!(shard_id, "aof truncate failed: {e}");
+                    Err(format!("ERR aof truncate failed: {e}"))
                 }
             }
         }
@@ -794,6 +781,7 @@ pub(super) fn value_to_snap(value: &Value) -> SnapValue {
             type_name: type_name.clone(),
             data: data.clone(),
         },
+        Value::HyperLogLog(hll) => SnapValue::HyperLogLog(hll.to_dense_bytes()),
     }
 }
 
@@ -826,9 +814,7 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
             dim,
             elements,
         } => {
-            use crate::types::vector::{
-                DistanceMetric, QuantizationType, VectorIndexConfig, VectorSet,
-            };
+            use crate::types::vector::{VectorIndexConfig, VectorSet};
             if dim == 0 {
                 return Err(FormatError::InvalidData(
                     "vector dimension must be non-zero".into(),
@@ -839,12 +825,8 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
                     "vector set cannot be empty".into(),
                 ));
             }
-            let config = VectorIndexConfig {
-                metric: DistanceMetric::from_u8(metric),
-                quantization: QuantizationType::from_u8(quantization),
-                connectivity: connectivity as usize,
-                expansion_add: expansion_add as usize,
-            };
+            let config =
+                VectorIndexConfig::from_raw(metric, quantization, connectivity, expansion_add);
             let mut vs =
                 VectorSet::with_capacity(dim as usize, config, elements.len()).map_err(|e| {
                     FormatError::InvalidData(format!("failed to create vector set: {e}"))
@@ -858,6 +840,11 @@ pub(super) fn snap_to_value(snap: SnapValue) -> Result<Value, FormatError> {
         }
         #[cfg(feature = "protobuf")]
         SnapValue::Proto { type_name, data } => Value::Proto { type_name, data },
+        SnapValue::HyperLogLog(data) => {
+            let hll = crate::types::hyperloglog::HyperLogLog::from_dense_bytes(&data)
+                .map_err(|e| FormatError::InvalidData(e.to_string()))?;
+            Value::HyperLogLog(Box::new(hll))
+        }
     })
 }
 
@@ -871,14 +858,12 @@ pub(super) fn write_snapshot(
         &ember_persistence::encryption::EncryptionKey,
     >,
 ) -> Result<(u32, u64), FormatError> {
-    #[cfg(feature = "encryption")]
-    let mut writer = if let Some(key) = encryption_key {
-        SnapshotWriter::create_encrypted(path, shard_id, key)?
-    } else {
-        SnapshotWriter::create(path, shard_id)?
-    };
-    #[cfg(not(feature = "encryption"))]
-    let mut writer = SnapshotWriter::create(path, shard_id)?;
+    let mut writer = create_snapshot_writer(
+        path,
+        shard_id,
+        #[cfg(feature = "encryption")]
+        encryption_key,
+    )?;
 
     let mut count = 0u32;
     for (key, value, expires_at_ms) in keyspace.iter_live_entries() {
@@ -2469,6 +2454,155 @@ mod tests {
                     panic!("expected Len");
                 };
                 assert_eq!(card, 3);
+            }
+            shard.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_save_cow_preserves_hyperloglog_t0_across_concurrent_pfadd_and_pfmerge() {
+        for append_only in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let make_pcfg = || ShardPersistenceConfig {
+                data_dir: dir.path().to_owned(),
+                append_only,
+                fsync_policy: FsyncPolicy::Always,
+                #[cfg(feature = "encryption")]
+                encryption_key: None,
+            };
+
+            let shard = RunningShard::start(ShardConfig::default(), make_pcfg());
+
+            // Seed >1,000 filler keys so chunked draining spans multiple chunks,
+            // plus two HLL keys ("hll:add" and "hll:merge_dst") and a source ("hll:src").
+            for i in 0..1_024 {
+                shard
+                    .handle
+                    .send(ShardRequest::Set {
+                        key: format!("pad:{i}"),
+                        value: Bytes::from_static(b"x"),
+                        expire: None,
+                        condition: SetCondition::Always,
+                    })
+                    .await
+                    .unwrap();
+            }
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:add".into(),
+                    elements: vec![Bytes::from("t0_a"), Bytes::from("t0_b")],
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:merge_dst".into(),
+                    elements: vec![Bytes::from("d0")],
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:src".into(),
+                    elements: vec![Bytes::from("s1"), Bytes::from("s2"), Bytes::from("s3")],
+                })
+                .await
+                .unwrap();
+
+            let (done_tx, done_rx) = oneshot::channel();
+            assert!(matches!(
+                shard
+                    .handle
+                    .send(ShardRequest::StartBackgroundSnapshot {
+                        done: Some(done_tx),
+                    })
+                    .await
+                    .unwrap(),
+                ShardResponse::Ok
+            ));
+
+            // Mutate both HLL keys concurrently while BGSAVE is draining.
+            let more: Vec<Bytes> = (0..200).map(|i| Bytes::from(format!("t1:{i}"))).collect();
+            shard
+                .handle
+                .send(ShardRequest::PfAdd {
+                    key: "hll:add".into(),
+                    elements: more,
+                })
+                .await
+                .unwrap();
+            shard
+                .handle
+                .send(ShardRequest::PfMerge {
+                    dest: "hll:merge_dst".into(),
+                    sources: vec!["hll:src".into()],
+                })
+                .await
+                .unwrap();
+
+            done_rx.await.unwrap().unwrap();
+
+            // Snapshot must hold exact T_0 HLL registers.
+            let snap = read_snapshot_map(
+                dir.path(),
+                #[cfg(feature = "encryption")]
+                None,
+            );
+            let Some(SnapValue::HyperLogLog(add_snap_bytes)) = snap.get("hll:add") else {
+                panic!("expected SnapValue::HyperLogLog for hll:add");
+            };
+            let add_t0 =
+                crate::types::hyperloglog::HyperLogLog::from_dense_bytes(add_snap_bytes).unwrap();
+            assert_eq!(
+                add_t0.count(),
+                2,
+                "T_0 snapshot must only contain t0_a/t0_b"
+            );
+
+            let Some(SnapValue::HyperLogLog(dst_snap_bytes)) = snap.get("hll:merge_dst") else {
+                panic!("expected SnapValue::HyperLogLog for hll:merge_dst");
+            };
+            let dst_t0 =
+                crate::types::hyperloglog::HyperLogLog::from_dense_bytes(dst_snap_bytes).unwrap();
+            assert_eq!(dst_t0.count(), 1, "T_0 snapshot must only contain d0");
+
+            // Restart and verify recovery matches AOF+snapshot (or T_0 snapshot-only).
+            shard.shutdown().await;
+            let shard = RunningShard::start(ShardConfig::default(), make_pcfg());
+
+            let ShardResponse::Integer(add_cnt) = shard
+                .handle
+                .send(ShardRequest::PfCount {
+                    key: "hll:add".into(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected Integer");
+            };
+            let ShardResponse::Integer(dst_cnt) = shard
+                .handle
+                .send(ShardRequest::PfCount {
+                    key: "hll:merge_dst".into(),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected Integer");
+            };
+
+            if append_only {
+                assert!(
+                    (195..=210).contains(&add_cnt),
+                    "expected ~202, got {add_cnt}"
+                );
+                assert_eq!(dst_cnt, 4, "d0 + s1..s3 should recover via PfSetRegisters");
+            } else {
+                assert_eq!(add_cnt, 2);
+                assert_eq!(dst_cnt, 1);
             }
             shard.shutdown().await;
         }

@@ -6,7 +6,7 @@ use crate::types::Frame;
 
 use super::{
     extract_bytes, extract_raw_bytes, extract_string, extract_strings, parse_key_only,
-    parse_no_args, parse_u64, parse_usize, uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+    parse_no_args, parse_u64, parse_usize, wrong_arity, Keyword,
 };
 
 /// Longest name CLIENT SETNAME accepts.
@@ -55,8 +55,8 @@ pub(super) fn parse_memory_cmd(args: &[Frame]) -> Result<Command, ProtocolError>
     let Some((subcmd_frame, rest)) = args.split_first() else {
         return Err(wrong_arity("memory"));
     };
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcommand = uppercase_arg(subcmd_frame, &mut kw)?;
+    let kw = Keyword::from_frame(subcmd_frame)?;
+    let subcommand = kw.as_str();
     if subcommand == "USAGE" {
         let Some(key_frame) = rest.first() else {
             return Err(wrong_arity("MEMORY USAGE"));
@@ -76,9 +76,8 @@ pub(super) fn parse_acl(args: &[Frame]) -> Result<Command, ProtocolError> {
         return Err(wrong_arity("ACL"));
     };
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
-    match subcmd {
+    let kw = Keyword::from_frame(subcmd_frame)?;
+    match kw.as_str() {
         "WHOAMI" => parse_no_args("ACL|WHOAMI", rest, Command::AclWhoAmI),
         "LIST" => parse_no_args("ACL|LIST", rest, Command::AclList),
         "USERS" => parse_no_args("ACL|USERS", rest, Command::AclUsers),
@@ -142,9 +141,8 @@ pub(super) fn parse_config(args: &[Frame]) -> Result<Command, ProtocolError> {
         return Err(wrong_arity("CONFIG"));
     };
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
-    match subcmd {
+    let kw = Keyword::from_frame(subcmd_frame)?;
+    match kw.as_str() {
         "GET" => parse_key_only("CONFIG|GET", rest, |pattern| Command::ConfigGet { pattern }),
         "SET" => {
             let [param_frame, value_frame] = rest else {
@@ -167,9 +165,8 @@ pub(super) fn parse_slowlog(args: &[Frame]) -> Result<Command, ProtocolError> {
         return Err(wrong_arity("SLOWLOG"));
     };
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
-    match subcmd {
+    let kw = Keyword::from_frame(subcmd_frame)?;
+    match kw.as_str() {
         "GET" => {
             let count = rest
                 .first()
@@ -190,9 +187,8 @@ pub(super) fn parse_client(args: &[Frame]) -> Result<Command, ProtocolError> {
         return Err(wrong_arity("CLIENT"));
     };
 
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let subcmd = uppercase_arg(subcmd_frame, &mut kw)?;
-    match subcmd {
+    let kw = Keyword::from_frame(subcmd_frame)?;
+    match kw.as_str() {
         "ID" => Ok(Command::ClientId),
         "GETNAME" => Ok(Command::ClientGetName),
         "LIST" => Ok(Command::ClientList),
@@ -227,9 +223,8 @@ fn parse_client_kill(args: &[Frame]) -> Result<Command, ProtocolError> {
     }
 
     if args.len() == 1 {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        if let Some(word) = super::try_uppercase_arg(&args[0], &mut kw)? {
-            if matches!(word, "ID" | "ADDR" | "TYPE" | "SKIPME") {
+        if let Some(word) = Keyword::try_from_frame(&args[0])? {
+            if matches!(word.as_str(), "ID" | "ADDR" | "TYPE" | "SKIPME") {
                 return Err(ProtocolError::InvalidCommandFrame("syntax error".into()));
             }
         }
@@ -248,9 +243,8 @@ fn parse_client_kill(args: &[Frame]) -> Result<Command, ProtocolError> {
     let mut skip_me = true;
 
     for [key_frame, val_frame] in args.as_chunks::<2>().0 {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let filter = uppercase_arg(key_frame, &mut kw)?;
-        match filter {
+        let kw = Keyword::from_frame(key_frame)?;
+        match kw.as_str() {
             "ID" => {
                 id = Some(parse_u64(val_frame, "CLIENT KILL")?);
             }
@@ -258,9 +252,8 @@ fn parse_client_kill(args: &[Frame]) -> Result<Command, ProtocolError> {
                 addr = Some(extract_string(val_frame)?);
             }
             "TYPE" => {
-                let mut tkw = [0u8; MAX_KEYWORD_LEN];
-                let ty_upper = super::try_uppercase_arg(val_frame, &mut tkw)?;
-                client_type = Some(match ty_upper {
+                let ty_upper = Keyword::try_from_frame(val_frame)?;
+                client_type = Some(match ty_upper.as_ref().map(Keyword::as_str) {
                     Some("NORMAL") => ClientType::Normal,
                     Some("PUBSUB") => ClientType::PubSub,
                     Some("MASTER") => ClientType::Master,
@@ -332,8 +325,8 @@ pub(super) fn parse_command_cmd(args: &[Frame]) -> Result<Command, ProtocolError
             args: vec![],
         });
     };
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let sub = uppercase_arg(sub_frame, &mut kw)?;
+    let kw = Keyword::from_frame(sub_frame)?;
+    let sub = kw.as_str();
     match sub {
         "COUNT" | "GETKEYS" | "LIST" => Ok(Command::Command {
             subcommand: Some(sub.to_owned()),

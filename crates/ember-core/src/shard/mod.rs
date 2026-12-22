@@ -3,7 +3,7 @@
 //! ## thread-per-core, shared-nothing model
 //!
 //! Each shard runs as a single tokio task that exclusively owns its [`Keyspace`]
-//! partition. All reads and mutations execute serially inside one task — no
+//! partition. All reads and mutations execute serially inside one task, with no
 //! mutexes, read-write locks, or cross-thread cache-line bouncing on the hot path.
 //!
 //! ## bounded channel backpressure & reply modes
@@ -36,7 +36,7 @@ mod persistence;
 mod request;
 
 pub use aof::from_aof_record;
-pub use blocking::{PopDelivery, PopWaiter, ZPopDelivery, ZPopWaiter};
+pub use blocking::{BlockingWaiter, PopDelivery, PopWaiter, ZPopDelivery, ZPopWaiter};
 pub use request::{
     LInsertRequest, ScoreSide, ShardRequest, ShardResponse, ZLexCountRequest, ZRangeByLexRequest,
 };
@@ -490,16 +490,6 @@ impl ShardState {
     }
 
     #[inline]
-    fn hold_replies(&self) -> bool {
-        self.hold_replies
-    }
-
-    #[inline]
-    fn hold_delivery(&mut self, delivery: blocking::HeldDelivery) {
-        self.held_deliveries.push(delivery);
-    }
-
-    #[inline]
     fn aof_failing(&self) -> bool {
         self.aof.as_ref().is_some_and(aof::AofLog::failing)
     }
@@ -575,8 +565,8 @@ impl ShardState {
     fn on_expiry_tick(&mut self) {
         expiry::run_expiration_cycle(&mut self.keyspace);
         self.send_expired();
-        blocking::prune_waiters(&mut self.waiters);
-        blocking::prune_waiters(&mut self.zset_waiters);
+        self.waiters.prune();
+        self.zset_waiters.prune();
     }
 
     fn on_fsync_tick(&mut self) {
@@ -662,7 +652,7 @@ impl ShardState {
     }
 
     /// Captures any entries evicted during the preceding write command so the
-    /// active background snapshot never drops a $T_0$ key due to LRU eviction.
+    /// active background snapshot never drops a T0 key due to LRU eviction.
     #[cold]
     #[inline(never)]
     fn cow_capture_evicted(&mut self) {
@@ -744,7 +734,10 @@ impl ShardState {
             | ShardRequest::HIncrByFloat { key, .. }
             | ShardRequest::SAdd { key, .. }
             | ShardRequest::SRem { key, .. }
-            | ShardRequest::SPop { key, .. } => {
+            | ShardRequest::SPop { key, .. }
+            | ShardRequest::PfAdd { key, .. }
+            | ShardRequest::PfMergeRegisters { key, .. }
+            | ShardRequest::PfSetRegisters { key, .. } => {
                 bg.capture_key(key, &self.keyspace);
             }
             ShardRequest::LInsert(req) => {
@@ -758,7 +751,8 @@ impl ShardState {
             | ShardRequest::ZUnionStore { dest, .. }
             | ShardRequest::SUnionStore { dest, .. }
             | ShardRequest::SInterStore { dest, .. }
-            | ShardRequest::SDiffStore { dest, .. } => {
+            | ShardRequest::SDiffStore { dest, .. }
+            | ShardRequest::PfMerge { dest, .. } => {
                 bg.capture_key(dest, &self.keyspace);
             }
             ShardRequest::Copy { destination, .. } => {
@@ -875,6 +869,9 @@ impl ShardState {
             | ShardRequest::SRandMember { .. }
             | ShardRequest::SMisMember { .. }
             | ShardRequest::SInterCard { .. }
+            | ShardRequest::PfCount { .. }
+            | ShardRequest::PfCountMulti { .. }
+            | ShardRequest::PfMergeRead { .. }
             | ShardRequest::DbSize
             | ShardRequest::Stats
             | ShardRequest::KeyVersion { .. }
@@ -955,30 +952,18 @@ impl ShardState {
         // Intercept admin control commands and blocking list pops before dispatch.
         match request {
             ShardRequest::BLPop { key, waiter } => {
-                if self.bg_save.is_some() {
-                    self.cow_capture_key(&key);
-                }
                 blocking::handle_blocking_pop(key, waiter, ListSide::Left, reply, self);
                 return;
             }
             ShardRequest::BRPop { key, waiter } => {
-                if self.bg_save.is_some() {
-                    self.cow_capture_key(&key);
-                }
                 blocking::handle_blocking_pop(key, waiter, ListSide::Right, reply, self);
                 return;
             }
             ShardRequest::BZPopMin { key, waiter } => {
-                if self.bg_save.is_some() {
-                    self.cow_capture_key(&key);
-                }
                 blocking::handle_blocking_zpop(key, waiter, ScoreSide::Min, reply, self);
                 return;
             }
             ShardRequest::BZPopMax { key, waiter } => {
-                if self.bg_save.is_some() {
-                    self.cow_capture_key(&key);
-                }
                 blocking::handle_blocking_zpop(key, waiter, ScoreSide::Max, reply, self);
                 return;
             }
@@ -1110,24 +1095,26 @@ impl ShardState {
 
         let mut logged = false;
         if !records.is_empty() {
+            let mut records = Some(records);
             let mut aof_ok = true;
             if let Some(ref mut aof) = self.aof {
                 logged = true;
-                aof_ok = aof.append(&records);
+                aof_ok = aof.append(records.as_ref().expect("records present"));
                 if !aof_ok {
                     response = ShardResponse::Err(AOF_WRITE_FAILED.into());
                 }
                 if let Some(ref mut bg) = self.bg_save {
-                    if aof_ok && self.replication.is_some() {
-                        bg.extend_post_aof(records.iter().cloned());
+                    let bg_records = if aof_ok && self.replication.is_some() {
+                        records.clone().expect("records present")
                     } else {
-                        bg.extend_post_aof(records);
-                        return (response, logged);
-                    }
+                        records.take().expect("records present")
+                    };
+                    bg.extend_post_aof(bg_records);
                 }
             }
             if aof_ok {
-                if let Some(ref mut replication) = self.replication {
+                if let (Some(ref mut replication), Some(records)) = (&mut self.replication, records)
+                {
                     replication.push(records);
                 }
             }
@@ -1408,6 +1395,26 @@ mod tests {
             members: vec![],
         }
         .is_write());
+        assert!(ShardRequest::PfAdd {
+            key: "k".into(),
+            elements: vec![],
+        }
+        .is_write());
+        assert!(ShardRequest::PfMerge {
+            dest: "d".into(),
+            sources: vec![],
+        }
+        .is_write());
+        assert!(ShardRequest::PfMergeRegisters {
+            key: "d".into(),
+            registers: Bytes::new(),
+        }
+        .is_write());
+        assert!(ShardRequest::PfSetRegisters {
+            key: "d".into(),
+            registers: Bytes::new(),
+        }
+        .is_write());
         assert!(ShardRequest::FlushDb.is_write());
         assert!(ShardRequest::FlushDbAsync.is_write());
 
@@ -1436,6 +1443,9 @@ mod tests {
         }
         .is_write());
         assert!(!ShardRequest::SMembers { key: "k".into() }.is_write());
+        assert!(!ShardRequest::PfCount { key: "k".into() }.is_write());
+        assert!(!ShardRequest::PfCountMulti { keys: vec![] }.is_write());
+        assert!(!ShardRequest::PfMergeRead { keys: vec![] }.is_write());
     }
 
     #[test]

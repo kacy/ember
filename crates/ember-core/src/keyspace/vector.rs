@@ -65,17 +65,10 @@ impl Keyspace {
 
         if let Some((idx, _, per_elem)) = existing {
             let estimated_increase = per_elem.saturating_add(element.len());
-            let evicted_before = self.evicted_total;
-            if !self.enforce_memory_limit(key, estimated_increase) {
-                return Err(VectorWriteError::OutOfMemory);
-            }
-            let idx = if self.evicted_total == evicted_before {
-                idx
-            } else {
-                self.entries
-                    .get_index_of(key)
-                    .ok_or_else(|| VectorWriteError::IndexError("entry missing".into()))?
-            };
+            let idx = self
+                .enforce_memory_and_rebind(key, Some(idx), estimated_increase)
+                .ok_or(VectorWriteError::OutOfMemory)?
+                .ok_or_else(|| VectorWriteError::IndexError("entry missing".into()))?;
 
             let track_access = self.track_access;
             let entry = &mut self.entries[idx];
@@ -187,7 +180,7 @@ impl Keyspace {
             }
         };
 
-        // validate all vectors upfront — reject entire batch on dim mismatch or NaN/inf
+        // Validate all vectors upfront; reject entire batch on dim mismatch or NaN/inf.
         let dim = existing.map_or(entries[0].1.len(), |(_, d, _)| d);
         if dim == 0 {
             return Err(VectorWriteError::IndexError(
@@ -222,19 +215,15 @@ impl Keyspace {
                 .saturating_add(VectorSet::BASE_OVERHEAD)
                 .saturating_add(vectors_cost)
         };
-        let evicted_before = self.evicted_total;
-        if !self.enforce_memory_limit(key, estimated_increase) {
+        let Some(resolved_idx) =
+            self.enforce_memory_and_rebind(key, existing.map(|(idx, ..)| idx), estimated_increase)
+        else {
             return Err(VectorWriteError::OutOfMemory);
-        }
+        };
 
-        let (batch, existed) = if let Some((idx, _, _)) = existing {
-            let idx = if self.evicted_total == evicted_before {
-                idx
-            } else {
-                self.entries
-                    .get_index_of(key)
-                    .ok_or_else(|| VectorWriteError::IndexError("entry missing".into()))?
-            };
+        let (batch, existed) = if existing.is_some() {
+            let idx =
+                resolved_idx.ok_or_else(|| VectorWriteError::IndexError("entry missing".into()))?;
 
             let track_access = self.track_access;
             let entry = &mut self.entries[idx];

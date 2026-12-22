@@ -244,6 +244,44 @@ class TestClientMethods(unittest.TestCase):
             stub.Subscribe.call_args.kwargs["metadata"], [("authorization", "pw")]
         )
 
+    def test_subscribe_cancels_stream_on_early_exit(self):
+        class _CancellableStream:
+            def __init__(self, items):
+                self._it = iter(items)
+                self.cancelled = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._it)
+
+            def cancel(self):
+                self.cancelled = True
+
+        events = [
+            ember_pb2.SubscribeEvent(kind="message", channel="news", data=b"one"),
+            ember_pb2.SubscribeEvent(kind="message", channel="news", data=b"two"),
+        ]
+
+        # Early break / close must cancel the underlying gRPC stream.
+        client, stub = _make_client()
+        early_stream = _CancellableStream(events)
+        stub.Subscribe.return_value = early_stream
+        gen = client.subscribe(channels=["news"])
+        first = next(gen)
+        self.assertEqual(first["data"], b"one")
+        self.assertFalse(early_stream.cancelled)
+        gen.close()
+        self.assertTrue(early_stream.cancelled)
+
+        # Normal exhaustion must not cancel the completed stream.
+        full_stream = _CancellableStream(events)
+        stub.Subscribe.return_value = full_stream
+        received = list(client.subscribe(channels=["news"]))
+        self.assertEqual(len(received), 2)
+        self.assertFalse(full_stream.cancelled)
+
     def test_lmpop_and_zmpop_found_and_empty(self):
         client, stub = _make_client()
         stub.Lmpop.side_effect = [

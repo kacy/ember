@@ -99,27 +99,9 @@ impl Keyspace {
     /// Keys that don't exist are treated as empty sets. Returns an error
     /// if any key holds a non-set type.
     pub fn sunion(&mut self, keys: &[String]) -> Result<Vec<String>, WrongType> {
-        for key in keys {
-            self.remove_if_expired(key);
-        }
-
-        // type-check all keys and capture stable indices before reading
-        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
-        for key in keys {
-            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
-                if entry.value.as_set().is_none() {
-                    return Err(WrongType);
-                }
-                indices.push(idx);
-            }
-        }
+        let indices = self.resolve_multi_present(keys, |v| v.as_set().is_some())?;
         if indices.is_empty() {
             return Ok(Vec::new());
-        }
-        if self.track_access {
-            for &idx in &indices {
-                self.entries[idx].touch(true);
-            }
         }
 
         let mut seen: AHashSet<&str> = AHashSet::new();
@@ -136,7 +118,7 @@ impl Keyspace {
     /// If any key doesn't exist, the result is empty. All keys are still
     /// checked for `WrongType`.
     pub fn sinter(&mut self, keys: &[String]) -> Result<Vec<String>, WrongType> {
-        let Some(indices) = self.resolve_inter_set_indices(keys)? else {
+        let Some(indices) = self.resolve_multi_all(keys, |v| v.as_set().is_some())? else {
             return Ok(Vec::new());
         };
         let sets: SmallVec<[&SetValue; 8]> = indices
@@ -159,88 +141,16 @@ impl Keyspace {
             .collect())
     }
 
-    /// Expires and type-checks every key for set intersection commands.
-    ///
-    /// Returns `Ok(None)` if `keys` is empty or any key is missing (after
-    /// verifying all remaining keys are sets), or `Ok(Some(indices))` with
-    /// LRU timestamps touched when all keys exist.
-    fn resolve_inter_set_indices(
-        &mut self,
-        keys: &[String],
-    ) -> Result<Option<SmallVec<[usize; 8]>>, WrongType> {
-        if keys.is_empty() {
-            return Ok(None);
-        }
-        for key in keys {
-            self.remove_if_expired(key);
-        }
-
-        let mut indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len());
-        let mut any_missing = false;
-        for key in keys {
-            match self.entries.get_full(key.as_str()) {
-                None => any_missing = true,
-                Some((idx, _, entry)) => {
-                    if entry.value.as_set().is_none() {
-                        return Err(WrongType);
-                    }
-                    indices.push(idx);
-                }
-            }
-        }
-        if any_missing {
-            return Ok(None);
-        }
-        if self.track_access {
-            for &idx in &indices {
-                self.entries[idx].touch(true);
-            }
-        }
-        Ok(Some(indices))
-    }
-
     /// Returns members of the first set that are not in any of the other sets.
     ///
     /// If the first key doesn't exist, the result is empty. All keys are
     /// checked for `WrongType`.
     pub fn sdiff(&mut self, keys: &[String]) -> Result<Vec<String>, WrongType> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        for key in keys {
-            self.remove_if_expired(key);
-        }
-
-        let first_idx = match self.entries.get_full(keys[0].as_str()) {
-            None => None,
-            Some((idx, _, entry)) => {
-                if entry.value.as_set().is_none() {
-                    return Err(WrongType);
-                }
-                Some(idx)
-            }
-        };
-
-        let mut other_indices: SmallVec<[usize; 8]> = SmallVec::with_capacity(keys.len() - 1);
-        for key in &keys[1..] {
-            if let Some((idx, _, entry)) = self.entries.get_full(key.as_str()) {
-                if entry.value.as_set().is_none() {
-                    return Err(WrongType);
-                }
-                other_indices.push(idx);
-            }
-        }
-
-        let Some(first_idx) = first_idx else {
+        let Some((first_idx, other_indices)) =
+            self.resolve_multi_diff(keys, |v| v.as_set().is_some())?
+        else {
             return Ok(Vec::new());
         };
-        if self.track_access {
-            self.entries[first_idx].touch(true);
-            for &idx in &other_indices {
-                self.entries[idx].touch(true);
-            }
-        }
-
         let Some(base) = self.entries[first_idx].value.as_set() else {
             return Ok(Vec::new());
         };
@@ -471,7 +381,7 @@ impl Keyspace {
     /// early. Returns 0 if any key is missing. All keys are checked for
     /// `WrongType`.
     pub fn sintercard(&mut self, keys: &[String], limit: usize) -> Result<usize, WrongType> {
-        let Some(indices) = self.resolve_inter_set_indices(keys)? else {
+        let Some(indices) = self.resolve_multi_all(keys, |v| v.as_set().is_some())? else {
             return Ok(0);
         };
         let sets: SmallVec<[&SetValue; 8]> = indices

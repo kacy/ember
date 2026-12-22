@@ -9,10 +9,10 @@ use bytes::Bytes;
 use ember_persistence::aof::AofRecord;
 use tokio::sync::mpsc;
 
-use crate::keyspace::{Keyspace, ListSide, PopIfOutcome, WrongType, ZPopIfOutcome};
+use crate::keyspace::{Keyspace, ListSide, PopIfOutcome, WrongType};
 
 use super::request::ScoreSide;
-use super::{aof, ReplySender, ShardResponse, ShardState, AOF_REJECTING_WRITES, AOF_WRITE_FAILED};
+use super::{ReplySender, ShardResponse, ShardState, AOF_REJECTING_WRITES, AOF_WRITE_FAILED};
 
 /// Delivered `(key, value)` pair from a blocking list pop.
 pub type PopDelivery = (String, Bytes);
@@ -23,19 +23,14 @@ pub type ZPopDelivery = (String, String, f64);
 /// Maximum total waiter entries retained per shard per waiter map.
 pub(super) const MAX_SHARD_WAITERS: usize = 65_536;
 
-/// Trait for checking whether a registered blocking waiter is still live.
-pub(super) trait WaiterHandle {
-    fn waiting(&self) -> bool;
-}
-
 /// Unified per-key FIFO waiter queues with an O(1) tracked entry total so
 /// per-shard memory stays bounded.
-pub(super) struct WaiterQueues<S, W> {
-    queues: HashMap<String, VecDeque<(S, W)>>,
+pub(super) struct WaiterQueues<S, D> {
+    queues: HashMap<String, VecDeque<(S, BlockingWaiter<D>)>>,
     total: usize,
 }
 
-impl<S, W> Default for WaiterQueues<S, W> {
+impl<S, D> Default for WaiterQueues<S, D> {
     fn default() -> Self {
         Self {
             queues: HashMap::new(),
@@ -44,10 +39,10 @@ impl<S, W> Default for WaiterQueues<S, W> {
     }
 }
 
-pub(super) type WaiterMap = WaiterQueues<ListSide, PopWaiter>;
-pub(super) type ZSetWaiterMap = WaiterQueues<ScoreSide, ZPopWaiter>;
+pub(super) type WaiterMap = WaiterQueues<ListSide, PopDelivery>;
+pub(super) type ZSetWaiterMap = WaiterQueues<ScoreSide, ZPopDelivery>;
 
-impl<S, W: WaiterHandle> WaiterQueues<S, W> {
+impl<S, D> WaiterQueues<S, D> {
     pub(super) fn new() -> Self {
         Self::default()
     }
@@ -71,7 +66,7 @@ impl<S, W: WaiterHandle> WaiterQueues<S, W> {
     /// Registers a waiter on `key`. Returns `false` if the shard waiter cap
     /// (`MAX_SHARD_WAITERS`) is still reached even after pruning dead waiters.
     /// Already-claimed or closed waiters are ignored and return `true`.
-    pub(super) fn push(&mut self, key: String, side: S, waiter: W) -> bool {
+    pub(super) fn push(&mut self, key: String, side: S, waiter: BlockingWaiter<D>) -> bool {
         if !waiter.waiting() {
             return true;
         }
@@ -89,13 +84,13 @@ impl<S, W: WaiterHandle> WaiterQueues<S, W> {
         true
     }
 
-    pub(super) fn take_queue(&mut self, key: &str) -> Option<VecDeque<(S, W)>> {
+    pub(super) fn take_queue(&mut self, key: &str) -> Option<VecDeque<(S, BlockingWaiter<D>)>> {
         let queue = self.queues.remove(key)?;
         self.total = self.total.saturating_sub(queue.len());
         Some(queue)
     }
 
-    pub(super) fn put_queue(&mut self, key: String, mut queue: VecDeque<(S, W)>) {
+    pub(super) fn put_queue(&mut self, key: String, mut queue: VecDeque<(S, BlockingWaiter<D>)>) {
         if queue.is_empty() {
             return;
         }
@@ -139,27 +134,37 @@ fn shrink_queue_if_sparse<T>(queue: &mut VecDeque<T>) {
     }
 }
 
-/// A client blocked in `BLPOP` or `BRPOP`, shared across every shard it waits on.
+/// A client blocked in a blocking pop (`BLPOP`/`BRPOP` or `BZPOPMIN`/`BZPOPMAX`),
+/// shared across every shard it waits on.
 ///
 /// The client takes at most one element in total. A shard claims the client
 /// before popping, and the client claims itself when it stops waiting (timeout
 /// or error). Whoever claims first wins, so an element is never popped for a
 /// client that has stopped waiting.
 ///
-/// The channel carries `Option<PopDelivery>`: `Some((key, data))` on commit,
-/// or `None` if a claimed delivery is rolled back (e.g. AOF write failure) so
-/// a client that already observed `claim() == false` and entered `rx.recv().await`
-/// wakes immediately instead of hanging forever.
-#[derive(Clone, Debug)]
-pub struct PopWaiter {
-    tx: mpsc::Sender<Option<PopDelivery>>,
+/// The channel carries `Option<D>`: `Some(delivery)` on commit, or `None` if a
+/// claimed delivery is rolled back (e.g. AOF write failure) so a client that
+/// already observed `claim() == false` and entered `rx.recv().await` wakes
+/// immediately instead of hanging forever.
+#[derive(Debug)]
+pub struct BlockingWaiter<D> {
+    tx: mpsc::Sender<Option<D>>,
     claimed: Arc<AtomicBool>,
 }
 
-impl PopWaiter {
-    /// Creates a waiter and the receiver its element (or cancellation `None`)
+impl<D> Clone for BlockingWaiter<D> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            claimed: Arc::clone(&self.claimed),
+        }
+    }
+}
+
+impl<D> BlockingWaiter<D> {
+    /// Creates a waiter and the receiver its delivery (or cancellation `None`)
     /// arrives on.
-    pub fn new() -> (Self, mpsc::Receiver<Option<PopDelivery>>) {
+    pub fn new() -> (Self, mpsc::Receiver<Option<D>>) {
         let (tx, rx) = mpsc::channel(1);
         let waiter = Self {
             tx,
@@ -175,44 +180,13 @@ impl PopWaiter {
             .is_ok()
     }
 
-    /// Whether the client is still waiting for an element.
-    fn waiting(&self) -> bool {
-        !self.claimed.load(Ordering::Acquire) && !self.tx.is_closed()
-    }
-}
-
-impl WaiterHandle for PopWaiter {
-    fn waiting(&self) -> bool {
-        PopWaiter::waiting(self)
-    }
-}
-
-/// A client blocked in `BZPOPMIN` or `BZPOPMAX`, shared across every shard it waits on.
-///
-/// Follows the same atomic claim-before-pop protocol as [`PopWaiter`].
-#[derive(Clone, Debug)]
-pub struct ZPopWaiter {
-    tx: mpsc::Sender<Option<ZPopDelivery>>,
-    claimed: Arc<AtomicBool>,
-}
-
-impl ZPopWaiter {
-    /// Creates a waiter and the receiver its `(key, member, score)` tuple
-    /// (or cancellation `None`) arrives on.
-    pub fn new() -> (Self, mpsc::Receiver<Option<ZPopDelivery>>) {
-        let (tx, rx) = mpsc::channel(1);
-        let waiter = Self {
-            tx,
-            claimed: Arc::new(AtomicBool::new(false)),
-        };
-        (waiter, rx)
-    }
-
-    /// Claims the client. Returns `true` for the first caller only.
-    pub fn claim(&self) -> bool {
-        self.claimed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    /// Reserves a channel slot and atomically claims the client.
+    ///
+    /// `try_reserve_owned` runs before `claim` so a closed or already-filled
+    /// channel never consumes the claim flag.
+    fn try_claim_permit(&self) -> Option<mpsc::OwnedPermit<Option<D>>> {
+        let permit = self.tx.clone().try_reserve_owned().ok()?;
+        self.claim().then_some(permit)
     }
 
     /// Whether the client is still waiting for an element.
@@ -221,11 +195,11 @@ impl ZPopWaiter {
     }
 }
 
-impl WaiterHandle for ZPopWaiter {
-    fn waiting(&self) -> bool {
-        ZPopWaiter::waiting(self)
-    }
-}
+/// A client blocked in `BLPOP` or `BRPOP`.
+pub type PopWaiter = BlockingWaiter<PopDelivery>;
+
+/// A client blocked in `BZPOPMIN` or `BZPOPMAX`.
+pub type ZPopWaiter = BlockingWaiter<ZPopDelivery>;
 
 enum HeldDeliveryKind {
     List {
@@ -329,6 +303,113 @@ struct PopLogOutcome {
     aof_ok: bool,
 }
 
+/// Logs a popped element to the AOF and replication stream (when configured)
+/// and either delivers it immediately or holds it until the burst's AOF flush.
+fn commit_pop_delivery(
+    mut delivery: HeldDelivery,
+    make_record: impl FnOnce() -> AofRecord,
+    state: &mut ShardState,
+) -> PopLogOutcome {
+    if state.aof.is_none() && state.replication.is_none() {
+        delivery.deliver();
+        return PopLogOutcome {
+            logged: false,
+            aof_ok: true,
+        };
+    }
+
+    let mut record = Some(make_record());
+
+    let mut logged = false;
+    let mut aof_ok = true;
+    if let Some(ref mut aof) = state.aof {
+        logged = true;
+        aof_ok = aof.append(std::slice::from_ref(
+            record.as_ref().expect("record present"),
+        ));
+    }
+
+    if !aof_ok {
+        delivery.cancel(&mut state.keyspace);
+        return PopLogOutcome {
+            logged,
+            aof_ok: false,
+        };
+    }
+
+    if logged {
+        if let Some(ref mut bg) = state.bg_save {
+            let bg_record = if state.replication.is_some() {
+                record.clone().expect("record present")
+            } else {
+                record.take().expect("record present")
+            };
+            delivery.bg_aof_index = Some(bg.push_post_aof_record(bg_record));
+        }
+    }
+
+    if let (Some(ref mut replication), Some(rec)) = (&mut state.replication, record) {
+        replication.push([rec]);
+    }
+
+    if state.hold_replies {
+        state.held_deliveries.push(delivery);
+    } else {
+        delivery.deliver();
+    }
+    PopLogOutcome {
+        logged,
+        aof_ok: true,
+    }
+}
+
+fn finish_list_pop(
+    key: String,
+    data: Bytes,
+    side: ListSide,
+    expires_at_ms: u64,
+    permit: mpsc::OwnedPermit<Option<PopDelivery>>,
+    state: &mut ShardState,
+) -> PopLogOutcome {
+    let aof_key = (state.aof.is_some() || state.replication.is_some()).then(|| key.clone());
+    let delivery = HeldDelivery::list(permit, key, data, side, expires_at_ms, None);
+    commit_pop_delivery(
+        delivery,
+        || {
+            let key = aof_key.expect("aof or replication active");
+            match side {
+                ListSide::Left => AofRecord::LPop { key },
+                ListSide::Right => AofRecord::RPop { key },
+            }
+        },
+        state,
+    )
+}
+
+fn finish_zset_pop(
+    key: String,
+    member: String,
+    score: f64,
+    expires_at_ms: u64,
+    permit: mpsc::OwnedPermit<Option<ZPopDelivery>>,
+    state: &mut ShardState,
+) -> PopLogOutcome {
+    let aof_fields =
+        (state.aof.is_some() || state.replication.is_some()).then(|| (key.clone(), member.clone()));
+    let delivery = HeldDelivery::zset(permit, key, member, score, expires_at_ms, None);
+    commit_pop_delivery(
+        delivery,
+        || {
+            let (key, member) = aof_fields.expect("aof or replication active");
+            AofRecord::ZRem {
+                key,
+                members: vec![member],
+            }
+        },
+        state,
+    )
+}
+
 /// Handles a `BLPOP` or `BRPOP` request.
 ///
 /// Pops immediately if the list has an element and replies `Ok` (or an AOF
@@ -342,25 +423,18 @@ pub(super) fn handle_blocking_pop(
     reply: ReplySender,
     state: &mut ShardState,
 ) {
-    if state
-        .aof
-        .as_ref()
-        .is_some_and(aof::AofLog::is_rejecting_writes)
-    {
+    if state.aof_failing() {
         state.respond(reply, ShardResponse::Err(AOF_REJECTING_WRITES.into()));
         return;
+    }
+    if state.bg_save.is_some() {
+        state.cow_capture_key(&key);
     }
 
     let mut permit = None;
     let outcome = state.keyspace.pop_list_if(&key, side, || {
-        let Ok(p) = waiter.tx.clone().try_reserve_owned() else {
-            return false;
-        };
-        if !waiter.claim() {
-            return false;
-        }
-        permit = Some(p);
-        true
+        permit = waiter.try_claim_permit();
+        permit.is_some()
     });
 
     match outcome {
@@ -382,14 +456,14 @@ pub(super) fn handle_blocking_pop(
             state.respond(reply, ShardResponse::Ok);
         }
         Ok(PopIfOutcome::Popped {
-            data,
+            item: data,
             expires_at_ms,
         }) => {
             let Some(permit) = permit else {
                 state.respond(reply, ShardResponse::Ok);
                 return;
             };
-            let log = finish_pop(key, data, side, expires_at_ms, permit, state);
+            let log = finish_list_pop(key, data, side, expires_at_ms, permit, state);
             if log.aof_ok {
                 state.respond_logged(reply, ShardResponse::Ok, log.logged);
             } else {
@@ -402,11 +476,7 @@ pub(super) fn handle_blocking_pop(
 /// Wakes blocked `BLPOP`/`BRPOP` waiters on `key` in strict FIFO order until
 /// either no live waiters remain, the list is empty, or the AOF fails.
 pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
-    if state
-        .aof
-        .as_ref()
-        .is_some_and(aof::AofLog::is_rejecting_writes)
-    {
+    if state.aof_failing() {
         return;
     }
 
@@ -418,35 +488,25 @@ pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
         if !waiter.waiting() {
             continue;
         }
-        if state
-            .aof
-            .as_ref()
-            .is_some_and(aof::AofLog::is_rejecting_writes)
-        {
+        if state.aof_failing() {
             queue.push_front((side, waiter));
             break;
         }
         let mut permit = None;
         let outcome = state.keyspace.pop_list_if(key, side, || {
-            let Ok(p) = waiter.tx.clone().try_reserve_owned() else {
-                return false;
-            };
-            if !waiter.claim() {
-                return false;
-            }
-            permit = Some(p);
-            true
+            permit = waiter.try_claim_permit();
+            permit.is_some()
         });
 
         match outcome {
             Ok(PopIfOutcome::Popped {
-                data,
+                item: data,
                 expires_at_ms,
             }) => {
                 let Some(permit) = permit else {
                     continue;
                 };
-                let log = finish_pop(key.to_owned(), data, side, expires_at_ms, permit, state);
+                let log = finish_list_pop(key.to_owned(), data, side, expires_at_ms, permit, state);
                 if !log.aof_ok {
                     break;
                 }
@@ -462,101 +522,6 @@ pub(super) fn wake_blocked_waiters(key: &str, state: &mut ShardState) {
     state.waiters.put_queue(key.to_owned(), queue);
 }
 
-/// Logs a popped element to the AOF and replication stream (when configured)
-/// and either delivers it immediately or holds it until the burst's AOF flush.
-fn finish_pop(
-    key: String,
-    data: Bytes,
-    side: ListSide,
-    expires_at_ms: u64,
-    permit: mpsc::OwnedPermit<Option<PopDelivery>>,
-    state: &mut ShardState,
-) -> PopLogOutcome {
-    if state.aof.is_none() && state.replication.is_none() {
-        let _ = permit.send(Some((key, data)));
-        return PopLogOutcome {
-            logged: false,
-            aof_ok: true,
-        };
-    }
-
-    let record = match side {
-        ListSide::Left => AofRecord::LPop { key: key.clone() },
-        ListSide::Right => AofRecord::RPop { key: key.clone() },
-    };
-
-    let mut logged = false;
-    let mut aof_ok = true;
-    if let Some(ref mut aof) = state.aof {
-        logged = true;
-        aof_ok = aof.append(std::slice::from_ref(&record));
-    }
-
-    if !aof_ok {
-        state
-            .keyspace
-            .rollback_list_pop(&key, side, data, expires_at_ms);
-        let _ = permit.send(None);
-        return PopLogOutcome {
-            logged,
-            aof_ok: false,
-        };
-    }
-
-    let bg_aof_index = if logged {
-        if let Some(ref mut bg) = state.bg_save {
-            let idx = if state.replication.is_some() {
-                bg.push_post_aof_record(record.clone())
-            } else {
-                // Only clone when replication is active; otherwise move below.
-                let idx = bg.push_post_aof_record(record);
-                if state.hold_replies() {
-                    state.hold_delivery(HeldDelivery::list(
-                        permit,
-                        key,
-                        data,
-                        side,
-                        expires_at_ms,
-                        Some(idx),
-                    ));
-                } else {
-                    let _ = permit.send(Some((key, data)));
-                }
-                return PopLogOutcome {
-                    logged,
-                    aof_ok: true,
-                };
-            };
-            Some(idx)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if let Some(ref mut replication) = state.replication {
-        replication.push([record]);
-    }
-
-    if state.hold_replies() {
-        state.hold_delivery(HeldDelivery::list(
-            permit,
-            key,
-            data,
-            side,
-            expires_at_ms,
-            bg_aof_index,
-        ));
-    } else {
-        let _ = permit.send(Some((key, data)));
-    }
-    PopLogOutcome {
-        logged,
-        aof_ok: true,
-    }
-}
-
 /// Handles a `BZPOPMIN` or `BZPOPMAX` request.
 ///
 /// Pops immediately if the sorted set has an element and replies `Ok` (or an AOF
@@ -570,31 +535,24 @@ pub(super) fn handle_blocking_zpop(
     reply: ReplySender,
     state: &mut ShardState,
 ) {
-    if state
-        .aof
-        .as_ref()
-        .is_some_and(aof::AofLog::is_rejecting_writes)
-    {
+    if state.aof_failing() {
         state.respond(reply, ShardResponse::Err(AOF_REJECTING_WRITES.into()));
         return;
+    }
+    if state.bg_save.is_some() {
+        state.cow_capture_key(&key);
     }
 
     let min = matches!(side, ScoreSide::Min);
     let mut permit = None;
     let outcome = state.keyspace.pop_zset_if(&key, min, || {
-        let Ok(p) = waiter.tx.clone().try_reserve_owned() else {
-            return false;
-        };
-        if !waiter.claim() {
-            return false;
-        }
-        permit = Some(p);
-        true
+        permit = waiter.try_claim_permit();
+        permit.is_some()
     });
 
     match outcome {
         Err(WrongType) => state.respond(reply, ShardResponse::WrongType),
-        Ok(ZPopIfOutcome::Empty) => {
+        Ok(PopIfOutcome::Empty) => {
             if !waiter.waiting() {
                 state.respond(reply, ShardResponse::Ok);
             } else if !state.zset_waiters.push(key, side, waiter) {
@@ -606,19 +564,18 @@ pub(super) fn handle_blocking_zpop(
                 drop(reply);
             }
         }
-        Ok(ZPopIfOutcome::Skipped) => {
+        Ok(PopIfOutcome::Skipped) => {
             state.respond(reply, ShardResponse::Ok);
         }
-        Ok(ZPopIfOutcome::Popped {
-            member,
-            score,
+        Ok(PopIfOutcome::Popped {
+            item: (member, score),
             expires_at_ms,
         }) => {
             let Some(permit) = permit else {
                 state.respond(reply, ShardResponse::Ok);
                 return;
             };
-            let log = finish_zpop(key, member, score, expires_at_ms, permit, state);
+            let log = finish_zset_pop(key, member, score, expires_at_ms, permit, state);
             if log.aof_ok {
                 state.respond_logged(reply, ShardResponse::Ok, log.logged);
             } else {
@@ -631,11 +588,7 @@ pub(super) fn handle_blocking_zpop(
 /// Wakes blocked `BZPOPMIN`/`BZPOPMAX` waiters on `key` in strict FIFO order
 /// until either no live waiters remain, the sorted set is empty, or AOF fails.
 pub(super) fn wake_blocked_zset_waiters(key: &str, state: &mut ShardState) {
-    if state
-        .aof
-        .as_ref()
-        .is_some_and(aof::AofLog::is_rejecting_writes)
-    {
+    if state.aof_failing() {
         return;
     }
 
@@ -647,43 +600,33 @@ pub(super) fn wake_blocked_zset_waiters(key: &str, state: &mut ShardState) {
         if !waiter.waiting() {
             continue;
         }
-        if state
-            .aof
-            .as_ref()
-            .is_some_and(aof::AofLog::is_rejecting_writes)
-        {
+        if state.aof_failing() {
             queue.push_front((side, waiter));
             break;
         }
         let min = matches!(side, ScoreSide::Min);
         let mut permit = None;
         let outcome = state.keyspace.pop_zset_if(key, min, || {
-            let Ok(p) = waiter.tx.clone().try_reserve_owned() else {
-                return false;
-            };
-            if !waiter.claim() {
-                return false;
-            }
-            permit = Some(p);
-            true
+            permit = waiter.try_claim_permit();
+            permit.is_some()
         });
 
         match outcome {
-            Ok(ZPopIfOutcome::Popped {
-                member,
-                score,
+            Ok(PopIfOutcome::Popped {
+                item: (member, score),
                 expires_at_ms,
             }) => {
                 let Some(permit) = permit else {
                     continue;
                 };
-                let log = finish_zpop(key.to_owned(), member, score, expires_at_ms, permit, state);
+                let log =
+                    finish_zset_pop(key.to_owned(), member, score, expires_at_ms, permit, state);
                 if !log.aof_ok {
                     break;
                 }
             }
-            Ok(ZPopIfOutcome::Skipped) => continue,
-            Ok(ZPopIfOutcome::Empty) | Err(WrongType) => {
+            Ok(PopIfOutcome::Skipped) => continue,
+            Ok(PopIfOutcome::Empty) | Err(WrongType) => {
                 queue.push_front((side, waiter));
                 break;
             }
@@ -691,103 +634,6 @@ pub(super) fn wake_blocked_zset_waiters(key: &str, state: &mut ShardState) {
     }
 
     state.zset_waiters.put_queue(key.to_owned(), queue);
-}
-
-fn finish_zpop(
-    key: String,
-    member: String,
-    score: f64,
-    expires_at_ms: u64,
-    permit: mpsc::OwnedPermit<Option<ZPopDelivery>>,
-    state: &mut ShardState,
-) -> PopLogOutcome {
-    if state.aof.is_none() && state.replication.is_none() {
-        let _ = permit.send(Some((key, member, score)));
-        return PopLogOutcome {
-            logged: false,
-            aof_ok: true,
-        };
-    }
-
-    let record = AofRecord::ZRem {
-        key: key.clone(),
-        members: vec![member.clone()],
-    };
-
-    let mut logged = false;
-    let mut aof_ok = true;
-    if let Some(ref mut aof) = state.aof {
-        logged = true;
-        aof_ok = aof.append(std::slice::from_ref(&record));
-    }
-
-    if !aof_ok {
-        state
-            .keyspace
-            .rollback_zset_pop(&key, member, score, expires_at_ms);
-        let _ = permit.send(None);
-        return PopLogOutcome {
-            logged,
-            aof_ok: false,
-        };
-    }
-
-    let bg_aof_index = if logged {
-        if let Some(ref mut bg) = state.bg_save {
-            let idx = if state.replication.is_some() {
-                bg.push_post_aof_record(record.clone())
-            } else {
-                let idx = bg.push_post_aof_record(record);
-                if state.hold_replies() {
-                    state.hold_delivery(HeldDelivery::zset(
-                        permit,
-                        key,
-                        member,
-                        score,
-                        expires_at_ms,
-                        Some(idx),
-                    ));
-                } else {
-                    let _ = permit.send(Some((key, member, score)));
-                }
-                return PopLogOutcome {
-                    logged,
-                    aof_ok: true,
-                };
-            };
-            Some(idx)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    if let Some(ref mut replication) = state.replication {
-        replication.push([record]);
-    }
-
-    if state.hold_replies() {
-        state.hold_delivery(HeldDelivery::zset(
-            permit,
-            key,
-            member,
-            score,
-            expires_at_ms,
-            bg_aof_index,
-        ));
-    } else {
-        let _ = permit.send(Some((key, member, score)));
-    }
-    PopLogOutcome {
-        logged,
-        aof_ok: true,
-    }
-}
-
-/// Drops waiters whose clients stopped waiting, and removes keys left with none.
-pub(super) fn prune_waiters<S, W: WaiterHandle>(waiters: &mut WaiterQueues<S, W>) {
-    waiters.prune();
 }
 
 #[cfg(test)]
@@ -817,7 +663,7 @@ mod tests {
         assert!(waiters.push("dropped".into(), ListSide::Left, gone));
         drop(gone_rx);
 
-        prune_waiters(&mut waiters);
+        waiters.prune();
         assert_eq!(waiters.queues.len(), 1);
         assert_eq!(waiters.queues["kept"].len(), 1);
         assert_eq!(waiters.total, 1);
@@ -840,7 +686,7 @@ mod tests {
         }
         assert!(waiters.queues.capacity() >= 200);
         drop(receivers);
-        prune_waiters(&mut waiters);
+        waiters.prune();
         assert!(waiters.is_empty());
         assert_eq!(waiters.total, 0);
         assert_eq!(waiters.queues.capacity(), 0);
@@ -861,7 +707,7 @@ mod tests {
         let permit = waiter.tx.clone().try_reserve_owned().unwrap();
         assert!(waiter.claim());
         let PopIfOutcome::Popped {
-            data,
+            item: data,
             expires_at_ms,
         } = ks.pop_list_if("q", ListSide::Left, || true).unwrap()
         else {
@@ -1389,9 +1235,8 @@ mod tests {
         let _other = waiter.clone();
         let permit = waiter.tx.clone().try_reserve_owned().unwrap();
         assert!(waiter.claim());
-        let ZPopIfOutcome::Popped {
-            member,
-            score,
+        let PopIfOutcome::Popped {
+            item: (member, score),
             expires_at_ms,
         } = ks.pop_zset_if("z", true, || true).unwrap()
         else {

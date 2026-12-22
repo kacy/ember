@@ -625,6 +625,16 @@ pub enum Command {
     /// intersection. If LIMIT is given and nonzero, the result is capped at that value.
     SInterCard { keys: Vec<String>, limit: usize },
 
+    // --- hyperloglog commands ---
+    /// PFADD `key` \[element \[element ...\]\]. Adds elements to a HyperLogLog.
+    PfAdd { key: String, elements: Vec<Bytes> },
+
+    /// PFCOUNT `key` \[key ...\]. Returns the approximated cardinality of one or more HyperLogLogs.
+    PfCount { keys: Vec<String> },
+
+    /// PFMERGE `destkey` \[sourcekey ...\]. Merges HyperLogLogs into `destkey`.
+    PfMerge { dest: String, sources: Vec<String> },
+
     /// EXPIRETIME `key`. Returns the absolute Unix timestamp (seconds) when the key expires.
     /// Returns -1 if the key has no expiry, -2 if the key does not exist.
     Expiretime { key: String },

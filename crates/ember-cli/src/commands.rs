@@ -298,38 +298,31 @@ fn build_catalog() -> CommandCatalog {
     }
 }
 
+const CATEGORY_GROUPS: &[(u64, &str)] = &[
+    (category::STRING, "string"),
+    (category::LIST, "list"),
+    (category::HASH, "hash"),
+    (category::SET, "set"),
+    (category::SORTEDSET, "sorted_set"),
+    (category::PUBSUB, "pubsub"),
+    (category::CLUSTER, "cluster"),
+    (category::TRANSACTION, "transactions"),
+    (category::CONNECTION, "connection"),
+    (category::KEYSPACE, "generic"),
+    (category::SERVER, "server"),
+];
+
 /// Maps a parsed protocol command's ACL categories to a CLI help group when no
 /// curated entry exists in `COMMAND_DOCS`.
 fn infer_group(cmd: Command) -> &'static str {
     let cats = cmd.acl_categories();
-    if cats & category::STRING != 0 {
-        "string"
-    } else if cats & category::LIST != 0 {
-        "list"
-    } else if cats & category::HASH != 0 {
-        "hash"
-    } else if cats & category::SET != 0 {
-        "set"
-    } else if cats & category::SORTEDSET != 0 {
-        "sorted_set"
-    } else if cats & category::PUBSUB != 0 {
-        "pubsub"
-    } else if cats & category::CLUSTER != 0 {
-        "cluster"
-    } else if cats & category::TRANSACTION != 0 {
-        "transactions"
-    } else if cats & category::CONNECTION != 0 {
-        "connection"
-    } else if cats & category::KEYSPACE != 0 {
-        "generic"
-    } else if cats & category::SERVER != 0 {
-        "server"
-    } else {
-        "other"
-    }
+    CATEGORY_GROUPS
+        .iter()
+        .find_map(|&(mask, group)| (cats & mask != 0).then_some(group))
+        .unwrap_or("other")
 }
 
-/// Looks up a command by name (ASCII case-insensitive, zero allocation).
+/// Looks up a command by name (ASCII case-insensitive).
 pub(crate) fn find_command(name: &str) -> Option<&'static CommandInfo> {
     catalog()
         .commands
@@ -342,19 +335,13 @@ pub(crate) fn command_names() -> impl Iterator<Item = &'static str> {
     catalog().commands.iter().map(|c| c.name)
 }
 
-/// Returns subcommand names for multi-word commands (ASCII case-insensitive,
-/// zero allocation).
+/// Returns subcommand names for multi-word commands (ASCII case-insensitive).
 pub(crate) fn subcommands(parent: &str) -> &'static [&'static str] {
     catalog()
         .subcommands
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(parent))
         .map_or(&[], |(_, subs)| subs.as_slice())
-}
-
-/// Returns `true` if the command name has registered subcommands.
-pub(crate) fn has_subcommands(name: &str) -> bool {
-    !subcommands(name).is_empty()
 }
 
 /// Groups commands by their functional group for help display.
@@ -373,8 +360,7 @@ mod tests {
     use ember_protocol::command::table;
 
     use super::{
-        catalog, command_names, commands_by_group, find_command, has_subcommands, subcommands,
-        COMMAND_DOCS,
+        catalog, command_names, commands_by_group, find_command, subcommands, COMMAND_DOCS,
     };
 
     #[test]
@@ -463,18 +449,18 @@ mod tests {
     }
 
     #[test]
-    fn has_subcommands_matches_derived_table() {
+    fn subcommands_match_derived_table() {
         for (parent, _) in &catalog().subcommands {
-            assert!(has_subcommands(parent));
-            assert!(has_subcommands(&parent.to_lowercase()));
+            assert!(!subcommands(parent).is_empty());
+            assert!(!subcommands(&parent.to_lowercase()).is_empty());
             assert!(
                 find_command(parent).is_some(),
                 "subcommand parent '{parent}' missing from commands"
             );
         }
-        assert!(!has_subcommands("SET"));
-        assert!(!has_subcommands("GET"));
-        assert!(!has_subcommands("BITOP"));
+        assert!(subcommands("SET").is_empty());
+        assert!(subcommands("GET").is_empty());
+        assert!(subcommands("BITOP").is_empty());
     }
 
     #[test]

@@ -242,3 +242,77 @@ func TestPipelineTransportError(t *testing.T) {
 		t.Fatalf("expected command handle to receive %v, got %v", boom, pingCmd.Err())
 	}
 }
+
+func TestPipelineSendErrorCancelsContextAndEOFPreservesRecvError(t *testing.T) {
+	t.Run("non-EOF send error cancels stream context", func(t *testing.T) {
+		sendBoom := errors.New("send failed")
+		var streamCtx context.Context
+		stream := newMockPipelineStream(nil)
+		stream.sendErr = sendBoom
+
+		c := &Client{
+			rpc: &pipelineMockRPC{
+				pipelineFn: func(ctx context.Context, _ ...grpc.CallOption) (grpc.BidiStreamingClient[pb.PipelineRequest, pb.PipelineResponse], error) {
+					streamCtx = ctx
+					return stream, nil
+				},
+			},
+		}
+
+		pipe := c.Pipeline()
+		cmd := pipe.Ping()
+		err := pipe.Exec(context.Background())
+		if !errors.Is(err, sendBoom) {
+			t.Fatalf("expected %v, got %v", sendBoom, err)
+		}
+		if !errors.Is(cmd.Err(), sendBoom) {
+			t.Fatalf("expected command error %v, got %v", sendBoom, cmd.Err())
+		}
+		if streamCtx.Err() == nil {
+			t.Fatal("expected streamCtx to be cancelled after non-EOF Send error")
+		}
+	})
+
+	t.Run("EOF send error preserves Recv error", func(t *testing.T) {
+		recvBoom := errors.New("server aborted stream")
+		stream := newMockPipelineStream(nil)
+		stream.sendErr = io.EOF
+		stream.recvErr = recvBoom
+
+		c := &Client{
+			rpc: &pipelineMockRPC{
+				pipelineFn: func(_ context.Context, _ ...grpc.CallOption) (grpc.BidiStreamingClient[pb.PipelineRequest, pb.PipelineResponse], error) {
+					return stream, nil
+				},
+			},
+		}
+
+		pipe := c.Pipeline()
+		cmd := pipe.Ping()
+		err := pipe.Exec(context.Background())
+		if !errors.Is(err, recvBoom) {
+			t.Fatalf("expected %v, got %v", recvBoom, err)
+		}
+		if !errors.Is(cmd.Err(), recvBoom) {
+			t.Fatalf("expected command error %v, got %v", recvBoom, cmd.Err())
+		}
+	})
+}
+
+func TestPipelineResetAndNilDo(t *testing.T) {
+	c := &Client{}
+	pipe := c.Pipeline()
+	pipe.Set("k", []byte("payload"))
+	pipe.Do(nil)
+	if pipe.Len() != 2 {
+		t.Fatalf("expected 2 queued commands, got %d", pipe.Len())
+	}
+	backing := pipe.cmds[:cap(pipe.cmds)]
+	pipe.Reset()
+	if pipe.Len() != 0 {
+		t.Fatalf("expected 0 queued commands after Reset, got %d", pipe.Len())
+	}
+	if backing[0].req != nil || backing[0].decode != nil || backing[0].fail != nil {
+		t.Fatal("expected Reset to clear backing array references")
+	}
+}

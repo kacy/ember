@@ -6,7 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crc32fast::Hasher;
 use thiserror::Error;
@@ -88,40 +88,33 @@ pub(crate) fn verify_crc32_values(computed: u32, stored: u32) -> Result<(), Form
     Ok(())
 }
 
-// write helpers
+// Little-endian write helpers.
 
-/// Writes a `u8` to the writer.
 pub(crate) fn write_u8(w: &mut impl Write, val: u8) -> io::Result<()> {
     w.write_all(&[val])
 }
 
-/// Writes a `u16` in little-endian.
 pub(crate) fn write_u16(w: &mut impl Write, val: u16) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
-/// Writes a `u32` in little-endian.
 pub(crate) fn write_u32(w: &mut impl Write, val: u32) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
-/// Writes a `u64` in little-endian.
 pub(crate) fn write_u64(w: &mut impl Write, val: u64) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
-/// Writes an `i64` in little-endian.
 pub(crate) fn write_i64(w: &mut impl Write, val: i64) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
-/// Writes an `f32` in little-endian.
 #[cfg(feature = "vector")]
 pub(crate) fn write_f32(w: &mut impl Write, val: f32) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
 
-/// Writes an `f64` in little-endian.
 pub(crate) fn write_f64(w: &mut impl Write, val: f64) -> io::Result<()> {
     w.write_all(&val.to_le_bytes())
 }
@@ -145,44 +138,38 @@ pub(crate) fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
     w.write_all(data)
 }
 
-// read helpers
+// Little-endian read helpers.
 
-/// Reads a `u8` from the reader.
 pub(crate) fn read_u8(r: &mut impl Read) -> Result<u8, FormatError> {
     let mut buf = [0u8; 1];
     read_exact(r, &mut buf)?;
     Ok(buf[0])
 }
 
-/// Reads a `u16` in little-endian.
 pub(crate) fn read_u16(r: &mut impl Read) -> Result<u16, FormatError> {
     let mut buf = [0u8; 2];
     read_exact(r, &mut buf)?;
     Ok(u16::from_le_bytes(buf))
 }
 
-/// Reads a `u32` in little-endian.
 pub(crate) fn read_u32(r: &mut impl Read) -> Result<u32, FormatError> {
     let mut buf = [0u8; 4];
     read_exact(r, &mut buf)?;
     Ok(u32::from_le_bytes(buf))
 }
 
-/// Reads a `u64` in little-endian.
 pub(crate) fn read_u64(r: &mut impl Read) -> Result<u64, FormatError> {
     let mut buf = [0u8; 8];
     read_exact(r, &mut buf)?;
     Ok(u64::from_le_bytes(buf))
 }
 
-/// Reads an `i64` in little-endian.
 pub(crate) fn read_i64(r: &mut impl Read) -> Result<i64, FormatError> {
     let mut buf = [0u8; 8];
     read_exact(r, &mut buf)?;
     Ok(i64::from_le_bytes(buf))
 }
 
-/// Reads an `f32` in little-endian.
 #[cfg(feature = "vector")]
 pub(crate) fn read_f32(r: &mut impl Read) -> Result<f32, FormatError> {
     let mut buf = [0u8; 4];
@@ -190,11 +177,41 @@ pub(crate) fn read_f32(r: &mut impl Read) -> Result<f32, FormatError> {
     Ok(f32::from_le_bytes(buf))
 }
 
-/// Reads an `f64` in little-endian.
 pub(crate) fn read_f64(r: &mut impl Read) -> Result<f64, FormatError> {
     let mut buf = [0u8; 8];
     read_exact(r, &mut buf)?;
     Ok(f64::from_le_bytes(buf))
+}
+
+/// Packed dense byte length for a 14-bit precision HyperLogLog
+/// (16,384 registers × 6 bits / 8 bits per byte).
+pub const HLL_DENSE_SIZE: usize = 12_288;
+
+/// Writes a length-prefixed packed HyperLogLog register payload after
+/// validating its exact expected byte length.
+pub(crate) fn write_hll_registers(w: &mut impl Write, data: &[u8]) -> Result<(), FormatError> {
+    if data.len() != HLL_DENSE_SIZE {
+        return Err(FormatError::InvalidData(format!(
+            "hyperloglog registers length {} does not equal expected {HLL_DENSE_SIZE}",
+            data.len()
+        )));
+    }
+    write_bytes(w, data)?;
+    Ok(())
+}
+
+/// Reads a length-prefixed packed HyperLogLog register payload (`[len: u32][data]`),
+/// validating that the declared length equals [`HLL_DENSE_SIZE`] before allocating.
+pub(crate) fn read_hll_registers(r: &mut impl Read) -> Result<Vec<u8>, FormatError> {
+    let len = read_u32(r)? as usize;
+    if len != HLL_DENSE_SIZE {
+        return Err(FormatError::InvalidData(format!(
+            "hyperloglog registers length {len} does not equal expected {HLL_DENSE_SIZE}"
+        )));
+    }
+    let mut buf = vec![0u8; HLL_DENSE_SIZE];
+    read_exact(r, &mut buf)?;
+    Ok(buf)
 }
 
 /// Maximum length allocated when reading a length-prefixed field (512 MB).
@@ -342,7 +359,46 @@ pub(crate) fn read_finite_f32s(r: &mut impl Read, dim: u32) -> Result<Vec<f32>, 
     Ok(vector)
 }
 
-// filesystem helpers
+// filesystem & buffer helpers
+
+/// Zeroizes (when encryption is enabled) and clears `buf` so decrypted or
+/// staged plaintext does not linger in memory.
+pub(crate) fn clear_plain_buf(buf: &mut Vec<u8>) {
+    #[cfg(feature = "encryption")]
+    {
+        use zeroize::Zeroize;
+        buf.zeroize();
+    }
+    buf.clear();
+}
+
+/// Removes a temporary file on drop unless disarmed after a successful rename.
+pub(crate) struct TempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// Opens `path` using `opts`, setting `0o600` permissions on Unix.
 pub(crate) fn open_private_file(path: &Path, opts: &mut OpenOptions) -> io::Result<File> {
@@ -374,18 +430,16 @@ pub(crate) fn sync_parent_dir(path: &Path) {
 /// Writes `data` to `tmp` with `0o600` permissions on Unix, fsyncs it,
 /// atomically renames it to `dest`, and fsyncs the parent directory.
 pub(crate) fn write_atomic_private(dest: &Path, tmp: &Path, data: &[u8]) -> io::Result<()> {
+    let mut guard = TempGuard::new(tmp.to_path_buf());
     let mut file = open_private_file(
         tmp,
         OpenOptions::new().write(true).create(true).truncate(true),
     )?;
-    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(tmp, dest) {
-        let _ = fs::remove_file(tmp);
-        return Err(e);
-    }
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, dest)?;
+    guard.disarm();
     sync_parent_dir(dest);
     Ok(())
 }
@@ -517,6 +571,45 @@ mod tests {
         let err = validate_vector_params(0, 0, 16, 64, 0).unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)));
         validate_vector_params(0, 0, 16, 64, 1).unwrap();
+    }
+
+    #[test]
+    fn hll_registers_round_trip_and_rejects_bad_lengths() {
+        let valid = vec![0x2Au8; HLL_DENSE_SIZE];
+        let mut buf = Vec::new();
+        write_hll_registers(&mut buf, &valid).unwrap();
+        assert_eq!(read_hll_registers(&mut Cursor::new(&buf)).unwrap(), valid);
+
+        // Wrong length on write
+        assert!(matches!(
+            write_hll_registers(&mut Vec::new(), &[0u8; 10]),
+            Err(FormatError::InvalidData(_))
+        ));
+
+        // Wrong declared length on read (both small and huge OOM attempt)
+        for bad_len in [
+            0u32,
+            1,
+            (HLL_DENSE_SIZE - 1) as u32,
+            (HLL_DENSE_SIZE + 1) as u32,
+            u32::MAX,
+        ] {
+            let mut raw = Vec::new();
+            write_u32(&mut raw, bad_len).unwrap();
+            assert!(matches!(
+                read_hll_registers(&mut Cursor::new(&raw)),
+                Err(FormatError::InvalidData(_))
+            ));
+        }
+
+        // Exact declared length but truncated body returns UnexpectedEof
+        let mut truncated = Vec::new();
+        write_u32(&mut truncated, HLL_DENSE_SIZE as u32).unwrap();
+        truncated.extend_from_slice(&[0u8; 100]);
+        assert!(matches!(
+            read_hll_registers(&mut Cursor::new(&truncated)),
+            Err(FormatError::UnexpectedEof)
+        ));
     }
 
     #[test]

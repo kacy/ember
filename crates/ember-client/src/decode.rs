@@ -12,6 +12,25 @@ use ember_protocol::types::Frame;
 use crate::commands::{HashScanPage, ScanPage, SetScanPage, SlowlogEntry, ZScanPage};
 use crate::connection::ClientError;
 
+/// Unwraps a `Frame::Array`, mapping `Frame::Error` to [`ClientError::Server`].
+fn expect_array(frame: Frame, ctx: &str) -> Result<Vec<Frame>, ClientError> {
+    match frame {
+        Frame::Array(elems) => Ok(elems),
+        Frame::Error(e) => Err(ClientError::Server(e)),
+        other => Err(ClientError::Protocol(format!(
+            "expected array for {ctx}, got {other:?}"
+        ))),
+    }
+}
+
+/// Unwraps a `Frame::Array`, treating `Frame::Null` as an empty `Vec`.
+fn expect_array_or_null(frame: Frame, ctx: &str) -> Result<Vec<Frame>, ClientError> {
+    match frame {
+        Frame::Null => Ok(Vec::new()),
+        other => expect_array(other, ctx),
+    }
+}
+
 /// Decodes a `+OK` simple string response.
 pub(crate) fn ok(frame: Frame) -> Result<(), ClientError> {
     match frame {
@@ -60,12 +79,8 @@ pub(crate) fn integer(frame: Frame) -> Result<i64, ClientError> {
 /// Decodes an integer response, returning `None` for null.
 pub(crate) fn optional_integer(frame: Frame) -> Result<Option<i64>, ClientError> {
     match frame {
-        Frame::Integer(n) => Ok(Some(n)),
         Frame::Null => Ok(None),
-        Frame::Error(e) => Err(ClientError::Server(e)),
-        other => Err(ClientError::Protocol(format!(
-            "expected integer or null, got {other:?}"
-        ))),
+        other => integer(other).map(Some),
     }
 }
 
@@ -95,12 +110,8 @@ pub(crate) fn bulk_bytes(frame: Frame, ctx: &str) -> Result<Bytes, ClientError> 
 /// Decodes a bulk string response, returning `None` for null.
 pub(crate) fn optional_bytes(frame: Frame) -> Result<Option<Bytes>, ClientError> {
     match frame {
-        Frame::Bulk(b) => Ok(Some(b)),
         Frame::Null => Ok(None),
-        Frame::Error(e) => Err(ClientError::Server(e)),
-        other => Err(ClientError::Protocol(format!(
-            "expected bulk or null, got {other:?}"
-        ))),
+        other => bulk_bytes(other, "optional value").map(Some),
     }
 }
 
@@ -130,14 +141,10 @@ pub(crate) fn optional_string(frame: Frame) -> Result<Option<String>, ClientErro
 
 /// Decodes an array of UTF-8 strings (`ACL LIST`, `ACL USERS`).
 pub(crate) fn string_vec(frame: Frame) -> Result<Vec<String>, ClientError> {
-    match frame {
-        Frame::Array(elems) => elems.into_iter().map(string_value).collect(),
-        Frame::Null => Ok(Vec::new()),
-        Frame::Error(e) => Err(ClientError::Server(e)),
-        other => Err(ClientError::Protocol(format!(
-            "expected array, got {other:?}"
-        ))),
-    }
+    expect_array_or_null(frame, "string list")?
+        .into_iter()
+        .map(string_value)
+        .collect()
 }
 
 /// Decodes an array of alternating UTF-8 `(key, value)` string pairs (`CONFIG GET`).
@@ -147,27 +154,15 @@ pub(crate) fn string_pairs(frame: Frame) -> Result<Vec<(String, String)>, Client
 
 /// Decodes an array of `0`/`1` integer flags (`SMISMEMBER`).
 pub(crate) fn bool_vec(frame: Frame) -> Result<Vec<bool>, ClientError> {
-    match frame {
-        Frame::Array(elems) => elems.into_iter().map(bool_flag).collect(),
-        Frame::Null => Ok(Vec::new()),
-        Frame::Error(e) => Err(ClientError::Server(e)),
-        other => Err(ClientError::Protocol(format!(
-            "expected array, got {other:?}"
-        ))),
-    }
+    expect_array_or_null(frame, "boolean list")?
+        .into_iter()
+        .map(bool_flag)
+        .collect()
 }
 
 /// Decodes a `TIME` response (`Array([Bulk(unix_secs), Bulk(micros)])`).
 pub(crate) fn server_time(frame: Frame) -> Result<(u64, u64), ClientError> {
-    let elems = match frame {
-        Frame::Array(e) => e,
-        Frame::Error(e) => return Err(ClientError::Server(e)),
-        other => {
-            return Err(ClientError::Protocol(format!(
-                "expected array for TIME, got {other:?}"
-            )));
-        }
-    };
+    let elems = expect_array(frame, "TIME")?;
     let [secs_f, micros_f] = <[Frame; 2]>::try_from(elems).map_err(|v| {
         ClientError::Protocol(format!(
             "TIME response must have 2 elements, got {}",
@@ -198,12 +193,8 @@ pub(crate) fn float_f64(frame: Frame) -> Result<f64, ClientError> {
 /// Decodes an `f64` returned as a bulk string, returning `None` for null.
 pub(crate) fn optional_f64(frame: Frame) -> Result<Option<f64>, ClientError> {
     match frame {
-        Frame::Bulk(b) => parse_bulk_number(&b, "score").map(Some),
         Frame::Null => Ok(None),
-        Frame::Error(e) => Err(ClientError::Server(e)),
-        other => Err(ClientError::Protocol(format!(
-            "expected bulk or null for score, got {other:?}"
-        ))),
+        other => float_f64(other).map(Some),
     }
 }
 
@@ -216,21 +207,14 @@ pub(crate) fn float_f32(frame: Frame, ctx: &str) -> Result<f32, ClientError> {
 
 /// Decodes an array of bulk strings (`Null` maps to an empty `Vec`).
 pub(crate) fn bytes_vec(frame: Frame) -> Result<Vec<Bytes>, ClientError> {
-    match frame {
-        Frame::Array(elems) => elems
-            .into_iter()
-            .map(|e| bulk_bytes(e, "array element"))
-            .collect(),
-        Frame::Null => Ok(Vec::new()),
-        Frame::Error(e) => Err(ClientError::Server(e)),
-        other => Err(ClientError::Protocol(format!(
-            "expected array, got {other:?}"
-        ))),
-    }
+    expect_array_or_null(frame, "bulk list")?
+        .into_iter()
+        .map(|e| bulk_bytes(e, "array element"))
+        .collect()
 }
 
 /// Decodes a reply that may be a single bulk string, null, or an array of bulk
-/// strings (used by `HRANDFIELD` and `ZRANDMEMBER`).
+/// strings (used by `HRANDFIELD`, `SPOP`, `SRANDMEMBER`, and `ZRANDMEMBER`).
 pub(crate) fn bytes_one_or_many(frame: Frame, ctx: &str) -> Result<Vec<Bytes>, ClientError> {
     match frame {
         Frame::Bulk(b) => Ok(vec![b]),
@@ -245,13 +229,10 @@ pub(crate) fn bytes_one_or_many(frame: Frame, ctx: &str) -> Result<Vec<Bytes>, C
 
 /// Decodes an array where individual elements may be null (`MGET`, `HMGET`).
 pub(crate) fn optional_bytes_vec(frame: Frame) -> Result<Vec<Option<Bytes>>, ClientError> {
-    match frame {
-        Frame::Array(elems) => elems.into_iter().map(optional_bytes).collect(),
-        Frame::Error(e) => Err(ClientError::Server(e)),
-        other => Err(ClientError::Protocol(format!(
-            "expected array, got {other:?}"
-        ))),
-    }
+    expect_array(frame, "optional bulk list")?
+        .into_iter()
+        .map(optional_bytes)
+        .collect()
 }
 
 /// Decodes a flat RESP3 array of alternating `(K, V)` elements into pairs.
@@ -263,16 +244,7 @@ pub(crate) fn decode_pairs<K, V>(
     mut decode_key: impl FnMut(Frame) -> Result<K, ClientError>,
     mut decode_val: impl FnMut(Frame) -> Result<V, ClientError>,
 ) -> Result<Vec<(K, V)>, ClientError> {
-    let elems = match frame {
-        Frame::Array(e) => e,
-        Frame::Null => return Ok(Vec::new()),
-        Frame::Error(e) => return Err(ClientError::Server(e)),
-        other => {
-            return Err(ClientError::Protocol(format!(
-                "expected array for {ctx}, got {other:?}"
-            )));
-        }
-    };
+    let elems = expect_array_or_null(frame, ctx)?;
 
     if elems.len() % 2 != 0 {
         return Err(ClientError::Protocol(format!(
@@ -348,15 +320,7 @@ fn scan_cursor_and_items<T>(
     ctx: &str,
     decode_items: impl FnOnce(Frame) -> Result<T, ClientError>,
 ) -> Result<(u64, T), ClientError> {
-    let elems = match frame {
-        Frame::Array(e) => e,
-        Frame::Error(e) => return Err(ClientError::Server(e)),
-        other => {
-            return Err(ClientError::Protocol(format!(
-                "expected array for {ctx}, got {other:?}"
-            )));
-        }
-    };
+    let elems = expect_array(frame, ctx)?;
 
     let [cursor_frame, items_frame] = <[Frame; 2]>::try_from(elems).map_err(|v| {
         ClientError::Protocol(format!(
@@ -400,28 +364,12 @@ pub(crate) fn zscan_page(frame: Frame) -> Result<ZScanPage, ClientError> {
 /// Each entry has the layout:
 /// `Array([Integer(id), Integer(timestamp), Integer(duration_us), Array([Bulk(arg), ...]), ...])`.
 pub(crate) fn slowlog_entries(frame: Frame) -> Result<Vec<SlowlogEntry>, ClientError> {
-    let outer = match frame {
-        Frame::Array(e) => e,
-        Frame::Null => return Ok(Vec::new()),
-        Frame::Error(e) => return Err(ClientError::Server(e)),
-        other => {
-            return Err(ClientError::Protocol(format!(
-                "expected array for SLOWLOG, got {other:?}"
-            )));
-        }
-    };
+    let outer = expect_array_or_null(frame, "SLOWLOG")?;
 
     outer
         .into_iter()
         .map(|entry_frame| {
-            let entry = match entry_frame {
-                Frame::Array(e) => e,
-                other => {
-                    return Err(ClientError::Protocol(format!(
-                        "expected array for slowlog entry, got {other:?}"
-                    )));
-                }
-            };
+            let entry = expect_array(entry_frame, "slowlog entry")?;
 
             let len = entry.len();
             let mut iter = entry.into_iter();
@@ -436,17 +384,10 @@ pub(crate) fn slowlog_entries(frame: Frame) -> Result<Vec<SlowlogEntry>, ClientE
             let id = integer(id_f)?;
             let timestamp = integer(ts_f)?;
             let duration_us = integer(dur_f)?;
-            let command = match cmd_f {
-                Frame::Array(parts) => parts
-                    .into_iter()
-                    .map(|p| bulk_bytes(p, "slowlog command"))
-                    .collect::<Result<Vec<_>, _>>()?,
-                other => {
-                    return Err(ClientError::Protocol(format!(
-                        "expected array for slowlog command, got {other:?}"
-                    )));
-                }
-            };
+            let command = expect_array(cmd_f, "slowlog command")?
+                .into_iter()
+                .map(|p| bulk_bytes(p, "slowlog command"))
+                .collect::<Result<Vec<_>, _>>()?;
 
             Ok(SlowlogEntry {
                 id,

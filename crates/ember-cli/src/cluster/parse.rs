@@ -1,6 +1,5 @@
 //! Parsing and formatting helpers for cluster responses and node metadata.
 
-use ember_client::ClientError;
 use ember_protocol::Frame;
 
 use super::SLOT_COUNT;
@@ -20,7 +19,7 @@ pub(super) struct NodeInfo {
 impl NodeInfo {
     /// Returns `true` if the node is a healthy primary (not in `fail`,
     /// `fail?`/`pfail`, or `handshake` state).
-    pub fn is_healthy_primary(&self) -> bool {
+    pub(super) fn is_healthy_primary(&self) -> bool {
         self.is_primary && !self.is_fail && !self.is_pfail && !self.is_handshake
     }
 }
@@ -102,25 +101,17 @@ pub(super) fn find_node<'a>(nodes: &'a [NodeInfo], id: &str) -> Result<&'a NodeI
     }
 }
 
-/// Parses a `host:port` (or bracketed IPv6 `[host]:port`) address without
-/// allocating. Rejects empty hosts and invalid ports.
+/// Parses a `host:port` or bracketed IPv6 `[host]:port` address.
+///
+/// Rejects empty hosts and invalid ports.
 pub(super) fn parse_host_port(addr: &str) -> Result<(&str, u16), String> {
-    if let Some(rest) = addr.strip_prefix('[') {
-        let (host, port_str) = rest
-            .split_once("]:")
-            .ok_or_else(|| "expected [host]:port format".to_string())?;
-        if host.is_empty() {
-            return Err("host cannot be empty".to_string());
-        }
-        let port = port_str
-            .parse::<u16>()
-            .map_err(|_| format!("invalid port '{port_str}'"))?;
-        return Ok((host, port));
-    }
-
-    let (host, port_str) = addr
-        .rsplit_once(':')
-        .ok_or_else(|| "expected host:port format".to_string())?;
+    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once("]:")
+            .ok_or_else(|| "expected [host]:port format".to_string())?
+    } else {
+        addr.rsplit_once(':')
+            .ok_or_else(|| "expected host:port format".to_string())?
+    };
     if host.is_empty() {
         return Err("host cannot be empty".to_string());
     }
@@ -130,7 +121,7 @@ pub(super) fn parse_host_port(addr: &str) -> Result<(&str, u16), String> {
     Ok((host, port))
 }
 
-/// Parses a `field:value` entry from `CLUSTER INFO` output without allocating.
+/// Parses a `field:value` entry from `CLUSTER INFO` output.
 pub(super) fn parse_cluster_info_field<'a>(info: &'a str, field: &str) -> Option<&'a str> {
     info.lines().find_map(|line| {
         line.trim()
@@ -173,14 +164,6 @@ pub(super) fn frame_to_string(frame: &Frame) -> String {
 /// Returns `true` if the frame is a `Simple("OK")` response.
 pub(super) fn is_ok(frame: &Frame) -> bool {
     matches!(frame, Frame::Simple(s) if s == "OK")
-}
-
-/// Extracts a human-readable message from a client command result.
-pub(super) fn result_msg(r: &Result<Frame, ClientError>) -> String {
-    match r {
-        Ok(f) => frame_to_string(f),
-        Err(e) => e.to_string(),
-    }
 }
 
 /// Truncates `s` to at most `max_len` bytes on a UTF-8 char boundary.
@@ -386,7 +369,7 @@ abc222 127.0.0.1:7002@17002 master - 0 0 2 connected 11-20\n";
         assert_eq!(truncate_id("abc", 8), "abc");
         assert_eq!(truncate_id("abcdefgh", 8), "abcdefgh");
         assert_eq!(truncate_id("abcdefghijklmnop", 8), "abcdefgh");
-        // 2-byte char 'é' occupies bytes 6..8 — truncating at 7 stops at 6.
+        // 2-byte char 'é' occupies bytes 6..8, so truncating at 7 stops at 6.
         assert_eq!(truncate_id("abcdefé", 7), "abcdef");
     }
 }

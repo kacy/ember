@@ -141,23 +141,7 @@ pub(in crate::connection) async fn cluster_count_keys_in_slot(
     slot: u16,
     cx: &ExecCtx<'_>,
 ) -> Frame {
-    match cx
-        .engine
-        .broadcast(|| ShardRequest::CountKeysInSlot { slot })
-        .await
-    {
-        Ok(responses) => {
-            let total: usize = responses
-                .iter()
-                .map(|r| match r {
-                    ShardResponse::Len(n) => *n,
-                    _ => 0,
-                })
-                .sum();
-            Frame::Integer(total as i64)
-        }
-        Err(e) => Frame::Error(format!("ERR {e}")),
-    }
+    super::broadcast_sum_len(cx, || ShardRequest::CountKeysInSlot { slot }).await
 }
 
 pub(in crate::connection) async fn cluster_get_keys_in_slot(

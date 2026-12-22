@@ -7,8 +7,8 @@ use crate::error::ProtocolError;
 use crate::types::Frame;
 
 use super::{
-    extract_bytes, extract_bytes_vec, extract_string, extract_strings, parse_i64, parse_numkeys,
-    parse_timeout, parse_usize, uppercase_arg, wrong_arity, MAX_KEYWORD_LEN,
+    extract_bytes, extract_bytes_vec, extract_raw_bytes, extract_string, extract_strings,
+    parse_i64, parse_numkeys, parse_timeout, parse_usize, wrong_arity, Keyword,
 };
 
 /// LPUSH / RPUSH: `key value [value ...]`.
@@ -71,8 +71,7 @@ pub(super) fn parse_linsert(args: &[Frame]) -> Result<Command, ProtocolError> {
         return Err(wrong_arity("LINSERT"));
     }
     let key = extract_string(&args[0])?;
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let before = match uppercase_arg(&args[1], &mut kw)? {
+    let before = match Keyword::from_frame(&args[1])?.as_str() {
         "BEFORE" => true,
         "AFTER" => false,
         _ => return Err(ProtocolError::InvalidCommandFrame("syntax error".into())),
@@ -108,56 +107,37 @@ pub(super) fn parse_lpos(args: &[Frame]) -> Result<Command, ProtocolError> {
     let mut count: Option<usize> = None;
     let mut maxlen: usize = 0;
 
-    let mut i = 2;
-    while i < args.len() {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        let opt = uppercase_arg(&args[i], &mut kw)?;
-        match opt {
+    let parse_nonneg = |val: &Frame, label: &str| -> Result<usize, ProtocolError> {
+        let n = parse_i64(val, "LPOS")?;
+        if n < 0 {
+            return Err(ProtocolError::InvalidCommandFrame(format!(
+                "{label} can't be negative"
+            )));
+        }
+        usize::try_from(n)
+            .map_err(|_| ProtocolError::InvalidCommandFrame(format!("{label} is out of range")))
+    };
+
+    let mut iter = args[2..].iter();
+    while let Some(arg) = iter.next() {
+        let kw = Keyword::from_frame(arg)?;
+        let mut next_val = || {
+            iter.next()
+                .ok_or_else(|| ProtocolError::InvalidCommandFrame("syntax error".into()))
+        };
+        match kw.as_str() {
             "RANK" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| ProtocolError::InvalidCommandFrame("syntax error".into()))?;
-                rank = parse_i64(val, "LPOS")?;
+                rank = parse_i64(next_val()?, "LPOS")?;
                 if rank == 0 {
                     return Err(ProtocolError::InvalidCommandFrame(
                         "RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative values for starting from the end of the list".into(),
                     ));
                 }
             }
-            "COUNT" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| ProtocolError::InvalidCommandFrame("syntax error".into()))?;
-                let n = parse_i64(val, "LPOS")?;
-                if n < 0 {
-                    return Err(ProtocolError::InvalidCommandFrame(
-                        "COUNT can't be negative".into(),
-                    ));
-                }
-                count = Some(usize::try_from(n).map_err(|_| {
-                    ProtocolError::InvalidCommandFrame("COUNT is out of range".into())
-                })?);
-            }
-            "MAXLEN" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| ProtocolError::InvalidCommandFrame("syntax error".into()))?;
-                let n = parse_i64(val, "LPOS")?;
-                if n < 0 {
-                    return Err(ProtocolError::InvalidCommandFrame(
-                        "MAXLEN can't be negative".into(),
-                    ));
-                }
-                maxlen = usize::try_from(n).map_err(|_| {
-                    ProtocolError::InvalidCommandFrame("MAXLEN is out of range".into())
-                })?;
-            }
+            "COUNT" => count = Some(parse_nonneg(next_val()?, "COUNT")?),
+            "MAXLEN" => maxlen = parse_nonneg(next_val()?, "MAXLEN")?,
             _ => return Err(ProtocolError::InvalidCommandFrame("syntax error".into())),
         }
-        i += 1;
     }
 
     Ok(Command::LPos {
@@ -191,8 +171,7 @@ pub(super) fn parse_mpop_tail(
     let (side, count) = match rest {
         [side] => (side, 1),
         [side, tag, n] => {
-            let mut kw = [0u8; MAX_KEYWORD_LEN];
-            if uppercase_arg(tag, &mut kw)? != "COUNT" {
+            if !extract_raw_bytes(tag)?.eq_ignore_ascii_case(b"COUNT") {
                 return Err(ProtocolError::InvalidCommandFrame(format!(
                     "{cmd}: expected COUNT"
                 )));
@@ -207,8 +186,8 @@ pub(super) fn parse_mpop_tail(
         }
         _ => return Err(wrong_arity(cmd)),
     };
-    let mut kw = [0u8; MAX_KEYWORD_LEN];
-    let side = uppercase_arg(side, &mut kw)?;
+    let side_kw = Keyword::from_frame(side)?;
+    let side = side_kw.as_str();
     if side == first {
         Ok((true, count))
     } else if side == second {
@@ -228,8 +207,8 @@ pub(super) fn parse_lmove(args: &[Frame]) -> Result<Command, ProtocolError> {
     let destination = extract_string(&args[1])?;
 
     let parse_side = |frame: &Frame, label: &str| {
-        let mut kw = [0u8; MAX_KEYWORD_LEN];
-        match uppercase_arg(frame, &mut kw)? {
+        let kw = Keyword::from_frame(frame)?;
+        match kw.as_str() {
             "LEFT" => Ok(true),
             "RIGHT" => Ok(false),
             other => Err(ProtocolError::InvalidCommandFrame(format!(

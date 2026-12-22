@@ -7,7 +7,7 @@
 //! `ShardRequest::Stats` and updates gauge and counter values.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,40 +44,6 @@ const HISTOGRAM_BUCKETS: &[f64] = &[
     0.1,       // 100ms
 ];
 
-/// Atomic counter for memory used bytes, updated by the stats poller.
-///
-/// Exposed on `ServerContext` so the /health endpoint can read it without
-/// querying shards on every HTTP request.
-pub struct MemoryUsedBytes(AtomicU64);
-
-impl Default for MemoryUsedBytes {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MemoryUsedBytes {
-    pub fn new() -> Self {
-        Self(AtomicU64::new(0))
-    }
-
-    pub fn store(&self, bytes: u64) {
-        self.0.store(bytes, Ordering::Relaxed);
-    }
-
-    pub fn load(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-impl std::fmt::Debug for MemoryUsedBytes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("MemoryUsedBytes")
-            .field(&self.load())
-            .finish()
-    }
-}
-
 /// Sums per-shard [`ShardResponse::Stats`] replies into a single server-wide
 /// [`KeyspaceStats`] snapshot. Shared between the metrics poller and `INFO`.
 pub(crate) fn aggregate_keyspace_stats(responses: &[ShardResponse]) -> KeyspaceStats {
@@ -110,7 +76,7 @@ pub(crate) fn aggregate_keyspace_stats(responses: &[ShardResponse]) -> KeyspaceS
 ///
 /// Returns a handle that can render metrics on demand. The caller is
 /// responsible for spawning both the upkeep task and the HTTP server.
-pub fn install_recorder() -> Result<PrometheusHandle, Box<dyn std::error::Error>> {
+pub(crate) fn install_recorder() -> Result<PrometheusHandle, Box<dyn std::error::Error>> {
     let handle = PrometheusBuilder::new()
         .set_buckets(HISTOGRAM_BUCKETS)
         .map_err(|e| format!("failed to set histogram buckets: {e}"))?
@@ -139,7 +105,7 @@ const HTTP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Also spawns the prometheus upkeep task (required when using `install_recorder`
 /// instead of `install`). Both tasks stop when `shutdown` signals `true`.
-pub fn spawn_http_server(
+pub(crate) fn spawn_http_server(
     addr: SocketAddr,
     handle: PrometheusHandle,
     ctx: Arc<ServerContext>,
@@ -268,7 +234,7 @@ fn handle_request(
 /// healthy only when all 16384 slots are covered (`cluster_state:ok`).
 fn build_health_response(ctx: &ServerContext) -> Response<Full<Bytes>> {
     let uptime = ctx.start_time.elapsed().as_secs();
-    let used_bytes = ctx.memory_used_bytes.load();
+    let used_bytes = ctx.memory_used_bytes.load(Ordering::Relaxed);
     // the limit CONFIG SET maxmemory last applied, not the startup one
     let max_bytes = ctx.max_memory_limit.load(Ordering::Relaxed);
 
@@ -324,9 +290,9 @@ fn update_counter(name: &'static str, current: u64, last: &mut u64) {
 /// Spawns a background task that polls shard stats and publishes them
 /// as prometheus gauges and counters. Stops when `shutdown` signals `true`.
 ///
-/// Keeps `ember-core` free of metrics dependencies — the poller
+/// Keeps `ember-core` free of metrics dependencies; the poller
 /// pulls stats through the existing `ShardRequest::Stats` broadcast.
-pub fn spawn_stats_poller(
+pub(crate) fn spawn_stats_poller(
     engine: Engine,
     ctx: Arc<ServerContext>,
     poll_interval: Duration,
@@ -386,7 +352,7 @@ pub fn spawn_stats_poller(
                         &mut last_evicted,
                     );
 
-                    // replication lag — how many records each replica is behind.
+                    // Replication lag (how many records each replica is behind),
                     // published as max and count so alerting rules are straightforward.
                     let lags = ctx
                         .replica_tracker
@@ -398,7 +364,7 @@ pub fn spawn_stats_poller(
 
                     // update atomics for /health endpoint and INFO memory peak
                     let used_bytes = total.used_bytes as u64;
-                    ctx.memory_used_bytes.store(used_bytes);
+                    ctx.memory_used_bytes.store(used_bytes, Ordering::Relaxed);
                     ctx.update_memory_peak(used_bytes);
                 }
                 Err(e) => {
@@ -413,7 +379,7 @@ pub fn spawn_stats_poller(
 ///
 /// Called from the connection handler after each command completes.
 #[inline]
-pub fn record_command(cmd_name: &'static str, duration: Duration, is_error: bool) {
+pub(crate) fn record_command(cmd_name: &'static str, duration: Duration, is_error: bool) {
     let labels = [("cmd", cmd_name)];
     counter!("ember_commands_total", &labels).increment(1);
     histogram!("ember_commands_duration_seconds", &labels).record(duration.as_secs_f64());
@@ -424,31 +390,31 @@ pub fn record_command(cmd_name: &'static str, duration: Duration, is_error: bool
 
 /// Increments the active connection gauge and total counter.
 #[inline]
-pub fn on_connection_accepted() {
+pub(crate) fn on_connection_accepted() {
     gauge!("ember_connections_active").increment(1.0);
     counter!("ember_connections_total").increment(1);
 }
 
 /// Decrements the active connection gauge.
 #[inline]
-pub fn on_connection_closed() {
+pub(crate) fn on_connection_closed() {
     gauge!("ember_connections_active").decrement(1.0);
 }
 
 /// Records a rejected connection (limit reached).
 #[inline]
-pub fn on_connection_rejected() {
+pub(crate) fn on_connection_rejected() {
     counter!("ember_connections_rejected").increment(1);
 }
 
 /// Records an authentication failure.
 ///
 /// `reason` is a static label describing why auth failed:
-/// - `"wrongpass"` — bad password or unknown user
-/// - `"noauth"` — command sent without authenticating first
-/// - `"acl_deny"` — authenticated but ACL denied the command
+/// - `"wrongpass"`: bad password or unknown user
+/// - `"noauth"`: command sent without authenticating first
+/// - `"acl_deny"`: authenticated but ACL denied the command
 #[inline]
-pub fn on_auth_failure(reason: &'static str) {
+pub(crate) fn on_auth_failure(reason: &'static str) {
     let labels = [("reason", reason)];
     counter!("ember_auth_failures_total", &labels).increment(1);
 }
@@ -456,22 +422,6 @@ pub fn on_auth_failure(reason: &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn memory_used_bytes_store_and_load() {
-        let m = MemoryUsedBytes::default();
-        assert_eq!(m.load(), 0);
-        m.store(42_000);
-        assert_eq!(m.load(), 42_000);
-    }
-
-    #[test]
-    fn memory_used_bytes_debug() {
-        let m = MemoryUsedBytes::new();
-        m.store(1024);
-        let s = format!("{m:?}");
-        assert!(s.contains("1024"));
-    }
 
     #[test]
     fn aggregate_keyspace_stats_sums_shards() {

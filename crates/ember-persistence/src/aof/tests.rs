@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use super::record::{TAG_CHECKPOINT_LEGACY, TAG_SET, TAG_SETBIT, TAG_SETRANGE};
+use super::record::{TAG_CHECKPOINT_LEGACY, TAG_PFSETREGISTERS, TAG_SET, TAG_SETBIT, TAG_SETRANGE};
 use super::*;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -177,6 +177,18 @@ fn one_of_each_record() -> Vec<AofRecord> {
         AofRecord::ProtoRegister {
             name: "t".into(),
             descriptor: val(),
+        },
+        AofRecord::PfAdd {
+            key: key(),
+            elements: vec![Bytes::from_static(b"e1"), Bytes::from_static(b"\x00\xff")],
+        },
+        AofRecord::PfAdd {
+            key: "empty_hll".into(),
+            elements: vec![],
+        },
+        AofRecord::PfSetRegisters {
+            key: key(),
+            registers: Bytes::from(vec![0x33u8; crate::HLL_DENSE_SIZE]),
         },
     ]
 }
@@ -1211,5 +1223,52 @@ fn opening_zero_byte_aof_initializes_header_atomically() -> Result {
         Some(AofRecord::Del { key: "ok".into() })
     );
     assert_eq!(reader.read_record()?, None);
+    Ok(())
+}
+
+#[test]
+fn pfsetregisters_rejects_invalid_length_and_encrypted_v7_roundtrips() -> Result {
+    // Reject wrong length on encode
+    let bad = AofRecord::PfSetRegisters {
+        key: "h".into(),
+        registers: Bytes::from_static(b"too short"),
+    };
+    assert!(matches!(bad.to_bytes(), Err(FormatError::InvalidData(_))));
+
+    // Reject wrong length on decode (short & OOM attempt)
+    for bad_len in [0u32, 16, (crate::HLL_DENSE_SIZE - 1) as u32, u32::MAX] {
+        let mut raw = vec![TAG_PFSETREGISTERS, 1, 0, 0, 0, b'h'];
+        raw.extend_from_slice(&bad_len.to_le_bytes());
+        assert!(matches!(
+            AofRecord::from_bytes(&raw),
+            Err(FormatError::InvalidData(_))
+        ));
+    }
+
+    #[cfg(feature = "encryption")]
+    {
+        let dir = temp_dir();
+        let path = dir.path().join("hll_v7.aof");
+        let key = crate::encryption::EncryptionKey::from_bytes([0x99; 32]);
+        let pfadd = AofRecord::PfAdd {
+            key: "h1".into(),
+            elements: vec![Bytes::from_static(b"alpha"), Bytes::from_static(b"beta")],
+        };
+        let pfset = AofRecord::PfSetRegisters {
+            key: "h2".into(),
+            registers: Bytes::from(vec![0x12u8; crate::HLL_DENSE_SIZE]),
+        };
+        {
+            let mut writer = AofWriter::open_encrypted_for_shard(&path, key.clone(), 2)?;
+            writer.write_record(&pfadd)?;
+            writer.write_record(&pfset)?;
+            writer.sync()?;
+        }
+        let mut reader = AofReader::open_encrypted_for_shard(&path, &key, 2)?;
+        assert_eq!(reader.read_record()?, Some(pfadd));
+        assert_eq!(reader.read_record()?, Some(pfset));
+        assert_eq!(reader.read_record()?, None);
+    }
+
     Ok(())
 }

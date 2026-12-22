@@ -162,6 +162,128 @@ pub(crate) fn cmd_raw<A: AsRef<[u8]>>(args: &[A]) -> Frame {
     Frame::Array(parts)
 }
 
+/// Builds a subcommand with no arguments (`CMD SUB`).
+pub(crate) fn cmd_sub(name: &'static [u8], sub: &'static [u8]) -> Frame {
+    Cmd::with_capacity(name, 1).static_arg(sub).build()
+}
+
+/// Builds a subcommand with one argument (`CMD SUB arg`).
+pub(crate) fn cmd_sub_arg(name: &'static [u8], sub: &'static [u8], arg: impl AsRef<[u8]>) -> Frame {
+    Cmd::with_capacity(name, 2).static_arg(sub).arg(arg).build()
+}
+
+/// Builds `CMD key <display>` (e.g., `EXPIRE`, `INCRBY`, `LINDEX`).
+pub(crate) fn cmd_key_display(name: &'static [u8], key: &str, value: impl Display) -> Frame {
+    Cmd::with_capacity(name, 2)
+        .arg(key)
+        .display_arg(value)
+        .build()
+}
+
+/// Builds `CMD key [count]` (e.g., `SPOP`, `SRANDMEMBER`, `HRANDFIELD`, `ZPOPMIN`).
+pub(crate) fn cmd_key_opt_display(
+    name: &'static [u8],
+    key: &str,
+    value: Option<impl Display>,
+) -> Frame {
+    match value {
+        Some(v) => cmd_key_display(name, key, v),
+        None => cmd2(name, key),
+    }
+}
+
+/// Builds `CMD key <display> arg` (e.g., `SETEX`, `LSET`, `ZINCRBY`).
+pub(crate) fn cmd_key_display_arg(
+    name: &'static [u8],
+    key: &str,
+    value: impl Display,
+    arg: impl AsRef<[u8]>,
+) -> Frame {
+    Cmd::with_capacity(name, 3)
+        .arg(key)
+        .display_arg(value)
+        .arg(arg)
+        .build()
+}
+
+/// Builds `CMD key arg <display>` (e.g., `HINCRBY`, `HINCRBYFLOAT`).
+pub(crate) fn cmd_key_arg_display(
+    name: &'static [u8],
+    key: &str,
+    arg: impl AsRef<[u8]>,
+    value: impl Display,
+) -> Frame {
+    Cmd::with_capacity(name, 3)
+        .arg(key)
+        .arg(arg)
+        .display_arg(value)
+        .build()
+}
+
+/// Builds `CMD key start stop` (e.g., `LRANGE`, `LTRIM`, `ZRANGE`, `GETRANGE`).
+pub(crate) fn cmd_key_range(name: &'static [u8], key: &str, start: i64, stop: i64) -> Frame {
+    Cmd::with_capacity(name, 3)
+        .arg(key)
+        .display_arg(start)
+        .display_arg(stop)
+        .build()
+}
+
+/// Builds `SET key value <NX|XX>`.
+pub(crate) fn cmd_set_cond(key: &str, value: impl AsRef<[u8]>, flag: &'static [u8]) -> Frame {
+    Cmd::with_capacity(b"SET", 3)
+        .arg(key)
+        .arg(value)
+        .static_arg(flag)
+        .build()
+}
+
+/// Builds `CMD k1 v1 [k2 v2 ...]` (e.g., `MSET`, `MSETNX`).
+pub(crate) fn cmd_pairs<V: AsRef<[u8]>>(name: &'static [u8], pairs: &[(&str, V)]) -> Frame {
+    Cmd::with_capacity(name, pairs.len().saturating_mul(2))
+        .kv_args(pairs)
+        .build()
+}
+
+/// Builds `CMD key f1 v1 [f2 v2 ...]` (e.g., `HSET`).
+pub(crate) fn cmd_key_pairs<V: AsRef<[u8]>>(
+    name: &'static [u8],
+    key: &str,
+    pairs: &[(&str, V)],
+) -> Frame {
+    Cmd::with_capacity(name, 1 + pairs.len().saturating_mul(2))
+        .arg(key)
+        .kv_args(pairs)
+        .build()
+}
+
+/// Builds `COPY source destination [REPLACE]`.
+pub(crate) fn cmd_copy(source: &str, destination: &str, replace: bool) -> Frame {
+    let mut cmd = Cmd::with_capacity(b"COPY", 2 + usize::from(replace))
+        .arg(source)
+        .arg(destination);
+    if replace {
+        cmd = cmd.static_arg(b"REPLACE");
+    }
+    cmd.build()
+}
+
+/// Builds `ZADD key score member [score member ...]`.
+pub(crate) fn cmd_zadd(key: &str, members: &[(f64, &str)]) -> Frame {
+    Cmd::with_capacity(b"ZADD", 1 + members.len().saturating_mul(2))
+        .arg(key)
+        .scored_members(members)
+        .build()
+}
+
+/// Builds `INFO [section]`.
+pub(crate) fn cmd_info(section: Option<&str>) -> Frame {
+    match section {
+        Some(s) => cmd2(b"INFO", s),
+        None => cmd1(b"INFO"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;

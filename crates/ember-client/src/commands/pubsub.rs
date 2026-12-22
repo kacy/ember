@@ -50,9 +50,7 @@ impl Client {
 
     /// Returns the number of active pattern subscriptions across all clients.
     pub async fn pubsub_numpat(&mut self) -> Result<i64, ClientError> {
-        let cmd = Cmd::with_capacity(b"PUBSUB", 1)
-            .static_arg(b"NUMPAT")
-            .build();
+        let cmd = frame_builder::cmd_sub(b"PUBSUB", b"NUMPAT");
         decode::integer(self.send_frame(cmd).await?)
     }
 

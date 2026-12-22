@@ -110,7 +110,8 @@ pub(super) async fn v_add_batch(
         };
         #[cfg(not(feature = "vector"))]
         {
-            svc.run(&super::session_of(&request), cmd).await?;
+            svc.run(&super::session_of(&request), request.remote_addr(), cmd)
+                .await?;
         }
         #[cfg(feature = "vector")]
         {

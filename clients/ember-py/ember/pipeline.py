@@ -5,40 +5,87 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from ember.client import (
+import grpc
+
+from ember._proto import (
+    _build_ping_request,
     _build_set_request,
     _build_vadd_request,
+    _build_vsim_request,
     _build_zadd_request,
     _field_values,
     _hash_dict,
     _kv_pairs,
-    _opt_bytes,
-    _opt_scalar,
+    _opt_value,
     _opt_values,
     _score_pairs,
+    _vsim_results,
 )
+from ember.errors import EmberError, wrap_grpc_error
 from ember.proto.ember.v1 import ember_pb2
 
 if TYPE_CHECKING:
     from ember.client import EmberClient
 
+_PIPELINE_KIND_TO_STATUS: dict[int, grpc.StatusCode] = {
+    ember_pb2.ERROR_KIND_WRONG_TYPE: grpc.StatusCode.FAILED_PRECONDITION,
+    ember_pb2.ERROR_KIND_OUT_OF_MEMORY: grpc.StatusCode.RESOURCE_EXHAUSTED,
+    ember_pb2.ERROR_KIND_INVALID_ARGUMENT: grpc.StatusCode.INVALID_ARGUMENT,
+    ember_pb2.ERROR_KIND_INTERNAL: grpc.StatusCode.INTERNAL,
+}
 
-class PipelineError(Exception):
+
+class PipelineError(EmberError):
     """Application-level error returned for a single command inside a pipeline."""
 
-    def __init__(self, message: str, kind: int = 0):
-        super().__init__(message)
+    def __init__(self, message: str, kind: int = 0) -> None:
+        super().__init__(
+            message,
+            code=_PIPELINE_KIND_TO_STATUS.get(kind),
+            details=message,
+        )
         self.message = message
         self.kind = kind
 
 
-def _expect_field(resp: ember_pb2.PipelineResponse, expected: str):
+def _expect_field(resp: ember_pb2.PipelineResponse, expected: str) -> Any:
     actual = resp.WhichOneof("result")
     if actual != expected:
         raise RuntimeError(
             f"ember pipeline: expected {expected!r} response, got {actual!r}"
         )
     return getattr(resp, expected)
+
+
+def _decode_int(resp: ember_pb2.PipelineResponse) -> int:
+    return _expect_field(resp, "int_val").value
+
+
+def _decode_bool(resp: ember_pb2.PipelineResponse) -> bool:
+    return _expect_field(resp, "bool_val").value
+
+
+def _decode_get(resp: ember_pb2.PipelineResponse) -> bytes | None:
+    return _opt_value(_expect_field(resp, "get"))
+
+
+def _decode_del(resp: ember_pb2.PipelineResponse) -> int:
+    return _expect_field(resp, "del").deleted
+
+
+def _decode_ttl(resp: ember_pb2.PipelineResponse) -> int:
+    return _expect_field(resp, "ttl").value
+
+
+def _decode_void(field: str) -> Callable[[ember_pb2.PipelineResponse], None]:
+    def _decode(resp: ember_pb2.PipelineResponse) -> None:
+        _expect_field(resp, field)
+        return None
+
+    return _decode
+
+
+_decode_mset = _decode_void("mset")
 
 
 class Pipeline:
@@ -57,7 +104,7 @@ class Pipeline:
         results = client.pipeline().set("k1", b"v1").get("k1").execute()
     """
 
-    def __init__(self, client: EmberClient):
+    def __init__(self, client: EmberClient) -> None:
         self._client = client
         self._entries: list[
             tuple[ember_pb2.PipelineRequest, Callable[[ember_pb2.PipelineResponse], Any]]
@@ -66,7 +113,7 @@ class Pipeline:
     def __enter__(self) -> Pipeline:
         return self
 
-    def __exit__(self, *_) -> None:
+    def __exit__(self, *_: Any) -> None:
         self.reset()
 
     def __len__(self) -> int:
@@ -107,28 +154,30 @@ class Pipeline:
             req.id = idx + 1
             requests.append(req)
 
-        stream = self._client._stub.Pipeline(
-            iter(requests),
-            metadata=self._client._metadata(),
-        )
-
         results: list[Any] = [None] * len(entries)
         seen = [False] * len(entries)
         first_error: PipelineError | None = None
 
-        for resp in stream:
-            if resp.id == 0 or resp.id > len(entries):
-                raise RuntimeError(f"ember pipeline: unexpected response id {resp.id}")
-            idx = resp.id - 1
-            seen[idx] = True
-            if resp.WhichOneof("result") == "error":
-                err = PipelineError(resp.error.message, kind=resp.error.kind)
-                results[idx] = err
-                if first_error is None:
-                    first_error = err
-            else:
-                _, decoder = entries[idx]
-                results[idx] = decoder(resp)
+        try:
+            stream = self._client._stub.Pipeline(
+                iter(requests),
+                metadata=self._client._metadata(),
+            )
+            for resp in stream:
+                if resp.id == 0 or resp.id > len(entries):
+                    raise RuntimeError(f"ember pipeline: unexpected response id {resp.id}")
+                idx = resp.id - 1
+                seen[idx] = True
+                if resp.WhichOneof("result") == "error":
+                    err = PipelineError(resp.error.message, kind=resp.error.kind)
+                    results[idx] = err
+                    if first_error is None:
+                        first_error = err
+                else:
+                    _, decoder = entries[idx]
+                    results[idx] = decoder(resp)
+        except grpc.RpcError as exc:
+            raise wrap_grpc_error(exc) from exc
 
         for idx, ok in enumerate(seen):
             if not ok:
@@ -145,7 +194,7 @@ class Pipeline:
     def get(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(get=ember_pb2.GetRequest(key=key)),
-            lambda r: _opt_bytes(_expect_field(r, "get")),
+            _decode_get,
         )
 
     def set(
@@ -175,13 +224,13 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 mset=ember_pb2.MSetRequest(pairs=_kv_pairs(pairs))
             ),
-            lambda r: (_expect_field(r, "mset"), None)[1],
+            _decode_mset,
         )
 
     def incr(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(incr=ember_pb2.IncrRequest(key=key)),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def incr_by(self, key: str, delta: int) -> Pipeline:
@@ -189,13 +238,13 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 incr_by=ember_pb2.IncrByRequest(key=key, delta=delta)
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def decr(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(decr=ember_pb2.DecrRequest(key=key)),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def decr_by(self, key: str, delta: int) -> Pipeline:
@@ -203,7 +252,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 decr_by=ember_pb2.DecrByRequest(key=key, delta=delta)
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def incr_by_float(self, key: str, delta: float) -> Pipeline:
@@ -219,13 +268,13 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 append=ember_pb2.AppendRequest(key=key, value=value)
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def strlen(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(strlen=ember_pb2.StrlenRequest(key=key)),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     # --- keys ---
@@ -233,19 +282,19 @@ class Pipeline:
     def delete(self, *keys: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(**{"del": ember_pb2.DelRequest(keys=list(keys))}),
-            lambda r: _expect_field(r, "del").deleted,
+            _decode_del,
         )
 
     def unlink(self, *keys: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(unlink=ember_pb2.UnlinkRequest(keys=list(keys))),
-            lambda r: _expect_field(r, "del").deleted,
+            _decode_del,
         )
 
     def exists(self, *keys: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(exists=ember_pb2.ExistsRequest(keys=list(keys))),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def expire(self, key: str, seconds: int) -> Pipeline:
@@ -253,7 +302,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 expire=ember_pb2.ExpireRequest(key=key, seconds=seconds)
             ),
-            lambda r: _expect_field(r, "bool_val").value,
+            _decode_bool,
         )
 
     def pexpire(self, key: str, milliseconds: int) -> Pipeline:
@@ -261,25 +310,25 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 pexpire=ember_pb2.PExpireRequest(key=key, milliseconds=milliseconds)
             ),
-            lambda r: _expect_field(r, "bool_val").value,
+            _decode_bool,
         )
 
     def persist(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(persist=ember_pb2.PersistRequest(key=key)),
-            lambda r: _expect_field(r, "bool_val").value,
+            _decode_bool,
         )
 
     def ttl(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(ttl=ember_pb2.TtlRequest(key=key)),
-            lambda r: _expect_field(r, "ttl").value,
+            _decode_ttl,
         )
 
     def pttl(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(pttl=ember_pb2.PTtlRequest(key=key)),
-            lambda r: _expect_field(r, "ttl").value,
+            _decode_ttl,
         )
 
     def type(self, key: str) -> Pipeline:
@@ -295,7 +344,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 lpush=ember_pb2.LPushRequest(key=key, values=list(values))
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def rpush(self, key: str, *values: bytes) -> Pipeline:
@@ -303,19 +352,19 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 rpush=ember_pb2.RPushRequest(key=key, values=list(values))
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def lpop(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(lpop=ember_pb2.LPopRequest(key=key)),
-            lambda r: _opt_bytes(_expect_field(r, "get")),
+            _decode_get,
         )
 
     def rpop(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(rpop=ember_pb2.RPopRequest(key=key)),
-            lambda r: _opt_bytes(_expect_field(r, "get")),
+            _decode_get,
         )
 
     def lrange(self, key: str, start: int, stop: int) -> Pipeline:
@@ -329,7 +378,7 @@ class Pipeline:
     def llen(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(llen=ember_pb2.LLenRequest(key=key)),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     # --- hashes ---
@@ -339,13 +388,13 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 hset=ember_pb2.HSetRequest(key=key, fields=_field_values(fields))
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def hget(self, key: str, field: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(hget=ember_pb2.HGetRequest(key=key, field=field)),
-            lambda r: _opt_bytes(_expect_field(r, "get")),
+            _decode_get,
         )
 
     def hgetall(self, key: str) -> Pipeline:
@@ -359,7 +408,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 hdel=ember_pb2.HDelRequest(key=key, fields=list(fields))
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def hincrby(self, key: str, field: str, delta: int) -> Pipeline:
@@ -367,7 +416,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 hincr_by=ember_pb2.HIncrByRequest(key=key, field=field, delta=delta)
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     # --- sets ---
@@ -377,7 +426,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 sadd=ember_pb2.SAddRequest(key=key, members=list(members))
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def srem(self, key: str, *members: str) -> Pipeline:
@@ -385,7 +434,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 srem=ember_pb2.SRemRequest(key=key, members=list(members))
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def smembers(self, key: str) -> Pipeline:
@@ -399,13 +448,13 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 sismember=ember_pb2.SIsMemberRequest(key=key, member=member)
             ),
-            lambda r: _expect_field(r, "bool_val").value,
+            _decode_bool,
         )
 
     def scard(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(scard=ember_pb2.SCardRequest(key=key)),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     # --- sorted sets ---
@@ -426,7 +475,7 @@ class Pipeline:
                     key, members, nx=nx, xx=xx, gt=gt, lt=lt, ch=ch
                 )
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def zrem(self, key: str, *members: str) -> Pipeline:
@@ -434,7 +483,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 zrem=ember_pb2.ZRemRequest(key=key, members=list(members))
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def zscore(self, key: str, member: str) -> Pipeline:
@@ -442,7 +491,7 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 zscore=ember_pb2.ZScoreRequest(key=key, member=member)
             ),
-            lambda r: _opt_scalar(_expect_field(r, "optional_float")),
+            lambda r: _opt_value(_expect_field(r, "optional_float")),
         )
 
     def zrank(self, key: str, member: str) -> Pipeline:
@@ -450,13 +499,13 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 zrank=ember_pb2.ZRankRequest(key=key, member=member)
             ),
-            lambda r: _opt_scalar(_expect_field(r, "optional_int")),
+            lambda r: _opt_value(_expect_field(r, "optional_int")),
         )
 
     def zcard(self, key: str) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(zcard=ember_pb2.ZCardRequest(key=key)),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def zrange(
@@ -495,7 +544,7 @@ class Pipeline:
                     quantization=quantization,
                 )
             ),
-            lambda r: _expect_field(r, "bool_val").value,
+            _decode_bool,
         )
 
     def vsim(
@@ -505,12 +554,11 @@ class Pipeline:
         count: int = 10,
         ef_search: int | None = None,
     ) -> Pipeline:
-        req = ember_pb2.VSimRequest(key=key, query=query, count=count)
-        if ef_search is not None:
-            req.ef_search = ef_search
         return self._queue(
-            ember_pb2.PipelineRequest(vsim=req),
-            lambda r: [(x.element, x.distance) for x in _expect_field(r, "vsim").results],
+            ember_pb2.PipelineRequest(
+                vsim=_build_vsim_request(key, query, count=count, ef_search=ef_search)
+            ),
+            lambda r: _vsim_results(_expect_field(r, "vsim").results),
         )
 
     # --- pub/sub & server ---
@@ -520,15 +568,12 @@ class Pipeline:
             ember_pb2.PipelineRequest(
                 publish=ember_pb2.PublishRequest(channel=channel, message=message)
             ),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
 
     def ping(self, message: str | None = None) -> Pipeline:
-        req = ember_pb2.PingRequest()
-        if message is not None:
-            req.message = message
         return self._queue(
-            ember_pb2.PipelineRequest(ping=req),
+            ember_pb2.PipelineRequest(ping=_build_ping_request(message)),
             lambda r: _expect_field(r, "ping").message,
         )
 
@@ -541,5 +586,5 @@ class Pipeline:
     def dbsize(self) -> Pipeline:
         return self._queue(
             ember_pb2.PipelineRequest(dbsize=ember_pb2.DbSizeRequest()),
-            lambda r: _expect_field(r, "int_val").value,
+            _decode_int,
         )
