@@ -686,9 +686,11 @@ mod tests {
         let dest = dir.path().join("file.dat");
 
         // Pre-existing 0o644 regular file must be unlinked and recreated as a
-        // fresh 0o600 inode rather than keeping 0o644 permissions.
+        // fresh 0o600 inode rather than keeping 0o644 permissions. Hold an open
+        // handle to the old file so ext4 cannot immediately recycle `old_ino`.
         fs::write(&tmp, b"stale").unwrap();
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut old_handle = fs::File::open(&tmp).unwrap();
         let old_ino = fs::symlink_metadata(&tmp).unwrap().ino();
 
         {
@@ -700,6 +702,10 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_ne!(meta.ino(), old_ino);
         assert_eq!(fs::read(&tmp).unwrap(), b"secret");
+        let mut old_contents = Vec::new();
+        std::io::Read::read_to_end(&mut old_handle, &mut old_contents).unwrap();
+        assert_eq!(old_contents, b"stale");
+        drop(old_handle);
 
         // Pre-existing symlink at `tmp` must be unlinked without touching its
         // target, and the final file must be a 0o600 regular file.
