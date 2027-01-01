@@ -1,0 +1,378 @@
+# Server observability: `SLOWLOG`, `MONITOR` streaming, and `CLIENT` registry.
+#
+# All hot-path checks guard behind single atomic counters (`threshold_us`,
+# `monitor_count`) so steady-state request paths pay zero lock or allocation
+# overhead when `SLOWLOG` and `MONITOR` are inactive.
+
+import std.time as time
+
+# Maximum argument byte length retained in `MONITOR` and `SLOWLOG`.
+MAX_LOG_ARG_BYTES := 1024
+
+# Maximum arguments retained per `MONITOR` / `SLOWLOG` entry.
+MAX_LOG_ARGS := 32
+
+# One entry recorded in the `SLOWLOG` ring buffer.
+pub struct SlowLogEntry:
+    pub id: Int
+    pub unix_secs: Int
+    pub duration_us: Int
+    pub args: List[String]
+
+# Lock-free-checked slow command ring buffer.
+pub struct SlowLog:
+    frozen threshold_us: AtomicInt
+    frozen max_len: AtomicInt
+    guard mu:
+        entries: List[SlowLogEntry]
+        mut next_id: Int
+
+# Create a `SlowLog` (`threshold_us < 0` disables; `0` logs every command).
+pub fn new_slowlog(threshold_us: Int, max_len: Int) -> SlowLog:
+    cap := if max_len < 0: 0 else: max_len
+    return SlowLog(
+        threshold_us: AtomicInt(threshold_us),
+        max_len: AtomicInt(cap),
+        entries: [],
+        next_id: 0
+    )
+
+impl SlowLog:
+    # Fast lock-free check whether slowlog timing is enabled.
+    pub fn is_enabled() -> Bool:
+        return self.threshold_us.load() >= 0
+
+    # Current slowlog threshold in microseconds (`-1` = disabled).
+    pub fn threshold() -> Int:
+        return self.threshold_us.load()
+
+    # Current maximum ring buffer length.
+    pub fn limit() -> Int:
+        return self.max_len.load()
+
+    # Update threshold at runtime (`CONFIG SET slowlog-log-slower-than`).
+    pub fn set_threshold(us: Int):
+        self.threshold_us.store(us)
+
+    # Update maximum entries at runtime (`CONFIG SET slowlog-max-len`).
+    pub fn set_max_len(limit: Int):
+        cap := if limit < 0: 0 else: limit
+        self.max_len.store(cap)
+        locked self.mu:
+            while self.entries.len() > cap:
+                self.entries.remove(0)
+
+    # Record a command if `duration_us >= threshold_us`.
+    pub fn maybe_record(duration_us: Int, args: List[String]):
+        thresh := self.threshold_us.load()
+        if thresh < 0 or duration_us < thresh:
+            return
+        cap := self.max_len.load()
+        if cap == 0:
+            return
+        safe_args := redact_and_bound(args)
+        ts := time.unix()
+        locked self.mu:
+            id := self.next_id
+            self.next_id += 1
+            if self.entries.len() >= cap:
+                self.entries.remove(0)
+            self.entries.push(SlowLogEntry(id: id, unix_secs: ts, duration_us: duration_us, args: safe_args))
+
+    # Return newest-first entries (up to `count`, or all if `count <= 0`).
+    pub fn get_entries(count: Int) -> List[SlowLogEntry]:
+        mut out: List[SlowLogEntry] := []
+        locked self.mu:
+            mut i := self.entries.len() - 1
+            while i >= 0:
+                if count > 0 and out.len() >= count:
+                    break
+                e := self.entries[i]
+                out.push(SlowLogEntry(id: e.id, unix_secs: e.unix_secs, duration_us: e.duration_us, args: e.args.copy()))
+                i -= 1
+        return out
+
+    # Number of entries currently stored (`SLOWLOG LEN`).
+    pub fn len() -> Int:
+        locked self.mu:
+            return self.entries.len()
+
+    # Clear all slowlog entries (`SLOWLOG RESET`).
+    pub fn reset():
+        locked self.mu:
+            self.entries.clear()
+
+# One `MONITOR` subscriber handle with a bounded push channel.
+pub struct MonitorSub:
+    pub id: Int
+    pub ch: Channel[String]
+
+# Broadcast broker for live `MONITOR` streams.
+pub struct MonitorBroker:
+    frozen next_id: AtomicInt
+    frozen active_count: AtomicInt
+    guard mu:
+        subs: List[MonitorSub]
+
+# Create an empty `MonitorBroker`.
+pub fn new_monitor_broker() -> MonitorBroker:
+    return MonitorBroker(
+        next_id: AtomicInt(1),
+        active_count: AtomicInt(0),
+        subs: []
+    )
+
+fn bound_arg(s: String) -> String:
+    if s.len() <= MAX_LOG_ARG_BYTES:
+        return s
+    return s.substring(0, MAX_LOG_ARG_BYTES) + "..."
+
+# Redact passwords in `AUTH`, `HELLO`, `ACL SETUSER`, and `CONFIG SET` before logging.
+pub fn redact_and_bound(args: List[String]) -> List[String]:
+    mut out: List[String] := []
+    limit := min(args.len(), MAX_LOG_ARGS)
+    for i in 0..limit:
+        out.push(bound_arg(args[i]))
+    if out.is_empty():
+        return out
+    c0 := out[0].to_upper()
+    mut redact_from := -1
+    if c0 == "AUTH" or c0 == "HELLO":
+        redact_from = 1
+    elif out.len() >= 2:
+        c1 := out[1].to_upper()
+        if (c0 == "ACL" and c1 == "SETUSER") or (c0 == "CONFIG" and c1 == "SET"):
+            redact_from = 2
+    if redact_from >= 0:
+        mut idx := redact_from
+        while idx < out.len():
+            out[idx] = "(redacted)"
+            idx += 1
+    return out
+
+fn escape_monitor_arg(s: String) -> String:
+    return s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+# Format one Redis-compatible `MONITOR` status line (without leading `+` or CRLF).
+pub fn format_monitor_line(unix_ms: Int, client_addr: String, args: List[String]) -> String:
+    secs := unix_ms / 1000
+    rem_us := (unix_ms % 1000) * 1000
+    us_str := rem_us.to_string().pad_left(6, "0")
+    safe := redact_and_bound(args)
+    mut parts: List[String] := ["{secs}.{us_str} [0 {client_addr}]"]
+    for a in safe:
+        parts.push("\"{escape_monitor_arg(a)}\"")
+    return parts.join(" ")
+
+impl MonitorBroker:
+    # Fast lock-free check whether any client is running `MONITOR`.
+    pub fn has_monitors() -> Bool:
+        return self.active_count.load() > 0
+
+    # Register a new `MONITOR` subscriber.
+    pub fn subscribe() -> MonitorSub:
+        sub := MonitorSub(id: self.next_id.fetch_add(1), ch: Channel[String](256))
+        locked self.mu:
+            self.subs.push(sub)
+        self.active_count.fetch_add(1)
+        return sub
+
+    # Unregister a `MONITOR` subscriber by id.
+    pub fn unsubscribe(sub_id: Int):
+        mut removed := false
+        locked self.mu:
+            for s, i in self.subs:
+                if s.id == sub_id:
+                    self.subs.remove(i)
+                    removed = true
+                    break
+        if removed:
+            self.active_count.fetch_sub(1)
+
+    # Broadcast a command line to every active `MONITOR` subscriber.
+    pub fn publish(client_addr: String, args: List[String]):
+        if self.active_count.load() == 0:
+            return
+        line := format_monitor_line(time.now(), client_addr, args)
+        mut targets: List[Channel[String]] := []
+        locked self.mu:
+            for s in self.subs:
+                targets.push(s.ch)
+        for ch in targets:
+            ch.try_send(line)
+
+# Metadata stored for one connected client (`CLIENT LIST` / `CLIENT KILL`).
+struct ClientMeta:
+    id: Int
+    addr: String
+    is_tls: Bool
+    created_ms: Int
+    mut name: String
+    mut user: String
+    mut flags: String
+    mut last_cmd: String
+    kill_flag: AtomicInt
+
+# Registry of all active client connections plus global connection/command counters.
+pub struct ClientRegistry:
+    frozen next_id: AtomicInt
+    pub frozen active_clients: AtomicInt
+    pub frozen total_connections: AtomicInt
+    pub frozen total_commands: AtomicInt
+    pub frozen rejected_connections: AtomicInt
+    guard mu:
+        clients: Map[Int, ClientMeta]
+
+# Create an empty `ClientRegistry`.
+pub fn new_client_registry() -> ClientRegistry:
+    return ClientRegistry(
+        next_id: AtomicInt(1),
+        active_clients: AtomicInt(0),
+        total_connections: AtomicInt(0),
+        total_commands: AtomicInt(0),
+        rejected_connections: AtomicInt(0),
+        clients: {}
+    )
+
+impl ClientRegistry:
+    # Register a newly accepted connection and return `(client_id, kill_flag)`.
+    pub fn register(addr: String, user: String, is_tls: Bool) -> (Int, AtomicInt):
+        id := self.next_id.fetch_add(1)
+        kill_flag := AtomicInt(0)
+        now := time.mono_millis()
+        locked self.mu:
+            self.clients[id] = ClientMeta(
+                id: id,
+                addr: addr,
+                is_tls: is_tls,
+                created_ms: now,
+                name: "",
+                user: user,
+                flags: "N",
+                last_cmd: "",
+                kill_flag: kill_flag
+            )
+        self.active_clients.fetch_add(1)
+        self.total_connections.fetch_add(1)
+        return (id, kill_flag)
+
+    # Remove `id` on connection close.
+    pub fn unregister(id: Int):
+        mut removed := false
+        locked self.mu:
+            if self.clients.contains_key(id):
+                self.clients.remove(id)
+                removed = true
+        if removed:
+            self.active_clients.fetch_sub(1)
+
+    # Update client name (`CLIENT SETNAME`).
+    pub fn set_name(id: Int, name: String):
+        locked self.mu:
+            if let c = self.clients.get(id):
+                c.name = name
+
+    # Update authenticated username (`AUTH`).
+    pub fn set_user(id: Int, user: String):
+        locked self.mu:
+            if let c = self.clients.get(id):
+                c.user = user
+
+    # Update client mode flags (`N` normal, `P` pubsub, `O` monitor, `x` multi).
+    pub fn set_flags(id: Int, flags: String):
+        locked self.mu:
+            if let c = self.clients.get(id):
+                c.flags = flags
+
+    # Update last executed command name.
+    pub fn set_last_cmd(id: Int, cmd: String):
+        locked self.mu:
+            if let c = self.clients.get(id):
+                c.last_cmd = cmd
+
+    # Format Redis-compatible `CLIENT LIST` lines.
+    pub fn format_list() -> String:
+        now := time.mono_millis()
+        mut lines: List[String] := []
+        locked self.mu:
+            for id in self.clients.keys().sort():
+                if let c = self.clients.get(id):
+                    age := max(0, (now - c.created_ms) / 1000)
+                    tls_s := if c.is_tls: "1" else: "0"
+                    lines.push(
+                        "id={c.id} addr={c.addr} name={c.name} age={age} flags={c.flags} db=0 user={c.user} cmd={c.last_cmd} tls={tls_s}"
+                    )
+        if lines.is_empty():
+            return ""
+        return lines.join("\n") + "\n"
+
+    # Mark client matching `addr` for disconnect (`CLIENT KILL addr`).
+    pub fn kill_by_addr(addr: String) -> Bool:
+        locked self.mu:
+            for _, c in self.clients:
+                if c.addr == addr:
+                    c.kill_flag.store(1)
+                    return true
+        return false
+
+    # Mark all clients matching the given filters for disconnect (`CLIENT KILL ...`).
+    pub fn kill_filtered(
+        caller_id: Int,
+        target_id: Int?,
+        target_addr: String?,
+        target_type: String?,
+        skip_me: Bool
+    ) -> Int:
+        mut killed := 0
+        locked self.mu:
+            for _, c in self.clients:
+                if skip_me and c.id == caller_id:
+                    continue
+                if let tid = target_id:
+                    if c.id != tid:
+                        continue
+                if let ta = target_addr:
+                    if c.addr != ta:
+                        continue
+                if let tt = target_type:
+                    if tt == "pubsub" and not c.flags.contains("P"):
+                        continue
+                    if tt == "normal" and c.flags.contains("P"):
+                        continue
+                c.kill_flag.store(1)
+                killed += 1
+        return killed
+
+test "slowlog, monitor redaction, and client registry work cleanly":
+    sl := new_slowlog(100, 2)
+    assert(sl.is_enabled())
+    sl.maybe_record(50, ["GET", "a"])
+    assert_eq(sl.len(), 0)
+    sl.maybe_record(250, ["AUTH", "secretpw"])
+    sl.maybe_record(300, ["SET", "k", "v"])
+    sl.maybe_record(400, ["DEL", "k"])
+    assert_eq(sl.len(), 2)
+    entries := sl.get_entries(10)
+    assert_eq(entries[0].duration_us, 400)
+    assert_eq(entries[1].duration_us, 300)
+    sl.reset()
+    assert_eq(sl.len(), 0)
+
+    mon := new_monitor_broker()
+    sub := mon.subscribe()
+    assert(mon.has_monitors())
+    mon.publish("127.0.0.1:9999", ["AUTH", "alice", "topsecret"])
+    line := sub.ch.try_recv().value()
+    assert(line.contains("(redacted)"))
+    assert(not line.contains("topsecret"))
+    mon.unsubscribe(sub.id)
+    assert(not mon.has_monitors())
+
+    reg := new_client_registry()
+    (cid, kf) := reg.register("127.0.0.1:5000", "default", false)
+    reg.set_name(cid, "worker-1")
+    assert(reg.format_list().contains("name=worker-1"))
+    assert(reg.kill_by_addr("127.0.0.1:5000"))
+    assert_eq(kf.load(), 1)
+    reg.unregister(cid)
+    assert_eq(reg.active_clients.load(), 0)

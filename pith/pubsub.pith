@@ -1,0 +1,205 @@
+# In-process Pub/Sub message broker (`SUBSCRIBE`, `PSUBSCRIBE`, `PUBLISH`, `PUBSUB`).
+#
+# Subscribers receive messages over bounded non-blocking channels (`cap = 256`) so
+# slow subscribers never stall publishers or hold the broker lock across I/O (`E310`).
+
+import glob as glob
+import std.bytes as bytes
+
+# Default bounded channel capacity per Pub/Sub subscriber.
+SUB_CHANNEL_CAP := 256
+
+# A message pushed to a subscribed client.
+pub enum PubSubEvent:
+    Message(Bytes, Bytes)
+    PMessage(Bytes, Bytes, Bytes)
+
+# Handle owned by one subscribed client connection.
+pub struct Subscriber:
+    pub id: Int
+    pub ch: Channel[PubSubEvent]
+
+# Thread-safe Pub/Sub broker supporting exact channels and glob patterns.
+pub struct PubSubBroker:
+    frozen next_id: AtomicInt
+    guard mu:
+        channels: Map[Bytes, List[Subscriber]]
+        patterns: Map[Bytes, List[Subscriber]]
+
+# Create an empty `PubSubBroker`.
+pub fn new_broker() -> PubSubBroker:
+    return PubSubBroker(
+        next_id: AtomicInt(1),
+        channels: {},
+        patterns: {}
+    )
+
+fn list_has_sub(subs: List[Subscriber], id: Int) -> Bool:
+    for s in subs:
+        if s.id == id:
+            return true
+    return false
+
+fn remove_sub_from(subs: List[Subscriber], id: Int) -> Bool:
+    for s, i in subs:
+        if s.id == id:
+            subs.remove(i)
+            return true
+    return false
+
+impl PubSubBroker:
+    # Allocate a fresh `Subscriber` with a bounded push channel.
+    pub fn new_subscriber() -> Subscriber:
+        id := self.next_id.fetch_add(1)
+        return Subscriber(id: id, ch: Channel[PubSubEvent](SUB_CHANNEL_CAP))
+
+    # Subscribe `sub` to exact `channel`. Returns `true` if newly subscribed.
+    pub fn subscribe_channel(sub: Subscriber, channel: Bytes) -> Bool:
+        locked self.mu:
+            if let existing = self.channels.get(channel):
+                if list_has_sub(existing, sub.id):
+                    return false
+                existing.push(sub)
+                return true
+            self.channels[channel] = [sub]
+            return true
+
+    # Unsubscribe `sub_id` from exact `channel`. Returns `true` if it was subscribed.
+    pub fn unsubscribe_channel(sub_id: Int, channel: Bytes) -> Bool:
+        locked self.mu:
+            if let existing = self.channels.get(channel):
+                removed := remove_sub_from(existing, sub_id)
+                if existing.is_empty():
+                    self.channels.remove(channel)
+                return removed
+            return false
+
+    # Subscribe `sub` to glob `pattern`. Returns `true` if newly subscribed.
+    pub fn subscribe_pattern(sub: Subscriber, pattern: Bytes) -> Bool:
+        locked self.mu:
+            if let existing = self.patterns.get(pattern):
+                if list_has_sub(existing, sub.id):
+                    return false
+                existing.push(sub)
+                return true
+            self.patterns[pattern] = [sub]
+            return true
+
+    # Unsubscribe `sub_id` from glob `pattern`. Returns `true` if it was subscribed.
+    pub fn unsubscribe_pattern(sub_id: Int, pattern: Bytes) -> Bool:
+        locked self.mu:
+            if let existing = self.patterns.get(pattern):
+                removed := remove_sub_from(existing, sub_id)
+                if existing.is_empty():
+                    self.patterns.remove(pattern)
+                return removed
+            return false
+
+    # Remove `sub_id` from every channel and pattern (called on client disconnect).
+    pub fn unsubscribe_all(sub_id: Int):
+        locked self.mu:
+            mut empty_chs: List[Bytes] := []
+            for ch_name, subs in self.channels:
+                remove_sub_from(subs, sub_id)
+                if subs.is_empty():
+                    empty_chs.push(ch_name)
+            for k in empty_chs:
+                self.channels.remove(k)
+            mut empty_pats: List[Bytes] := []
+            for pat, subs in self.patterns:
+                remove_sub_from(subs, sub_id)
+                if subs.is_empty():
+                    empty_pats.push(pat)
+            for p in empty_pats:
+                self.patterns.remove(p)
+
+    # Publish `payload` to `channel`. Returns the total number of matching deliveries.
+    pub fn publish(channel: Bytes, payload: Bytes) -> Int:
+        mut exact_targets: List[Channel[PubSubEvent]] := []
+        mut pat_targets: List[(Bytes, Channel[PubSubEvent])] := []
+        locked self.mu:
+            if let subs = self.channels.get(channel):
+                for s in subs:
+                    exact_targets.push(s.ch)
+            for pat, subs in self.patterns:
+                if glob.glob_match(pat, channel):
+                    for s in subs:
+                        pat_targets.push((pat, s.ch))
+        mut delivered := 0
+        for ch in exact_targets:
+            ch.try_send(PubSubEvent.Message(channel, payload))
+            delivered += 1
+        for pair in pat_targets:
+            (pat, ch) := pair
+            ch.try_send(PubSubEvent.PMessage(pat, channel, payload))
+            delivered += 1
+        return delivered
+
+    # Return active exact channels optionally filtered by glob `pattern` (`PUBSUB CHANNELS`).
+    pub fn active_channels(pattern: Bytes?) -> List[Bytes]:
+        mut out: List[Bytes] := []
+        locked self.mu:
+            for ch_name, subs in self.channels:
+                if not subs.is_empty():
+                    if let pat = pattern:
+                        if glob.glob_match(pat, ch_name):
+                            out.push(ch_name)
+                    else:
+                        out.push(ch_name)
+        return out
+
+    # Return `(channel, subscriber_count)` pairs (`PUBSUB NUMSUB`).
+    pub fn numsub(channels: List[Bytes]) -> List[(Bytes, Int)]:
+        mut out: List[(Bytes, Int)] := []
+        locked self.mu:
+            for ch_name in channels:
+                cnt := if let subs = self.channels.get(ch_name): subs.len() else: 0
+                out.push((ch_name, cnt))
+        return out
+
+    # Total number of unique pattern subscriptions across all clients (`PUBSUB NUMPAT`).
+    pub fn numpat() -> Int:
+        mut total := 0
+        locked self.mu:
+            for _, subs in self.patterns:
+                total += subs.len()
+        return total
+
+test "pubsub broker routes exact and pattern messages and tracks PUBSUB stats":
+    broker := new_broker()
+    s1 := broker.new_subscriber()
+    s2 := broker.new_subscriber()
+    ch_news := bytes.from_string_utf8("news.tech")
+    pat_news := bytes.from_string_utf8("news.*")
+    payload := bytes.from_string_utf8("hello")
+
+    assert(broker.subscribe_channel(s1, ch_news))
+    assert(not broker.subscribe_channel(s1, ch_news))
+    assert(broker.subscribe_pattern(s2, pat_news))
+
+    assert_eq(broker.publish(ch_news, payload), 2)
+    assert_eq(broker.active_channels(none).len(), 1)
+    assert_eq(broker.numpat(), 1)
+    ns := broker.numsub([ch_news, bytes.from_string_utf8("missing")])
+    assert_eq(ns[0].1, 1)
+    assert_eq(ns[1].1, 0)
+
+    ev1 := s1.ch.try_recv().value()
+    match ev1:
+        PubSubEvent.Message(c, p) =>
+            assert(bytes.eq(c, ch_news))
+            assert(bytes.eq(p, payload))
+        _ => assert(false)
+
+    ev2 := s2.ch.try_recv().value()
+    match ev2:
+        PubSubEvent.PMessage(pt, c, p) =>
+            assert(bytes.eq(pt, pat_news))
+            assert(bytes.eq(c, ch_news))
+            assert(bytes.eq(p, payload))
+        _ => assert(false)
+
+    broker.unsubscribe_all(s1.id)
+    broker.unsubscribe_all(s2.id)
+    assert_eq(broker.publish(ch_news, payload), 0)
+    assert_eq(broker.numpat(), 0)

@@ -1,0 +1,199 @@
+# Blocking pop waiter queues (`BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX`) and
+# optimistic-concurrency `WATCH` key version tracking for `MULTI`/`EXEC`.
+#
+# Both structures keep a lock-free atomic active counter (`active_count` /
+# `active_watches`) so hot-path writes pay a single relaxed atomic load (< 1 ns)
+# and skip all locking when no clients are blocked or watching keys.
+
+import std.bytes as bytes
+
+# One blocked client waiting for any of its registered keys to receive an element.
+pub struct KeyWaiter:
+    pub id: Int
+    pub notify: Channel[Bool]
+
+# FIFO key-waiter registry for blocking list and sorted-set pops.
+pub struct BlockingBroker:
+    frozen next_id: AtomicInt
+    frozen active_count: AtomicInt
+    guard mu:
+        waiters: Map[Bytes, List[KeyWaiter]]
+
+# Create an empty `BlockingBroker`.
+pub fn new_blocking_broker() -> BlockingBroker:
+    return BlockingBroker(
+        next_id: AtomicInt(1),
+        active_count: AtomicInt(0),
+        waiters: {}
+    )
+
+fn dedup_keys(keys: List[Bytes]) -> List[Bytes]:
+    mut seen: Set[Bytes] := {}
+    mut out: List[Bytes] := []
+    for k in keys:
+        if not seen.contains(k):
+            seen.add(k)
+            out.push(k)
+    return out
+
+impl BlockingBroker:
+    # Fast lock-free check whether any client is currently blocked on a key.
+    pub fn has_waiters() -> Bool:
+        return self.active_count.load() > 0
+
+    # Register a new waiter on every unique key in `keys`.
+    pub fn register(keys: List[Bytes]) -> KeyWaiter:
+        uniq := dedup_keys(keys)
+        waiter := KeyWaiter(id: self.next_id.fetch_add(1), notify: Channel[Bool](1))
+        locked self.mu:
+            for k in uniq:
+                if let q = self.waiters.get(k):
+                    q.push(waiter)
+                else:
+                    self.waiters[k] = [waiter]
+        self.active_count.fetch_add(1)
+        return waiter
+
+    # Unregister `waiter_id` from every key in `keys`.
+    pub fn unregister(waiter_id: Int, keys: List[Bytes]):
+        uniq := dedup_keys(keys)
+        mut removed_any := false
+        locked self.mu:
+            for k in uniq:
+                if let q = self.waiters.get(k):
+                    for w, i in q:
+                        if w.id == waiter_id:
+                            q.remove(i)
+                            removed_any = true
+                            break
+                    if q.is_empty():
+                        self.waiters.remove(k)
+        if removed_any:
+            self.active_count.fetch_sub(1)
+
+    # Wake waiters blocked on `key` (no-op when `active_count == 0`).
+    pub fn notify_key(key: Bytes):
+        if self.active_count.load() == 0:
+            return
+        mut chans: List[Channel[Bool]] := []
+        locked self.mu:
+            if let q = self.waiters.get(key):
+                for w in q:
+                    chans.push(w.notify)
+        for ch in chans:
+            ch.try_send(true)
+
+# Optimistic-concurrency version table for `WATCH` / `UNWATCH` / `EXEC`.
+pub struct WatchTracker:
+    frozen active_watches: AtomicInt
+    guard mu:
+        versions: Map[Bytes, Int]
+        ref_counts: Map[Bytes, Int]
+        mut next_ver: Int
+
+# Create an empty `WatchTracker`.
+pub fn new_watch_tracker() -> WatchTracker:
+    return WatchTracker(
+        active_watches: AtomicInt(0),
+        versions: {},
+        ref_counts: {},
+        next_ver: 1
+    )
+
+impl WatchTracker:
+    # Fast lock-free check whether any client is currently watching any key.
+    pub fn has_watches() -> Bool:
+        return self.active_watches.load() > 0
+
+    # Begin watching `key` and return its current version stamp.
+    pub fn watch_key(key: Bytes) -> Int:
+        mut ver := 0
+        locked self.mu:
+            cur_ref := self.ref_counts.get(key).unwrap_or(0)
+            self.ref_counts[key] = cur_ref + 1
+            if let v = self.versions.get(key):
+                ver = v
+            else:
+                ver = self.next_ver
+                self.next_ver += 1
+                self.versions[key] = ver
+        self.active_watches.fetch_add(1)
+        return ver
+
+    # Release watches for every key in `keys`.
+    pub fn unwatch_keys(keys: List[Bytes]):
+        if keys.is_empty():
+            return
+        mut released := 0
+        locked self.mu:
+            for k in keys:
+                if let cnt = self.ref_counts.get(k):
+                    if cnt <= 1:
+                        self.ref_counts.remove(k)
+                        self.versions.remove(k)
+                    else:
+                        self.ref_counts[k] = cnt - 1
+                    released += 1
+        if released > 0:
+            self.active_watches.fetch_sub(released)
+
+    # Record a mutation to `key`, invalidating any active `WATCH` on it.
+    pub fn touch_key(key: Bytes):
+        if self.active_watches.load() == 0:
+            return
+        locked self.mu:
+            if self.ref_counts.contains_key(key):
+                self.versions[key] = self.next_ver
+                self.next_ver += 1
+
+    # Record a mutation to `buf[ks..ke]`, invalidating any active `WATCH` on it.
+    pub fn touch_range(buf: Bytes, ks: Int, ke: Int):
+        if self.active_watches.load() == 0:
+            return
+        key := buf.slice(ks, ke)
+        locked self.mu:
+            if self.ref_counts.contains_key(key):
+                self.versions[key] = self.next_ver
+                self.next_ver += 1
+
+    # Invalidate every currently watched key (used by `FLUSHDB` / `FLUSHALL`).
+    pub fn touch_all():
+        if self.active_watches.load() == 0:
+            return
+        locked self.mu:
+            for k in self.ref_counts.keys():
+                self.versions[k] = self.next_ver
+                self.next_ver += 1
+
+    # Return `true` if any watched key changed since its snapshot version in `watched`.
+    pub fn is_dirty(watched: Map[Bytes, Int]) -> Bool:
+        if watched.is_empty():
+            return false
+        locked self.mu:
+            for k, snap_ver in watched:
+                cur_ver := self.versions.get(k).unwrap_or(-1)
+                if cur_ver != snap_ver:
+                    return true
+        return false
+
+test "blocking broker wakes waiters and watch tracker detects concurrent writes":
+    bb := new_blocking_broker()
+    assert(not bb.has_waiters())
+    k1 := bytes.from_string_utf8("queue:1")
+    w := bb.register([k1, k1])
+    assert(bb.has_waiters())
+    bb.notify_key(k1)
+    assert(w.notify.try_recv().unwrap_or(false))
+    bb.unregister(w.id, [k1])
+    assert(not bb.has_waiters())
+
+    wt := new_watch_tracker()
+    assert(not wt.has_watches())
+    v0 := wt.watch_key(k1)
+    mut snap: Map[Bytes, Int] := {}
+    snap[k1] = v0
+    assert(not wt.is_dirty(snap))
+    wt.touch_key(k1)
+    assert(wt.is_dirty(snap))
+    wt.unwatch_keys([k1])
+    assert(not wt.has_watches())

@@ -6,7 +6,9 @@
 # `PFCOUNT`, `PFMERGE`, `RENAME`, `COPY`, `SCAN`, `KEYS`) acquire at most one
 # shard lock at a time to guarantee freedom from lock-order deadlocks (`E311`).
 
+import acl as acl
 import bitmap as bitmap
+import blocking as blocking
 import command as command
 import crypto_store as crypto
 import hash_val as hv
@@ -23,6 +25,7 @@ import std.time as time
 import sys as sys
 import zset as zs
 from bitmap import BitOpKind
+from blocking import BlockingBroker, WatchTracker
 from command import Command, SetCondition, SetExpire
 from crypto_store import EncryptionKey
 from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, SetOutcome
@@ -31,8 +34,8 @@ from persistence import FsyncPolicy, PersistenceConfig
 from std.bytes import ByteBuffer
 from zset import ScoredMember
 
-# Total number of commands implemented in Phase 1 + Phase 2 + Phase 3.
-pub COMMAND_COUNT := 98
+# Total number of commands implemented in Phases 1–4.
+pub COMMAND_COUNT := 136
 
 # Flush threshold for waking the per-shard background AOF writer (64 KiB).
 AOF_WAKE_BYTES := 65536
@@ -80,6 +83,10 @@ pub struct Engine:
     frozen fsync_policy: FsyncPolicy
     frozen encrypted: Bool
     frozen save_interval_secs: Int
+    # FIFO waiter registry for `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX`.
+    pub frozen blocking: BlockingBroker
+    # Optimistic-concurrency key version tracker for `WATCH`/`EXEC`.
+    pub frozen watches: WatchTracker
     guard persist_mu:
         mut lock_fd: Int
         mut master_key: EncryptionKey?
@@ -444,6 +451,8 @@ pub fn new_engine_with_persistence(
         fsync_policy: pcfg.fsync_policy,
         encrypted: pcfg.encryption_key != none,
         save_interval_secs: pcfg.save_interval_secs,
+        blocking: blocking.new_blocking_broker(),
+        watches: blocking.new_watch_tracker(),
         lock_fd: lock_fd,
         master_key: owned_key,
         last_save_unix: 0,
@@ -466,6 +475,8 @@ pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -
         fsync_policy: FsyncPolicy.EverySec,
         encrypted: false,
         save_interval_secs: 0,
+        blocking: blocking.new_blocking_broker(),
+        watches: blocking.new_watch_tracker(),
         lock_fd: -1,
         master_key: none,
         last_save_unix: 0,
@@ -506,6 +517,72 @@ impl Engine:
     pub fn shard_count() -> Int:
         return self.shard_count
 
+    # Server uptime in whole seconds.
+    pub fn uptime_secs() -> Int:
+        return max(0, (time.mono_millis() - self.started_at_ms) / 1000)
+
+    # Configured maximum memory in bytes (`0` = unlimited).
+    pub fn configured_max_memory() -> Int:
+        return self.max_memory
+
+    # True when a `--data-dir` is configured.
+    pub fn persistence_enabled() -> Bool:
+        return not self.data_dir.is_empty()
+
+    # True when append-only file durability is enabled.
+    pub fn is_aof_enabled() -> Bool:
+        return self.aof_enabled
+
+    # Current `appendfsync` policy name (`always`, `everysec`, `no`).
+    pub fn fsync_policy_str() -> String:
+        return persist.fsync_policy_name(self.fsync_policy)
+
+    # Try popping one list element from the first non-empty key in `keys` (`BLPOP`/`BRPOP`).
+    pub fn try_lpop_keys(keys: List[Bytes], left: Bool) -> (Bytes, Bytes)?!:
+        for key in keys:
+            shard := self.shard_for(key)
+            mut res: List[Bytes]! := []
+            mut pending_len := 0
+            locked shard.mu:
+                res = shard.store.list_pop(key, 1, left)
+                if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                    rec := if left: AofRecord.LPop(key) else: AofRecord.RPop(key)
+                    pending_len = aof_encode_and_append(
+                        shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec
+                    )
+            if res.is_err:
+                fail res.err
+            if not res.ok.is_empty():
+                if self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
+                if self.watches.has_watches():
+                    self.watches.touch_key(key)
+                return (key, res.ok[0])
+        return none
+
+    # Try popping one sorted-set element from the first non-empty key in `keys` (`BZPOPMIN`/`BZPOPMAX`).
+    pub fn try_zpop_keys(keys: List[Bytes], is_max: Bool) -> (Bytes, ScoredMember)?!:
+        for key in keys:
+            shard := self.shard_for(key)
+            mut res: List[ScoredMember]! := []
+            mut pending_len := 0
+            locked shard.mu:
+                res = shard.store.zpop(key, 1, is_max)
+                if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                    pending_len = aof_encode_and_append(
+                        shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged,
+                        AofRecord.ZRem(key, [res.ok[0].member])
+                    )
+            if res.is_err:
+                fail res.err
+            if not res.ok.is_empty():
+                if self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
+                if self.watches.has_watches():
+                    self.watches.touch_key(key)
+                return (key, res.ok[0])
+        return none
+
     fn shard_for(key: Bytes) -> Shard:
         return self.shards[slots.shard_for_key(key, self.shard_count)]
 
@@ -545,6 +622,8 @@ impl Engine:
                 pending_len = shard.aof_pending.len()
         if rc == 0 and self.aof_enabled:
             notify_aof(shard, self.aof_always, pending_len)
+        if rc == 0 and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
         return rc
 
     # Hot-path single-key DEL for `buf[ks..ke]`.
@@ -563,6 +642,8 @@ impl Engine:
                 pending_len = shard.aof_pending.len()
         if removed > 0 and self.aof_enabled:
             notify_aof(shard, self.aof_always, pending_len)
+        if removed > 0 and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
         return removed
 
     # Hot-path single-key INCR/DECR for `buf[ks..ke]`.
@@ -581,6 +662,8 @@ impl Engine:
                 pending_len = shard.aof_pending.len()
         if res.is_ok and self.aof_enabled:
             notify_aof(shard, self.aof_always, pending_len)
+        if res.is_ok and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
         return res!
 
     # Hot-path single-element LPUSH/RPUSH for `buf[ks..ke]`.
@@ -599,6 +682,10 @@ impl Engine:
                 pending_len = shard.aof_pending.len()
         if res.is_ok and self.aof_enabled:
             notify_aof(shard, self.aof_always, pending_len)
+        if res.is_ok and self.blocking.has_waiters():
+            self.blocking.notify_key(buf.slice(ks_start, ks_end))
+        if res.is_ok and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
         return res!
 
     # Hot-path zero-alloc HGET for `buf[ks..ke]` / `buf[fs..fe]`.
@@ -625,6 +712,8 @@ impl Engine:
                 pending_len = shard.aof_pending.len()
         if res.is_ok and self.aof_enabled:
             notify_aof(shard, self.aof_always, pending_len)
+        if res.is_ok and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
         return res!
 
     # Hot-path single-member SADD for `buf[ks..ke]`, `buf[ms..me]`.
@@ -643,6 +732,8 @@ impl Engine:
                 pending_len = shard.aof_pending.len()
         if res.is_ok and res.ok > 0 and self.aof_enabled:
             notify_aof(shard, self.aof_always, pending_len)
+        if res.is_ok and res.ok > 0 and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
         return res!
 
     # Hot-path single-member ZADD for `buf[ks..ke]`, `score`, `buf[ms..me]`.
@@ -661,6 +752,10 @@ impl Engine:
                 pending_len = shard.aof_pending.len()
         if res.is_ok and self.aof_enabled:
             notify_aof(shard, self.aof_always, pending_len)
+        if res.is_ok and self.blocking.has_waiters():
+            self.blocking.notify_key(buf.slice(ks_start, ks_end))
+        if res.is_ok and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
         return res!
 
     # Total key count across all shards.
@@ -683,6 +778,8 @@ impl Engine:
                     )
             if self.aof_enabled:
                 notify_aof(shard, self.aof_always, pending_len)
+        if self.watches.has_watches():
+            self.watches.touch_all()
 
     fn clone_master_key() -> EncryptionKey?!:
         mut out: EncryptionKey? := none
@@ -970,6 +1067,8 @@ impl Engine:
                             pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, push_rec)
             if moved != none and self.aof_enabled:
                 notify_aof(shard, self.aof_always, pending_len)
+            if moved != none and self.blocking.has_waiters():
+                self.blocking.notify_key(dst)
             if err_msg != "":
                 resp.write_error(out, err_msg)
             elif let v = moved:
@@ -1015,6 +1114,8 @@ impl Engine:
             return
         if self.aof_enabled:
             notify_aof(d_shard, self.aof_always, d_pending)
+        if self.blocking.has_waiters():
+            self.blocking.notify_key(dst)
         resp.write_bulk(out, elem)
 
     fn exec_smove(src: Bytes, dst: Bytes, member: Bytes, out: ByteBuffer):
@@ -1665,6 +1766,8 @@ impl Engine:
                         pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LPush(key, vals))
                 if res.is_ok and self.aof_enabled:
                     notify_aof(shard, self.aof_always, pending_len)
+                if res.is_ok and self.blocking.has_waiters():
+                    self.blocking.notify_key(key)
                 write_int_result(out, res)
             Command.RPush(key, vals) =>
                 shard := self.shard_for(key)
@@ -1676,6 +1779,8 @@ impl Engine:
                         pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.RPush(key, vals))
                 if res.is_ok and self.aof_enabled:
                     notify_aof(shard, self.aof_always, pending_len)
+                if res.is_ok and self.blocking.has_waiters():
+                    self.blocking.notify_key(key)
                 write_int_result(out, res)
             Command.LPop(key, cnt) =>
                 shard := self.shard_for(key)
@@ -2110,6 +2215,8 @@ impl Engine:
                                 pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, actual_scores, actual_members))
                 if logged and self.aof_enabled:
                     notify_aof(shard, self.aof_always, pending_len)
+                if res.is_ok and self.blocking.has_waiters():
+                    self.blocking.notify_key(key)
                 write_int_result(out, res)
             Command.ZRem(key, members) =>
                 shard := self.shard_for(key)
@@ -2198,6 +2305,8 @@ impl Engine:
                         pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, [res.ok], [member]))
                 if res.is_ok and self.aof_enabled:
                     notify_aof(shard, self.aof_always, pending_len)
+                if res.is_ok and self.blocking.has_waiters():
+                    self.blocking.notify_key(key)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -2340,9 +2449,23 @@ impl Engine:
                     resp.write_simple(out, res.ok)
             Command.LastSave =>
                 resp.write_integer(out, self.last_save_secs())
+            Command.Time =>
+                now_ms := time.now()
+                secs := now_ms / 1000
+                usec := (now_ms % 1000) * 1000
+                resp.write_array_header(out, 2)
+                resp.write_bulk_str(out, secs.to_string())
+                resp.write_bulk_str(out, usec.to_string())
             Command.Quit =>
                 resp.write_ok(out)
                 return false
+            _ =>
+                resp.write_error(out, "ERR command requires connection context")
+        if self.watches.has_watches():
+            (_, cats) := command.command_meta(cmd)
+            if bit_and(cats, acl.CAT_WRITE) != 0:
+                for k in command.command_keys(cmd):
+                    self.watches.touch_key(k)
         return true
 
 test "engine routes Phase 1 and Phase 2 commands across shards":

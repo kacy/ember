@@ -1,22 +1,29 @@
-# Pipelined RESP3 TCP server with zero-alloc hot path and graceful shutdown.
-#
-# Hot commands (`GET`, `SET k v`, `DEL k`, `INCR k`, `DECR k`, `PING`, `DBSIZE`)
-# are scanned directly off the socket buffer into stack spans with zero Frame or
-# Command allocation. All other commands and inline requests fall through to the
-# full RESP3 parser and typed command executor.
+# Pipelined RESP3 TCP + TLS/mTLS server with zero-alloc hot path, Pub/Sub,
+# `MULTI`/`EXEC`/`WATCH` transactions, blocking pops, ACLs, `SLOWLOG`, `MONITOR`,
+# `CLIENT` management, Prometheus `/metrics` + `/health`, and graceful shutdown.
 
+import acl as acl
 import command as command
 import engine as eng
+import hash_val as hv
 import keyspace as ks
+import observability as obs
 import persistence as persist
+import pubsub as pubsub
 import resp as resp
+import server_cmds as scmds
 import std.bytes as bytes
 import std.net.tcp as tcp
+import std.net.tls as tls
 import std.shutdown as shutdown
+import std.time as time
+from command import Command
 from engine import Engine
 from keyspace import EvictionPolicy
 from persistence import PersistenceConfig
+from pubsub import PubSubEvent, Subscriber
 from resp import ParseResult
+from server_cmds import ServerContext
 from std.bytes import ByteBuffer
 
 # Initial socket read size (small for low P=1 allocation overhead, adapts up on pipelines).
@@ -25,16 +32,13 @@ MIN_READ_CHUNK := 16384
 # Maximum socket read size when draining large pipelines or large bulk payloads (256 KiB).
 MAX_READ_CHUNK := 262144
 
-# Flush pipelined replies early once the output buffer exceeds 1 MiB.
-OUTPUT_FLUSH_BYTES := 1048576
-
 # Maximum retained connection read buffer before rejecting an abusive client (64 MiB).
 MAX_CONN_READ_BUF := 67108864
 
 # Active expiration tick interval (100 ms, matching Redis hz=10).
 EXPIRY_TICK_MS := 100
 
-# Configuration for the Ember TCP server.
+# Configuration for the Ember TCP/TLS server.
 pub struct ServerConfig:
     pub host: String
     pub port: Int
@@ -45,6 +49,17 @@ pub struct ServerConfig:
     pub read_timeout_ms: Int
     pub write_timeout_ms: Int
     pub persistence: PersistenceConfig
+    pub requirepass: String
+    pub acl_file: String
+    pub protected_mode: Bool
+    pub slowlog_threshold_us: Int
+    pub slowlog_max_len: Int
+    pub metrics_port: Int
+    pub tls_port: Int
+    pub tls_cert_file: String
+    pub tls_key_file: String
+    pub tls_ca_cert_file: String
+    pub tls_auth_clients: Bool
 
 # Return a sensible default server configuration.
 pub fn default_config() -> ServerConfig:
@@ -57,8 +72,67 @@ pub fn default_config() -> ServerConfig:
         max_clients: 10000,
         read_timeout_ms: 0,
         write_timeout_ms: 300000,
-        persistence: persist.disabled_config()
+        persistence: persist.disabled_config(),
+        requirepass: "",
+        acl_file: "",
+        protected_mode: true,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false
     )
+
+# Per-connection session state (owned solely by that connection's green task).
+struct ConnState:
+    id: Int
+    addr: String
+    is_tls: Bool
+    kill_flag: AtomicInt
+    mut name: String
+    mut username: String
+    mut authenticated: Bool
+    mut fast_all_allowed: Bool
+    mut acl_epoch: Int
+    mut in_multi: Bool
+    mut tx_dirty: Bool
+    tx_queue: List[Command]
+    watched: Map[Bytes, Int]
+    mut enter_monitor: Bool
+    mut enter_pubsub: Bool
+    mut pending_sub_cmds: List[Command]
+
+fn new_conn_state(ctx: ServerContext, id: Int, addr: String, is_tls: Bool, kill_flag: AtomicInt) -> ConnState:
+    (auth_ok, fast_all, ep) := ctx.acl.initial_session()
+    return ConnState(
+        id: id,
+        addr: addr,
+        is_tls: is_tls,
+        kill_flag: kill_flag,
+        name: "",
+        username: "default",
+        authenticated: auth_ok,
+        fast_all_allowed: fast_all,
+        acl_epoch: ep,
+        in_multi: false,
+        tx_dirty: false,
+        tx_queue: [],
+        watched: {},
+        enter_monitor: false,
+        enter_pubsub: false,
+        pending_sub_cmds: []
+    )
+
+fn release_watches(ctx: ServerContext, conn: ConnState):
+    if not conn.watched.is_empty():
+        ctx.engine.watches.unwatch_keys(conn.watched.keys())
+        conn.watched.clear()
+
+fn is_loopback_addr(addr: String) -> Bool:
+    return addr.starts_with("127.") or addr.starts_with("::1") or addr.starts_with("[::1]") or addr == "localhost" or addr.is_empty()
 
 # Uppercase a single ASCII byte.
 fn to_upper(b: Int) -> Int:
@@ -126,8 +200,6 @@ fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
     return 0
 
 # Fast zero-alloc decimal/integer float parse for common ZADD scores (up to 15 digits).
-# Returns `(true, value)` on success, or `(false, 0.0)` to fall back to the general parser
-# (e.g. scientific notation, inf, flags like NX/XX/GT/LT/CH, or long decimals).
 fn parse_simple_float(buf: Bytes, start: Int, end: Int) -> (Bool, Float):
     if start >= end or end - start > 18:
         return (false, 0.0)
@@ -189,16 +261,350 @@ fn scan_small_len(buf: Bytes, start: Int, end: Int, max_val: Int) -> Int:
         i += 1
     return val
 
-# Process every complete request in `buf[0..n]`, writing RESP replies into `out`.
+# Execute a blocking list pop (`BLPOP`/`BRPOP`) without holding any lock while waiting.
+fn exec_blocking_list_pop(
+    ctx: ServerContext,
+    conn: ConnState,
+    keys: List[Bytes],
+    timeout_ms: Int,
+    left: Bool,
+    in_tx: Bool,
+    out: ByteBuffer
+):
+    first := ctx.engine.try_lpop_keys(keys, left)
+    if first.is_err:
+        resp.write_error(out, first.err)
+        return
+    if let hit = first.ok:
+        (k, v) := hit
+        resp.write_array_header(out, 2)
+        resp.write_bulk(out, k)
+        resp.write_bulk(out, v)
+        return
+    if in_tx:
+        resp.write_null(out)
+        return
+    waiter := ctx.engine.blocking.register(keys)
+    defer ctx.engine.blocking.unregister(waiter.id, keys)
+    deadline := if timeout_ms > 0: time.mono_millis() + timeout_ms else: 0
+    while not shutdown.requested() and conn.kill_flag.load() == 0:
+        retry := ctx.engine.try_lpop_keys(keys, left)
+        if retry.is_err:
+            resp.write_error(out, retry.err)
+            return
+        if let hit = retry.ok:
+            (k, v) := hit
+            resp.write_array_header(out, 2)
+            resp.write_bulk(out, k)
+            resp.write_bulk(out, v)
+            return
+        mut step := 100
+        if deadline > 0:
+            rem := deadline - time.mono_millis()
+            if rem <= 0:
+                resp.write_null(out)
+                return
+            step = min(rem, 100)
+        select:
+            _ := waiter.notify.recv() =>
+                step = step
+            timeout step =>
+                step = step
+    resp.write_null(out)
+
+# Execute a blocking sorted-set pop (`BZPOPMIN`/`BZPOPMAX`) without holding any lock while waiting.
+fn exec_blocking_zpop(
+    ctx: ServerContext,
+    conn: ConnState,
+    keys: List[Bytes],
+    timeout_ms: Int,
+    is_max: Bool,
+    in_tx: Bool,
+    out: ByteBuffer
+):
+    first := ctx.engine.try_zpop_keys(keys, is_max)
+    if first.is_err:
+        resp.write_error(out, first.err)
+        return
+    if let hit = first.ok:
+        (k, sm) := hit
+        resp.write_array_header(out, 3)
+        resp.write_bulk(out, k)
+        resp.write_bulk(out, sm.member)
+        resp.write_bulk_str(out, hv.format_float(sm.score))
+        return
+    if in_tx:
+        resp.write_null(out)
+        return
+    waiter := ctx.engine.blocking.register(keys)
+    defer ctx.engine.blocking.unregister(waiter.id, keys)
+    deadline := if timeout_ms > 0: time.mono_millis() + timeout_ms else: 0
+    while not shutdown.requested() and conn.kill_flag.load() == 0:
+        retry := ctx.engine.try_zpop_keys(keys, is_max)
+        if retry.is_err:
+            resp.write_error(out, retry.err)
+            return
+        if let hit = retry.ok:
+            (k, sm) := hit
+            resp.write_array_header(out, 3)
+            resp.write_bulk(out, k)
+            resp.write_bulk(out, sm.member)
+            resp.write_bulk_str(out, hv.format_float(sm.score))
+            return
+        mut step := 100
+        if deadline > 0:
+            rem := deadline - time.mono_millis()
+            if rem <= 0:
+                resp.write_null(out)
+                return
+            step = min(rem, 100)
+        select:
+            _ := waiter.notify.recv() =>
+                step = step
+            timeout step =>
+                step = step
+    resp.write_null(out)
+
+# Check ACL authorization for `cmd` on `conn`; writes error and returns `false` on denial.
+fn check_conn_acl(ctx: ServerContext, conn: ConnState, cmd: Command, context: String, out: ByteBuffer) -> Bool:
+    match cmd:
+        Command.Auth(_, _) | Command.Quit =>
+            return true
+        Command.AclWhoAmI =>
+            if not conn.authenticated:
+                resp.write_error(out, "NOAUTH Authentication required.")
+                return false
+            return true
+        _ =>
+            if not conn.authenticated:
+                resp.write_error(out, "NOAUTH Authentication required.")
+                return false
+    cur_ep := ctx.acl.global_epoch.load()
+    if conn.fast_all_allowed and conn.acl_epoch == cur_ep:
+        return true
+    (cname, cats) := command.command_meta(cmd)
+    keys := command.command_keys(cmd)
+    (chs, is_pat) := command.command_channels(cmd)
+    res := ctx.acl.check_permission(conn.username, cname, cats, keys, chs, is_pat)
+    conn.acl_epoch = res.epoch
+    conn.fast_all_allowed = res.fast_all_allowed
+    if not res.allowed:
+        cinfo := scmds.format_client_info(conn.id, conn.addr, conn.name, conn.username)
+        ctx.acl.record_denial(res.denial_reason, context, res.denial_object, conn.username, cinfo)
+        resp.write_error(out, res.error_msg)
+        return false
+    return true
+
+# Execute one already-authorized command (either top-level or inside `EXEC`).
+# Returns `false` when the client sent `QUIT`.
+fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx: Bool, out: ByteBuffer) -> Bool:
+    match cmd:
+        Command.Auth(user_opt, password) =>
+            uname := user_opt.unwrap_or("default")
+            (ok, fast_all, ep) := ctx.acl.authenticate(uname, password)
+            if ok:
+                conn.username = uname
+                conn.authenticated = true
+                conn.fast_all_allowed = fast_all
+                conn.acl_epoch = ep
+                ctx.clients.set_user(conn.id, uname)
+                resp.write_ok(out)
+            else:
+                cinfo := scmds.format_client_info(conn.id, conn.addr, conn.name, uname)
+                ctx.acl.record_denial("auth", if in_tx: "multi" else: "toplevel", "AUTH", uname, cinfo)
+                resp.write_error(out, "WRONGPASS invalid username-password pair or user is disabled.")
+            return true
+        Command.Watch(keys) =>
+            if conn.in_multi or in_tx:
+                resp.write_error(out, "ERR WATCH inside MULTI is not allowed")
+                return true
+            for k in keys:
+                if not conn.watched.contains_key(k):
+                    conn.watched[k] = ctx.engine.watches.watch_key(k)
+            resp.write_ok(out)
+            return true
+        Command.Unwatch =>
+            release_watches(ctx, conn)
+            resp.write_ok(out)
+            return true
+        Command.BLPop(keys, tms) =>
+            exec_blocking_list_pop(ctx, conn, keys, tms, true, in_tx, out)
+            return true
+        Command.BRPop(keys, tms) =>
+            exec_blocking_list_pop(ctx, conn, keys, tms, false, in_tx, out)
+            return true
+        Command.BZPopMin(keys, tms) =>
+            exec_blocking_zpop(ctx, conn, keys, tms, false, in_tx, out)
+            return true
+        Command.BZPopMax(keys, tms) =>
+            exec_blocking_zpop(ctx, conn, keys, tms, true, in_tx, out)
+            return true
+        Command.ClientId =>
+            resp.write_integer(out, conn.id)
+            return true
+        Command.ClientGetName =>
+            if conn.name.is_empty():
+                resp.write_null(out)
+            else:
+                resp.write_bulk_str(out, conn.name)
+            return true
+        Command.ClientSetName(cname) =>
+            conn.name = cname
+            ctx.clients.set_name(conn.id, cname)
+            resp.write_ok(out)
+            return true
+        Command.ClientList =>
+            resp.write_bulk_str(out, ctx.clients.format_list())
+            return true
+        Command.ClientKill(addr_opt, id_opt, type_opt, skip_me, legacy_addr) =>
+            if legacy_addr:
+                if let a = addr_opt:
+                    if ctx.clients.kill_by_addr(a):
+                        resp.write_ok(out)
+                    else:
+                        resp.write_error(out, "ERR No such client")
+                else:
+                    resp.write_error(out, "ERR No such client")
+            else:
+                killed := ctx.clients.kill_filtered(conn.id, id_opt, addr_opt, type_opt, skip_me)
+                resp.write_integer(out, killed)
+            return true
+        Command.Monitor =>
+            if in_tx:
+                resp.write_error(out, "ERR MONITOR cannot be called inside MULTI")
+                return true
+            conn.enter_monitor = true
+            resp.write_ok(out)
+            return true
+        Command.Subscribe(_) | Command.PSubscribe(_) | Command.Unsubscribe(_) | Command.PUnsubscribe(_) =>
+            if in_tx:
+                resp.write_error(out, "ERR Pub/Sub commands cannot be called inside MULTI")
+                return true
+            conn.enter_pubsub = true
+            conn.pending_sub_cmds.push(cmd)
+            return true
+        _ =>
+            if scmds.exec_acl_cmd(ctx, conn.username, cmd, out):
+                return true
+            if scmds.exec_admin_cmd(ctx, cmd, out):
+                return true
+            return ctx.engine.execute(cmd, out)
+
+# Dispatch one parsed command with transaction queueing (`MULTI`/`EXEC`/`DISCARD`),
+# ACL authorization, `MONITOR` broadcast, and `SLOWLOG` timing.
+fn dispatch_conn_command(
+    ctx: ServerContext,
+    conn: ConnState,
+    frame: resp.Frame,
+    cmd: Command,
+    out: ByteBuffer
+) -> Bool:
+    if ctx.monitors.has_monitors():
+        ctx.monitors.publish(conn.addr, command.frame_args_for_log(frame))
+    ctx.clients.total_commands.fetch_add(1)
+    (cname, _) := command.command_meta(cmd)
+    ctx.clients.set_last_cmd(conn.id, cname)
+
+    if conn.in_multi:
+        match cmd:
+            Command.Multi =>
+                resp.write_error(out, "ERR MULTI calls can not be nested")
+                return true
+            Command.Watch(_) =>
+                resp.write_error(out, "ERR WATCH inside MULTI is not allowed")
+                return true
+            Command.Discard =>
+                conn.in_multi = false
+                conn.tx_dirty = false
+                conn.tx_queue.clear()
+                release_watches(ctx, conn)
+                ctx.clients.set_flags(conn.id, "N")
+                resp.write_ok(out)
+                return true
+            Command.Exec =>
+                conn.in_multi = false
+                ctx.clients.set_flags(conn.id, "N")
+                dirty_watch := ctx.engine.watches.is_dirty(conn.watched)
+                release_watches(ctx, conn)
+                if conn.tx_dirty:
+                    conn.tx_dirty = false
+                    conn.tx_queue.clear()
+                    resp.write_error(out, "EXECABORT Transaction discarded because of previous errors.")
+                    return true
+                if dirty_watch:
+                    conn.tx_queue.clear()
+                    resp.write_null(out)
+                    return true
+                queued := conn.tx_queue.copy()
+                conn.tx_queue.clear()
+                resp.write_array_header(out, queued.len())
+                mut keep_open := true
+                for qcmd in queued:
+                    if not check_conn_acl(ctx, conn, qcmd, "multi", out):
+                        continue
+                    if not exec_authorized_cmd(ctx, conn, qcmd, true, out):
+                        keep_open = false
+                return keep_open
+            _ =>
+                if not check_conn_acl(ctx, conn, cmd, "multi", out):
+                    conn.tx_dirty = true
+                    return true
+                conn.tx_queue.push(cmd)
+                resp.write_simple(out, "QUEUED")
+                return true
+
+    match cmd:
+        Command.Multi =>
+            if not check_conn_acl(ctx, conn, cmd, "toplevel", out):
+                return true
+            conn.in_multi = true
+            conn.tx_dirty = false
+            conn.tx_queue.clear()
+            ctx.clients.set_flags(conn.id, "x")
+            resp.write_ok(out)
+            return true
+        Command.Exec =>
+            resp.write_error(out, "ERR EXEC without MULTI")
+            return true
+        Command.Discard =>
+            resp.write_error(out, "ERR DISCARD without MULTI")
+            return true
+        _ =>
+            if not check_conn_acl(ctx, conn, cmd, "toplevel", out):
+                return true
+            sl_on := ctx.slowlog.is_enabled()
+            t0 := if sl_on: time.mono_nanos() else: 0
+            keep := exec_authorized_cmd(ctx, conn, cmd, false, out)
+            if sl_on:
+                elapsed_us := (time.mono_nanos() - t0) / 1000
+                if elapsed_us >= ctx.slowlog.threshold():
+                    ctx.slowlog.maybe_record(elapsed_us, command.frame_args_for_log(frame))
+            return keep
+
+# Process every complete request in `buf[0..n]` on a connection, writing RESP replies into `out`.
 # Returns:
 #   >= 0  bytes consumed from `buf`
 #   -1    fatal protocol framing error (an `-ERR` reply has been appended to `out`)
 #   -2    client sent `QUIT` (an `+OK` reply has been appended to `out`)
-pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> Int:
+fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, out: ByteBuffer) -> Int:
+    engine := ctx.engine
+    mut can_fast := (
+        conn.authenticated
+        and conn.fast_all_allowed
+        and conn.acl_epoch == ctx.acl.global_epoch.load()
+        and not conn.in_multi
+        and not ctx.monitors.has_monitors()
+        and ctx.slowlog.threshold() != 0
+    )
+    sl_thresh := ctx.slowlog.threshold()
+    batch_t0 := if can_fast and sl_thresh > 0: time.mono_nanos() else: 0
+    mut fast_ops := 0
     mut pos := 0
     while pos < n:
-        # Fast path: 1..=3 element multibulk array of bulk strings for hot commands.
-        if bytes.get(buf, pos) == 42:
+        if conn.enter_pubsub or conn.enter_monitor:
+            break
+        # Fast path: 1..=4 element multibulk array of bulk strings for hot commands.
+        if can_fast and bytes.get(buf, pos) == 42:
             line_end := resp.find_crlf(buf, pos + 1, n)
             if line_end < 0:
                 if n - pos > resp.MAX_LENGTH_LINE + 2:
@@ -250,6 +656,7 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                             resp.write_null(out)
                         elif rc < 0:
                             resp.write_error(out, ks.WRONGTYPE_ERR)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 2 and argc == 3:
@@ -257,11 +664,13 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                         if engine.set_raw(buf, spans[2], spans[3], val) == 0:
                             resp.write_ok(out)
                         else:
-                            resp.write_error(out, "OOM command not allowed when used memory > 'maxmemory'")
+                            resp.write_error(out, ks.OOM_ERR)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 3 and argc == 2:
                         resp.write_integer(out, engine.del_range(buf, spans[2], spans[3]))
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 4 and argc == 2:
@@ -270,6 +679,7 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                             resp.write_error(out, res.err)
                         else:
                             resp.write_integer(out, res.ok)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 5 and argc == 2:
@@ -278,19 +688,23 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                             resp.write_error(out, res.err)
                         else:
                             resp.write_integer(out, res.ok)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 6:
                         if argc == 1:
                             resp.write_pong(out)
+                            fast_ops += 1
                             pos = cur
                             continue
                         if argc == 2:
                             resp.write_bulk_range(out, buf, spans[2], spans[3])
+                            fast_ops += 1
                             pos = cur
                             continue
                     if kind == 7 and argc == 1:
                         resp.write_integer(out, engine.dbsize())
+                        fast_ops += 1
                         pos = cur
                         continue
                     if (kind == 8 or kind == 9) and argc == 3:
@@ -300,6 +714,7 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                             resp.write_error(out, res.err)
                         else:
                             resp.write_integer(out, res.ok)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 10 and argc == 3:
@@ -308,6 +723,7 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                             resp.write_null(out)
                         elif rc < 0:
                             resp.write_error(out, ks.WRONGTYPE_ERR)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 11 and argc == 3:
@@ -316,6 +732,7 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                             resp.write_error(out, res.err)
                         else:
                             resp.write_integer(out, res.ok)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 12 and argc == 4:
@@ -324,6 +741,7 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                             resp.write_error(out, res.err)
                         else:
                             resp.write_integer(out, res.ok)
+                        fast_ops += 1
                         pos = cur
                         continue
                     if kind == 13 and argc == 4:
@@ -334,10 +752,11 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                                 resp.write_error(out, res.err)
                             else:
                                 resp.write_integer(out, res.ok)
+                            fast_ops += 1
                             pos = cur
                             continue
 
-        # General path: full RESP3 multibulk, inline protocol, and all Phase 1 commands.
+        # General path: full RESP3 multibulk, inline protocol, and all Phase 1–4 commands.
         parsed := resp.parse_request_at(buf, pos, n)
         if parsed.is_err:
             resp.write_error(out, "ERR Protocol error: {parsed.err}")
@@ -346,7 +765,6 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
             ParseResult.Incomplete => break
             ParseResult.Complete(frame, used) =>
                 pos += used
-                # Empty inline line (blank CRLF): silently ignore like Redis.
                 match frame:
                     resp.Frame.Array(items) =>
                         if items.is_empty():
@@ -356,36 +774,337 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                         return -1
                 cmd_res := command.parse_command(frame)
                 if cmd_res.is_err:
+                    if conn.in_multi:
+                        conn.tx_dirty = true
                     resp.write_error(out, cmd_res.err)
                 else:
-                    if not engine.execute(cmd_res.ok, out):
+                    if not dispatch_conn_command(ctx, conn, frame, cmd_res.ok, out):
+                        if fast_ops > 0:
+                            ctx.clients.total_commands.fetch_add(fast_ops)
                         return -2
+                    can_fast = (
+                        conn.authenticated
+                        and conn.fast_all_allowed
+                        and conn.acl_epoch == ctx.acl.global_epoch.load()
+                        and not conn.in_multi
+                        and not ctx.monitors.has_monitors()
+                        and ctx.slowlog.threshold() != 0
+                    )
+    if fast_ops > 0:
+        ctx.clients.total_commands.fetch_add(fast_ops)
+        if batch_t0 > 0:
+            elapsed_us := (time.mono_nanos() - batch_t0) / 1000
+            if elapsed_us >= sl_thresh:
+                ctx.slowlog.maybe_record(elapsed_us, ["PIPELINE", fast_ops.to_string()])
     return pos
 
-fn flush_out(fd: Int, out: ByteBuffer, write_timeout_ms: Int) -> Bool:
-    if out.len() == 0:
+# Process every complete request in `buf[0..n]` on a standalone `engine` (used by unit tests).
+pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> Int:
+    acl_store := acl.new_acl("", "") catch:
+        return -1
+    ctx := ServerContext(
+        engine: engine,
+        pubsub: pubsub.new_broker(),
+        acl: acl_store,
+        slowlog: obs.new_slowlog(-1, 0),
+        monitors: obs.new_monitor_broker(),
+        clients: obs.new_client_registry(),
+        protected_mode: false,
+        host: "127.0.0.1",
+        port: 0,
+        tls_port: 0
+    )
+    conn := new_conn_state(ctx, 1, "127.0.0.1:0", false, AtomicInt(0))
+    return process_conn_buffer(ctx, conn, buf, n, out)
+
+fn transport_read(fd: Int, is_tls: Bool, tls_conn: tls.Conn, max_bytes: Int) -> Bytes!:
+    if is_tls:
+        return tls_conn.read_bytes(max_bytes)!
+    return tcp_read_bytes(fd, max_bytes)!
+
+fn transport_write_bytes(fd: Int, is_tls: Bool, tls_conn: tls.Conn, data: Bytes, write_timeout_ms: Int) -> Bool:
+    if data.is_empty():
         return true
+    if is_tls:
+        return (tls_conn.write_all_bytes(data)).is_ok
     if write_timeout_ms > 0:
         tcp.set_write_deadline(fd, write_timeout_ms)
-    wrote := tcp.write_all_bytes(fd, out.take_bytes())
+    wrote := tcp.write_all_bytes(fd, data)
     if write_timeout_ms > 0:
         tcp.set_write_deadline(fd, 0)
     return wrote.is_ok
 
-fn serve_client_loop(fd: Int, engine: Engine, read_timeout_ms: Int, write_timeout_ms: Int) -> Int!:
-    if read_timeout_ms > 0:
+fn flush_out(fd: Int, is_tls: Bool, tls_conn: tls.Conn, out: ByteBuffer, write_timeout_ms: Int) -> Bool:
+    if out.len() == 0:
+        return true
+    return transport_write_bytes(fd, is_tls, tls_conn, out.take_bytes(), write_timeout_ms)
+
+fn write_pubsub_ack(out: ByteBuffer, kind: String, target: Bytes, total_subs: Int):
+    resp.write_array_header(out, 3)
+    resp.write_bulk_str(out, kind)
+    resp.write_bulk(out, target)
+    resp.write_integer(out, total_subs)
+
+fn encode_pubsub_event(ev: PubSubEvent) -> Bytes:
+    buf := bytes.buffer_with_capacity(128)
+    defer buf.free()
+    match ev:
+        PubSubEvent.Message(ch, payload) =>
+            resp.write_array_header(buf, 3)
+            resp.write_bulk_str(buf, "message")
+            resp.write_bulk(buf, ch)
+            resp.write_bulk(buf, payload)
+        PubSubEvent.PMessage(pat, ch, payload) =>
+            resp.write_array_header(buf, 4)
+            resp.write_bulk_str(buf, "pmessage")
+            resp.write_bulk(buf, pat)
+            resp.write_bulk(buf, ch)
+            resp.write_bulk(buf, payload)
+    return buf.take_bytes()
+
+fn run_pubsub_writer(
+    fd: Int,
+    is_tls: Bool,
+    tls_conn: tls.Conn,
+    write_timeout_ms: Int,
+    reply_ch: Channel[Bytes],
+    event_ch: Channel[PubSubEvent],
+    stop_ch: Channel[Bool],
+    done_ch: Channel[Bool]
+) -> Int:
+    while true:
+        select:
+            raw := reply_ch.recv() =>
+                if let b = raw:
+                    if not transport_write_bytes(fd, is_tls, tls_conn, b, write_timeout_ms):
+                        break
+                else:
+                    break
+            ev := event_ch.recv() =>
+                if let e = ev:
+                    if not transport_write_bytes(fd, is_tls, tls_conn, encode_pubsub_event(e), write_timeout_ms):
+                        break
+                else:
+                    break
+            _ := stop_ch.recv() =>
+                while let raw = reply_ch.try_recv():
+                    transport_write_bytes(fd, is_tls, tls_conn, raw, write_timeout_ms)
+                break
+    done_ch.send(true)
+    return 0
+
+fn apply_pubsub_cmd(
+    ctx: ServerContext,
+    conn: ConnState,
+    sub: Subscriber,
+    sub_chs: Set[Bytes],
+    sub_pats: Set[Bytes],
+    cmd: Command,
+    out: ByteBuffer
+) -> Bool:
+    match cmd:
+        Command.Subscribe(chs) =>
+            for ch in chs:
+                if not sub_chs.contains(ch):
+                    ctx.pubsub.subscribe_channel(sub, ch)
+                    sub_chs.add(ch)
+                write_pubsub_ack(out, "subscribe", ch, sub_chs.len() + sub_pats.len())
+            return true
+        Command.PSubscribe(pats) =>
+            for pat in pats:
+                if not sub_pats.contains(pat):
+                    ctx.pubsub.subscribe_pattern(sub, pat)
+                    sub_pats.add(pat)
+                write_pubsub_ack(out, "psubscribe", pat, sub_chs.len() + sub_pats.len())
+            return true
+        Command.Unsubscribe(chs) =>
+            mut targets: List[Bytes] := []
+            if chs.is_empty():
+                for c in sub_chs:
+                    targets.push(c)
+            else:
+                targets = chs
+            if targets.is_empty():
+                resp.write_array_header(out, 3)
+                resp.write_bulk_str(out, "unsubscribe")
+                resp.write_null(out)
+                resp.write_integer(out, sub_chs.len() + sub_pats.len())
+            else:
+                for ch in targets:
+                    if sub_chs.contains(ch):
+                        ctx.pubsub.unsubscribe_channel(sub.id, ch)
+                        sub_chs.remove(ch)
+                    write_pubsub_ack(out, "unsubscribe", ch, sub_chs.len() + sub_pats.len())
+            return true
+        Command.PUnsubscribe(pats) =>
+            mut targets: List[Bytes] := []
+            if pats.is_empty():
+                for p in sub_pats:
+                    targets.push(p)
+            else:
+                targets = pats
+            if targets.is_empty():
+                resp.write_array_header(out, 3)
+                resp.write_bulk_str(out, "punsubscribe")
+                resp.write_null(out)
+                resp.write_integer(out, sub_chs.len() + sub_pats.len())
+            else:
+                for pat in targets:
+                    if sub_pats.contains(pat):
+                        ctx.pubsub.unsubscribe_pattern(sub.id, pat)
+                        sub_pats.remove(pat)
+                    write_pubsub_ack(out, "punsubscribe", pat, sub_chs.len() + sub_pats.len())
+            return true
+        Command.Ping(msg) =>
+            resp.write_array_header(out, 2)
+            resp.write_bulk_str(out, "pong")
+            if let payload = msg:
+                resp.write_bulk(out, payload)
+            else:
+                resp.write_bulk_str(out, "")
+            return true
+        Command.Quit =>
+            resp.write_ok(out)
+            return false
+        _ =>
+            (cname, _) := command.command_meta(cmd)
+            resp.write_error(out, "ERR Can't execute '{cname}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT are allowed in this context")
+            return true
+
+# Run full-duplex Pub/Sub loop until all subscriptions are released or client disconnects.
+# Returns `true` to continue normal command processing, `false` to close the connection.
+fn serve_pubsub_mode(
+    fd: Int,
+    is_tls: Bool,
+    tls_conn: tls.Conn,
+    ctx: ServerContext,
+    conn: ConnState,
+    in_buf: ByteBuffer,
+    write_timeout_ms: Int
+) -> Bool:
+    ctx.clients.set_flags(conn.id, "P")
+    sub := ctx.pubsub.new_subscriber()
+    defer ctx.pubsub.unsubscribe_all(sub.id)
+    mut sub_chs: Set[Bytes] := {}
+    mut sub_pats: Set[Bytes] := {}
+
+    reply_ch := Channel[Bytes](256)
+    stop_ch := Channel[Bool](1)
+    done_ch := Channel[Bool](1)
+    ev_ch := sub.ch
+    spawn run_pubsub_writer(fd, is_tls, tls_conn, write_timeout_ms, reply_ch, ev_ch, stop_ch, done_ch)
+
+    out := bytes.buffer_with_capacity(512)
+    defer out.free()
+    for init_cmd in conn.pending_sub_cmds:
+        apply_pubsub_cmd(ctx, conn, sub, sub_chs, sub_pats, init_cmd, out)
+    conn.pending_sub_cmds.clear()
+    conn.enter_pubsub = false
+    if out.len() > 0:
+        reply_ch.send(out.take_bytes())
+
+    mut keep_conn := true
+    while sub_chs.len() + sub_pats.len() > 0 and not shutdown.requested() and conn.kill_flag.load() == 0:
+        mut work := bytes.empty()
+        if in_buf.len() > 0:
+            work = in_buf.take_bytes()
+        else:
+            chunk := transport_read(fd, is_tls, tls_conn, MIN_READ_CHUNK) catch:
+                keep_conn = false
+                break
+            if chunk.is_empty():
+                keep_conn = false
+                break
+            work = chunk
+        mut pos := 0
+        wlen := work.len()
+        while pos < wlen and sub_chs.len() + sub_pats.len() > 0:
+            parsed := resp.parse_request_at(work, pos, wlen)
+            if parsed.is_err:
+                resp.write_error(out, "ERR Protocol error: {parsed.err}")
+                reply_ch.send(out.take_bytes())
+                keep_conn = false
+                break
+            match parsed.ok:
+                ParseResult.Incomplete =>
+                    break
+                ParseResult.Complete(frame, used) =>
+                    pos += used
+                    cmd_res := command.parse_command(frame)
+                    if cmd_res.is_err:
+                        resp.write_error(out, cmd_res.err)
+                    else:
+                        if check_conn_acl(ctx, conn, cmd_res.ok, "pubsub", out):
+                            if not apply_pubsub_cmd(ctx, conn, sub, sub_chs, sub_pats, cmd_res.ok, out):
+                                keep_conn = false
+                                break
+        if out.len() > 0:
+            reply_ch.send(out.take_bytes())
+        if not keep_conn:
+            break
+        if pos < wlen:
+            in_buf.write_range(work, pos, wlen - pos)
+            if sub_chs.len() + sub_pats.len() > 0:
+                more := transport_read(fd, is_tls, tls_conn, MIN_READ_CHUNK) catch:
+                    keep_conn = false
+                    break
+                if more.is_empty():
+                    keep_conn = false
+                    break
+                in_buf.write(more) catch 0
+
+    stop_ch.send(true)
+    done_ch.recv()
+    ctx.clients.set_flags(conn.id, "N")
+    return keep_conn and conn.kill_flag.load() == 0 and not shutdown.requested()
+
+# Stream live `MONITOR` lines to the client until disconnect, kill, or shutdown.
+fn serve_monitor_mode(
+    fd: Int,
+    is_tls: Bool,
+    tls_conn: tls.Conn,
+    ctx: ServerContext,
+    conn: ConnState,
+    write_timeout_ms: Int
+):
+    ctx.clients.set_flags(conn.id, "O")
+    mon_sub := ctx.monitors.subscribe()
+    defer ctx.monitors.unsubscribe(mon_sub.id)
+    out := bytes.buffer_with_capacity(256)
+    defer out.free()
+    while not shutdown.requested() and conn.kill_flag.load() == 0:
+        select:
+            line := mon_sub.ch.recv() =>
+                if let text = line:
+                    resp.write_simple(out, text)
+                    if not flush_out(fd, is_tls, tls_conn, out, write_timeout_ms):
+                        return
+                else:
+                    return
+            timeout 200 =>
+                out.len()
+
+fn serve_client_loop(
+    fd: Int,
+    is_tls: Bool,
+    tls_conn: tls.Conn,
+    ctx: ServerContext,
+    conn: ConnState,
+    read_timeout_ms: Int,
+    write_timeout_ms: Int
+) -> Int!:
+    if not is_tls and read_timeout_ms > 0:
         tcp.set_timeout(fd, read_timeout_ms)
     in_buf := bytes.buffer_with_capacity(MIN_READ_CHUNK)
     out_buf := bytes.buffer_with_capacity(MIN_READ_CHUNK)
     defer in_buf.free()
     defer out_buf.free()
     mut chunk_size := MIN_READ_CHUNK
-    while true:
-        chunk := tcp_read_bytes(fd, chunk_size)!
+    while not shutdown.requested() and conn.kill_flag.load() == 0:
+        chunk := transport_read(fd, is_tls, tls_conn, chunk_size)!
         clen := chunk.len()
         if clen == 0:
             return 0
-        # Grow read chunk when a pipeline or large bulk fills it; drop back down on small P=1 requests.
         if clen == chunk_size and chunk_size < MAX_READ_CHUNK:
             chunk_size = min(chunk_size * 4, MAX_READ_CHUNK)
         elif clen < MIN_READ_CHUNK / 2 and chunk_size > MIN_READ_CHUNK:
@@ -396,16 +1115,16 @@ fn serve_client_loop(fd: Int, engine: Engine, read_timeout_ms: Int, write_timeou
         if in_buf.len() > 0:
             if in_buf.len() + clen > MAX_CONN_READ_BUF:
                 resp.write_error(out_buf, "ERR max client input buffer exceeded")
-                flush_out(fd, out_buf, write_timeout_ms)
+                flush_out(fd, is_tls, tls_conn, out_buf, write_timeout_ms)
                 return 0
             in_buf.write(chunk) catch 0
             work = in_buf.take_bytes()
             wlen = work.len()
 
-        consumed := process_buffer(engine, work, wlen, out_buf)
-        if engine.aof_always:
-            engine.sync_dirty_aof()
-        if not flush_out(fd, out_buf, write_timeout_ms):
+        consumed := process_conn_buffer(ctx, conn, work, wlen, out_buf)
+        if ctx.engine.aof_always:
+            ctx.engine.sync_dirty_aof()
+        if not flush_out(fd, is_tls, tls_conn, out_buf, write_timeout_ms):
             return 0
         if consumed < 0:
             return 0
@@ -414,13 +1133,78 @@ fn serve_client_loop(fd: Int, engine: Engine, read_timeout_ms: Int, write_timeou
                 return 0
             if not in_buf.write_range(work, consumed, wlen - consumed):
                 return 0
+        if conn.enter_monitor:
+            serve_monitor_mode(fd, is_tls, tls_conn, ctx, conn, write_timeout_ms)
+            return 0
+        if conn.enter_pubsub:
+            if not serve_pubsub_mode(fd, is_tls, tls_conn, ctx, conn, in_buf, write_timeout_ms):
+                return 0
     return 0
 
-fn serve_client(fd: Int, engine: Engine, active: AtomicInt, read_timeout_ms: Int, write_timeout_ms: Int) -> Int:
+fn serve_tcp_client(fd: Int, ctx: ServerContext, read_timeout_ms: Int, write_timeout_ms: Int) -> Int:
     defer shutdown.leave()
-    defer active.fetch_sub(1)
     defer tcp.close(fd)
-    serve_client_loop(fd, engine, read_timeout_ms, write_timeout_ms) catch 0
+    addr := tcp.peer_address(fd)
+    if ctx.protected_mode and ctx.acl.is_default_nopass() and not is_loopback_addr(addr):
+        ctx.clients.rejected_connections.fetch_add(1)
+        tcp.write_all(fd, "-DENIED Ember is running in protected mode because no password is set for the default user.\r\n") catch 0
+        return 0
+    (cid, kill_flag) := ctx.clients.register(addr, "default", false)
+    defer ctx.clients.unregister(cid)
+    conn := new_conn_state(ctx, cid, addr, false, kill_flag)
+    defer release_watches(ctx, conn)
+    serve_client_loop(fd, false, tls.no_conn(), ctx, conn, read_timeout_ms, write_timeout_ms) catch 0
+    return 0
+
+fn serve_tls_client(
+    listener: tls.Listener,
+    fd: Int,
+    ctx: ServerContext,
+    read_timeout_ms: Int,
+    write_timeout_ms: Int
+) -> Int:
+    defer shutdown.leave()
+    addr := tcp.peer_address(fd)
+    if ctx.protected_mode and ctx.acl.is_default_nopass() and not is_loopback_addr(addr):
+        ctx.clients.rejected_connections.fetch_add(1)
+        tcp.close(fd)
+        return 0
+    tconn := tls.handshake(listener, fd) catch:
+        return 0
+    defer tconn.close()
+    (cid, kill_flag) := ctx.clients.register(addr, "default", true)
+    defer ctx.clients.unregister(cid)
+    conn := new_conn_state(ctx, cid, addr, true, kill_flag)
+    defer release_watches(ctx, conn)
+    serve_client_loop(tconn.socket(), true, tconn, ctx, conn, read_timeout_ms, write_timeout_ms) catch 0
+    return 0
+
+fn run_tls_accept_loop(
+    listener: tls.Listener,
+    ctx: ServerContext,
+    max_clients: Int,
+    read_timeout_ms: Int,
+    write_timeout_ms: Int
+) -> Int:
+    defer tls.release_listener_config(listener)
+    mut failures := 0
+    while not shutdown.requested():
+        accepted := tls.accept_socket(listener)
+        if accepted.is_err:
+            if shutdown.requested():
+                break
+            failures += 1
+            tcp.back_off_after_accept_failure(failures, accepted.err) catch:
+                break
+            continue
+        failures = 0
+        cfd := accepted.ok
+        if max_clients > 0 and ctx.clients.active_clients.load() >= max_clients:
+            ctx.clients.rejected_connections.fetch_add(1)
+            tcp.close(cfd)
+            continue
+        shutdown.enter()
+        spawn serve_tls_client(listener, cfd, ctx, read_timeout_ms, write_timeout_ms)
     return 0
 
 fn run_expiry_loop(engine: Engine) -> Int:
@@ -433,25 +1217,64 @@ fn run_auto_save_loop(engine: Engine, interval_ms: Int) -> Int:
         engine.start_bgsave() catch ""
     return 0
 
-# Start the Ember TCP server on `cfg.host:cfg.port` and serve until graceful shutdown.
+# Start the Ember server on `cfg.host:cfg.port` (plus optional TLS and HTTP metrics listeners)
+# and serve until graceful shutdown.
 pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
+    acl_store := acl.new_acl(cfg.requirepass, cfg.acl_file)!
     engine := eng.new_engine_with_persistence(cfg.shards, cfg.max_memory, cfg.eviction, cfg.persistence)!
     listener := tcp.listen(cfg.host, cfg.port) catch err:
         engine.shutdown_persistence()
         fail err
     shutdown.register_listener(listener)
     defer shutdown.close_listener(listener)
-    active := AtomicInt(0)
+
+    ctx := ServerContext(
+        engine: engine,
+        pubsub: pubsub.new_broker(),
+        acl: acl_store,
+        slowlog: obs.new_slowlog(cfg.slowlog_threshold_us, cfg.slowlog_max_len),
+        monitors: obs.new_monitor_broker(),
+        clients: obs.new_client_registry(),
+        protected_mode: cfg.protected_mode,
+        host: cfg.host,
+        port: cfg.port,
+        tls_port: cfg.tls_port
+    )
+
+    read_timeout := cfg.read_timeout_ms
+    write_timeout := cfg.write_timeout_ms
+    max_clients := cfg.max_clients
+
+    if cfg.tls_port > 0:
+        mut tcfg := tls.server_config(cfg.tls_cert_file, cfg.tls_key_file) catch err:
+            engine.shutdown_persistence()
+            fail "TLS configuration error: {err}"
+        if not cfg.tls_ca_cert_file.is_empty() and cfg.tls_auth_clients:
+            tcfg = tcfg.require_client_ca_file(cfg.tls_ca_cert_file) catch err:
+                engine.shutdown_persistence()
+                fail "TLS CA configuration error: {err}"
+        tls_listener := tls.listen(cfg.host, cfg.tls_port, tcfg) catch err:
+            engine.shutdown_persistence()
+            fail "TLS listen failed on {cfg.host}:{cfg.tls_port}: {err}"
+        shutdown.register_listener(tls_listener.handle)
+        spawn run_tls_accept_loop(tls_listener, ctx, max_clients, read_timeout, write_timeout)
+
+    if cfg.metrics_port > 0:
+        mhost := cfg.host
+        mport := cfg.metrics_port
+        spawn scmds.run_metrics_server(mhost, mport, ctx)
+
     spawn run_expiry_loop(engine)
     save_interval_ms := cfg.persistence.save_interval_secs * 1000
     if not cfg.persistence.data_dir.is_empty() and save_interval_ms > 0:
         spawn run_auto_save_loop(engine, save_interval_ms)
+
     aof_tag := if cfg.persistence.append_only: persist.fsync_policy_name(cfg.persistence.fsync_policy) else: "off"
     enc_tag := if cfg.persistence.encryption_key != none: "aes-256-gcm" else: "off"
-    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory} aof={aof_tag} encryption={enc_tag}")
-    read_timeout := cfg.read_timeout_ms
-    write_timeout := cfg.write_timeout_ms
-    max_clients := cfg.max_clients
+    tls_tag := if cfg.tls_port > 0: "{cfg.tls_port}" else: "off"
+    met_tag := if cfg.metrics_port > 0: "{cfg.metrics_port}" else: "off"
+    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory} aof={aof_tag} encryption={enc_tag} tls={tls_tag} metrics={met_tag}")
+
     mut failures := 0
     while not shutdown.requested():
         accepted := tcp.accept(listener)
@@ -463,14 +1286,13 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
             continue
         failures = 0
         client_fd := accepted.ok
-        prev := active.fetch_add(1)
-        if max_clients > 0 and prev >= max_clients:
-            active.fetch_sub(1)
+        if max_clients > 0 and ctx.clients.active_clients.load() >= max_clients:
+            ctx.clients.rejected_connections.fetch_add(1)
             tcp.write_all(client_fd, "-ERR max number of clients reached\r\n") catch 0
             tcp.close(client_fd)
             continue
         shutdown.enter()
-        spawn serve_client(client_fd, engine, active, read_timeout, write_timeout)
+        spawn serve_tcp_client(client_fd, ctx, read_timeout, write_timeout)
     shutdown.close_listener(listener)
     shutdown.drain_default()
     engine.shutdown_persistence()
@@ -494,7 +1316,6 @@ test "process_buffer handles pipelined hot path, general commands, partial frame
         "*4\r\n$4\r\nZADD\r\n$1\r\nz\r\n$4\r\n1.50\r\n$2\r\nz1\r\n" +
         "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$2\r\nxy\r\n"
     )
-    # Feed a truncated prefix first to verify partial-frame handling.
     cut := wire.len() - 4
     used1 := process_buffer(engine, wire, cut, out)
     assert(used1 > 0 and used1 < cut)
@@ -510,16 +1331,28 @@ test "process_buffer handles pipelined hot path, general commands, partial frame
     assert_eq(quit_res, -2)
     assert_eq(out.string(), "+OK\r\n")
 
-fn accept_one_for_test(listener: Int, engine: Engine, active: AtomicInt) -> Int:
+fn accept_one_for_test(listener: Int, ctx: ServerContext) -> Int:
     cfd := tcp.accept(listener) catch -1
     if cfd > 0:
         shutdown.enter()
-        serve_client(cfd, engine, active, 5000, 5000)
+        serve_tcp_client(cfd, ctx, 5000, 5000)
     return 0
 
-test "tcp server serves pipelined clients and shuts down cleanly":
+test "tcp server serves pipelined clients, MULTI/EXEC, and shuts down cleanly":
     shutdown.reset()
     engine := eng.new_engine(4, 0, EvictionPolicy.NoEviction)
+    ctx := ServerContext(
+        engine: engine,
+        pubsub: pubsub.new_broker(),
+        acl: acl.new_acl("", "")!,
+        slowlog: obs.new_slowlog(10000, 128),
+        monitors: obs.new_monitor_broker(),
+        clients: obs.new_client_registry(),
+        protected_mode: false,
+        host: "127.0.0.1",
+        port: 0,
+        tls_port: 0
+    )
     mut port := 23790
     mut listener := -1
     for p in 23790..23850:
@@ -530,17 +1363,22 @@ test "tcp server serves pipelined clients and shuts down cleanly":
         break
     assert(listener > 0)
     shutdown.register_listener(listener)
-    active := AtomicInt(0)
 
-    # Accept one client in a background task.
-    srv := spawn accept_one_for_test(listener, engine, active)
+    srv := spawn accept_one_for_test(listener, ctx)
 
     cli := tcp.connect("127.0.0.1", port)!
     defer tcp.close(cli)
     tcp.set_timeout(cli, 5000)
-    tcp.write_all(cli, "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n*1\r\n$4\r\nQUIT\r\n")!
+    tcp.write_all(
+        cli,
+        "*1\r\n$5\r\nMULTI\r\n" +
+        "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n" +
+        "*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n" +
+        "*1\r\n$4\r\nEXEC\r\n" +
+        "*1\r\n$4\r\nQUIT\r\n"
+    )!
     reply := tcp_read_bytes(cli, 4096)!
-    assert_eq(bytes.to_string_utf8(reply)!, "+OK\r\n$3\r\nbar\r\n+OK\r\n")
+    assert_eq(bytes.to_string_utf8(reply)!, "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n$3\r\nbar\r\n+OK\r\n")
     await srv
     shutdown.close_listener(listener)
     shutdown.reset()

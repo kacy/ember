@@ -52,13 +52,13 @@ Proves the architecture, ergonomics, safety, memory footprint, and head-to-head 
 - Byte-for-byte Rust Ember binary wire compatibility (`pith/persist_format.pith`, `pith/crypto_store.pith`, `pith/persistence.pith`): `EAOF` v6/v7 (shard-bound encrypted AOF), `ESNP` v6 snapshots, HKDF-SHA256 per-file subkeys (`info = "ember file key" || bound_header`), AES-256-GCM position-authenticated frames, CRC32 framing + crash-safe torn-tail truncation, `<data_dir>/shards` manifest, and shared `.lock` mutual exclusion.
 - Lock-free zero-alloc AOF staging (`Shard.aof_pending`), dedicated per-shard background writer green tasks (off-lock AES-256-GCM sealing + batched OS CSPRNG nonce pool + group-committed `appendfsync=always`), parallel 16-shard forkless `SAVE`/`BGSAVE`/`BGREWRITEAOF` with T0 `Checkpoint` anchoring, `LASTSAVE`, `INFO persistence`, `--save-interval`, and full bidirectional Rust ↔ Pith encrypted & plaintext binary interop.
 
-### Phase 4 — Pub/Sub, Transactions, Blocking Ops, Security & Observability
-- **Pub/Sub & Keyspace Notifications:** Channel-based broker (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUBLISH`, `PUBSUB`).
-- **Transactions:** Per-connection `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH` with side-table key versions.
-- **Blocking Pops:** `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX` using channels outside shard locks (`E310`-clean).
-- **ACLs & Auth:** Per-user command/key/channel rules, `std.crypto.password` / `std.crypto.subtle` constant-time password checks, `AUTH`, `ACL *`, audit logging.
-- **Observability:** Prometheus `/metrics` & `/health` HTTP server via `std.web` + `std.prometheus`, `SLOWLOG`, `MONITOR`, `CLIENT LIST/KILL/SETNAME`.
-- **TLS:** `std.net.tls` server transport (track mTLS client-cert verification in `language-limitations.md`).
+### Phase 4 — Pub/Sub, Transactions, Blocking Ops, Security & Observability *(Done)*
+- **Pub/Sub (`pubsub.pith`):** Bounded-channel exact & glob pattern broker (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB CHANNELS/NUMSUB/NUMPAT`) with full-duplex push writer over both plain TCP and TLS/mTLS.
+- **Transactions (`blocking.pith`, `server.pith`):** Per-connection `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH` with zero-overhead atomic `WatchTracker`, `EXECABORT` on queued errors, and watched-key optimistic-concurrency abort.
+- **Blocking Pops (`blocking.pith`, `engine.pith`, `server.pith`):** FIFO `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX` with zero blocking under locks (`E310`-clean) and instant wakeup on `LPUSH`/`RPUSH`/`LMOVE`/`ZADD`/`ZINCRBY`.
+- **ACLs & Auth (`acl.pith`, `server_cmds.pith`):** Per-user ordered command/category/key/channel rules, constant-time SHA-256 verification (`std.crypto.subtle`), epoch-cached zero-lock fast path, `AUTH`, `ACL WHOAMI|LIST|USERS|GETUSER|SETUSER|DELUSER|CAT|LOG|SAVE|LOAD`, `--requirepass`, `--requirepass-file`, `--aclfile`, and `--protected-mode`.
+- **Observability (`observability.pith`, `server_cmds.pith`):** `SLOWLOG GET|LEN|RESET`, `MONITOR` streaming with secret redaction, `CLIENT ID|GETNAME|SETNAME|LIST|KILL`, `CONFIG GET|SET`, `TIME`, and Prometheus `/metrics` + JSON `/health` HTTP server (`--metrics-port`).
+- **TLS & mTLS (`server.pith`, `main.pith`):** Full native TLS 1.3/1.2 + mTLS client-certificate verification via `std.net.tls` (`--tls-port`, `--tls-cert-file`, `--tls-key-file`, `--tls-ca-cert-file`, `--tls-auth-clients`), off-loop async handshakes, beating Rust `tokio-rustls` by +47% on TLS GET!
 
 ### Phase 5 — Clustering & Replication
 - **Replication:** Master-replica async streaming (`PSYNC`, replication backlog, `REPLCONF`, `WAIT`, read-only replicas).

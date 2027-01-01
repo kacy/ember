@@ -1,8 +1,10 @@
-# Typed command AST and decoder for Phase 1 + Phase 2 Ember commands (90+ commands).
+# Typed command AST and decoder for Phase 1–4 Ember commands (135+ commands).
 #
 # Decodes parsed RESP arrays into strongly typed commands with Redis-compatible
-# arity checks, option validation, and case-insensitive keyword matching.
+# arity checks, option validation, case-insensitive keyword matching, and ACL
+# metadata extraction (command name, category bitmask, accessed keys & channels).
 
+import acl as acl
 import bitmap as bitmap
 import resp as resp
 import std.bytes as bytes
@@ -145,6 +147,51 @@ pub enum Command:
     PfAdd(Bytes, List[Bytes])
     PfCount(List[Bytes])
     PfMerge(Bytes, List[Bytes])
+    # Pub/Sub
+    Subscribe(List[Bytes])
+    Unsubscribe(List[Bytes])
+    PSubscribe(List[Bytes])
+    PUnsubscribe(List[Bytes])
+    Publish(Bytes, Bytes)
+    PubSubChannels(Bytes?)
+    PubSubNumSub(List[Bytes])
+    PubSubNumPat
+    # Transactions
+    Multi
+    Exec
+    Discard
+    Watch(List[Bytes])
+    Unwatch
+    # Blocking pops (timeout in milliseconds; 0 = wait indefinitely)
+    BLPop(List[Bytes], Int)
+    BRPop(List[Bytes], Int)
+    BZPopMin(List[Bytes], Int)
+    BZPopMax(List[Bytes], Int)
+    # Auth & ACL
+    Auth(String?, String)
+    AclWhoAmI
+    AclList
+    AclUsers
+    AclGetUser(String)
+    AclSetUser(String, List[String])
+    AclDelUser(List[String])
+    AclCat(String?)
+    AclLog(Int?, Bool)
+    AclSave
+    AclLoad
+    # Observability, Clients & Config
+    SlowLogGet(Int?)
+    SlowLogLen
+    SlowLogReset
+    Monitor
+    ClientId
+    ClientGetName
+    ClientSetName(String)
+    ClientList
+    ClientKill(String?, Int?, String?, Bool, Bool)
+    ConfigGet(String)
+    ConfigSet(String, String)
+    Time
 
 fn wrong_arity(name: String) -> String:
     return "ERR wrong number of arguments for '{name}' command"
@@ -222,6 +269,225 @@ fn collect_bytes(items: List[Frame], start: Int) -> List[Bytes]!:
         out.push(frame_bytes(items[i])!)
         i += 1
     return out
+
+fn collect_strings(items: List[Frame], start: Int) -> List[String]!:
+    mut out: List[String] := []
+    mut i := start
+    while i < items.len():
+        out.push(frame_text(items[i])!)
+        i += 1
+    return out
+
+fn parse_timeout_ms(frame: Frame, cmd: String) -> Int!:
+    secs := parse_f64_arg(frame) catch:
+        fail "ERR timeout is not a float or out of range"
+    if secs < 0.0:
+        fail "ERR timeout is negative"
+    if secs == 0.0:
+        return 0
+    if secs > 86400000.0:
+        fail "ERR timeout is out of range for '{cmd}'"
+    ms := (secs * 1000.0).to_int()
+    return if ms <= 0: 1 else: ms
+
+fn parse_bpop_args(items: List[Frame], cmd: String) -> (List[Bytes], Int)!:
+    if items.len() < 3:
+        fail wrong_arity(cmd)
+    last_idx := items.len() - 1
+    timeout_ms := parse_timeout_ms(items[last_idx], cmd)!
+    mut keys: List[Bytes] := []
+    for i in 1..last_idx:
+        keys.push(frame_bytes(items[i])!)
+    return (keys, timeout_ms)
+
+fn parse_acl_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 2:
+        fail wrong_arity("acl")
+    sub := frame_keyword(items[1])!
+    if sub == "WHOAMI":
+        if argc != 2:
+            fail wrong_arity("acl|whoami")
+        return Command.AclWhoAmI
+    if sub == "LIST":
+        if argc != 2:
+            fail wrong_arity("acl|list")
+        return Command.AclList
+    if sub == "USERS":
+        if argc != 2:
+            fail wrong_arity("acl|users")
+        return Command.AclUsers
+    if sub == "GETUSER":
+        if argc != 3:
+            fail wrong_arity("acl|getuser")
+        return Command.AclGetUser(frame_text(items[2])!)
+    if sub == "SETUSER":
+        if argc < 3:
+            fail wrong_arity("acl|setuser")
+        return Command.AclSetUser(frame_text(items[2])!, collect_strings(items, 3)!)
+    if sub == "DELUSER":
+        if argc < 3:
+            fail wrong_arity("acl|deluser")
+        return Command.AclDelUser(collect_strings(items, 2)!)
+    if sub == "CAT":
+        if argc == 2:
+            return Command.AclCat(none)
+        if argc == 3:
+            return Command.AclCat(frame_text(items[2])!)
+        fail wrong_arity("acl|cat")
+    if sub == "LOG":
+        if argc == 2:
+            return Command.AclLog(none, false)
+        if argc == 3:
+            if frame_keyword(items[2])! == "RESET":
+                return Command.AclLog(none, true)
+            cnt := parse_i64_arg(items[2])!
+            if cnt < 0:
+                fail "ERR value is out of range, must be positive"
+            return Command.AclLog(cnt, false)
+        fail wrong_arity("acl|log")
+    if sub == "SAVE":
+        if argc != 2:
+            fail wrong_arity("acl|save")
+        return Command.AclSave
+    if sub == "LOAD":
+        if argc != 2:
+            fail wrong_arity("acl|load")
+        return Command.AclLoad
+    fail "ERR unknown ACL subcommand '{sub}'"
+
+fn is_valid_client_name(name: String) -> Bool:
+    if name.len() > 1024:
+        return false
+    raw := bytes.from_string_utf8(name)
+    for i in 0..raw.len():
+        c := bytes.get(raw, i)
+        if c < 33 or c > 126:
+            return false
+    return true
+
+fn parse_client_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 2:
+        fail wrong_arity("client")
+    sub := frame_keyword(items[1])!
+    if sub == "ID":
+        if argc != 2:
+            fail wrong_arity("client|id")
+        return Command.ClientId
+    if sub == "GETNAME":
+        if argc != 2:
+            fail wrong_arity("client|getname")
+        return Command.ClientGetName
+    if sub == "LIST":
+        if argc != 2:
+            fail wrong_arity("client|list")
+        return Command.ClientList
+    if sub == "SETNAME":
+        if argc != 3:
+            fail wrong_arity("client|setname")
+        cname := frame_text(items[2])!
+        if not is_valid_client_name(cname):
+            fail "ERR Client names cannot contain spaces, newlines or special characters, and are at most 1024 bytes"
+        return Command.ClientSetName(cname)
+    if sub == "KILL":
+        if argc < 3:
+            fail wrong_arity("client|kill")
+        if argc == 3:
+            arg := frame_text(items[2])!
+            up := arg.to_upper()
+            if up == "ID" or up == "ADDR" or up == "TYPE" or up == "SKIPME":
+                fail "ERR syntax error"
+            return Command.ClientKill(arg, none, none, false, true)
+        if (argc - 2) % 2 != 0:
+            fail "ERR syntax error"
+        mut addr: String? := none
+        mut tid: Int? := none
+        mut ctype: String? := none
+        mut skip_me := true
+        mut i := 2
+        while i + 1 < argc:
+            k := frame_keyword(items[i])!
+            if k == "ID":
+                tid = parse_i64_arg(items[i + 1])!
+            elif k == "ADDR":
+                addr = frame_text(items[i + 1])!
+            elif k == "TYPE":
+                t := (frame_text(items[i + 1])!).to_lower()
+                if t != "normal" and t != "pubsub" and t != "master" and t != "replica" and t != "slave":
+                    fail "ERR Unknown client type '{t}'"
+                ctype = t
+            elif k == "SKIPME":
+                sv := frame_keyword(items[i + 1])!
+                if sv == "YES":
+                    skip_me = true
+                elif sv == "NO":
+                    skip_me = false
+                else:
+                    fail "ERR syntax error"
+            else:
+                fail "ERR syntax error"
+            i += 2
+        return Command.ClientKill(addr, tid, ctype, skip_me, false)
+    fail "ERR unknown CLIENT subcommand '{sub}'"
+
+fn parse_pubsub_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 2:
+        fail wrong_arity("pubsub")
+    sub := frame_keyword(items[1])!
+    if sub == "CHANNELS":
+        if argc == 2:
+            return Command.PubSubChannels(none)
+        if argc == 3:
+            return Command.PubSubChannels(frame_bytes(items[2])!)
+        fail wrong_arity("pubsub|channels")
+    if sub == "NUMSUB":
+        return Command.PubSubNumSub(collect_bytes(items, 2)!)
+    if sub == "NUMPAT":
+        if argc != 2:
+            fail wrong_arity("pubsub|numpat")
+        return Command.PubSubNumPat
+    fail "ERR unknown PUBSUB subcommand '{sub}'"
+
+fn parse_slowlog_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 2:
+        fail wrong_arity("slowlog")
+    sub := frame_keyword(items[1])!
+    if sub == "GET":
+        if argc == 2:
+            return Command.SlowLogGet(none)
+        if argc == 3:
+            cnt := parse_i64_arg(items[2])!
+            if cnt < 0:
+                fail "ERR value is out of range, must be positive"
+            return Command.SlowLogGet(cnt)
+        fail wrong_arity("slowlog|get")
+    if sub == "LEN":
+        if argc != 2:
+            fail wrong_arity("slowlog|len")
+        return Command.SlowLogLen
+    if sub == "RESET":
+        if argc != 2:
+            fail wrong_arity("slowlog|reset")
+        return Command.SlowLogReset
+    fail "ERR unknown SLOWLOG subcommand '{sub}'"
+
+fn parse_config_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 2:
+        fail wrong_arity("config")
+    sub := frame_keyword(items[1])!
+    if sub == "GET":
+        if argc != 3:
+            fail wrong_arity("config|get")
+        return Command.ConfigGet(frame_text(items[2])!)
+    if sub == "SET":
+        if argc != 4:
+            fail wrong_arity("config|set")
+        return Command.ConfigSet(frame_text(items[2])!, frame_text(items[3])!)
+    fail "ERR unknown CONFIG subcommand '{sub}'"
 
 fn parse_scan_opts(items: List[Frame], start: Int) -> (Int, Bytes?)!:
     mut count := 10
@@ -1054,9 +1320,374 @@ pub fn parse_command(frame: Frame) -> Command!:
         if argc != 1:
             fail wrong_arity("lastsave")
         return Command.LastSave
+    if name == "TIME":
+        if argc != 1:
+            fail wrong_arity("time")
+        return Command.Time
     if name == "QUIT":
         return Command.Quit
+    # Pub/Sub
+    if name == "SUBSCRIBE":
+        if argc < 2:
+            fail wrong_arity("subscribe")
+        return Command.Subscribe(collect_bytes(items, 1)!)
+    if name == "UNSUBSCRIBE":
+        return Command.Unsubscribe(collect_bytes(items, 1)!)
+    if name == "PSUBSCRIBE":
+        if argc < 2:
+            fail wrong_arity("psubscribe")
+        return Command.PSubscribe(collect_bytes(items, 1)!)
+    if name == "PUNSUBSCRIBE":
+        return Command.PUnsubscribe(collect_bytes(items, 1)!)
+    if name == "PUBLISH":
+        if argc != 3:
+            fail wrong_arity("publish")
+        return Command.Publish(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "PUBSUB":
+        return parse_pubsub_cmd(items)!
+    # Transactions
+    if name == "MULTI":
+        if argc != 1:
+            fail wrong_arity("multi")
+        return Command.Multi
+    if name == "EXEC":
+        if argc != 1:
+            fail wrong_arity("exec")
+        return Command.Exec
+    if name == "DISCARD":
+        if argc != 1:
+            fail wrong_arity("discard")
+        return Command.Discard
+    if name == "WATCH":
+        if argc < 2:
+            fail wrong_arity("watch")
+        return Command.Watch(collect_bytes(items, 1)!)
+    if name == "UNWATCH":
+        if argc != 1:
+            fail wrong_arity("unwatch")
+        return Command.Unwatch
+    # Blocking pops
+    if name == "BLPOP":
+        (keys, tms) := parse_bpop_args(items, "blpop")!
+        return Command.BLPop(keys, tms)
+    if name == "BRPOP":
+        (keys, tms) := parse_bpop_args(items, "brpop")!
+        return Command.BRPop(keys, tms)
+    if name == "BZPOPMIN":
+        (keys, tms) := parse_bpop_args(items, "bzpopmin")!
+        return Command.BZPopMin(keys, tms)
+    if name == "BZPOPMAX":
+        (keys, tms) := parse_bpop_args(items, "bzpopmax")!
+        return Command.BZPopMax(keys, tms)
+    # Auth & ACL
+    if name == "AUTH":
+        if argc == 2:
+            return Command.Auth(none, frame_text(items[1])!)
+        if argc == 3:
+            return Command.Auth(frame_text(items[1])!, frame_text(items[2])!)
+        fail wrong_arity("auth")
+    if name == "ACL":
+        return parse_acl_cmd(items)!
+    # Observability, Clients & Config
+    if name == "SLOWLOG":
+        return parse_slowlog_cmd(items)!
+    if name == "MONITOR":
+        if argc != 1:
+            fail wrong_arity("monitor")
+        return Command.Monitor
+    if name == "CLIENT":
+        return parse_client_cmd(items)!
+    if name == "CONFIG":
+        return parse_config_cmd(items)!
     fail "ERR unknown command '{name}'"
+
+# Extract string argument list from a parsed RESP request frame (for SLOWLOG/MONITOR).
+pub fn frame_args_for_log(frame: Frame) -> List[String]:
+    mut out: List[String] := []
+    match frame:
+        Frame.Array(items) =>
+            for item in items:
+                match item:
+                    Frame.Bulk(b) => out.push(bytes.to_string_lossy(b))
+                    Frame.Simple(s) => out.push(s)
+                    Frame.Integer(n) => out.push(n.to_string())
+                    _ => out.push("")
+        _ =>
+            out.clear()
+    return out
+
+# Return `(lowercase_name, acl_category_bitmask)` for `cmd`.
+pub fn command_meta(cmd: Command) -> (String, Int):
+    return match cmd:
+        Command.Ping(_) => ("ping", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.Echo(_) => ("echo", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.Quit => ("quit", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.Auth(_, _) => ("auth", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.DbSize => ("dbsize", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
+        Command.FlushDb => ("flushdb", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_SLOW + acl.CAT_DANGEROUS)
+        Command.Info(_) => ("info", acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.CommandInfo(_) => ("command", acl.CAT_SERVER + acl.CAT_SLOW)
+        Command.Save => ("save", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.BgSave => ("bgsave", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.BgRewriteAof => ("bgrewriteaof", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.LastSave => ("lastsave", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_FAST)
+        Command.Time => ("time", acl.CAT_SERVER + acl.CAT_FAST)
+        Command.Get(_) => ("get", acl.CAT_READ + acl.CAT_STRING + acl.CAT_FAST)
+        Command.Set(_, _, _, _, _) => ("set", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.GetDel(_) => ("getdel", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.GetSet(_, _) => ("getset", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.GetEx(_, _, _) => ("getex", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.Incr(_) => ("incr", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.Decr(_) => ("decr", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.IncrBy(_, _) => ("incrby", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.DecrBy(_, _) => ("decrby", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.IncrByFloat(_, _) => ("incrbyfloat", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.Append(_, _) => ("append", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_FAST)
+        Command.Strlen(_) => ("strlen", acl.CAT_READ + acl.CAT_STRING + acl.CAT_FAST)
+        Command.GetRange(_, _, _) => ("getrange", acl.CAT_READ + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.SetRange(_, _, _) => ("setrange", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.MGet(_) => ("mget", acl.CAT_READ + acl.CAT_STRING + acl.CAT_FAST)
+        Command.MSet(_, _) => ("mset", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.MSetNx(_, _) => ("msetnx", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.GetBit(_, _) => ("getbit", acl.CAT_READ + acl.CAT_STRING + acl.CAT_FAST)
+        Command.SetBit(_, _, _) => ("setbit", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.BitCount(_, _, _, _, _) => ("bitcount", acl.CAT_READ + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.BitPos(_, _, _, _, _, _, _) => ("bitpos", acl.CAT_READ + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.BitOp(_, _, _) => ("bitop", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_SLOW)
+        Command.Del(_) => ("del", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.Unlink(_) => ("unlink", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.Exists(_) => ("exists", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
+        Command.Expire(_, _) => ("expire", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.PExpire(_, _) => ("pexpire", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.ExpireAt(_, _) => ("expireat", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.PExpireAt(_, _) => ("pexpireat", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.Ttl(_) => ("ttl", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
+        Command.PTtl(_) => ("pttl", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
+        Command.Persist(_) => ("persist", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.Type(_) => ("type", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
+        Command.Keys(_) => ("keys", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW + acl.CAT_DANGEROUS)
+        Command.Scan(_, _, _) => ("scan", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW)
+        Command.Rename(_, _, _) => ("rename", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.Copy(_, _, _) => ("copy", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.RandomKey => ("randomkey", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW)
+        Command.Touch(_) => ("touch", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
+        Command.MemoryUsage(_) => ("memory", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW)
+        Command.ObjectEncoding(_) => ("object", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW)
+        Command.Sort(_, _, _, _, _, _, _) => ("sort", acl.CAT_WRITE + acl.CAT_SET + acl.CAT_SORTEDSET + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LPush(_, _) => ("lpush", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_FAST)
+        Command.RPush(_, _) => ("rpush", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_FAST)
+        Command.LPop(_, _) => ("lpop", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_FAST)
+        Command.RPop(_, _) => ("rpop", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_FAST)
+        Command.LRange(_, _, _) => ("lrange", acl.CAT_READ + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LLen(_) => ("llen", acl.CAT_READ + acl.CAT_LIST + acl.CAT_FAST)
+        Command.LIndex(_, _) => ("lindex", acl.CAT_READ + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LSet(_, _, _) => ("lset", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LTrim(_, _, _) => ("ltrim", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LRem(_, _, _) => ("lrem", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LPos(_, _, _, _, _) => ("lpos", acl.CAT_READ + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LInsert(_, _, _, _) => ("linsert", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.LMove(_, _, _, _) => ("lmove", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.BLPop(_, _) => ("blpop", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.BRPop(_, _) => ("brpop", acl.CAT_WRITE + acl.CAT_LIST + acl.CAT_SLOW)
+        Command.HSet(_, _, _, _) => ("hset", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HSetNx(_, _, _) => ("hsetnx", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HGet(_, _) => ("hget", acl.CAT_READ + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HMGet(_, _) => ("hmget", acl.CAT_READ + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HDel(_, _) => ("hdel", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HExists(_, _) => ("hexists", acl.CAT_READ + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HLen(_) => ("hlen", acl.CAT_READ + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HGetAll(_) => ("hgetall", acl.CAT_READ + acl.CAT_HASH + acl.CAT_SLOW)
+        Command.HKeys(_) => ("hkeys", acl.CAT_READ + acl.CAT_HASH + acl.CAT_SLOW)
+        Command.HVals(_) => ("hvals", acl.CAT_READ + acl.CAT_HASH + acl.CAT_SLOW)
+        Command.HIncrBy(_, _, _) => ("hincrby", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HIncrByFloat(_, _, _) => ("hincrbyfloat", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HScan(_, _, _, _) => ("hscan", acl.CAT_READ + acl.CAT_HASH + acl.CAT_SLOW)
+        Command.HRandField(_, _, _) => ("hrandfield", acl.CAT_READ + acl.CAT_HASH + acl.CAT_SLOW)
+        Command.SAdd(_, _) => ("sadd", acl.CAT_WRITE + acl.CAT_SET + acl.CAT_FAST)
+        Command.SRem(_, _) => ("srem", acl.CAT_WRITE + acl.CAT_SET + acl.CAT_FAST)
+        Command.SMembers(_) => ("smembers", acl.CAT_READ + acl.CAT_SET + acl.CAT_SLOW)
+        Command.SIsMember(_, _) => ("sismember", acl.CAT_READ + acl.CAT_SET + acl.CAT_FAST)
+        Command.SMIsMember(_, _) => ("smismember", acl.CAT_READ + acl.CAT_SET + acl.CAT_FAST)
+        Command.SCard(_) => ("scard", acl.CAT_READ + acl.CAT_SET + acl.CAT_FAST)
+        Command.SPop(_, _) => ("spop", acl.CAT_WRITE + acl.CAT_SET + acl.CAT_FAST)
+        Command.SRandMember(_, _) => ("srandmember", acl.CAT_READ + acl.CAT_SET + acl.CAT_SLOW)
+        Command.SMove(_, _, _) => ("smove", acl.CAT_WRITE + acl.CAT_SET + acl.CAT_FAST)
+        Command.SUnion(_) => ("sunion", acl.CAT_READ + acl.CAT_SET + acl.CAT_SLOW)
+        Command.SInter(_) => ("sinter", acl.CAT_READ + acl.CAT_SET + acl.CAT_SLOW)
+        Command.SDiff(_) => ("sdiff", acl.CAT_READ + acl.CAT_SET + acl.CAT_SLOW)
+        Command.SScan(_, _, _, _) => ("sscan", acl.CAT_READ + acl.CAT_SET + acl.CAT_SLOW)
+        Command.ZAdd(_, _, _, _) => ("zadd", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZRem(_, _) => ("zrem", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZScore(_, _) => ("zscore", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZMScore(_, _) => ("zmscore", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZRank(_, _, _) => ("zrank", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZRange(_, _, _, _, _) => ("zrange", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_SLOW)
+        Command.ZRangeByScore(_, _, _, _, _, _) => ("zrangebyscore", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_SLOW)
+        Command.ZCard(_) => ("zcard", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZCount(_, _, _) => ("zcount", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZIncrBy(_, _, _) => ("zincrby", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.ZPop(_, _, is_max) => (if is_max: "zpopmax" else: "zpopmin", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_FAST)
+        Command.BZPopMin(_, _) => ("bzpopmin", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_SLOW)
+        Command.BZPopMax(_, _) => ("bzpopmax", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_SLOW)
+        Command.ZScan(_, _, _, _) => ("zscan", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_SLOW)
+        Command.PfAdd(_, _) => ("pfadd", acl.CAT_WRITE + acl.CAT_HYPERLOGLOG + acl.CAT_FAST)
+        Command.PfCount(_) => ("pfcount", acl.CAT_READ + acl.CAT_HYPERLOGLOG + acl.CAT_SLOW)
+        Command.PfMerge(_, _) => ("pfmerge", acl.CAT_WRITE + acl.CAT_HYPERLOGLOG + acl.CAT_SLOW)
+        Command.Subscribe(_) => ("subscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.Unsubscribe(_) => ("unsubscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.PSubscribe(_) => ("psubscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.PUnsubscribe(_) => ("punsubscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.Publish(_, _) => ("publish", acl.CAT_PUBSUB + acl.CAT_FAST)
+        Command.PubSubChannels(_) => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.PubSubNumSub(_) => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.PubSubNumPat => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.Multi => ("multi", acl.CAT_TRANSACTION + acl.CAT_FAST)
+        Command.Exec => ("exec", acl.CAT_TRANSACTION + acl.CAT_SLOW)
+        Command.Discard => ("discard", acl.CAT_TRANSACTION + acl.CAT_FAST)
+        Command.Watch(_) => ("watch", acl.CAT_TRANSACTION + acl.CAT_FAST)
+        Command.Unwatch => ("unwatch", acl.CAT_TRANSACTION + acl.CAT_FAST)
+        Command.AclWhoAmI => ("acl|whoami", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.AclList => ("acl|list", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.AclUsers => ("acl|users", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.AclGetUser(_) => ("acl|getuser", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.AclSetUser(_, _) => ("acl|setuser", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.AclDelUser(_) => ("acl|deluser", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.AclCat(_) => ("acl|cat", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_SLOW)
+        Command.AclLog(_, _) => ("acl|log", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.AclSave => ("acl|save", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.AclLoad => ("acl|load", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.SlowLogGet(_) => ("slowlog", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_SLOW)
+        Command.SlowLogLen => ("slowlog", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_FAST)
+        Command.SlowLogReset => ("slowlog", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_FAST)
+        Command.Monitor => ("monitor", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClientId => ("client", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.ClientGetName => ("client", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.ClientSetName(_) => ("client", acl.CAT_CONNECTION + acl.CAT_FAST)
+        Command.ClientList => ("client", acl.CAT_ADMIN + acl.CAT_CONNECTION + acl.CAT_SLOW)
+        Command.ClientKill(_, _, _, _, _) => ("client", acl.CAT_ADMIN + acl.CAT_CONNECTION + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ConfigGet(_) => ("config", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ConfigSet(_, _) => ("config", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+
+# Return all key names accessed by `cmd` (for ACL `~pattern` enforcement).
+pub fn command_keys(cmd: Command) -> List[Bytes]:
+    return match cmd:
+        Command.Get(k) => [k]
+        Command.Set(k, _, _, _, _) => [k]
+        Command.GetDel(k) => [k]
+        Command.GetSet(k, _) => [k]
+        Command.GetEx(k, _, _) => [k]
+        Command.Incr(k) => [k]
+        Command.Decr(k) => [k]
+        Command.IncrBy(k, _) => [k]
+        Command.DecrBy(k, _) => [k]
+        Command.IncrByFloat(k, _) => [k]
+        Command.Append(k, _) => [k]
+        Command.Strlen(k) => [k]
+        Command.GetRange(k, _, _) => [k]
+        Command.SetRange(k, _, _) => [k]
+        Command.MGet(ks) => ks
+        Command.MSet(ks, _) => ks
+        Command.MSetNx(ks, _) => ks
+        Command.GetBit(k, _) => [k]
+        Command.SetBit(k, _, _) => [k]
+        Command.BitCount(k, _, _, _, _) => [k]
+        Command.BitPos(k, _, _, _, _, _, _) => [k]
+        Command.BitOp(_, dst, srcs) =>
+            mut out: List[Bytes] := [dst]
+            out.extend(srcs)
+            return out
+        Command.Del(ks) => ks
+        Command.Unlink(ks) => ks
+        Command.Exists(ks) => ks
+        Command.Expire(k, _) => [k]
+        Command.PExpire(k, _) => [k]
+        Command.ExpireAt(k, _) => [k]
+        Command.PExpireAt(k, _) => [k]
+        Command.Ttl(k) => [k]
+        Command.PTtl(k) => [k]
+        Command.Persist(k) => [k]
+        Command.Type(k) => [k]
+        Command.Rename(s, d, _) => [s, d]
+        Command.Copy(s, d, _) => [s, d]
+        Command.Touch(ks) => ks
+        Command.MemoryUsage(k) => [k]
+        Command.ObjectEncoding(k) => [k]
+        Command.Sort(k, _, _, _, _, _, st) =>
+            if let dst = st:
+                return [k, dst]
+            return [k]
+        Command.LPush(k, _) => [k]
+        Command.RPush(k, _) => [k]
+        Command.LPop(k, _) => [k]
+        Command.RPop(k, _) => [k]
+        Command.LRange(k, _, _) => [k]
+        Command.LLen(k) => [k]
+        Command.LIndex(k, _) => [k]
+        Command.LSet(k, _, _) => [k]
+        Command.LTrim(k, _, _) => [k]
+        Command.LRem(k, _, _) => [k]
+        Command.LPos(k, _, _, _, _) => [k]
+        Command.LInsert(k, _, _, _) => [k]
+        Command.LMove(s, d, _, _) => [s, d]
+        Command.BLPop(ks, _) => ks
+        Command.BRPop(ks, _) => ks
+        Command.HSet(k, _, _, _) => [k]
+        Command.HSetNx(k, _, _) => [k]
+        Command.HGet(k, _) => [k]
+        Command.HMGet(k, _) => [k]
+        Command.HDel(k, _) => [k]
+        Command.HExists(k, _) => [k]
+        Command.HLen(k) => [k]
+        Command.HGetAll(k) => [k]
+        Command.HKeys(k) => [k]
+        Command.HVals(k) => [k]
+        Command.HIncrBy(k, _, _) => [k]
+        Command.HIncrByFloat(k, _, _) => [k]
+        Command.HScan(k, _, _, _) => [k]
+        Command.HRandField(k, _, _) => [k]
+        Command.SAdd(k, _) => [k]
+        Command.SRem(k, _) => [k]
+        Command.SMembers(k) => [k]
+        Command.SIsMember(k, _) => [k]
+        Command.SMIsMember(k, _) => [k]
+        Command.SCard(k) => [k]
+        Command.SPop(k, _) => [k]
+        Command.SRandMember(k, _) => [k]
+        Command.SMove(s, d, _) => [s, d]
+        Command.SUnion(ks) => ks
+        Command.SInter(ks) => ks
+        Command.SDiff(ks) => ks
+        Command.SScan(k, _, _, _) => [k]
+        Command.ZAdd(k, _, _, _) => [k]
+        Command.ZRem(k, _) => [k]
+        Command.ZScore(k, _) => [k]
+        Command.ZMScore(k, _) => [k]
+        Command.ZRank(k, _, _) => [k]
+        Command.ZRange(k, _, _, _, _) => [k]
+        Command.ZRangeByScore(k, _, _, _, _, _) => [k]
+        Command.ZCard(k) => [k]
+        Command.ZCount(k, _, _) => [k]
+        Command.ZIncrBy(k, _, _) => [k]
+        Command.ZPop(k, _, _) => [k]
+        Command.BZPopMin(ks, _) => ks
+        Command.BZPopMax(ks, _) => ks
+        Command.ZScan(k, _, _, _) => [k]
+        Command.PfAdd(k, _) => [k]
+        Command.PfCount(ks) => ks
+        Command.PfMerge(dst, srcs) =>
+            mut out: List[Bytes] := [dst]
+            out.extend(srcs)
+            return out
+        Command.Watch(ks) => ks
+        _ => []
+
+# Return `(channels_or_patterns, is_pattern_subscribe)` accessed by `cmd` (for ACL `&pattern` checks).
+pub fn command_channels(cmd: Command) -> (List[Bytes], Bool):
+    return match cmd:
+        Command.Subscribe(chs) => (chs, false)
+        Command.Publish(ch, _) => ([ch], false)
+        Command.PSubscribe(pats) => (pats, true)
+        _ => ([], false)
 
 test "parse_command decodes SET, ZADD, BITOP, and rejects bad options":
     frame := Frame.Array([

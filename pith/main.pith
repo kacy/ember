@@ -1,15 +1,19 @@
-# Ember server entrypoint (Pith Phase 1 + Phase 2 + Phase 3).
+# Ember server entrypoint (Pith Phases 1–4).
 #
 # Supports `--host`, `--port`, `--shards`, `--maxmemory` (with K/M/G suffixes),
 # `--eviction` (`noeviction` | `allkeys-lru`), `--max-clients`, `--data-dir`,
-# `--appendonly`, `--appendfsync` (`always` | `everysec` | `no`),
-# `--encryption-key-file`, and `--save-interval`.
+# `--appendonly`, `--appendfsync`, `--encryption-key-file`, `--save-interval`,
+# `--requirepass`, `--requirepass-file`, `--aclfile`, `--protected-mode`,
+# `--slowlog-log-slower-than`, `--slowlog-max-len`, `--metrics-port`,
+# `--tls-port`, `--tls-cert-file`, `--tls-key-file`, `--tls-ca-cert-file`,
+# and `--tls-auth-clients`.
 
 import crypto_store as crypto
 import keyspace as ks
 import persistence as persist
 import server as server
 import std.cli as cli
+import std.fs as fs
 import std.shutdown as shutdown
 from crypto_store import EncryptionKey
 from keyspace import EvictionPolicy
@@ -55,6 +59,26 @@ fn parse_eviction(raw: String) -> EvictionPolicy!:
         return EvictionPolicy.AllKeysLru
     fail "unsupported eviction policy '{raw}' (expected noeviction or allkeys-lru)"
 
+fn parse_yes_no(raw: String, flag_name: String) -> Bool!:
+    low := raw.trim().to_lower()
+    if low == "yes" or low == "true" or low == "1":
+        return true
+    if low == "no" or low == "false" or low == "0":
+        return false
+    fail "invalid --{flag_name} value '{raw}' (expected yes or no)"
+
+fn resolve_tls_auth_clients(raw: String, has_ca: Bool) -> Bool!:
+    low := raw.trim().to_lower()
+    if low.is_empty() or low == "auto":
+        return has_ca
+    if low == "yes" or low == "true" or low == "1":
+        if not has_ca:
+            fail "--tls-auth-clients yes requires --tls-ca-cert-file"
+        return true
+    if low == "no" or low == "false" or low == "0":
+        return false
+    fail "invalid --tls-auth-clients value '{raw}' (expected yes, no, or auto)"
+
 fn build_cli() -> cli.Cli:
     return cli.app(
         "ember",
@@ -70,7 +94,19 @@ fn build_cli() -> cli.Cli:
             cli.flag("appendonly", "", "Enable append-only file logging for durability"),
             cli.option("appendfsync", "", "AOF fsync policy: always | everysec | no", "everysec"),
             cli.option("encryption-key-file", "", "Path to 32-byte (or 64-hex) AES-256-GCM key file", ""),
-            cli.option("save-interval", "", "Automatic background snapshot interval in seconds (0 = off)", "0")
+            cli.option("save-interval", "", "Automatic background snapshot interval in seconds (0 = off)", "0"),
+            cli.option("requirepass", "", "Require AUTH password for default user", ""),
+            cli.option("requirepass-file", "", "Read default user password from file", ""),
+            cli.option("aclfile", "", "Path to ACL user rules file", ""),
+            cli.option("protected-mode", "", "Refuse remote unauthenticated clients: yes | no", "yes"),
+            cli.option("slowlog-log-slower-than", "", "Log commands slower than N microseconds (-1 = off)", "10000"),
+            cli.option("slowlog-max-len", "", "Maximum entries kept in SLOWLOG", "128"),
+            cli.option("metrics-port", "", "HTTP port for /metrics and /health (0 = off)", "0"),
+            cli.option("tls-port", "", "TLS listen port (0 = off)", "0"),
+            cli.option("tls-cert-file", "", "PEM server certificate file for TLS", ""),
+            cli.option("tls-key-file", "", "PEM private key file for TLS", ""),
+            cli.option("tls-ca-cert-file", "", "PEM CA certificate bundle for mTLS client verification", ""),
+            cli.option("tls-auth-clients", "", "Require client certificates: auto | yes | no", "auto")
         ],
         [],
         []
@@ -95,8 +131,35 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
     key_file := parsed.values.get("encryption-key-file").unwrap_or("").trim()
     save_interval := parse_int(parsed.values.get("save-interval").unwrap_or("0")) catch:
         fail "invalid --save-interval value"
+    mut requirepass := parsed.values.get("requirepass").unwrap_or("")
+    requirepass_file := parsed.values.get("requirepass-file").unwrap_or("").trim()
+    if not requirepass_file.is_empty():
+        pw_raw := fs.read(requirepass_file) catch err:
+            fail "failed to read --requirepass-file '{requirepass_file}': {err}"
+        requirepass = pw_raw.trim()
+    acl_file := parsed.values.get("aclfile").unwrap_or("").trim()
+    protected_mode := parse_yes_no(parsed.values.get("protected-mode").unwrap_or("yes"), "protected-mode")!
+    slowlog_us := parse_int(parsed.values.get("slowlog-log-slower-than").unwrap_or("10000")) catch:
+        fail "invalid --slowlog-log-slower-than value"
+    slowlog_max := parse_int(parsed.values.get("slowlog-max-len").unwrap_or("128")) catch:
+        fail "invalid --slowlog-max-len value"
+    metrics_port := parse_int(parsed.values.get("metrics-port").unwrap_or("0")) catch:
+        fail "invalid --metrics-port value"
+    tls_port := parse_int(parsed.values.get("tls-port").unwrap_or("0")) catch:
+        fail "invalid --tls-port value"
+    tls_cert := parsed.values.get("tls-cert-file").unwrap_or("").trim()
+    tls_key := parsed.values.get("tls-key-file").unwrap_or("").trim()
+    tls_ca := parsed.values.get("tls-ca-cert-file").unwrap_or("").trim()
+    tls_auth := resolve_tls_auth_clients(parsed.values.get("tls-auth-clients").unwrap_or("auto"), not tls_ca.is_empty())!
+
     if port < 0 or port > 65535:
         fail "port out of range: {port}"
+    if metrics_port < 0 or metrics_port > 65535:
+        fail "metrics-port out of range: {metrics_port}"
+    if tls_port < 0 or tls_port > 65535:
+        fail "tls-port out of range: {tls_port}"
+    if tls_port > 0 and (tls_cert.is_empty() or tls_key.is_empty()):
+        fail "--tls-cert-file and --tls-key-file are required when --tls-port is set"
     if shards < 1:
         fail "shards must be at least 1"
     if save_interval < 0:
@@ -105,6 +168,7 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
         fail "--data-dir is required when --appendonly is set"
     if not key_file.is_empty() and data_dir.is_empty():
         fail "--data-dir is required when --encryption-key-file is set"
+
     mut enc_key: EncryptionKey? := none
     if not key_file.is_empty():
         enc_key = crypto.key_from_file(key_file)!
@@ -124,7 +188,18 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
         max_clients: max_clients,
         read_timeout_ms: 0,
         write_timeout_ms: 300000,
-        persistence: pcfg
+        persistence: pcfg,
+        requirepass: requirepass,
+        acl_file: acl_file,
+        protected_mode: protected_mode,
+        slowlog_threshold_us: slowlog_us,
+        slowlog_max_len: slowlog_max,
+        metrics_port: metrics_port,
+        tls_port: tls_port,
+        tls_cert_file: tls_cert,
+        tls_key_file: tls_key,
+        tls_ca_cert_file: tls_ca,
+        tls_auth_clients: tls_auth
     )
 
 fn main() -> Int!:

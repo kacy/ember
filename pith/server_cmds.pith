@@ -1,0 +1,328 @@
+# Connection-scoped administrative command handlers (`ACL`, `CLIENT`, `SLOWLOG`,
+# `CONFIG`, `PUBSUB`, `PUBLISH`) and the Prometheus `/metrics` + `/health` HTTP server.
+
+import acl as acl
+import command as command
+import engine as eng
+import glob as glob
+import observability as obs
+import pubsub as pubsub
+import resp as resp
+import std.bytes as bytes
+import std.net.http as http
+import std.net.tcp as tcp
+import std.net.tls as tls
+import std.shutdown as shutdown
+import std.time as time
+from acl import AclStore
+from command import Command
+from engine import Engine
+from observability import ClientRegistry, MonitorBroker, SlowLog
+from pubsub import PubSubBroker
+from std.bytes import ByteBuffer
+
+# Shared server-wide context accessible by every client task and HTTP metrics scraper.
+pub struct ServerContext:
+    pub frozen engine: Engine
+    pub frozen pubsub: PubSubBroker
+    pub frozen acl: AclStore
+    pub frozen slowlog: SlowLog
+    pub frozen monitors: MonitorBroker
+    pub frozen clients: ClientRegistry
+    pub frozen protected_mode: Bool
+    pub frozen host: String
+    pub frozen port: Int
+    pub frozen tls_port: Int
+
+# Format a client info summary for `ACL LOG`.
+pub fn format_client_info(id: Int, addr: String, name: String, user: String) -> String:
+    return "id={id} addr={addr} name={name} user={user}"
+
+# Write `ACL` subcommand responses into `out`. Returns `true` if `cmd` was an `ACL` command.
+pub fn exec_acl_cmd(ctx: ServerContext, username: String, cmd: Command, out: ByteBuffer) -> Bool:
+    match cmd:
+        Command.AclWhoAmI =>
+            resp.write_bulk_str(out, username)
+        Command.AclList =>
+            lines := ctx.acl.list_rules()
+            resp.write_array_header(out, lines.len())
+            for line in lines:
+                resp.write_bulk_str(out, line)
+        Command.AclUsers =>
+            names := ctx.acl.list_users()
+            resp.write_array_header(out, names.len())
+            for name in names:
+                resp.write_bulk_str(out, name)
+        Command.AclGetUser(target) =>
+            if let summary = ctx.acl.get_user_summary(target):
+                (flags, hashes, cmd_s, key_s, ch_s) := summary
+                resp.write_array_header(out, 10)
+                resp.write_bulk_str(out, "flags")
+                resp.write_array_header(out, flags.len())
+                for fl in flags:
+                    resp.write_bulk_str(out, fl)
+                resp.write_bulk_str(out, "passwords")
+                resp.write_array_header(out, hashes.len())
+                for h in hashes:
+                    resp.write_bulk_str(out, h)
+                resp.write_bulk_str(out, "commands")
+                resp.write_bulk_str(out, cmd_s)
+                resp.write_bulk_str(out, "keys")
+                resp.write_bulk_str(out, key_s)
+                resp.write_bulk_str(out, "channels")
+                resp.write_bulk_str(out, ch_s)
+            else:
+                resp.write_null(out)
+        Command.AclSetUser(target, rules) =>
+            res := ctx.acl.set_user(target, rules)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.AclDelUser(names) =>
+            res := ctx.acl.del_users(names)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_integer(out, res.ok)
+        Command.AclCat(cat_opt) =>
+            if let cname = cat_opt:
+                flag := acl.category_from_name(cname)
+                if flag == 0:
+                    resp.write_error(out, "ERR Unknown category '{cname}'")
+                else:
+                    resp.write_array_header(out, 0)
+            else:
+                cats := acl.all_category_names()
+                resp.write_array_header(out, cats.len())
+                for c in cats:
+                    resp.write_bulk_str(out, c)
+        Command.AclLog(count_opt, reset) =>
+            if reset:
+                ctx.acl.reset_log()
+                resp.write_ok(out)
+            else:
+                now := time.mono_millis()
+                entries := ctx.acl.get_log(count_opt.unwrap_or(128))
+                resp.write_array_header(out, entries.len())
+                for e in entries:
+                    age_ms := max(0, now - e.last_seen_ms)
+                    age_s := (age_ms.to_float() / 1000.0).to_string()
+                    resp.write_array_header(out, 12)
+                    resp.write_bulk_str(out, "count")
+                    resp.write_integer(out, e.count)
+                    resp.write_bulk_str(out, "reason")
+                    resp.write_bulk_str(out, e.reason)
+                    resp.write_bulk_str(out, "context")
+                    resp.write_bulk_str(out, e.context)
+                    resp.write_bulk_str(out, "object")
+                    resp.write_bulk_str(out, e.object)
+                    resp.write_bulk_str(out, "username")
+                    resp.write_bulk_str(out, e.username)
+                    resp.write_bulk_str(out, "age-seconds")
+                    resp.write_bulk_str(out, age_s)
+        Command.AclSave =>
+            res := ctx.acl.save_to_file()
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.AclLoad =>
+            res := ctx.acl.load_from_file()
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        _ =>
+            return false
+    return true
+
+# Execute `SLOWLOG`, `CONFIG`, `PUBLISH`, and `PUBSUB` inspection commands.
+# Returns `true` if `cmd` was handled.
+pub fn exec_admin_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool:
+    match cmd:
+        Command.Publish(channel, payload) =>
+            delivered := ctx.pubsub.publish(channel, payload)
+            resp.write_integer(out, delivered)
+        Command.PubSubChannels(pattern) =>
+            chs := ctx.pubsub.active_channels(pattern)
+            resp.write_array_header(out, chs.len())
+            for ch in chs:
+                resp.write_bulk(out, ch)
+        Command.PubSubNumSub(channels) =>
+            pairs := ctx.pubsub.numsub(channels)
+            resp.write_array_header(out, pairs.len() * 2)
+            for pair in pairs:
+                (ch, cnt) := pair
+                resp.write_bulk(out, ch)
+                resp.write_integer(out, cnt)
+        Command.PubSubNumPat =>
+            resp.write_integer(out, ctx.pubsub.numpat())
+        Command.SlowLogGet(count_opt) =>
+            entries := ctx.slowlog.get_entries(count_opt.unwrap_or(10))
+            resp.write_array_header(out, entries.len())
+            for e in entries:
+                resp.write_array_header(out, 4)
+                resp.write_integer(out, e.id)
+                resp.write_integer(out, e.unix_secs)
+                resp.write_integer(out, e.duration_us)
+                resp.write_array_header(out, e.args.len())
+                for a in e.args:
+                    resp.write_bulk_str(out, a)
+        Command.SlowLogLen =>
+            resp.write_integer(out, ctx.slowlog.len())
+        Command.SlowLogReset =>
+            ctx.slowlog.reset()
+            resp.write_ok(out)
+        Command.ConfigGet(pattern) =>
+            pat_b := bytes.from_string_utf8(pattern.to_lower())
+            mut kvs: List[(String, String)] := [
+                ("slowlog-log-slower-than", ctx.slowlog.threshold().to_string()),
+                ("slowlog-max-len", ctx.slowlog.limit().to_string()),
+                ("maxmemory", ctx.engine.configured_max_memory().to_string()),
+                ("appendonly", if ctx.engine.is_aof_enabled(): "yes" else: "no"),
+                ("appendfsync", ctx.engine.fsync_policy_str()),
+                ("protected-mode", if ctx.protected_mode: "yes" else: "no")
+            ]
+            mut matched: List[(String, String)] := []
+            for pair in kvs:
+                if glob.glob_match(pat_b, bytes.from_string_utf8(pair.0)):
+                    matched.push(pair)
+            resp.write_array_header(out, matched.len() * 2)
+            for pair in matched:
+                resp.write_bulk_str(out, pair.0)
+                resp.write_bulk_str(out, pair.1)
+        Command.ConfigSet(param, value) =>
+            low := param.to_lower()
+            if low == "slowlog-log-slower-than":
+                v := parse_int(value) catch:
+                    resp.write_error(out, "ERR Invalid argument '{value}' for CONFIG SET '{param}'")
+                    return true
+                ctx.slowlog.set_threshold(v)
+                resp.write_ok(out)
+            elif low == "slowlog-max-len":
+                v := parse_int(value) catch:
+                    resp.write_error(out, "ERR Invalid argument '{value}' for CONFIG SET '{param}'")
+                    return true
+                if v < 0:
+                    resp.write_error(out, "ERR Invalid argument '{value}' for CONFIG SET '{param}'")
+                else:
+                    ctx.slowlog.set_max_len(v)
+                    resp.write_ok(out)
+            else:
+                resp.write_error(out, "ERR Unsupported CONFIG parameter: {param}")
+        _ =>
+            return false
+    return true
+
+# Render Prometheus text exposition (version 0.0.4) for `ctx`.
+pub fn render_prometheus_text(ctx: ServerContext) -> String:
+    st := ctx.engine.stats()
+    uptime := ctx.engine.uptime_secs()
+    active := ctx.clients.active_clients.load()
+    total_conns := ctx.clients.total_connections.load()
+    total_cmds := ctx.clients.total_commands.load()
+    rejected := ctx.clients.rejected_connections.load()
+    tls_fails := tls.server_handshake_failures()
+    p_en := if ctx.engine.persistence_enabled(): 1 else: 0
+    aof_en := if ctx.engine.is_aof_enabled(): 1 else: 0
+    mut lines: List[String] := [
+        "# HELP ember_uptime_seconds Server uptime in seconds.",
+        "# TYPE ember_uptime_seconds gauge",
+        "ember_uptime_seconds {uptime}",
+        "# HELP ember_connections_active Current active client connections.",
+        "# TYPE ember_connections_active gauge",
+        "ember_connections_active {active}",
+        "# HELP ember_connections_accepted_total Total accepted client connections.",
+        "# TYPE ember_connections_accepted_total counter",
+        "ember_connections_accepted_total {total_conns}",
+        "# HELP ember_connections_rejected_total Total rejected client connections.",
+        "# TYPE ember_connections_rejected_total counter",
+        "ember_connections_rejected_total {rejected}",
+        "# HELP ember_commands_processed_total Total commands processed.",
+        "# TYPE ember_commands_processed_total counter",
+        "ember_commands_processed_total {total_cmds}",
+        "# HELP ember_keys_total Total live keys across all shards.",
+        "# TYPE ember_keys_total gauge",
+        "ember_keys_total {st.key_count}",
+        "# HELP ember_keys_with_expiry Keys with a TTL deadline.",
+        "# TYPE ember_keys_with_expiry gauge",
+        "ember_keys_with_expiry {st.keys_with_expiry}",
+        "# HELP ember_memory_used_bytes Estimated keyspace memory usage in bytes.",
+        "# TYPE ember_memory_used_bytes gauge",
+        "ember_memory_used_bytes {st.used_bytes}",
+        "# HELP ember_memory_limit_bytes Configured maxmemory in bytes (0 = unlimited).",
+        "# TYPE ember_memory_limit_bytes gauge",
+        "ember_memory_limit_bytes {ctx.engine.configured_max_memory()}",
+        "# HELP ember_keyspace_hits_total Total keyspace read hits.",
+        "# TYPE ember_keyspace_hits_total counter",
+        "ember_keyspace_hits_total {st.hits}",
+        "# HELP ember_keyspace_misses_total Total keyspace read misses.",
+        "# TYPE ember_keyspace_misses_total counter",
+        "ember_keyspace_misses_total {st.misses}",
+        "# HELP ember_keys_expired_total Total keys removed via expiration.",
+        "# TYPE ember_keys_expired_total counter",
+        "ember_keys_expired_total {st.keys_expired}",
+        "# HELP ember_keys_evicted_total Total keys evicted under maxmemory.",
+        "# TYPE ember_keys_evicted_total counter",
+        "ember_keys_evicted_total {st.keys_evicted}",
+        "# HELP ember_persistence_enabled Whether disk persistence is configured.",
+        "# TYPE ember_persistence_enabled gauge",
+        "ember_persistence_enabled {p_en}",
+        "# HELP ember_aof_enabled Whether AOF durability is enabled.",
+        "# TYPE ember_aof_enabled gauge",
+        "ember_aof_enabled {aof_en}",
+        "# HELP ember_tls_handshake_failures_total Failed TLS server handshakes.",
+        "# TYPE ember_tls_handshake_failures_total counter",
+        "ember_tls_handshake_failures_total {tls_fails}"
+    ]
+    return lines.join("\n") + "\n"
+
+# Render JSON health check payload for `GET /health`.
+pub fn render_health_json(ctx: ServerContext) -> String:
+    st := ctx.engine.stats()
+    return "{{\"status\":\"ok\",\"shards\":{ctx.engine.shard_count()},\"keys\":{st.key_count},\"uptime_seconds\":{ctx.engine.uptime_secs()}}}"
+
+fn handle_metrics_conn(fd: Int, ctx: ServerContext) -> Int!:
+    tcp.set_timeout(fd, 2000)
+    tcp.set_read_deadline(fd, 5000)
+    req := http.read_request_bytes(fd)!
+    if req.is_get("/metrics")!:
+        body := render_prometheus_text(ctx)
+        res := http.response(200).with_body_text(body).header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        return http.send(fd, res)
+    if req.is_get("/health")!:
+        body := render_health_json(ctx)
+        res := http.response(200).with_body_text(body).header("Content-Type", "application/json")
+        return http.send(fd, res)
+    return http.send(fd, http.not_found_response())
+
+fn serve_metrics_req(fd: Int, ctx: ServerContext) -> Int:
+    defer shutdown.leave()
+    defer tcp.close(fd)
+    handle_metrics_conn(fd, ctx) catch 0
+    return 0
+
+# Run the `/metrics` and `/health` HTTP server on `host:port` until graceful shutdown.
+pub fn run_metrics_server(host: String, port: Int, ctx: ServerContext) -> Int:
+    lfd := tcp.listen(host, port) catch err:
+        print_err("ember: failed to start metrics server on {host}:{port}: {err}")
+        return 1
+    shutdown.register_listener(lfd)
+    defer shutdown.close_listener(lfd)
+    mut failures := 0
+    while not shutdown.requested():
+        accepted := tcp.accept(lfd)
+        if accepted.is_err:
+            if shutdown.requested():
+                break
+            failures += 1
+            tcp.back_off_after_accept_failure(failures, accepted.err) catch:
+                break
+            continue
+        failures = 0
+        cfd := accepted.ok
+        shutdown.enter()
+        spawn serve_metrics_req(cfd, ctx)
+    shutdown.close_listener(lfd)
+    return 0
