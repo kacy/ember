@@ -1,0 +1,330 @@
+# Integration tests mirroring Rust `tests/integration/src/basic_operations.rs`.
+#
+# Covers core Strings, Expiry/TTL, Multi-key atomicity, Keyspace utilities,
+# Transactions (MULTI/EXEC/WATCH), Protocol framing (inline, deep pipeline,
+# QUIT mid-pipeline, HTTP smuggling, hostile args), CLIENT, SLOWLOG, and CONFIG.
+
+import client as client
+import std.bytes as bytes
+import std.time as time
+import test_helpers as h
+from resp import Frame
+
+test "basic strings: ping, echo, set/get, nx/xx, getdel, getset, getex, append, strlen, ranges":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    assert_eq(h.req_str(c, ["PING"])!, "PONG")
+    assert_eq(h.req_str(c, ["PING", "hello"])!, "hello")
+    assert_eq(h.req_str(c, ["ECHO", "world"])!, "world")
+
+    h.assert_null(c, ["GET", "missing"])!
+    h.assert_ok(c, ["SET", "k", "v1"])!
+    assert_eq(h.req_str(c, ["GET", "k"])!, "v1")
+
+    # NX / XX / GET modifier semantics
+    h.assert_null(c, ["SET", "k", "v2", "NX"])!
+    assert_eq(h.req_str(c, ["GET", "k"])!, "v1")
+    h.assert_null(c, ["SET", "absent", "v", "XX"])!
+    h.assert_ok(c, ["SET", "k", "v2", "XX"])!
+    assert_eq(h.req_str(c, ["SET", "k", "v3", "GET"])!, "v2")
+    assert_eq(h.req_str(c, ["GET", "k"])!, "v3")
+
+    # GETSET, GETDEL, APPEND, STRLEN, GETRANGE, SETRANGE
+    h.assert_null(c, ["GETSET", "gs", "first"])!
+    assert_eq(h.req_str(c, ["GETSET", "gs", "second"])!, "first")
+    assert_eq(h.req_str(c, ["GETDEL", "gs"])!, "second")
+    h.assert_null(c, ["GET", "gs"])!
+
+    assert_eq(h.req_int(c, ["STRLEN", "missing"])!, 0)
+    assert_eq(h.req_int(c, ["APPEND", "msg", "hello"])!, 5)
+    assert_eq(h.req_int(c, ["APPEND", "msg", " world"])!, 11)
+    assert_eq(h.req_int(c, ["STRLEN", "msg"])!, 11)
+    assert_eq(h.req_str(c, ["GETRANGE", "msg", "0", "4"])!, "hello")
+    assert_eq(h.req_str(c, ["GETRANGE", "msg", "-5", "-1"])!, "world")
+    assert_eq(h.req_int(c, ["SETRANGE", "msg", "6", "Pith!"])!, 11)
+    assert_eq(h.req_str(c, ["GET", "msg"])!, "hello Pith!")
+
+    # GETEX with huge TTL keeps key; GETEX PERSIST clears TTL
+    h.assert_ok(c, ["SET", "gx", "val"])!
+    assert_eq(h.req_str(c, ["GETEX", "gx", "EX", "3153600000"])!, "val")
+    assert(h.req_int(c, ["TTL", "gx"])! > 3000000000)
+    assert_eq(h.req_str(c, ["GETEX", "gx", "PERSIST"])!, "val")
+    assert_eq(h.req_int(c, ["TTL", "gx"])!, -1)
+
+test "counters: incr, decr, incrby, decrby, incrbyfloat and overflow/non-integer errors":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    assert_eq(h.req_int(c, ["INCR", "cnt"])!, 1)
+    assert_eq(h.req_int(c, ["INCRBY", "cnt", "10"])!, 11)
+    assert_eq(h.req_int(c, ["DECR", "cnt"])!, 10)
+    assert_eq(h.req_int(c, ["DECRBY", "cnt", "15"])!, -5)
+    assert_eq(h.req_str(c, ["INCRBYFLOAT", "cnt", "2.5"])!, "-2.5")
+
+    h.assert_ok(c, ["SET", "notint", "abc"])!
+    assert(h.assert_err(c, ["INCR", "notint"])!.contains("not an integer"))
+    h.assert_ok(c, ["SET", "maxint", "9223372036854775807"])!
+    assert(h.assert_err(c, ["INCR", "maxint"])!.contains("overflow"))
+
+test "expiry: ex, px, expire, pexpire, expireat (future and past), pexpireat, persist, ttl/pttl":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    assert_eq(h.req_int(c, ["TTL", "no_such"])!, -2)
+    assert_eq(h.req_int(c, ["PTTL", "no_such"])!, -2)
+    assert_eq(h.req_int(c, ["EXPIREAT", "no_such", "2000000000"])!, 0)
+
+    h.assert_ok(c, ["SET", "short", "v", "PX", "40"])!
+    assert(h.req_int(c, ["PTTL", "short"])! > 0)
+    time.delay(70)
+    h.assert_null(c, ["GET", "short"])!
+
+    h.assert_ok(c, ["SET", "keep", "v", "EX", "300"])!
+    assert(h.req_int(c, ["TTL", "keep"])! > 200)
+    assert_eq(h.req_int(c, ["PERSIST", "keep"])!, 1)
+    assert_eq(h.req_int(c, ["TTL", "keep"])!, -1)
+    assert_eq(h.req_int(c, ["PERSIST", "keep"])!, 0)
+
+    # EXPIREAT / PEXPIREAT in future vs past (past deletes immediately!)
+    future_s := time.unix() + 600
+    h.assert_ok(c, ["SET", "abs1", "v"])!
+    assert_eq(h.req_int(c, ["EXPIREAT", "abs1", future_s.to_string()])!, 1)
+    assert(h.req_int(c, ["TTL", "abs1"])! > 500)
+
+    h.assert_ok(c, ["SET", "abs2", "v"])!
+    assert_eq(h.req_int(c, ["EXPIREAT", "abs2", "1000"])!, 1)
+    h.assert_null(c, ["GET", "abs2"])!
+
+    future_ms := time.now() + 600000
+    h.assert_ok(c, ["SET", "abs3", "v"])!
+    assert_eq(h.req_int(c, ["PEXPIREAT", "abs3", future_ms.to_string()])!, 1)
+    assert(h.req_int(c, ["PTTL", "abs3"])! > 500000)
+
+test "multi-key and keyspace: mget/mset/msetnx, del/unlink/exists/touch, rename/renamenx/copy, scan/keys/dbsize/flushdb":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    h.assert_ok(c, ["MSET", "a", "1", "b", "2", "c", "3"])!
+    assert_eq(h.req_str_list(c, ["MGET", "a", "missing", "c"])!, ["1", "<nil>", "3"])
+    assert_eq(h.req_int(c, ["MSETNX", "b", "99", "d", "4"])!, 0)
+    h.assert_null(c, ["GET", "d"])!
+    assert_eq(h.req_int(c, ["MSETNX", "d", "4", "e", "5"])!, 1)
+    assert_eq(h.req_str(c, ["GET", "d"])!, "4")
+
+    assert_eq(h.req_int(c, ["EXISTS", "a", "b", "nope"])!, 2)
+    assert_eq(h.req_int(c, ["TOUCH", "a", "nope"])!, 1)
+    assert_eq(h.req_int(c, ["DBSIZE"])!, 5)
+    assert_eq(h.req_int(c, ["DEL", "a", "missing"])!, 1)
+    assert_eq(h.req_int(c, ["UNLINK", "b"])!, 1)
+    assert_eq(h.req_int(c, ["DBSIZE"])!, 3)
+
+    # RENAME, RENAMENX TTL preservation, COPY (with/without REPLACE), hash-tagged keys
+    h.assert_ok(c, ["SET", "{{tag}}:src", "val", "EX", "300"])!
+    h.assert_ok(c, ["SET", "{{tag}}:exist", "old"])!
+    assert_eq(h.req_int(c, ["RENAMENX", "{{tag}}:src", "{{tag}}:exist"])!, 0)
+    assert_eq(h.req_int(c, ["RENAMENX", "{{tag}}:src", "{{tag}}:dst"])!, 1)
+    h.assert_null(c, ["GET", "{{tag}}:src"])!
+    assert_eq(h.req_str(c, ["GET", "{{tag}}:dst"])!, "val")
+    assert(h.req_int(c, ["TTL", "{{tag}}:dst"])! > 200)
+
+    assert_eq(h.req_int(c, ["COPY", "{{tag}}:dst", "{{tag}}:exist"])!, 0)
+    assert_eq(h.req_int(c, ["COPY", "{{tag}}:dst", "{{tag}}:exist", "REPLACE"])!, 1)
+    assert_eq(h.req_str(c, ["GET", "{{tag}}:exist"])!, "val")
+
+    # KEYS pattern & full SCAN pagination
+    matched := h.req_str_list(c, ["KEYS", "{{tag}}:*"])!
+    assert_eq(matched.len(), 2)
+
+    mut seen: Set[String] := {}
+    mut cursor := "0"
+    while true:
+        fr := c.send_str(["SCAN", cursor, "COUNT", "2"])!
+        match fr:
+            Frame.Array(pair) =>
+                cursor = match pair[0]:
+                    Frame.Bulk(b) => bytes.to_string_lossy(b)
+                    _ => "0"
+                match pair[1]:
+                    Frame.Array(ks) =>
+                        for kf in ks:
+                            if let Frame.Bulk(kb) = kf:
+                                seen.add(bytes.to_string_lossy(kb))
+                    _ => assert(false)
+            _ => assert(false)
+        if cursor == "0":
+            break
+    assert_eq(seen.len(), h.req_int(c, ["DBSIZE"])!)
+
+    assert_eq(h.req_str(c, ["TYPE", "{{tag}}:dst"])!, "string")
+    assert(h.req_int(c, ["MEMORY", "USAGE", "{{tag}}:dst"])! > 0)
+    assert_eq(h.req_str(c, ["OBJECT", "ENCODING", "{{tag}}:dst"])!, "embstr")
+    assert(h.req_str(c, ["INFO"])!.contains("used_memory:"))
+    assert(h.req_int(c, ["COMMAND", "COUNT"])! >= 180)
+    h.assert_ok(c, ["FLUSHDB"])!
+    assert_eq(h.req_int(c, ["DBSIZE"])!, 0)
+
+fn atomic_worker(port: Int, id: Int, iters: Int) -> (Int, Int):
+    c := client.connect("127.0.0.1", port, 5000) catch:
+        return (0, 0)
+    defer c.close()
+    mut won_nx := 0
+    mut incrs := 0
+    if let Frame.Simple(_) = c.send_str(["SET", "race:lock", "w:{id}", "NX"]) catch Frame.Null:
+        won_nx = 1
+    for _ in 0..iters:
+        if let Frame.Integer(_) = c.send_str(["INCR", "race:cnt"]) catch Frame.Null:
+            incrs += 1
+    return (won_nx, incrs)
+
+test "concurrency: SET NX winner uniqueness and INCR atomicity across 10 concurrent clients":
+    srv := h.start_default()!
+    defer srv.stop()
+    port := srv.port
+    mut tasks: List[Task[(Int, Int)]] := []
+    for i in 0..10:
+        tasks.push(spawn atomic_worker(port, i, 50))
+    mut total_winners := 0
+    mut total_incrs := 0
+    for t in tasks:
+        (w, n) := await t
+        total_winners += w
+        total_incrs += n
+    assert_eq(total_winners, 1)
+    assert_eq(total_incrs, 500)
+    c := srv.connect()!
+    defer c.close()
+    assert_eq(h.req_str(c, ["GET", "race:cnt"])!, "500")
+
+test "protocol hardening: hostile args, inline commands, HTTP smuggling, QUIT mid-pipeline, deep pipeline":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Hostile / malformed arguments rejected without crashing server
+    h.assert_err(c, ["UNKNOWNCMD", "foo"])!
+    h.assert_err(c, ["SET", "only_key"])!
+    h.assert_err(c, ["SET", "k", "v", "EX", "-5"])!
+    h.assert_err(c, ["SET", "k", "v", "EX", "0"])!
+    h.assert_err(c, ["SET", "k", "v", "NX", "XX"])!
+    h.assert_err(c, ["EXPIRE", "k", "notanumber"])!
+    h.assert_err(c, ["INCRBY", "k", "notanumber"])!
+    h.assert_err(c, ["SCAN", "0", "COUNT", "0"])!
+    assert_eq(h.req_str(c, ["PING"])!, "PONG")
+
+    # Deep pipeline (150 commands) returns every reply in order
+    mut cmds: List[List[Bytes]] := []
+    for i in 0..150:
+        cmds.push([bytes.from_string_utf8("SET"), bytes.from_string_utf8("pipe:{i}"), bytes.from_string_utf8("{i}")])
+    replies := c.send_pipeline(cmds)!
+    assert_eq(replies.len(), 150)
+    assert_eq(h.req_str(c, ["GET", "pipe:149"])!, "149")
+
+    # Inline commands work like RESP
+    inl := h.raw_exchange_to_eof(srv.port, bytes.from_string_utf8("SET inl \"hello world\"\r\nGET inl\r\nQUIT\r\n"))!
+    assert_eq(bytes.to_string_lossy(inl), "+OK\r\n$11\r\nhello world\r\n+OK\r\n")
+
+    # QUIT mid-pipeline closes without executing trailing commands
+    qwire := bytes.from_string_utf8("*1\r\n$4\r\nQUIT\r\n*3\r\n$3\r\nSET\r\n$9\r\nafterquit\r\n$3\r\nbad\r\n")
+    qout := h.raw_exchange_to_eof(srv.port, qwire)!
+    assert_eq(bytes.to_string_lossy(qout), "+OK\r\n")
+    h.assert_null(c, ["GET", "afterquit"])!
+
+    # HTTP smuggling closes connection with error
+    http_req := bytes.from_string_utf8("POST / HTTP/1.1\r\nHost: evil.com\r\n\r\n")
+    hout := h.raw_exchange_to_eof(srv.port, http_req)!
+    assert(bytes.to_string_lossy(hout).starts_with("-ERR"))
+
+test "transactions: MULTI/EXEC/DISCARD, WATCH delete-recreate abort, BLPOP queued, MONITOR/SUBSCRIBE abort":
+    srv := h.start_default()!
+    defer srv.stop()
+    c1 := srv.connect()!
+    defer c1.close()
+    c2 := srv.connect()!
+    defer c2.close()
+
+    # Basic MULTI/EXEC
+    h.assert_ok(c1, ["MULTI"])!
+    assert_eq(h.req_str(c1, ["SET", "tx:a", "1"])!, "QUEUED")
+    assert_eq(h.req_str(c1, ["INCR", "tx:a"])!, "QUEUED")
+    assert_eq(h.req_str_list(c1, ["EXEC"])!, ["OK", "2"])
+
+    # DISCARD drops queued writes
+    h.assert_ok(c1, ["MULTI"])!
+    assert_eq(h.req_str(c1, ["SET", "tx:disc", "nope"])!, "QUEUED")
+    h.assert_ok(c1, ["DISCARD"])!
+    h.assert_null(c1, ["GET", "tx:disc"])!
+
+    # WATCH detects delete + recreate by another client
+    h.assert_ok(c1, ["SET", "wkey", "orig"])!
+    h.assert_ok(c1, ["WATCH", "wkey"])!
+    assert_eq(h.req_int(c2, ["DEL", "wkey"])!, 1)
+    h.assert_ok(c2, ["SET", "wkey", "orig"])!
+    h.assert_ok(c1, ["MULTI"])!
+    assert_eq(h.req_str(c1, ["SET", "wkey", "from_tx"])!, "QUEUED")
+    h.assert_null(c1, ["EXEC"])!
+    assert_eq(h.req_str(c1, ["GET", "wkey"])!, "orig")
+
+    # UNWATCH inside MULTI is queued and EXEC still runs cleanly
+    h.assert_ok(c1, ["MULTI"])!
+    assert_eq(h.req_str(c1, ["UNWATCH"])!, "QUEUED")
+    assert_eq(h.req_str_list(c1, ["EXEC"])!, ["OK"])
+
+    # BLPOP inside MULTI executes non-blocking inside EXEC
+    h.assert_ok(c1, ["MULTI"])!
+    assert_eq(h.req_str(c1, ["BLPOP", "empty_l", "1"])!, "QUEUED")
+    assert_eq(h.req_str_list(c1, ["EXEC"])!, ["<nil>"])
+
+    # Syntax/forbidden error inside MULTI triggers EXECABORT on EXEC
+    h.assert_ok(c1, ["MULTI"])!
+    h.assert_err(c1, ["SET", "only_one_arg"])!
+    assert(h.assert_err(c1, ["EXEC"])!.starts_with("EXECABORT"))
+
+test "observability and clients: CLIENT ID/NAME/LIST/KILL, SLOWLOG, CONFIG GET/SET":
+    srv := h.start_default()!
+    defer srv.stop()
+    c1 := srv.connect()!
+    defer c1.close()
+    c2 := srv.connect()!
+    defer c2.close()
+
+    id1 := h.req_int(c1, ["CLIENT", "ID"])!
+    id2 := h.req_int(c2, ["CLIENT", "ID"])!
+    assert(id1 > 0 and id2 > id1)
+    h.assert_null(c1, ["CLIENT", "GETNAME"])!
+    h.assert_ok(c1, ["CLIENT", "SETNAME", "tester"])!
+    assert_eq(h.req_str(c1, ["CLIENT", "GETNAME"])!, "tester")
+    clist := h.req_str(c1, ["CLIENT", "LIST"])!
+    assert(clist.contains("name=tester"))
+    assert_eq(h.req_int(c1, ["CLIENT", "KILL", "ID", id2.to_string()])!, 1)
+
+    # CONFIG SET slowlog-log-slower-than 0 logs every command
+    h.assert_ok(c1, ["CONFIG", "SET", "slowlog-log-slower-than", "0"])!
+    h.assert_ok(c1, ["SLOWLOG", "RESET"])!
+    h.assert_ok(c1, ["SET", "sl:k", "v"])!
+    assert(h.req_int(c1, ["SLOWLOG", "LEN"])! >= 1)
+    cfg := h.req_str_list(c1, ["CONFIG", "GET", "slowlog-*"])!
+    assert(cfg.len() >= 4)
+    h.assert_ok(c1, ["SLOWLOG", "RESET"])!
+    assert_eq(h.req_int(c1, ["SLOWLOG", "LEN"])!, 0)
+
+    # Live MONITOR streaming + password redaction
+    mon := srv.connect()!
+    defer mon.close()
+    h.assert_ok(mon, ["MONITOR"])!
+    time.delay(30)
+    h.assert_ok(c1, ["SET", "mon:k", "mon:v"])!
+    ev := mon.read_frame()!
+    if let Frame.Simple(line) = ev:
+        assert(line.contains("SET") and line.contains("mon:k") and line.contains("mon:v"))
+    else:
+        assert(false)

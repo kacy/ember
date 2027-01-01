@@ -1,0 +1,229 @@
+# Integration tests mirroring Rust `tests/integration/src/persistence.rs`.
+#
+# Covers plaintext & AES-256-GCM snapshot/AOF recovery, concurrent mutations
+# during BGSAVE and BGREWRITEAOF, concurrent FLUSHDB + post-flush writes,
+# expired-key reuse and post-snapshot PERSIST survival, INFO persistence,
+# wrong-key refusal, shard-manifest mismatch, and rotation journal guard.
+
+import client as client
+import crypto_store as crypto
+import engine as eng
+import keyspace as ks
+import persist_format as pf
+import server as server
+import std.bytes as bytes
+import std.fs as fs
+import std.os.path as path
+import std.time as time
+import test_helpers as h
+from crypto_store import EncryptionKey
+from keyspace import EvictionPolicy
+from persistence import FsyncPolicy, PersistenceConfig
+from resp import Frame
+from server import ServerConfig
+
+fn make_persist_cfg(port: Int, dir: String, aof: Bool, policy: FsyncPolicy, key: EncryptionKey?) -> ServerConfig:
+    base := server.default_config()
+    return ServerConfig(
+        host: "127.0.0.1",
+        port: port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: PersistenceConfig(
+            data_dir: dir,
+            append_only: aof,
+            fsync_policy: policy,
+            encryption_key: key,
+            save_interval_secs: 0
+        ),
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false
+    )
+
+fn wait_bg_idle(c: client.EmberClient, field: String):
+    for _ in 0..200:
+        info := h.req_str(c, ["INFO", "persistence"]) catch ""
+        if info.contains("{field}:0"):
+            return
+        time.delay(10)
+
+fn mutate_burst(port: Int, prefix: String, count: Int) -> Int:
+    c := client.connect("127.0.0.1", port, 5000) catch:
+        return 0
+    defer c.close()
+    mut ok := 0
+    for i in 0..count:
+        if let Frame.Simple(_) = c.send_str(["SET", "{prefix}:{i}", "v{i}"]) catch Frame.Null:
+            ok += 1
+    return ok
+
+test "persistence: BGSAVE snapshot + AOF always/everysec recovery, INFO persistence, and post-snapshot PERSIST/expiry":
+    dir := fs.make_temp_dir("ember-ptest-basic-")!
+    defer fs.remove_tree(dir)
+    port := h.pick_free_port()!
+
+    srv1 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.Always, none))!
+    c1 := srv1.connect()!
+    h.assert_ok(c1, ["SET", "s1", "hello"])!
+    h.assert_ok(c1, ["SET", "temp_persist", "keepme", "EX", "60"])!
+    h.assert_ok(c1, ["SET", "exp_reuse", "old", "PX", "40"])!
+    h.assert_ok(c1, ["SET", "gone_soon", "bye", "PX", "30"])!
+    assert_eq(h.req_int(c1, ["RPUSH", "list1", "a", "b"])!, 2)
+    assert_eq(h.req_int(c1, ["HSET", "hash1", "f", "v"])!, 1)
+    assert_eq(h.req_int(c1, ["SADD", "set1", "m1", "m2"])!, 2)
+    assert_eq(h.req_int(c1, ["ZADD", "zset1", "10", "z1"])!, 1)
+
+    # Trigger BGSAVE and verify INFO persistence
+    bg := h.req_str(c1, ["BGSAVE"])!
+    assert(bg.contains("Background saving"))
+    wait_bg_idle(c1, "rdb_bgsave_in_progress")
+    info := h.req_str(c1, ["INFO", "persistence"])!
+    assert(info.contains("aof_enabled:1"))
+    assert(info.contains("rdb_last_bgsave_status:ok"))
+    assert(h.req_int(c1, ["LASTSAVE"])! > 0)
+
+    # Post-snapshot PERSIST + expired key reuse + expired key stays gone
+    assert_eq(h.req_int(c1, ["PERSIST", "temp_persist"])!, 1)
+    time.delay(65)
+    h.assert_ok(c1, ["SET", "exp_reuse", "reborn"])!
+    c1.close()
+    srv1.stop()
+
+    # Restart and verify every invariant survived
+    srv2 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.EverySec, none))!
+    defer srv2.stop()
+    c2 := srv2.connect()!
+    defer c2.close()
+    assert_eq(h.req_str(c2, ["GET", "s1"])!, "hello")
+    assert_eq(h.req_str(c2, ["GET", "temp_persist"])!, "keepme")
+    assert_eq(h.req_int(c2, ["TTL", "temp_persist"])!, -1)
+    assert_eq(h.req_str(c2, ["GET", "exp_reuse"])!, "reborn")
+    assert_eq(h.req_int(c2, ["TTL", "exp_reuse"])!, -1)
+    h.assert_null(c2, ["GET", "gone_soon"])!
+    assert_eq(h.req_str_list(c2, ["LRANGE", "list1", "0", "-1"])!, ["a", "b"])
+    assert_eq(h.req_str(c2, ["HGET", "hash1", "f"])!, "v")
+    assert_eq(h.req_int(c2, ["SCARD", "set1"])!, 2)
+    assert_eq(h.req_str(c2, ["ZSCORE", "zset1", "z1"])!, "10")
+
+test "persistence: encrypted AES-256-GCM BGSAVE and BGREWRITEAOF under concurrent writes + wrong-key refusal":
+    dir := fs.make_temp_dir("ember-ptest-enc-")!
+    defer fs.remove_tree(dir)
+    port := h.pick_free_port()!
+    k1 := crypto.key_from_bytes(bytes.from_string_utf8("0123456789abcdef0123456789abcdef"))!
+    k2 := crypto.key_from_bytes(bytes.from_string_utf8("0123456789abcdef0123456789abcdef"))!
+    bad := crypto.key_from_bytes(bytes.from_string_utf8("fedcba9876543210fedcba9876543210"))!
+
+    srv1 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.EverySec, k1))!
+    c1 := srv1.connect()!
+    for i in 0..80:
+        h.assert_ok(c1, ["SET", "base:{i}", "b{i}"])!
+
+    # Concurrent mutation burst while BGSAVE runs
+    w1 := spawn mutate_burst(port, "during_bg", 80)
+    h.req_str(c1, ["BGSAVE"])!
+    n1 := await w1
+    assert_eq(n1, 80)
+    wait_bg_idle(c1, "rdb_bgsave_in_progress")
+
+    # Concurrent mutation burst while BGREWRITEAOF runs
+    w2 := spawn mutate_burst(port, "during_rw", 80)
+    h.req_str(c1, ["BGREWRITEAOF"])!
+    n2 := await w2
+    assert_eq(n2, 80)
+    wait_bg_idle(c1, "aof_rewrite_in_progress")
+
+    # Post-rewrite writes
+    h.assert_ok(c1, ["SET", "after_all", "survived"])!
+    c1.close()
+    srv1.stop()
+
+    # Wrong encryption key must be refused at startup
+    bad_pcfg := PersistenceConfig(
+        data_dir: dir,
+        append_only: true,
+        fsync_policy: FsyncPolicy.EverySec,
+        encryption_key: bad,
+        save_interval_secs: 0
+    )
+    assert(eng.new_engine_with_persistence(4, 0, EvictionPolicy.NoEviction, bad_pcfg).is_err)
+
+    # Mismatched shard count manifest must be refused
+    mismatched_pcfg := PersistenceConfig(
+        data_dir: dir,
+        append_only: true,
+        fsync_policy: FsyncPolicy.EverySec,
+        encryption_key: crypto.key_from_bytes(bytes.from_string_utf8("0123456789abcdef0123456789abcdef"))!,
+        save_interval_secs: 0
+    )
+    assert(eng.new_engine_with_persistence(8, 0, EvictionPolicy.NoEviction, mismatched_pcfg).is_err)
+
+    # Correct key recovers all 241 keys
+    srv2 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.EverySec, k2))!
+    defer srv2.stop()
+    c2 := srv2.connect()!
+    defer c2.close()
+    assert_eq(h.req_int(c2, ["DBSIZE"])!, 241)
+    assert_eq(h.req_str(c2, ["GET", "base:0"])!, "b0")
+    assert_eq(h.req_str(c2, ["GET", "during_bg:79"])!, "v79")
+    assert_eq(h.req_str(c2, ["GET", "during_rw:79"])!, "v79")
+    assert_eq(h.req_str(c2, ["GET", "after_all"])!, "survived")
+
+test "persistence: FLUSHDB + post-flush writes during AOF and rotation journal startup refusal":
+    dir := fs.make_temp_dir("ember-ptest-flush-")!
+    defer fs.remove_tree(dir)
+    port := h.pick_free_port()!
+
+    srv1 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.Always, none))!
+    c1 := srv1.connect()!
+    for i in 0..20:
+        h.assert_ok(c1, ["SET", "pre:{i}", "old"])!
+    h.assert_ok(c1, ["SAVE"])!
+    h.assert_ok(c1, ["FLUSHDB"])!
+    h.assert_ok(c1, ["SET", "post:1", "fresh"])!
+    c1.close()
+    srv1.stop()
+
+    srv2 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.Always, none))!
+    c2 := srv2.connect()!
+    assert_eq(h.req_int(c2, ["DBSIZE"])!, 1)
+    h.assert_null(c2, ["GET", "pre:0"])!
+    assert_eq(h.req_str(c2, ["GET", "post:1"])!, "fresh")
+    c2.close()
+    srv2.stop()
+
+    # Presence of `.rotate-commit.journal` must refuse startup cleanly
+    journal := path.join(dir, pf.ROTATE_JOURNAL_FILE)
+    fs.write(journal, "in-progress")!
+    pcfg := PersistenceConfig(
+        data_dir: dir,
+        append_only: true,
+        fsync_policy: FsyncPolicy.Always,
+        encryption_key: none,
+        save_interval_secs: 0
+    )
+    assert(eng.new_engine_with_persistence(4, 0, EvictionPolicy.NoEviction, pcfg).is_err)

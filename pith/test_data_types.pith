@@ -1,0 +1,209 @@
+# Integration tests mirroring Rust `tests/integration/src/data_types.rs`.
+#
+# Covers Lists, Hashes, Sets, Sorted Sets, SORT, cross-shard set algebra & moves,
+# listpack-to-hashtable/skiplist promotions, and live blocking pops (BLPOP/BRPOP/
+# BZPOPMIN/BZPOPMAX) with concurrent wakeups.
+
+import client as client
+import std.time as time
+import test_helpers as h
+from resp import Frame
+
+test "lists: push/pop/count, range, len, index, set, trim, rem, pos, insert, cross-shard lmove":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    assert_eq(h.req_int(c, ["RPUSH", "l", "a", "b", "c", "d"])!, 4)
+    assert_eq(h.req_int(c, ["LPUSH", "l", "z"])!, 5)
+    assert_eq(h.req_int(c, ["LLEN", "l"])!, 5)
+    assert_eq(h.req_str_list(c, ["LRANGE", "l", "0", "-1"])!, ["z", "a", "b", "c", "d"])
+    assert_eq(h.req_str(c, ["LINDEX", "l", "1"])!, "a")
+    assert_eq(h.req_str(c, ["LINDEX", "l", "-1"])!, "d")
+    h.assert_null(c, ["LINDEX", "l", "99"])!
+
+    h.assert_ok(c, ["LSET", "l", "0", "first"])!
+    h.assert_err(c, ["LSET", "l", "99", "bad"])!
+    assert_eq(h.req_int(c, ["LINSERT", "l", "BEFORE", "b", "pre_b"])!, 6)
+    assert_eq(h.req_int(c, ["LINSERT", "l", "AFTER", "b", "post_b"])!, 7)
+    assert_eq(h.req_int(c, ["LINSERT", "l", "BEFORE", "missing", "x"])!, -1)
+    assert_eq(h.req_int(c, ["LPOS", "l", "b"])!, 3)
+
+    # LPOP/RPOP single vs count vs count > len
+    assert_eq(h.req_str(c, ["LPOP", "l"])!, "first")
+    assert_eq(h.req_str_list(c, ["LPOP", "l", "2"])!, ["a", "pre_b"])
+    assert_eq(h.req_str_list(c, ["RPOP", "l", "10"])!, ["d", "c", "post_b", "b"])
+    assert_eq(h.req_int(c, ["EXISTS", "l"])!, 0)
+
+    # LREM & LTRIM
+    assert_eq(h.req_int(c, ["RPUSH", "l2", "x", "y", "x", "z", "x"])!, 5)
+    assert_eq(h.req_int(c, ["LREM", "l2", "2", "x"])!, 2)
+    assert_eq(h.req_str_list(c, ["LRANGE", "l2", "0", "-1"])!, ["y", "z", "x"])
+    h.assert_ok(c, ["LTRIM", "l2", "0", "1"])!
+    assert_eq(h.req_str_list(c, ["LRANGE", "l2", "0", "-1"])!, ["y", "z"])
+
+    # Cross-shard LMOVE
+    assert_eq(h.req_int(c, ["RPUSH", "src_list_a", "1", "2", "3"])!, 3)
+    assert_eq(h.req_str(c, ["LMOVE", "src_list_a", "dst_list_z", "RIGHT", "LEFT"])!, "3")
+    assert_eq(h.req_str_list(c, ["LRANGE", "dst_list_z", "0", "-1"])!, ["3"])
+    assert_eq(h.req_str_list(c, ["LRANGE", "src_list_a", "0", "-1"])!, ["1", "2"])
+
+    # WRONGTYPE
+    h.assert_ok(c, ["SET", "strk", "v"])!
+    assert(h.assert_err(c, ["LPUSH", "strk", "a"])!.starts_with("WRONGTYPE"))
+
+test "hashes: hset/hmset/hsetnx, hget/hmget/hgetall, hdel/hexists/hlen/hkeys/hvals, hincrby/float, hscan, hrandfield, promotion":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    assert_eq(h.req_int(c, ["HSET", "h", "f1", "10", "f2", "hello"])!, 2)
+    h.assert_ok(c, ["HMSET", "h", "f2", "world", "f3", "3.5"])!
+    assert_eq(h.req_int(c, ["HSETNX", "h", "f1", "99"])!, 0)
+    assert_eq(h.req_int(c, ["HSETNX", "h", "f4", "new"])!, 1)
+    assert_eq(h.req_str(c, ["HGET", "h", "f2"])!, "world")
+    h.assert_null(c, ["HGET", "h", "missing"])!
+    assert_eq(h.req_str_list(c, ["HMGET", "h", "f1", "missing", "f4"])!, ["10", "<nil>", "new"])
+    assert_eq(h.req_int(c, ["HEXISTS", "h", "f1"])!, 1)
+    assert_eq(h.req_int(c, ["HEXISTS", "h", "nope"])!, 0)
+    assert_eq(h.req_int(c, ["HLEN", "h"])!, 4)
+    assert_eq(h.req_int(c, ["HINCRBY", "h", "f1", "5"])!, 15)
+    assert_eq(h.req_str(c, ["HINCRBYFLOAT", "h", "f3", "1.25"])!, "4.75")
+    assert_eq(h.req_str_list(c, ["HGETALL", "h"])!.len(), 8)
+    assert_eq(h.req_str_list(c, ["HKEYS", "h"])!.len(), 4)
+    assert_eq(h.req_str_list(c, ["HVALS", "h"])!.len(), 4)
+
+    # HRANDFIELD: no count, positive distinct, negative repeats, WITHVALUES, missing key
+    assert(not h.req_str(c, ["HRANDFIELD", "h"])!.is_empty())
+    assert_eq(h.req_str_list(c, ["HRANDFIELD", "h", "2"])!.len(), 2)
+    assert_eq(h.req_str_list(c, ["HRANDFIELD", "h", "-6"])!.len(), 6)
+    assert_eq(h.req_str_list(c, ["HRANDFIELD", "h", "2", "WITHVALUES"])!.len(), 4)
+    h.assert_null(c, ["HRANDFIELD", "no_hash"])!
+
+    # Promote from listpack -> hashtable (>32 entries) and verify HSCAN
+    assert_eq(h.req_str(c, ["OBJECT", "ENCODING", "h"])!, "listpack")
+    for i in 0..40:
+        h.req_int(c, ["HSET", "h", "k{i}", "v{i}"])!
+    assert_eq(h.req_str(c, ["OBJECT", "ENCODING", "h"])!, "hashtable")
+    assert_eq(h.req_int(c, ["HLEN", "h"])!, 44)
+    assert_eq(h.req_int(c, ["HDEL", "h", "f1", "missing"])!, 1)
+
+test "sets: sadd/srem/smembers/sismember/smismember/scard/spop/srandmember, cross-shard smove and algebra":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    assert_eq(h.req_int(c, ["SADD", "s1", "a", "b", "c", "a"])!, 3)
+    assert_eq(h.req_int(c, ["SADD", "s2", "b", "c", "d"])!, 3)
+    assert_eq(h.req_int(c, ["SCARD", "s1"])!, 3)
+    assert_eq(h.req_int(c, ["SISMEMBER", "s1", "b"])!, 1)
+    assert_eq(h.req_int(c, ["SISMEMBER", "s1", "z"])!, 0)
+    assert_eq(h.req_str_list(c, ["SMISMEMBER", "s1", "a", "z", "c"])!, ["1", "0", "1"])
+
+    # Cross-shard SUNION / SINTER / SDIFF
+    assert_eq(h.req_str_list(c, ["SUNION", "s1", "s2"])!.sort(), ["a", "b", "c", "d"])
+    assert_eq(h.req_str_list(c, ["SINTER", "s1", "s2"])!.sort(), ["b", "c"])
+    assert_eq(h.req_str_list(c, ["SDIFF", "s1", "s2"])!.sort(), ["a"])
+
+    # Cross-shard SMOVE
+    assert_eq(h.req_int(c, ["SMOVE", "s1", "s2", "a"])!, 1)
+    assert_eq(h.req_int(c, ["SMOVE", "s1", "s2", "missing"])!, 0)
+    assert_eq(h.req_int(c, ["SISMEMBER", "s2", "a"])!, 1)
+    assert_eq(h.req_int(c, ["SISMEMBER", "s1", "a"])!, 0)
+
+    # SRANDMEMBER & SPOP
+    assert_eq(h.req_str_list(c, ["SRANDMEMBER", "s2", "-5"])!.len(), 5)
+    assert_eq(h.req_str_list(c, ["SPOP", "s2", "2"])!.len(), 2)
+    assert_eq(h.req_int(c, ["SCARD", "s2"])!, 2)
+
+test "sorted sets: zadd flags, zscore/zmscore, zrank/zrevrank, zrange/zrevrange, zrangebyscore, zcount, zincrby, zpop, sort":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    assert_eq(h.req_int(c, ["ZADD", "z", "10", "alice", "20", "bob", "30", "carol"])!, 3)
+    # NX / XX / GT / LT / CH flags
+    assert_eq(h.req_int(c, ["ZADD", "z", "NX", "99", "alice"])!, 0)
+    assert_eq(h.req_str(c, ["ZSCORE", "z", "alice"])!, "10")
+    assert_eq(h.req_int(c, ["ZADD", "z", "XX", "GT", "CH", "5", "alice"])!, 0)
+    assert_eq(h.req_int(c, ["ZADD", "z", "XX", "GT", "CH", "25", "alice"])!, 1)
+    assert_eq(h.req_str_list(c, ["ZMSCORE", "z", "alice", "missing", "carol"])!, ["25", "<nil>", "30"])
+
+    # ZRANK / ZREVRANK / ZRANGE / ZREVRANGE
+    assert_eq(h.req_int(c, ["ZRANK", "z", "bob"])!, 0)
+    assert_eq(h.req_int(c, ["ZREVRANK", "z", "carol"])!, 0)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "z", "0", "-1"])!, ["bob", "alice", "carol"])
+    assert_eq(h.req_str_list(c, ["ZREVRANGE", "z", "0", "1", "WITHSCORES"])!, ["carol", "30", "alice", "25"])
+
+    # ZRANGEBYSCORE & ZCOUNT & ZINCRBY & ZPOPMIN/MAX
+    assert_eq(h.req_str_list(c, ["ZRANGEBYSCORE", "z", "(20", "30"])!, ["alice", "carol"])
+    assert_eq(h.req_int(c, ["ZCOUNT", "z", "20", "+inf"])!, 3)
+    assert_eq(h.req_str(c, ["ZINCRBY", "z", "10", "bob"])!, "30")
+    assert_eq(h.req_str_list(c, ["ZPOPMIN", "z", "1"])!, ["alice", "25"])
+    assert_eq(h.req_str_list(c, ["ZPOPMAX", "z", "1"])!, ["carol", "30"])
+    assert_eq(h.req_int(c, ["ZCARD", "z"])!, 1)
+
+    # SORT numeric, DESC, ALPHA, LIMIT, and STORE
+    assert_eq(h.req_int(c, ["RPUSH", "nums", "30", "5", "100", "2"])!, 4)
+    assert_eq(h.req_str_list(c, ["SORT", "nums"])!, ["2", "5", "30", "100"])
+    assert_eq(h.req_str_list(c, ["SORT", "nums", "DESC", "LIMIT", "1", "2"])!, ["30", "5"])
+    assert_eq(h.req_int(c, ["SORT", "nums", "STORE", "sorted_nums"])!, 4)
+    assert_eq(h.req_str_list(c, ["LRANGE", "sorted_nums", "0", "-1"])!, ["2", "5", "30", "100"])
+
+fn delayed_push_worker(port: Int, key: String, val: String, is_zset: Bool) -> Int:
+    time.delay(40)
+    c := client.connect("127.0.0.1", port, 3000) catch:
+        return 1
+    defer c.close()
+    if is_zset:
+        c.send_str(["ZADD", key, "1.5", val]) catch Frame.Null
+    else:
+        c.send_str(["RPUSH", key, val]) catch Frame.Null
+    return 0
+
+test "blocking pops: BLPOP, BRPOP, BZPOPMIN, BZPOPMAX immediate, timeout, wakeup, and WRONGTYPE":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Immediate pop
+    assert_eq(h.req_int(c, ["RPUSH", "bl1", "a", "b"])!, 2)
+    assert_eq(h.req_str_list(c, ["BLPOP", "empty", "bl1", "1"])!, ["bl1", "a"])
+    assert_eq(h.req_str_list(c, ["BRPOP", "bl1", "1"])!, ["bl1", "b"])
+
+    # Timeout returns null
+    h.assert_null(c, ["BLPOP", "never_pushed", "0.05"])!
+
+    # WRONGTYPE fails immediately without blocking
+    h.assert_ok(c, ["SET", "notalist", "v"])!
+    assert(h.assert_err(c, ["BLPOP", "notalist", "1"])!.starts_with("WRONGTYPE"))
+
+    # Concurrent wakeup for BLPOP
+    p := srv.port
+    w1 := spawn delayed_push_worker(p, "wake:list", "arrived", false)
+    assert_eq(h.req_str_list(c, ["BLPOP", "wake:list", "2"])!, ["wake:list", "arrived"])
+    await w1
+
+    # Concurrent wakeup for BZPOPMIN
+    w2 := spawn delayed_push_worker(p, "wake:zset", "zitem", true)
+    assert_eq(h.req_str_list(c, ["BZPOPMIN", "wake:zset", "2"])!, ["wake:zset", "zitem", "1.5"])
+    await w2
+
+    # RENAME into a waited list key also wakes BLPOP
+    assert_eq(h.req_int(c, ["RPUSH", "ren:src", "moved_item"])!, 1)
+    w3 := spawn delayed_rename_worker(p, "ren:src", "ren:dst")
+    assert_eq(h.req_str_list(c, ["BLPOP", "ren:dst", "2"])!, ["ren:dst", "moved_item"])
+    await w3
+
+fn delayed_rename_worker(port: Int, src: String, dst: String) -> Int:
+    time.delay(40)
+    c := client.connect("127.0.0.1", port, 3000) catch:
+        return 1
+    defer c.close()
+    c.send_str(["RENAME", src, dst]) catch Frame.Null
+    return 0

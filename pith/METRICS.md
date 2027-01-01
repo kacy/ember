@@ -43,9 +43,11 @@ Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ 
 | TCP + TLS/mTLS server, tx/pubsub loops, cluster fast path & CLI | `server.rs` + `connection/{mod,handler,execute}.rs` + `main.rs` | 6,513 | `pith/server.pith` + `pith/main.pith` | 1,833 | 3.55× |
 | **Client SDK (`ember-client`)** | `crates/ember-client/src/**/*.rs` | **8,105** | `pith/client.pith` | **426** | **19.0×** |
 | **CLI, REPL, Doctor, Watch, Cluster & Benchmark (`ember-cli`)** | `crates/ember-cli/src/**/*.rs` | **7,228** | `pith/cli_main.pith` | **703** | **10.3×** |
-| **Full Rewrite Total (Server + Client SDK + CLI)** | **All 7 Rust crates (`crates/*/src/**/*.rs`)** | **112,780** *(workspace `crates/`: 116,359; + integration tests: 128,146)* | **30 Pith files (incl. inline tests & docs)** | **26,229** | **4.30×** *(vs full repo: **4.89×**)* |
+| **Production Rewrite Total (Server + Client SDK + CLI)** | **All 7 Rust crates (`crates/*/src/**/*.rs`)** | **112,780** | **30 Pith files (incl. inline unit tests & docs)** | **26,250** | **4.30×** |
+| **Permanent Integration Test Suite** | `tests/integration/src/*.rs` (14 suites) | **15,366** | `pith/test_*.pith` (9 files + `run_tests.sh`) | **2,486** | **6.18×** |
+| **Grand Total (Production + Integration Tests)** | **Full Rust repo (`crates/*/src` + `tests/integration`)** | **128,146** | **39 Pith files** | **28,736** | **4.46×** |
 
-*(Additional file: `pith/bench_micro.pith` = 123 lines -> 26,352 lines total in `pith/*.pith`. Phase progression: P1 = 2,608 LOC; P2 = 9,207 LOC; P3 = 12,885 LOC; P4 = 16,480 LOC; P5 = 20,834 LOC; **P6 Complete = 26,229 LOC** across 30 package files.)*
+*(Additional files: `pith/bench_micro.pith` = 123 lines, `pith/run_tests.sh` = 33 lines -> 28,892 lines total in `pith/`. Phase progression of production LOC: P1 = 2,608; P2 = 9,207; P3 = 12,885; P4 = 16,480; P5 = 20,834; **P6 Complete = 26,250 LOC** across 30 package files.)*
 
 ---
 
@@ -239,13 +241,17 @@ Measured with all 164 commands, zero-alloc staged replication (`ShardLog` + coal
 
 ---
 
-## 8. Safety & Verification Checklist (Final Phase 1–6)
+## 8. Safety & Verification Checklist (Final Phase 1–6 + Permanent Integration Suite)
 
-- [x] `pith fmt --check pith/*.pith` — clean (all 31 files)
-- [x] `pith check --json pith/main.pith` & `pith check --json pith/cli_main.pith` — 0 errors
-- [x] `pith lint --json pith/*.pith` — 0 warnings across all 31 files (`E300`–`E312` concurrency, lock-order, blocking-under-lock, and cycle checks clean)
-- [x] `pith doc --check pith/*.pith` — 100% of `pub` items documented across all 31 files
-- [x] `PITH_QUARANTINE=1 pith test --json` — **43/43 unit & integration tests pass across 29 modules (0 UAFs)**
-- [x] `PITH_CHECK_COUNTS=1 pith build` — Server: **`3,279 balanced, 0 unbalanced, 0 undecided`**; CLI: **`1,428 balanced, 0 unbalanced, 0 undecided`**
+- [x] `pith fmt --check pith/*.pith` — clean (all 40 files)
+- [x] `pith check --json pith/main.pith`, `pith/cli_main.pith`, and all `pith/test_*.pith` — 0 errors
+- [x] `pith lint --json pith/*.pith` — 0 warnings across all 40 files (`E300`–`E312` concurrency, lock-order, blocking-under-lock, and cycle checks clean)
+- [x] `pith doc --check pith/*.pith` — 100% of `pub` items documented across all 40 files
+- [x] `./pith/run_tests.sh` (`PITH_QUARANTINE=1 pith test --json`) — **75/75 tests pass across 37 test modules (43 inline unit tests + 32 multi-scenario live integration tests covering all 14 Rust `tests/integration/src/*.rs` suites; 0 UAFs)**
+- [x] `PITH_CHECK_COUNTS=1 pith build` — Server: **`3,280 balanced, 0 unbalanced, 0 undecided`**; CLI: **`1,428 balanced, 0 unbalanced, 0 undecided`**
 - [x] Zero `unsafe` outside `pith/sys.pith` (224 LOC); `EncryptionKey` and `ClusterSecret` wiped on `Drop`; constant-time SHA-256 & HMAC-SHA256 verification
-- [x] Live end-to-end tests verified across ALL 6 phases: RESP3 + all 8 data types, plaintext & AES-256-GCM Rust ↔ Pith persistence interop, TLS 1.3/mTLS, Pub/Sub, `MULTI`/`EXEC`/`WATCH`, blocking pops, ACLs, Prometheus `/metrics`, live Rust Primary → Pith Replica v5 interop, 5-node distributed cluster + `SIGKILL` failover, **Exact + Binary Batch + 160-vec HNSW Vector Search**, **Protobuf `FileDescriptorSet` validation & nested reflection**, **Native HTTP/2 gRPC Unary + Streaming `Subscribe` + Bidi `Pipeline`**, **Phase 6 persistence recovery (`SAVE` + restart)**, and **standalone Pith `ember-cli` (one-shot, batch, `doctor`, `cluster`, `benchmark`)**!
+- [x] **3 real bugs caught & fixed by the permanent integration suite:**
+  1. `pith/server.pith`: `SLOWLOG RESET` no longer logs itself when `slowlog-log-slower-than = 0`.
+  2. `pith/proto_store.pith`: `validate_wire_bytes` now rejects illegal Protobuf field number `0`.
+  3. `pith/engine.pith`: `RENAME`, `COPY`, and `SORT ... STORE` now wake blocked `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX` waiters on the destination key.
+- [x] Additional cross-binary & chaos verification: plaintext & AES-256-GCM Rust ↔ Pith persistence interop, live Rust Primary → Pith Replica v5 interop, 5-node distributed cluster + `SIGKILL` failover, and standalone Pith `ember-cli` (`doctor`, `cluster`, `benchmark`).

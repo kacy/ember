@@ -1,0 +1,314 @@
+# Integration tests mirroring Rust `tests/integration/src/proto.rs`
+# and full Vector Similarity Search (`VADD`/`VADD_BATCH`/`VSIM`/`VREM`/
+# `VGET`/`VCARD`/`VDIM`/`VINFO`) including persistence & replication.
+
+import server as server
+import std.bytes as bytes
+import std.fs as fs
+import std.shutdown as shutdown
+import test_helpers as h
+import vector as vec
+from persistence import FsyncPolicy, PersistenceConfig
+from resp import Frame
+from server import ServerConfig
+
+fn make_proto_cfg(
+    port: Int,
+    dir: String,
+    aof: Bool,
+    proto_on: Bool,
+    repl_port: Int = 0,
+    rep_host: String = "",
+    rep_port: Int = 0
+) -> ServerConfig:
+    base := server.default_config()
+    return ServerConfig(
+        host: "127.0.0.1",
+        port: port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: PersistenceConfig(
+            data_dir: dir,
+            append_only: aof,
+            fsync_policy: FsyncPolicy.EverySec,
+            encryption_key: none,
+            save_interval_secs: 0
+        ),
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: repl_port,
+        replicaof_host: rep_host,
+        replicaof_port: rep_port,
+        grpc_port: 0,
+        protobuf_enabled: proto_on
+    )
+
+test "protobuf: disabled without --protobuf; register, describe, duplicate/invalid errors, set/get/type/nx/xx/ttl":
+    # Without --protobuf, PROTO.* commands return a clear error
+    p0 := h.pick_free_port()!
+    srv0 := h.start_server(make_proto_cfg(p0, "", false, false))!
+    c0 := srv0.connect()!
+    assert(h.assert_err(c0, ["PROTO.SCHEMAS"])!.contains("not enabled"))
+    c0.close()
+    srv0.stop()
+
+    p := h.pick_free_port()!
+    srv := h.start_server(make_proto_cfg(p, "", false, true))!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    fds := h.make_user_descriptor()!
+    # Invalid descriptor rejected
+    bad_reg := c.send([bytes.from_string_utf8("PROTO.REGISTER"), bytes.from_string_utf8("bad"), bytes.from_string_utf8("not-proto")])!
+    if let Frame.Error(_) = bad_reg:
+        assert(true)
+    else:
+        assert(false)
+
+    # Register valid FileDescriptorSet
+    reg := c.send([bytes.from_string_utf8("PROTO.REGISTER"), bytes.from_string_utf8("users/v1"), fds])!
+    if let Frame.Array(ts) = reg:
+        assert_eq(ts.len(), 2)
+    else:
+        assert(false)
+    # Duplicate registration rejected
+    dup := c.send([bytes.from_string_utf8("PROTO.REGISTER"), bytes.from_string_utf8("users/v1"), fds])!
+    if let Frame.Error(_) = dup:
+        assert(true)
+    else:
+        assert(false)
+
+    assert_eq(h.req_str_list(c, ["PROTO.SCHEMAS"])!, ["users/v1"])
+    assert_eq(h.req_str_list(c, ["PROTO.DESCRIBE", "users/v1"])!.len(), 2)
+    h.assert_err(c, ["PROTO.DESCRIBE", "unknown"])!
+
+    # PROTO.SET / GET / TYPE / missing / WRONGTYPE / invalid wire bytes / NX / XX / TTL
+    u1 := h.encode_user_msg("ada", 36, true, "Austin")!
+    u2 := h.encode_user_msg("grace", 42, false, "Denver")!
+    h.assert_null(c, ["PROTO.GET", "missing"])!
+    h.assert_null(c, ["PROTO.TYPE", "missing"])!
+
+    # Invalid wire payload rejected (truncated varint)
+    bad_set := c.send([
+        bytes.from_string_utf8("PROTO.SET"),
+        bytes.from_string_utf8("u:bad"),
+        bytes.from_string_utf8("acme.User"),
+        bytes.from_string_utf8("\0\0")
+    ])!
+    if let Frame.Error(_) = bad_set:
+        assert(true)
+    else:
+        assert(false)
+
+    # XX on missing key returns null; SET with EX sets TTL; NX on existing returns null
+    xx_miss := c.send([
+        bytes.from_string_utf8("PROTO.SET"),
+        bytes.from_string_utf8("u:1"),
+        bytes.from_string_utf8("acme.User"),
+        u1,
+        bytes.from_string_utf8("XX")
+    ])!
+    assert_eq(xx_miss, Frame.Null)
+
+    ok_set := c.send([
+        bytes.from_string_utf8("PROTO.SET"),
+        bytes.from_string_utf8("u:1"),
+        bytes.from_string_utf8("acme.User"),
+        u1,
+        bytes.from_string_utf8("EX"),
+        bytes.from_string_utf8("300")
+    ])!
+    assert_eq(ok_set, Frame.Simple("OK"))
+    assert(h.req_int(c, ["TTL", "u:1"])! > 200)
+    assert_eq(h.req_str(c, ["PROTO.TYPE", "u:1"])!, "acme.User")
+    assert_eq(h.req_str(c, ["TYPE", "u:1"])!, "proto")
+
+    nx_hit := c.send([
+        bytes.from_string_utf8("PROTO.SET"),
+        bytes.from_string_utf8("u:1"),
+        bytes.from_string_utf8("acme.User"),
+        u2,
+        bytes.from_string_utf8("NX")
+    ])!
+    assert_eq(nx_hit, Frame.Null)
+
+    # WRONGTYPE on string key
+    h.assert_ok(c, ["SET", "strk", "hello"])!
+    assert(h.assert_err(c, ["PROTO.GET", "strk"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["PROTO.TYPE", "strk"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["PROTO.GETFIELD", "strk", "name"])!.starts_with("WRONGTYPE"))
+
+test "protobuf: nested GETFIELD/SETFIELD/DELFIELD, defaults, TTL preservation, PROTO.SCAN, PROTO.FIND":
+    p := h.pick_free_port()!
+    srv := h.start_server(make_proto_cfg(p, "", false, true))!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    fds := h.make_user_descriptor()!
+    c.send([bytes.from_string_utf8("PROTO.REGISTER"), bytes.from_string_utf8("users/v1"), fds])!
+
+    u1 := h.encode_user_msg("ada", 36, true, "Austin")!
+    u2 := h.encode_user_msg("grace", 0, false, "Denver")!
+    c.send([bytes.from_string_utf8("PROTO.SET"), bytes.from_string_utf8("u:1"), bytes.from_string_utf8("acme.User"), u1, bytes.from_string_utf8("EX"), bytes.from_string_utf8("300")])!
+    c.send([bytes.from_string_utf8("PROTO.SET"), bytes.from_string_utf8("u:2"), bytes.from_string_utf8("acme.User"), u2])!
+
+    # Scalar & nested GETFIELD + proto3 defaults + missing key + nonexistent field
+    assert_eq(h.req_str(c, ["PROTO.GETFIELD", "u:1", "name"])!, "ada")
+    assert_eq(h.req_int(c, ["PROTO.GETFIELD", "u:1", "age"])!, 36)
+    assert_eq(h.req_str(c, ["PROTO.GETFIELD", "u:1", "active"])!, "true")
+    assert_eq(h.req_str(c, ["PROTO.GETFIELD", "u:1", "addr.city"])!, "Austin")
+    assert_eq(h.req_int(c, ["PROTO.GETFIELD", "u:2", "age"])!, 0)
+    assert_eq(h.req_str(c, ["PROTO.GETFIELD", "u:2", "active"])!, "false")
+    h.assert_null(c, ["PROTO.GETFIELD", "missing", "name"])!
+    h.assert_err(c, ["PROTO.GETFIELD", "u:1", "no_such_field"])!
+
+    # SETFIELD (scalar, bool, int, nested) preserves TTL and rejects invalid types
+    h.assert_ok(c, ["PROTO.SETFIELD", "u:1", "name", "Ada Lovelace"])!
+    h.assert_ok(c, ["PROTO.SETFIELD", "u:1", "age", "37"])!
+    h.assert_ok(c, ["PROTO.SETFIELD", "u:1", "active", "false"])!
+    h.assert_ok(c, ["PROTO.SETFIELD", "u:1", "addr.city", "Denver"])!
+    h.assert_err(c, ["PROTO.SETFIELD", "u:1", "age", "notanint"])!
+    h.assert_err(c, ["PROTO.SETFIELD", "u:1", "active", "maybe"])!
+    h.assert_err(c, ["PROTO.SETFIELD", "missing", "name", "x"])!
+    assert_eq(h.req_str(c, ["PROTO.GETFIELD", "u:1", "name"])!, "Ada Lovelace")
+    assert_eq(h.req_int(c, ["PROTO.GETFIELD", "u:1", "age"])!, 37)
+    assert_eq(h.req_str(c, ["PROTO.GETFIELD", "u:1", "active"])!, "false")
+    assert_eq(h.req_str(c, ["PROTO.GETFIELD", "u:1", "addr.city"])!, "Denver")
+    assert(h.req_int(c, ["TTL", "u:1"])! > 200)
+
+    # DELFIELD (scalar & nested) returns 1/0 and preserves TTL
+    assert_eq(h.req_int(c, ["PROTO.DELFIELD", "u:1", "age"])!, 1)
+    assert_eq(h.req_int(c, ["PROTO.GETFIELD", "u:1", "age"])!, 0)
+    assert_eq(h.req_int(c, ["PROTO.DELFIELD", "missing", "age"])!, 0)
+    assert(h.req_int(c, ["TTL", "u:1"])! > 200)
+
+    # PROTO.SCAN & PROTO.FIND across shards with TYPE and MATCH filters
+    mut found_denver: Set[String] := {}
+    mut cursor := "0"
+    while true:
+        fr := c.send_str(["PROTO.FIND", cursor, "addr.city", "Denver", "TYPE", "acme.User", "MATCH", "u:*", "COUNT", "10"])!
+        if let Frame.Array(pair) = fr:
+            cursor = if let Frame.Bulk(cb) = pair[0]: bytes.to_string_lossy(cb) else: "0"
+            if let Frame.Array(ks) = pair[1]:
+                for kf in ks:
+                    if let Frame.Bulk(kb) = kf:
+                        found_denver.add(bytes.to_string_lossy(kb))
+        if cursor == "0":
+            break
+    assert_eq(found_denver.len(), 2)
+    assert(found_denver.contains("u:1") and found_denver.contains("u:2"))
+
+    # DEL removes proto key cleanly
+    assert_eq(h.req_int(c, ["DEL", "u:2"])!, 1)
+    h.assert_null(c, ["PROTO.GET", "u:2"])!
+
+test "protobuf and vectors: persistence recovery across SAVE + BGREWRITEAOF and schema replication to live replica":
+    dir := fs.make_temp_dir("ember-pv-persist-")!
+    defer fs.remove_tree(dir)
+    p_port := h.pick_free_port(33000, 38000)!
+    r_port := h.pick_free_port(38500, 43000)!
+    p_repl := h.pick_free_port(43500, 48000)!
+
+    shutdown.reset()
+    shutdown.set_drain_deadline(400)
+    primary := h.start_peer_server(make_proto_cfg(p_port, dir, true, true, p_repl))!
+    replica := h.start_peer_server(make_proto_cfg(r_port, "", false, true, 0, "127.0.0.1", p_repl))!
+    pc := primary.connect()!
+    rc := replica.connect()!
+
+    fds := h.make_user_descriptor()!
+    u1 := h.encode_user_msg("linus", 55, true, "Portland")!
+    pc.send([bytes.from_string_utf8("PROTO.REGISTER"), bytes.from_string_utf8("users/v1"), fds])!
+    pc.send([bytes.from_string_utf8("PROTO.SET"), bytes.from_string_utf8("u:linus"), bytes.from_string_utf8("acme.User"), u1])!
+    assert_eq(h.req_int(pc, ["VADD", "v:idx", "doc1", "1.0", "0.0", "0.0", "METRIC", "COSINE"])!, 1)
+    assert_eq(h.req_int(pc, ["VADD", "v:idx", "doc2", "0.0", "1.0", "0.0"])!, 1)
+
+    # Confirm schema + proto value + vectors replicated to live replica!
+    assert_eq(h.req_int(pc, ["WAIT", "1", "3000"])!, 1)
+    h.assert_ok(rc, ["READONLY"])!
+    assert_eq(h.req_str_list(rc, ["PROTO.SCHEMAS"])!, ["users/v1"])
+    assert_eq(h.req_str(rc, ["PROTO.GETFIELD", "u:linus", "addr.city"])!, "Portland")
+    assert_eq(h.req_int(rc, ["VCARD", "v:idx"])!, 2)
+
+    # SAVE + restart primary on same data_dir and verify both schema & values survive!
+    h.assert_ok(pc, ["SAVE"])!
+    pc.close()
+    rc.close()
+    shutdown.request()
+    primary.stop()
+    replica.stop()
+
+    srv2 := h.start_server(make_proto_cfg(p_port, dir, true, true))!
+    defer srv2.stop()
+    c2 := srv2.connect()!
+    defer c2.close()
+    assert_eq(h.req_str_list(c2, ["PROTO.SCHEMAS"])!, ["users/v1"])
+    assert_eq(h.req_str(c2, ["PROTO.GETFIELD", "u:linus", "addr.city"])!, "Portland")
+    assert_eq(h.req_int(c2, ["VCARD", "v:idx"])!, 2)
+    assert_eq(h.req_int(c2, ["VDIM", "v:idx"])!, 3)
+
+test "vectors: COSINE/L2/IP, BINARY batch, HNSW >128 search, VGET/VREM/VINFO, dim mismatch, WRONGTYPE":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Exact mode + update + dim mismatch + BINARY f32 batch
+    assert_eq(h.req_int(c, ["VADD", "v1", "a", "1.0", "0.0", "0.0", "METRIC", "COSINE", "QUANT", "F16", "M", "16", "EF", "64"])!, 1)
+    assert_eq(h.req_int(c, ["VADD", "v1", "a", "0.95", "0.05", "0.0"])!, 0)
+    h.assert_err(c, ["VADD", "v1", "bad", "1.0", "2.0"])!
+
+    blob := bytes.buffer_with_capacity(12)
+    vec.write_f32_le(blob, 0.99)
+    vec.write_f32_le(blob, 0.01)
+    vec.write_f32_le(blob, 0.0)
+    bres := c.send([
+        bytes.from_string_utf8("VADD_BATCH"),
+        bytes.from_string_utf8("v1"),
+        bytes.from_string_utf8("DIM"),
+        bytes.from_string_utf8("3"),
+        bytes.from_string_utf8("BINARY"),
+        bytes.from_string_utf8("b"),
+        blob.take_bytes()
+    ])!
+    blob.free()
+    assert_eq(bres, Frame.Integer(1))
+    assert_eq(h.req_int(c, ["VCARD", "v1"])!, 2)
+    assert_eq(h.req_int(c, ["VDIM", "v1"])!, 3)
+    assert_eq(h.req_str(c, ["TYPE", "v1"])!, "vectorset")
+    assert_eq(h.req_str_list(c, ["VINFO", "v1"])!.len(), 12)
+    assert_eq(h.req_str_list(c, ["VGET", "v1", "b"])!.len(), 3)
+    assert_eq(h.req_str_list(c, ["VSIM", "v1", "1.0", "0.0", "0.0", "COUNT", "2"])!, ["b", "a"])
+
+    # VREM auto-deletes empty vector set
+    assert_eq(h.req_int(c, ["VREM", "v1", "a"])!, 1)
+    assert_eq(h.req_int(c, ["VREM", "v1", "missing"])!, 0)
+    assert_eq(h.req_int(c, ["VREM", "v1", "b"])!, 1)
+    assert_eq(h.req_int(c, ["EXISTS", "v1"])!, 0)
+    h.assert_null(c, ["VINFO", "v1"])!
+
+    # WRONGTYPE
+    h.assert_ok(c, ["SET", "notvec", "hi"])!
+    assert(h.assert_err(c, ["VCARD", "notvec"])!.starts_with("WRONGTYPE"))

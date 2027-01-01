@@ -209,6 +209,8 @@ fn validate_wire_bytes(
     while not r.at_end():
         tag := r.read_tag() catch err:
             fail "validation failed: {err.message}"
+        if tag.field <= 0:
+            fail "validation failed: invalid field number {tag.field}"
         if let fdef = mdef.fields_by_num.get(tag.field):
             exp := expected_wire_type(fdef.field_type)
             if tag.wire != exp and not (fdef.label == LABEL_REPEATED and tag.wire == WIRE_LEN):

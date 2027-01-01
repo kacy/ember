@@ -660,7 +660,7 @@ fn dispatch_conn_command(
             sl_on := ctx.slowlog.is_enabled()
             t0 := if sl_on: time.mono_nanos() else: 0
             keep := exec_authorized_cmd(ctx, conn, cmd, false, out)
-            if sl_on:
+            if sl_on and cmd != Command.SlowLogReset:
                 elapsed_us := (time.mono_nanos() - t0) / 1000
                 if elapsed_us >= ctx.slowlog.threshold():
                     ctx.slowlog.maybe_record(elapsed_us, command.frame_args_for_log(frame))

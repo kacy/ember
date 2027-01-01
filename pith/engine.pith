@@ -1537,6 +1537,8 @@ impl Engine:
             return
         if self.has_write_hooks():
             self.notify_write(d_shard, d_pending)
+        if self.blocking.has_waiters():
+            self.blocking.notify_key(dst)
         mut s_pending := 0
         locked s_shard.mu:
             s_shard.store.del(src)
@@ -1568,6 +1570,8 @@ impl Engine:
                         d_pending = log_shard_write(d_shard.log, d_shard.latest_seq, d_shard.repl_offset, rrec)
         if stored.is_ok and stored.ok and self.has_write_hooks():
             self.notify_write(d_shard, d_pending)
+        if stored.is_ok and stored.ok and self.blocking.has_waiters():
+            self.blocking.notify_key(dst)
         if stored.is_err:
             resp.write_error(out, stored.err)
         else:
@@ -2068,6 +2072,8 @@ impl Engine:
                                 pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.RPush(dst, items))
                     if self.has_write_hooks():
                         self.notify_write(dst_shard, pending_len)
+                    if not items.is_empty() and stored.is_ok and self.blocking.has_waiters():
+                        self.blocking.notify_key(dst)
                     write_int_result(out, stored)
                 else:
                     write_bytes_array(out, res.ok)
