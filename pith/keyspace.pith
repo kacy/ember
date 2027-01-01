@@ -13,6 +13,7 @@ import list_val as lv
 import persist_format as pf
 import resp as resp
 import set_val as sv
+import slots as slots
 import std.bytes as bytes
 import std.collections as collections
 import std.time as time
@@ -2958,6 +2959,61 @@ impl Keyspace:
                 h := hll.from_dense_bytes(regs) catch:
                     return
                 self.pfstore(key, h) catch false
+
+    # Count live keys in this keyspace that map to cluster hash `slot` (`CLUSTER COUNTKEYSINSLOT`).
+    pub fn count_keys_in_slot(slot: Int) -> Int:
+        now := now_ms()
+        mut count := 0
+        for k, entry in self.entries:
+            if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
+                if slots.key_slot(k) == slot:
+                    count += 1
+        return count
+
+    # Return up to `limit` live keys mapping to cluster hash `slot` (`CLUSTER GETKEYSINSLOT`).
+    pub fn get_keys_in_slot(slot: Int, limit: Int) -> List[Bytes]:
+        if limit <= 0:
+            return []
+        now := now_ms()
+        mut out: List[Bytes] := []
+        for k, entry in self.entries:
+            if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
+                if slots.key_slot(k) == slot:
+                    out.push(k)
+                    if out.len() >= limit:
+                        break
+        return out
+
+    # Serialize a live key into `(payload_bytes, remaining_ttl_ms)` for `DUMP`/`MIGRATE`.
+    # Returns `none` when `key` does not exist or has expired.
+    pub fn dump_key(key: Bytes) -> (Bytes, Int)?!:
+        if let entry = self.live_entry(key):
+            mut rem_ms := 0
+            if entry.expires_at_ms != NO_EXPIRY:
+                rem := entry.expires_at_ms - now_ms()
+                if rem <= 0:
+                    return none
+                rem_ms = rem
+            if let sv_val = self.entry_to_snap_value(entry):
+                buf := bytes.buffer_with_capacity(64)
+                pf.encode_snap_value(buf, sv_val)!
+                return (buf.take_bytes(), rem_ms)
+        return none
+
+    # Restore a key from a `DUMP` payload with optional `ttl_ms` (`0` = no expiry).
+    pub fn restore_key(key: Bytes, ttl_ms: Int, payload: Bytes, replace: Bool) -> Bool!:
+        cur := pf.bin_cursor(payload)
+        val := pf.decode_snap_value(cur) catch err:
+            fail "ERR DUMP payload version or checksum are wrong: {err}"
+        if cur.remaining() != 0:
+            fail "ERR DUMP payload has trailing bytes"
+        if not replace and self.live_entry(key) != none:
+            fail "ERR Target key name already exists"
+        if replace:
+            self.del(key)
+        exp := if ttl_ms > 0: time.now() + ttl_ms else: 0
+        self.restore_snap_entry(SnapEntry(key: key, value: val, expires_at_ms: exp), false)
+        return true
 
     # Purge any entries whose expiry deadline has already passed (used after AOF replay).
     pub fn purge_expired():

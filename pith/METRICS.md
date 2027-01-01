@@ -24,7 +24,7 @@ Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ 
 | `tests/integration` | 15,366 | End-to-end integration test suite |
 | **Total Rust** | **128,146** | (`crates/*/src/**/*.rs` + `tests/integration/**/*.rs`) |
 
-### Phase 1–4 Cumulative Comparison (136 Commands, 6 Data Types, Persistence + AES-256-GCM, Pub/Sub, Transactions, Blocking Ops, ACLs, TLS/mTLS & Observability)
+### Phase 1–5 Cumulative Comparison (164 Commands, 6 Data Types, Persistence + AES-256-GCM, Pub/Sub, Transactions, Blocking Ops, ACLs, TLS/mTLS, Observability, Replication v5 & Distributed Clustering)
 
 | Subsystem | Rust Equivalent Files | Rust LOC | Pith File(s) | Pith LOC | Reduction |
 |---|---|---:|---|---:|---:|
@@ -32,24 +32,25 @@ Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ 
 | Glob matcher | `glob.rs` | 201 | `pith/glob.pith` | 116 | 1.73× |
 | RESP3 parse + serialize + types | `parse.rs` + `serialize.rs` + `types.rs` + `error.rs` | 1,547 | `pith/resp.pith` | 479 | 3.23× |
 | Data structures (`List`/`Hash`/`Set`/`ZSet`/`HLL`/`Bitmap`) | `types/{block_list,list,hash,set,sorted_set,hyperloglog}.rs` + `keyspace/bitmap.rs` | 4,995 | `pith/{list_val,hash_val,set_val,zset,hll,bitmap}.pith` | 2,569 | 1.94× |
-| Command AST, parsers & ACL metadata (136 cmds) | `command/{mod,attributes,parse/*.rs}` | 4,600+ | `pith/command.pith` | 1,730 | 2.66× |
-| Keyspace (6 types + listpacks + TTL + memory + LRU + replay) | `time.rs` + `memory.rs` + `expiry.rs` + `keyspace/*.rs` | 9,967 | `pith/keyspace.pith` | 3,065 | 3.25× |
-| Persistence, framing, recovery & AES-256-GCM | `ember-persistence/src/**/*.rs` *(excl. `rotate.rs`)* + `shard/persistence.rs` | 13,684 | `pith/{sys,crypto_store,persist_format,persistence}.pith` | 2,290 | 5.98× |
-| **Pub/Sub, Blocking Pops, WATCH, ACLs & Observability** | `pubsub.rs` + `acl.rs` + `slowlog.rs` + `monitor.rs` + `metrics.rs` + `tls.rs` + `session.rs` | **4,710** | `pith/{pubsub,blocking,acl,observability,server_cmds}.pith` | **1,928** | **2.44×** |
-| Sharded engine, AOF writers & cross-shard exec | `engine.rs` + `shard/{mod,aof}.rs` + `connection/{route,dispatch,response,exec/*.rs}` | 8,100+ | `pith/engine.pith` | 2,562 | 3.16× |
-| TCP + TLS/mTLS server, tx/pubsub loops, wire fast paths & CLI | `server.rs` + `connection/{mod,handler,execute}.rs` + `main.rs` | 6,513 | `pith/server.pith` + `pith/main.pith` | 1,612 | 4.04× |
-| **Phase 1–4 Total (excl. `rotate.rs`)** | **75+ Rust files** | **~54,500** *(+ unit tests: ~61,000)* | **23 Pith files (incl. inline tests & docs)** | **16,480** | **3.31×** *(incl. tests: **3.70×**)* |
+| Command AST, parsers & ACL metadata (164 cmds) | `command/{mod,attributes,parse/*.rs}` | 4,837+ | `pith/command.pith` | 2,035 | 2.38× |
+| Keyspace (6 types + listpacks + TTL + memory + LRU + replay + DUMP/RESTORE) | `time.rs` + `memory.rs` + `expiry.rs` + `keyspace/*.rs` | 9,967 | `pith/keyspace.pith` | 3,121 | 3.19× |
+| Persistence, framing, recovery & AES-256-GCM | `ember-persistence/src/**/*.rs` *(excl. `rotate.rs`)* + `shard/persistence.rs` | 13,684 | `pith/{sys,crypto_store,persist_format,persistence}.pith` | 2,300 | 5.95× |
+| Pub/Sub, Blocking Pops, WATCH, ACLs & Observability | `pubsub.rs` + `acl.rs` + `slowlog.rs` + `monitor.rs` + `metrics.rs` + `tls.rs` + `session.rs` | 4,710 | `pith/{pubsub,blocking,acl,observability,server_cmds}.pith` | 2,285 | 2.06× |
+| **Replication v5 & Distributed Clustering** | `ember-cluster/src/*.rs` + `server/cluster/*.rs` + `replication.rs` + `exec/cluster.rs` | **11,432** | `pith/{replication,cluster}.pith` | **3,196** | **3.58×** |
+| Sharded engine, AOF/repl staging & cross-shard exec | `engine.rs` + `shard/{mod,aof}.rs` + `connection/{route,dispatch,response,exec/*.rs}` | 8,100+ | `pith/engine.pith` | 2,796 | 2.90× |
+| TCP + TLS/mTLS server, tx/pubsub loops, cluster fast path & CLI | `server.rs` + `connection/{mod,handler,execute}.rs` + `main.rs` | 6,513 | `pith/server.pith` + `pith/main.pith` | 1,808 | 3.60× |
+| **Phase 1–5 Total (excl. `rotate.rs`)** | **93+ Rust files** | **~66,200** *(+ unit tests: ~72,700)* | **25 Pith files (incl. inline tests & docs)** | **20,834** | **3.18×** *(incl. tests: **3.49×**)* |
 
-*(Additional file: `pith/bench_micro.pith` = 123 lines -> 16,603 lines total in `pith/*.pith`. Phase progression: P1 = 2,608 LOC; P2 = 9,207 LOC; P3 = 12,885 LOC; P4 = 16,480 LOC across 23 package files.)*
+*(Additional file: `pith/bench_micro.pith` = 123 lines -> 20,957 lines total in `pith/*.pith`. Phase progression: P1 = 2,608 LOC; P2 = 9,207 LOC; P3 = 12,885 LOC; P4 = 16,480 LOC; P5 = 20,834 LOC across 25 package files.)*
 
 ---
 
 ## 2. Build & Binary Metrics
 
-| Metric | Rust `ember-server` (`--release --features encryption`) | Pith P1 | Pith P2 | Pith P3 | **Pith P4 (full TLS/mTLS + HTTP + AES-GCM)** | Delta (P4 vs Rust) |
-|---|---:|---:|---:|---:|---:|---:|
-| Release build time | 72.0 s *(no-enc: 41.4 s)* | 0.74 s | 1.21 s | 2.99 s | **4.20 s** | **17.1× faster** |
-| Release binary size | 8.7 MB | 1.2 MB | 2.4 MB | 3.3 MB | **5.7 MB** | **1.53× smaller** |
+| Metric | Rust `ember-server` (`--release --features encryption`) | Pith P1 | Pith P2 | Pith P3 | Pith P4 | **Pith P5 (full Cluster + Repl v5)** | Delta (P5 vs Rust) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Release build time | 72.0 s *(no-enc: 41.4 s)* | 0.74 s | 1.21 s | 2.99 s | 4.20 s | **4.72 s** | **15.3× faster** |
+| Release binary size | 8.7 MB | 1.2 MB | 2.4 MB | 3.3 MB | 5.7 MB | **6.3 MB** | **1.38× smaller** |
 
 ---
 
@@ -178,10 +179,25 @@ Measured with ALL Phase 4 systems active by default (ACL epoch verification, 10m
 
 ---
 
+## 6d. Phase 5 Replication & Cluster Benchmarks (`ember-cli`, `16 shards`, `64B`, `50c`)
+
+Measured with all 164 commands, zero-alloc staged replication (`ShardLog` + coalesced `repl_notify` + coalesced replica `MSG_ACK`), and lock-free 16,384-slot `slot_fast` primary routing active:
+
+| Workload (`64B`, `16 shards`, `50c`) | Rust Ember v0.4.10 (`SET` / `GET` · p99) | **Pith Phase 5 (`SET` / `GET` · p99)** | Pith vs Rust |
+|---|---:|---:|---:|
+| **Standalone In-Memory `P=16` (1M)** | 4.34M / 5.91M · 17µs / 13µs | **7.49M / 8.63M** · 14µs / 12µs (`21.9 MiB`) | **+72.5% / +45.9%** |
+| **Standalone In-Memory `P=1` (200k)** | 606k / 794k · 144µs / 122µs | **980k / 1.06M** · 103µs / 96µs | **+61.7% / +33.6%** |
+| **Cluster-Mode Primary `P=16` (500k)** | 4.66M / 4.53M · 21µs / 16µs | **7.66M / 8.20M** · 14µs / 11µs | **+64.3% / +80.8%** |
+| **Primary → Live Replica `P=16` (500k, 0 resyncs)** | 2.04M SET (`77µs`) · 4.99M GET (`16µs`) | **5.39M SET (`23µs`) · 8.21M GET (`14µs`)** | **+164% (2.64×) / +64.6%** |
+| **End-to-End 500k `SET` + Immediate `WAIT 1`** | `245.1 ms` (`245.0ms` burst + `0.1ms` WAIT) | **`167.3 ms`** (`92.7ms` burst + `74.6ms` WAIT, `500k/500k` offset) | **1.47× faster** |
+
+---
+
 ## 7. Honest Apples-to-Apples Caveats
 
-- **Feature asymmetry:** Pith Phase 4 (136 commands + persistence/AES-256-GCM + Pub/Sub + `MULTI`/`EXEC`/`WATCH` + `BLPOP`/`BRPOP`/`BZPOP*` + full ACLs/Auth + native TLS 1.3/mTLS + `SLOWLOG`/`MONITOR`/`CLIENT` + Prometheus `/metrics` & `/health`) does not yet carry per-request overhead for replication streaming, cluster slot ownership checks, or keyspace notifications (Phases 5–6). Offline key rotation (`rotate.rs`) is not yet ported (Pith refuses startup if `.rotate-commit.journal` is present).
-- **Unbuilt subsystems:** Replication & Cluster Raft/SWIM (Phase 5), Vector HNSW + gRPC/Protobuf + Client/CLI (Phase 6).
+- **Feature parity as of Phase 5:** Pith Phase 5 implements 164 commands, all 6 data types, plaintext & AES-256-GCM persistence (byte-for-byte Rust interop), Pub/Sub, `MULTI`/`EXEC`/`WATCH`, blocking pops, full ACLs/Auth, native TLS 1.3/mTLS, `SLOWLOG`/`MONITOR`/`CLIENT`/Prometheus `/metrics`, **byte-for-byte Rust Ember v5 binary replication** (live verified Rust Primary → Pith Replica with HMAC-SHA256 + `WAIT`), and full 16,384-slot distributed clustering (SWIM UDP gossip, `nodes.conf`, `MOVED`/`ASK`/`ASKING`/`MIGRATE`, automatic `SIGKILL` epoch-voted failover, and manual `CLUSTER FAILOVER`). Offline key rotation (`rotate.rs`) is not yet ported (Pith refuses startup if `.rotate-commit.journal` is present).
+- **Unbuilt subsystems:** Phase 6 — Vector search (`VADD`/`VSIM`/`VREM`), Protobuf values (`PROTO.*`), gRPC API (`ember.proto`), and `ember-client` / `ember-cli`!
+- **Cluster gossip wire note:** Replication v5 TCP streaming is 100% wire-compatible with Rust Ember v0.4.10 (verified live); SWIM UDP gossip uses Pith's compact `"ECGP"` binary framing (not Rust's internal gossip framing), so mixed-binary clusters use Pith nodes for gossip while replication works cross-binary.
 - **Remaining Pith language/runtime gaps** (logged in `pith/personal/language-limitations.md`):
   - `16KB`–`64KB` payloads trail Rust due to copy-on-slice `Bytes` and allocating `tcp_read_bytes` (`#9`, `#21`).
   - Heavy `allkeys-lru` write eviction (`4.02M` vs `4.65M`) and promoted large-collection scans lack O(1) random-slot/cursor APIs on Pith's `Map` (`#7`, `#25`).
@@ -193,11 +209,11 @@ Measured with ALL Phase 4 systems active by default (ACL epoch verification, 10m
 
 ## 8. Safety & Verification Checklist
 
-- [x] `pith fmt --check pith/*.pith` — clean (all 24 files)
+- [x] `pith fmt --check pith/*.pith` — clean (all 26 files)
 - [x] `pith check --json pith/main.pith` — 0 errors
 - [x] `pith lint --json pith/*.pith` — 0 warnings (`E300`–`E312` concurrency, lock-order, blocking-under-lock, and cycle checks clean)
-- [x] `pith doc --check` (all 23 package files) — all `pub` items documented
-- [x] `pith test --json` across all 23 modules — 34/34 unit & integration tests pass under `PITH_QUARANTINE=1` (0 UAFs)
-- [x] `PITH_CHECK_COUNTS=1 pith build` — `2385 balanced, 0 unbalanced, 0 undecided` *(1 benign borrow-verifier false positive on `zset$SortedSet.score`, logged as `#23`)*
-- [x] Zero `unsafe` outside `pith/sys.pith` (224 LOC); `EncryptionKey` wiped on `Drop`; constant-time SHA-256 password verification via `std.crypto.subtle.equal`
-- [x] Live end-to-end tests verified: AUTH/ACL/NOPERM/ACL LOG/SAVE/LOAD, `MULTI`/`EXEC`/`WATCH`/`EXECABORT`, full-duplex Pub/Sub + normal-mode return, `BLPOP`/`BZPOPMAX` cross-client wakeups, `SLOWLOG`, `MONITOR` secret redaction, `CLIENT LIST`/`KILL`, HTTP `/metrics` & `/health`, and **native TLS 1.3 + mTLS client-cert rejection & full-duplex Pub/Sub**!
+- [x] `pith doc --check` (all 25 package files) — all `pub` items documented
+- [x] `pith test --json` across all 25 modules — 38/38 unit & integration tests pass under `PITH_QUARANTINE=1` (0 UAFs)
+- [x] `PITH_CHECK_COUNTS=1 pith build` — `2588 balanced, 0 unbalanced, 0 undecided` *(1 benign borrow-verifier false positive on `zset$SortedSet.score`, logged as `#23`)*
+- [x] Zero `unsafe` outside `pith/sys.pith` (224 LOC); `EncryptionKey` and `ClusterSecret` wiped on `Drop`; constant-time SHA-256 & HMAC-SHA256 verification
+- [x] Live end-to-end tests verified: standalone Primary → Replica replication (all 6 types + TTL + HMAC + `WAIT` + `READONLY` + `REPLICAOF NO ONE`), **LIVE Rust Ember v0.4.10 Primary → Pith Ember Replica v5 wire interop**, and 5-node distributed cluster (SWIM UDP gossip, `nodes.conf` `0600`, `MOVED`/`CROSSSLOT`/`DUMP`/`RESTORE`/`MIGRATE`/`ASK`/`ASKING`, automatic `SIGKILL` majority-voted failover, and manual `CLUSTER FAILOVER FORCE`)!

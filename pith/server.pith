@@ -3,6 +3,7 @@
 # `CLIENT` management, Prometheus `/metrics` + `/health`, and graceful shutdown.
 
 import acl as acl
+import cluster as cluster
 import command as command
 import engine as eng
 import hash_val as hv
@@ -10,6 +11,7 @@ import keyspace as ks
 import observability as obs
 import persistence as persist
 import pubsub as pubsub
+import replication as repl
 import resp as resp
 import server_cmds as scmds
 import std.bytes as bytes
@@ -17,11 +19,13 @@ import std.net.tcp as tcp
 import std.net.tls as tls
 import std.shutdown as shutdown
 import std.time as time
+from cluster import ClusterConfig, ClusterCoordinator, SlotCheck
 from command import Command
 from engine import Engine
 from keyspace import EvictionPolicy
 from persistence import PersistenceConfig
 from pubsub import PubSubEvent, Subscriber
+from replication import ClusterSecret, ReplicationHub
 from resp import ParseResult
 from server_cmds import ServerContext
 from std.bytes import ByteBuffer
@@ -60,6 +64,16 @@ pub struct ServerConfig:
     pub tls_key_file: String
     pub tls_ca_cert_file: String
     pub tls_auth_clients: Bool
+    pub cluster_enabled: Bool
+    pub cluster_bootstrap: Bool
+    pub cluster_port_offset: Int
+    pub cluster_node_timeout_ms: Int
+    pub cluster_auth_pass: String
+    pub cluster_auth_pass_file: String
+    pub cluster_announce_ip: String
+    pub repl_port: Int
+    pub replicaof_host: String
+    pub replicaof_port: Int
 
 # Return a sensible default server configuration.
 pub fn default_config() -> ServerConfig:
@@ -83,7 +97,17 @@ pub fn default_config() -> ServerConfig:
         tls_cert_file: "",
         tls_key_file: "",
         tls_ca_cert_file: "",
-        tls_auth_clients: false
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: cluster.DEFAULT_BUS_PORT_OFFSET,
+        cluster_node_timeout_ms: cluster.DEFAULT_NODE_TIMEOUT_MS,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0
     )
 
 # Per-connection session state (owned solely by that connection's green task).
@@ -101,6 +125,8 @@ struct ConnState:
     mut tx_dirty: Bool
     tx_queue: List[Command]
     watched: Map[Bytes, Int]
+    mut asking: Bool
+    mut readonly: Bool
     mut enter_monitor: Bool
     mut enter_pubsub: Bool
     mut pending_sub_cmds: List[Command]
@@ -121,6 +147,8 @@ fn new_conn_state(ctx: ServerContext, id: Int, addr: String, is_tls: Bool, kill_
         tx_dirty: false,
         tx_queue: [],
         watched: {},
+        asking: false,
+        readonly: false,
         enter_monitor: false,
         enter_pubsub: false,
         pending_sub_cmds: []
@@ -287,7 +315,7 @@ fn exec_blocking_list_pop(
     waiter := ctx.engine.blocking.register(keys)
     defer ctx.engine.blocking.unregister(waiter.id, keys)
     deadline := if timeout_ms > 0: time.mono_millis() + timeout_ms else: 0
-    while not shutdown.requested() and conn.kill_flag.load() == 0:
+    while not shutdown.requested() and conn.kill_flag.load() == 0 and not ctx.repl.is_replica():
         retry := ctx.engine.try_lpop_keys(keys, left)
         if retry.is_err:
             resp.write_error(out, retry.err)
@@ -339,7 +367,7 @@ fn exec_blocking_zpop(
     waiter := ctx.engine.blocking.register(keys)
     defer ctx.engine.blocking.unregister(waiter.id, keys)
     deadline := if timeout_ms > 0: time.mono_millis() + timeout_ms else: 0
-    while not shutdown.requested() and conn.kill_flag.load() == 0:
+    while not shutdown.requested() and conn.kill_flag.load() == 0 and not ctx.repl.is_replica():
         retry := ctx.engine.try_zpop_keys(keys, is_max)
         if retry.is_err:
             resp.write_error(out, retry.err)
@@ -398,6 +426,56 @@ fn check_conn_acl(ctx: ServerContext, conn: ConnState, cmd: Command, context: St
 # Execute one already-authorized command (either top-level or inside `EXEC`).
 # Returns `false` when the client sent `QUIT`.
 fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx: Bool, out: ByteBuffer) -> Bool:
+    match cmd:
+        Command.Asking =>
+            conn.asking = true
+            resp.write_ok(out)
+            return true
+        _ =>
+            conn.asking = conn.asking
+
+    was_asking := conn.asking
+    conn.asking = false
+
+    match cmd:
+        Command.ReadOnly =>
+            conn.readonly = true
+            resp.write_ok(out)
+            return true
+        Command.ReadWrite =>
+            conn.readonly = false
+            resp.write_ok(out)
+            return true
+        _ =>
+            conn.readonly = conn.readonly
+
+    (_, cats) := command.command_meta(cmd)
+    is_write := bit_and(cats, acl.CAT_WRITE) != 0
+    if not ctx.cluster_enabled and ctx.repl.is_replica() and is_write:
+        resp.write_error(out, "READONLY You can't write against a read only replica.")
+        return true
+
+    if ctx.cluster_enabled:
+        keys := command.command_keys(cmd)
+        is_migrate := match cmd:
+            Command.Migrate(_, _, _, _, _, _, _, _, _) => true
+            _ => false
+        match ctx.cluster.check_command(keys, is_write, was_asking, is_migrate, conn.readonly):
+            SlotCheck.Reply(emsg) =>
+                resp.write_error(out, emsg)
+                return true
+            SlotCheck.AskIfMissing(sl, addr) =>
+                mut all_present := not keys.is_empty()
+                for k in keys:
+                    if not ctx.engine.key_exists_raw(k):
+                        all_present = false
+                        break
+                if not all_present:
+                    resp.write_error(out, "ASK {sl} {addr}")
+                    return true
+            SlotCheck.Local =>
+                conn.asking = conn.asking
+
     match cmd:
         Command.Auth(user_opt, password) =>
             uname := user_opt.unwrap_or("default")
@@ -487,6 +565,8 @@ fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx:
             if scmds.exec_acl_cmd(ctx, conn.username, cmd, out):
                 return true
             if scmds.exec_admin_cmd(ctx, cmd, out):
+                return true
+            if scmds.exec_cluster_and_repl_cmd(ctx, cmd, out):
                 return true
             return ctx.engine.execute(cmd, out)
 
@@ -595,6 +675,8 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
         and not conn.in_multi
         and not ctx.monitors.has_monitors()
         and ctx.slowlog.threshold() != 0
+        and not conn.asking
+        and ctx.repl.is_primary_fast()
     )
     sl_thresh := ctx.slowlog.threshold()
     batch_t0 := if can_fast and sl_thresh > 0: time.mono_nanos() else: 0
@@ -650,7 +732,10 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                     break
                 if fast_ok:
                     kind := classify_fast_cmd(buf, spans[0], spans[1])
-                    if kind == 1 and argc == 2:
+                    mut slot_ok := true
+                    if ctx.cluster_enabled and kind != 0 and kind != 6 and kind != 7 and argc >= 2:
+                        slot_ok = ctx.cluster.is_slot_fast_local_range(buf, spans[2], spans[3])
+                    if slot_ok and kind == 1 and argc == 2:
                         rc := engine.get_into(buf, spans[2], spans[3], out)
                         if rc == 0:
                             resp.write_null(out)
@@ -659,7 +744,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 2 and argc == 3:
+                    if slot_ok and kind == 2 and argc == 3:
                         val := buf.slice(spans[4], spans[5])
                         if engine.set_raw(buf, spans[2], spans[3], val) == 0:
                             resp.write_ok(out)
@@ -668,12 +753,12 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 3 and argc == 2:
+                    if slot_ok and kind == 3 and argc == 2:
                         resp.write_integer(out, engine.del_range(buf, spans[2], spans[3]))
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 4 and argc == 2:
+                    if slot_ok and kind == 4 and argc == 2:
                         res := engine.incr_range(buf, spans[2], spans[3], 1)
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -682,7 +767,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 5 and argc == 2:
+                    if slot_ok and kind == 5 and argc == 2:
                         res := engine.incr_range(buf, spans[2], spans[3], -1)
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -707,7 +792,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if (kind == 8 or kind == 9) and argc == 3:
+                    if slot_ok and (kind == 8 or kind == 9) and argc == 3:
                         val := buf.slice(spans[4], spans[5])
                         res := engine.lpush_one_range(buf, spans[2], spans[3], val, kind == 8)
                         if res.is_err:
@@ -717,7 +802,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 10 and argc == 3:
+                    if slot_ok and kind == 10 and argc == 3:
                         rc := engine.hget_into(buf, spans[2], spans[3], spans[4], spans[5], out)
                         if rc == 0:
                             resp.write_null(out)
@@ -726,7 +811,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 11 and argc == 3:
+                    if slot_ok and kind == 11 and argc == 3:
                         res := engine.sadd_one_range(buf, spans[2], spans[3], spans[4], spans[5])
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -735,7 +820,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 12 and argc == 4:
+                    if slot_ok and kind == 12 and argc == 4:
                         res := engine.hset_one_range(buf, spans[2], spans[3], spans[4], spans[5], spans[6], spans[7])
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -744,7 +829,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 13 and argc == 4:
+                    if slot_ok and kind == 13 and argc == 4:
                         (ok_f, score) := parse_simple_float(buf, spans[4], spans[5])
                         if ok_f:
                             res := engine.zadd_one_range(buf, spans[2], spans[3], score, spans[6], spans[7])
@@ -789,6 +874,8 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         and not conn.in_multi
                         and not ctx.monitors.has_monitors()
                         and ctx.slowlog.threshold() != 0
+                        and not conn.asking
+                        and ctx.repl.is_primary_fast()
                     )
     if fast_ops > 0:
         ctx.clients.total_commands.fetch_add(fast_ops)
@@ -802,6 +889,9 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
 pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> Int:
     acl_store := acl.new_acl("", "") catch:
         return -1
+    rhub := repl.new_replication_hub(engine, "test-node")
+    cc := cluster.new_cluster_coordinator(cluster.disabled_cluster_config(), rhub) catch:
+        return -1
     ctx := ServerContext(
         engine: engine,
         pubsub: pubsub.new_broker(),
@@ -809,6 +899,9 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
         slowlog: obs.new_slowlog(-1, 0),
         monitors: obs.new_monitor_broker(),
         clients: obs.new_client_registry(),
+        cluster_enabled: false,
+        repl: rhub,
+        cluster: cc,
         protected_mode: false,
         host: "127.0.0.1",
         port: 0,
@@ -1217,16 +1310,44 @@ fn run_auto_save_loop(engine: Engine, interval_ms: Int) -> Int:
         engine.start_bgsave() catch ""
     return 0
 
-# Start the Ember server on `cfg.host:cfg.port` (plus optional TLS and HTTP metrics listeners)
-# and serve until graceful shutdown.
+# Start the Ember server on `cfg.host:cfg.port` (plus optional TLS, HTTP metrics,
+# replication, and cluster bus listeners) and serve until graceful shutdown.
 pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
     acl_store := acl.new_acl(cfg.requirepass, cfg.acl_file)!
+    mut cluster_secret: ClusterSecret? := none
+    if not cfg.cluster_auth_pass_file.is_empty():
+        cluster_secret = repl.secret_from_file(cfg.cluster_auth_pass_file)!
+    elif not cfg.cluster_auth_pass.is_empty():
+        cluster_secret = repl.secret_from_password(cfg.cluster_auth_pass)!
+
     engine := eng.new_engine_with_persistence(cfg.shards, cfg.max_memory, cfg.eviction, cfg.persistence)!
     listener := tcp.listen(cfg.host, cfg.port) catch err:
         engine.shutdown_persistence()
         fail err
     shutdown.register_listener(listener)
     defer shutdown.close_listener(listener)
+
+    mut node_id := "standalone"
+    if cfg.cluster_enabled:
+        node_id = cluster.resolve_node_id(cfg.persistence.data_dir) catch err:
+            engine.shutdown_persistence()
+            fail err
+    rhub := repl.new_replication_hub(engine, node_id)
+    ccfg := ClusterConfig(
+        enabled: cfg.cluster_enabled,
+        bootstrap: cfg.cluster_bootstrap,
+        node_id: node_id,
+        bind_host: cfg.host,
+        announce_ip: if cfg.cluster_announce_ip.is_empty(): cfg.host else: cfg.cluster_announce_ip,
+        data_port: cfg.port,
+        bus_port_offset: cfg.cluster_port_offset,
+        node_timeout_ms: cfg.cluster_node_timeout_ms,
+        data_dir: cfg.persistence.data_dir,
+        secret: repl.clone_opt_secret(cluster_secret)!
+    )
+    cluster_coord := cluster.new_cluster_coordinator(ccfg, rhub) catch err:
+        engine.shutdown_persistence()
+        fail err
 
     ctx := ServerContext(
         engine: engine,
@@ -1235,11 +1356,34 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
         slowlog: obs.new_slowlog(cfg.slowlog_threshold_us, cfg.slowlog_max_len),
         monitors: obs.new_monitor_broker(),
         clients: obs.new_client_registry(),
+        cluster_enabled: cfg.cluster_enabled,
+        repl: rhub,
+        cluster: cluster_coord,
         protected_mode: cfg.protected_mode,
         host: cfg.host,
         port: cfg.port,
         tls_port: cfg.tls_port
     )
+
+    spawn repl.run_repl_dispatcher(rhub)
+
+    mut active_repl_port := cfg.repl_port
+    if active_repl_port <= 0 and cfg.cluster_enabled:
+        active_repl_port = cluster.compute_repl_port(cfg.port, cfg.cluster_port_offset)!
+    if active_repl_port > 0:
+        rhost := cfg.host
+        rport := active_repl_port
+        rsec := repl.clone_opt_secret(cluster_secret)!
+        spawn repl.run_replication_server(rhost, rport, rhub, rsec)
+
+    if cfg.cluster_enabled:
+        cluster.start_cluster_bus(cluster_coord) catch err:
+            engine.shutdown_persistence()
+            fail "failed to start cluster bus: {err}"
+        cluster_coord.resume_replication()
+    elif not cfg.replicaof_host.is_empty() and cfg.replicaof_port > 0:
+        rsec := repl.clone_opt_secret(cluster_secret)!
+        rhub.start_replica_client(cfg.replicaof_host, cfg.replicaof_port, cfg.replicaof_port, "", rsec)!
 
     read_timeout := cfg.read_timeout_ms
     write_timeout := cfg.write_timeout_ms
@@ -1273,7 +1417,8 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
     enc_tag := if cfg.persistence.encryption_key != none: "aes-256-gcm" else: "off"
     tls_tag := if cfg.tls_port > 0: "{cfg.tls_port}" else: "off"
     met_tag := if cfg.metrics_port > 0: "{cfg.metrics_port}" else: "off"
-    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory} aof={aof_tag} encryption={enc_tag} tls={tls_tag} metrics={met_tag}")
+    cl_tag := if cfg.cluster_enabled: "bus={cluster_coord.bus_port} repl={active_repl_port}" elif active_repl_port > 0: "repl={active_repl_port}" else: "off"
+    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory} aof={aof_tag} encryption={enc_tag} tls={tls_tag} metrics={met_tag} cluster={cl_tag}")
 
     mut failures := 0
     while not shutdown.requested():
@@ -1341,6 +1486,8 @@ fn accept_one_for_test(listener: Int, ctx: ServerContext) -> Int:
 test "tcp server serves pipelined clients, MULTI/EXEC, and shuts down cleanly":
     shutdown.reset()
     engine := eng.new_engine(4, 0, EvictionPolicy.NoEviction)
+    rhub := repl.new_replication_hub(engine, "test-node")
+    cc := cluster.new_cluster_coordinator(cluster.disabled_cluster_config(), rhub)!
     ctx := ServerContext(
         engine: engine,
         pubsub: pubsub.new_broker(),
@@ -1348,6 +1495,9 @@ test "tcp server serves pipelined clients, MULTI/EXEC, and shuts down cleanly":
         slowlog: obs.new_slowlog(10000, 128),
         monitors: obs.new_monitor_broker(),
         clients: obs.new_client_registry(),
+        cluster_enabled: false,
+        repl: rhub,
+        cluster: cc,
         protected_mode: false,
         host: "127.0.0.1",
         port: 0,

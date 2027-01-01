@@ -2,12 +2,15 @@
 # `CONFIG`, `PUBSUB`, `PUBLISH`) and the Prometheus `/metrics` + `/health` HTTP server.
 
 import acl as acl
+import cluster as cluster
 import command as command
 import engine as eng
 import glob as glob
 import observability as obs
 import pubsub as pubsub
+import replication as repl
 import resp as resp
+import slots as slots
 import std.bytes as bytes
 import std.net.http as http
 import std.net.tcp as tcp
@@ -15,10 +18,13 @@ import std.net.tls as tls
 import std.shutdown as shutdown
 import std.time as time
 from acl import AclStore
+from cluster import ClusterCoordinator, FailoverMode
 from command import Command
 from engine import Engine
 from observability import ClientRegistry, MonitorBroker, SlowLog
 from pubsub import PubSubBroker
+from replication import ReplicationHub
+from resp import Frame, ParseResult
 from std.bytes import ByteBuffer
 
 # Shared server-wide context accessible by every client task and HTTP metrics scraper.
@@ -29,6 +35,9 @@ pub struct ServerContext:
     pub frozen slowlog: SlowLog
     pub frozen monitors: MonitorBroker
     pub frozen clients: ClientRegistry
+    pub frozen cluster_enabled: Bool
+    pub frozen repl: ReplicationHub
+    pub frozen cluster: ClusterCoordinator
     pub frozen protected_mode: Bool
     pub frozen host: String
     pub frozen port: Int
@@ -215,6 +224,326 @@ pub fn exec_admin_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool
             return false
     return true
 
+# Send pipelined RESP commands to a `MIGRATE` target node and fail if any reply is an error.
+fn migrate_send_commands(host: String, port: Int, timeout_ms: Int, cmds: List[List[Bytes]]) -> Bool!:
+    clamped := clamp(timeout_ms, 1000, 60000)
+    fd := tcp.connect(host, port) catch err:
+        fail "IOERR error talking to the target: {err}"
+    defer tcp.close(fd)
+    tcp.set_timeout(fd, clamped)
+    tcp.set_write_deadline(fd, clamped)
+
+    wire := bytes.buffer_with_capacity(256)
+    defer wire.free()
+    for cmd in cmds:
+        resp.write_array_header(wire, cmd.len())
+        for arg in cmd:
+            resp.write_bulk(wire, arg)
+    tcp.write_all_bytes(fd, wire.take_bytes()) catch err:
+        fail "IOERR error talking to the target: {err}"
+
+    in_buf := bytes.buffer_with_capacity(256)
+    defer in_buf.free()
+    mut got := 0
+    while got < cmds.len():
+        if in_buf.len() > 65536:
+            fail "IOERR error talking to the target: reply too long"
+        chunk := tcp_read_bytes(fd, 4096) catch err:
+            fail "IOERR error talking to the target: {err}"
+        if chunk.is_empty():
+            fail "IOERR error talking to the target: connection closed by target"
+        in_buf.write(chunk) catch 0
+        data := in_buf.take_bytes()
+        mut pos := 0
+        while got < cmds.len() and pos < data.len():
+            pr := resp.parse_frame(data.slice(pos, data.len())) catch err:
+                fail "IOERR invalid reply from target: {err}"
+            match pr:
+                ParseResult.Incomplete =>
+                    break
+                ParseResult.Complete(frame, used) =>
+                    pos += used
+                    got += 1
+                    match frame:
+                        Frame.Error(emsg) =>
+                            fail "ERR target error: {emsg}"
+                        _ =>
+                            continue
+        if pos < data.len():
+            in_buf.write_range(data, pos, data.len() - pos)
+    return true
+
+fn exec_migrate_cmd(
+    ctx: ServerContext,
+    host: String,
+    port: Int,
+    key: Bytes,
+    timeout_ms: Int,
+    copy: Bool,
+    replace: Bool,
+    auth_user: String?,
+    auth_pass: String?,
+    out: ByteBuffer
+):
+    if not ctx.cluster_enabled:
+        resp.write_error(out, "ERR This instance has cluster support disabled")
+        return
+    if not ctx.cluster.is_known_node_addr(host, port):
+        resp.write_error(out, "ERR the MIGRATE target is not a node of this cluster")
+        return
+    if not ctx.cluster.begin_key_transfer(key):
+        resp.write_error(out, "ERR the key is already being migrated")
+        return
+    defer ctx.cluster.end_key_transfer(key)
+
+    norm_host := if host == "localhost": "127.0.0.1" else: host
+    for attempt in 0..5:
+        ver := ctx.engine.watches.watch_key(key)
+        dump_res := ctx.engine.dump_key(key)
+        if dump_res.is_err:
+            ctx.engine.watches.unwatch_keys([key])
+            resp.write_error(out, dump_res.err)
+            return
+        if dump_res.ok == none:
+            ctx.engine.watches.unwatch_keys([key])
+            if attempt == 0:
+                resp.write_simple(out, "NOKEY")
+                return
+            mut del_cmds: List[List[Bytes]] := []
+            if let pw = auth_pass:
+                if let u = auth_user:
+                    del_cmds.push([bytes.from_string_utf8("AUTH"), bytes.from_string_utf8(u), bytes.from_string_utf8(pw)])
+                else:
+                    del_cmds.push([bytes.from_string_utf8("AUTH"), bytes.from_string_utf8(pw)])
+            del_cmds.push([bytes.from_string_utf8("ASKING")])
+            del_cmds.push([bytes.from_string_utf8("DEL"), key])
+            sent_del := migrate_send_commands(norm_host, port, timeout_ms, del_cmds)
+            if sent_del.is_err:
+                resp.write_error(out, sent_del.err)
+            else:
+                resp.write_ok(out)
+            return
+
+        (payload, ttl_ms) := dump_res.ok.value()
+        mut cmds: List[List[Bytes]] := []
+        if let pw = auth_pass:
+            if let u = auth_user:
+                cmds.push([bytes.from_string_utf8("AUTH"), bytes.from_string_utf8(u), bytes.from_string_utf8(pw)])
+            else:
+                cmds.push([bytes.from_string_utf8("AUTH"), bytes.from_string_utf8(pw)])
+        cmds.push([bytes.from_string_utf8("ASKING")])
+        mut restore_cmd: List[Bytes] := [
+            bytes.from_string_utf8("RESTORE"),
+            key,
+            bytes.from_string_utf8(max(0, ttl_ms).to_string()),
+            payload
+        ]
+        if replace or attempt > 0:
+            restore_cmd.push(bytes.from_string_utf8("REPLACE"))
+        cmds.push(restore_cmd)
+
+        sent := migrate_send_commands(norm_host, port, timeout_ms, cmds)
+        if sent.is_err:
+            ctx.engine.watches.unwatch_keys([key])
+            resp.write_error(out, sent.err)
+            return
+        if copy:
+            ctx.engine.watches.unwatch_keys([key])
+            resp.write_ok(out)
+            return
+
+        mut wmap: Map[Bytes, Int] := {}
+        wmap[key] = ver
+        dirty := ctx.engine.watches.is_dirty(wmap)
+        ctx.engine.watches.unwatch_keys([key])
+        if not dirty:
+            ctx.engine.del_key_raw(key)
+            resp.write_ok(out)
+            return
+    resp.write_error(out, "ERR the key changed during each of 5 attempts to move it; it is still here")
+
+# Execute Phase 5 cluster, replication, migration, `DUMP`/`RESTORE`, `WAIT`, `ROLE`,
+# and full `INFO` commands. Returns `true` if `cmd` was handled.
+pub fn exec_cluster_and_repl_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool:
+    match cmd:
+        Command.ClusterInfo =>
+            resp.write_bulk_str(out, ctx.cluster.format_cluster_info())
+        Command.ClusterNodes =>
+            resp.write_bulk_str(out, ctx.cluster.format_cluster_nodes())
+        Command.ClusterSlots =>
+            ctx.cluster.write_cluster_slots(out)
+        Command.ClusterMyId =>
+            if not ctx.cluster_enabled:
+                resp.write_error(out, "ERR This instance has cluster support disabled")
+            else:
+                resp.write_bulk_str(out, ctx.cluster.local_id)
+        Command.ClusterKeySlot(key) =>
+            resp.write_integer(out, slots.key_slot(key))
+        Command.ClusterMeet(ip, port) =>
+            res := ctx.cluster.cluster_meet(ip, port)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterAddSlots(slot_list) =>
+            res := ctx.cluster.change_local_slots(slot_list, true)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterAddSlotsRange(ranges) =>
+            mut seen: Set[Int] := {}
+            mut expanded: List[Int] := []
+            for pair in ranges:
+                (s, e) := pair
+                for sl in s..=e:
+                    if not seen.contains(sl):
+                        seen.add(sl)
+                        expanded.push(sl)
+            res := ctx.cluster.change_local_slots(expanded, true)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterDelSlots(slot_list) =>
+            res := ctx.cluster.change_local_slots(slot_list, false)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterForget(nid) =>
+            res := ctx.cluster.cluster_forget(nid)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterSetSlotImporting(sl, nid) =>
+            res := ctx.cluster.setslot_importing(sl, nid)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterSetSlotMigrating(sl, nid) =>
+            res := ctx.cluster.setslot_migrating(sl, nid)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterSetSlotNode(sl, nid) =>
+            res := ctx.cluster.setslot_node(sl, nid)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterSetSlotStable(sl) =>
+            res := ctx.cluster.setslot_stable(sl)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterCountKeysInSlot(sl) =>
+            resp.write_integer(out, ctx.engine.count_keys_in_slot(sl))
+        Command.ClusterGetKeysInSlot(sl, cnt) =>
+            keys := ctx.engine.get_keys_in_slot(sl, cnt)
+            resp.write_array_header(out, keys.len())
+            for k in keys:
+                resp.write_bulk(out, k)
+        Command.ClusterReplicate(nid) =>
+            res := ctx.cluster.cluster_replicate(nid)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.ClusterReplicas(nid) =>
+            res := ctx.cluster.cluster_replicas(nid)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_array_header(out, res.ok.len())
+                for line in res.ok:
+                    resp.write_bulk_str(out, line)
+        Command.ClusterFailover(force, takeover) =>
+            mode := if takeover: FailoverMode.Takeover elif force: FailoverMode.Force else: FailoverMode.Default
+            res := ctx.cluster.cluster_failover(mode)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.Dump(key) =>
+            res := ctx.engine.dump_key(key)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            elif let pair = res.ok:
+                (payload, _) := pair
+                resp.write_bulk(out, payload)
+            else:
+                resp.write_null(out)
+        Command.Restore(key, ttl_ms, payload, replace) =>
+            res := ctx.engine.restore_key(key, ttl_ms, payload, replace)
+            if res.is_err:
+                resp.write_error(out, res.err)
+            else:
+                resp.write_ok(out)
+        Command.Migrate(host, port, key, _, timeout_ms, copy, replace, auth_user, auth_pass) =>
+            exec_migrate_cmd(ctx, host, port, key, timeout_ms, copy, replace, auth_user, auth_pass, out)
+        Command.ReplicaOf(host_opt, port_opt) =>
+            if let h = host_opt:
+                p := port_opt.unwrap_or(0)
+                mut target_repl_port := p
+                if ctx.cluster_enabled:
+                    derived := ctx.cluster.repl_port_for_node(h, p)
+                    if derived > 0:
+                        target_repl_port = derived
+                sec := ctx.cluster.clone_secret_for_repl()
+                res := ctx.repl.start_replica_client(h, p, target_repl_port, "", sec)
+                if res.is_err:
+                    resp.write_error(out, "ERR {res.err}")
+                else:
+                    resp.write_ok(out)
+            else:
+                ctx.repl.promote_to_primary()
+                resp.write_ok(out)
+        Command.Wait(num_replicas, timeout_ms) =>
+            resp.write_integer(out, ctx.repl.wait_replicas(num_replicas, timeout_ms))
+        Command.Role =>
+            if ctx.repl.is_replica():
+                (_, phost, pport, up, off) := ctx.repl.replica_status()
+                resp.write_array_header(out, 5)
+                resp.write_bulk_str(out, "slave")
+                resp.write_bulk_str(out, phost)
+                resp.write_integer(out, pport)
+                resp.write_bulk_str(out, if up: "connected" else: "connect")
+                resp.write_integer(out, off)
+            else:
+                peers := ctx.repl.list_replicas()
+                resp.write_array_header(out, 3)
+                resp.write_bulk_str(out, "master")
+                resp.write_integer(out, ctx.engine.total_repl_offset())
+                resp.write_array_header(out, peers.len())
+                for p in peers:
+                    mut ip := p.addr
+                    mut port_str := "0"
+                    colon := p.addr.last_index_of(":")
+                    if colon > 0:
+                        ip = p.addr.substring(0, colon)
+                        port_str = p.addr.substring(colon + 1, p.addr.len())
+                    resp.write_array_header(out, 3)
+                    resp.write_bulk_str(out, ip)
+                    resp.write_bulk_str(out, port_str)
+                    resp.write_bulk_str(out, p.total_acked.to_string())
+        Command.Info(section) =>
+            sec := section.unwrap_or("ALL")
+            mut body := ctx.engine.format_info(section)
+            if sec == "ALL" or sec == "DEFAULT" or sec == "REPLICATION":
+                body = body + ctx.repl.format_info()
+            if sec == "ALL" or sec == "DEFAULT" or sec == "CLUSTER":
+                cl_en := if ctx.cluster_enabled: 1 else: 0
+                body = body + "# Cluster\r\ncluster_enabled:{cl_en}\r\n"
+            resp.write_bulk_str(out, body)
+        _ =>
+            return false
+    return true
+
 # Render Prometheus text exposition (version 0.0.4) for `ctx`.
 pub fn render_prometheus_text(ctx: ServerContext) -> String:
     st := ctx.engine.stats()
@@ -226,6 +555,10 @@ pub fn render_prometheus_text(ctx: ServerContext) -> String:
     tls_fails := tls.server_handshake_failures()
     p_en := if ctx.engine.persistence_enabled(): 1 else: 0
     aof_en := if ctx.engine.is_aof_enabled(): 1 else: 0
+    cl_en := if ctx.cluster_enabled: 1 else: 0
+    rep_role := if ctx.repl.is_replica(): 1 else: 0
+    rep_conns := ctx.repl.connected_replicas.load()
+    rep_off := if ctx.repl.is_replica(): ctx.repl.replica_applied_offset.load() else: ctx.engine.total_repl_offset()
     mut lines: List[String] := [
         "# HELP ember_uptime_seconds Server uptime in seconds.",
         "# TYPE ember_uptime_seconds gauge",
@@ -274,7 +607,19 @@ pub fn render_prometheus_text(ctx: ServerContext) -> String:
         "ember_aof_enabled {aof_en}",
         "# HELP ember_tls_handshake_failures_total Failed TLS server handshakes.",
         "# TYPE ember_tls_handshake_failures_total counter",
-        "ember_tls_handshake_failures_total {tls_fails}"
+        "ember_tls_handshake_failures_total {tls_fails}",
+        "# HELP ember_replication_role Node replication role (0 = primary, 1 = replica).",
+        "# TYPE ember_replication_role gauge",
+        "ember_replication_role {rep_role}",
+        "# HELP ember_replication_connected_replicas Currently connected replicas.",
+        "# TYPE ember_replication_connected_replicas gauge",
+        "ember_replication_connected_replicas {rep_conns}",
+        "# HELP ember_replication_offset Current replication offset across all shards.",
+        "# TYPE ember_replication_offset counter",
+        "ember_replication_offset {rep_off}",
+        "# HELP ember_cluster_enabled Whether cluster mode is enabled.",
+        "# TYPE ember_cluster_enabled gauge",
+        "ember_cluster_enabled {cl_en}"
     ]
     return lines.join("\n") + "\n"
 

@@ -83,6 +83,18 @@ impl BlockingBroker:
         for ch in chans:
             ch.try_send(true)
 
+    # Wake every blocked waiter (e.g. when transitioning a node into replica mode).
+    pub fn notify_all():
+        if self.active_count.load() == 0:
+            return
+        mut chans: List[Channel[Bool]] := []
+        locked self.mu:
+            for _, q in self.waiters:
+                for w in q:
+                    chans.push(w.notify)
+        for ch in chans:
+            ch.try_send(true)
+
 # Optimistic-concurrency version table for `WATCH` / `UNWATCH` / `EXEC`.
 pub struct WatchTracker:
     frozen active_watches: AtomicInt

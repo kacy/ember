@@ -34,8 +34,8 @@ from persistence import FsyncPolicy, PersistenceConfig
 from std.bytes import ByteBuffer
 from zset import ScoredMember
 
-# Total number of commands implemented in Phases 1–4.
-pub COMMAND_COUNT := 136
+# Total number of commands implemented in Phases 1–5.
+pub COMMAND_COUNT := 164
 
 # Flush threshold for waking the per-shard background AOF writer (64 KiB).
 AOF_WAKE_BYTES := 65536
@@ -56,19 +56,28 @@ enum AofMsg:
     PauseForSwap(Channel[Bool], Channel[SwapTarget])
     Shutdown(Channel[Bool])
 
-# One shard of the engine, wrapping a lock-free `Keyspace` and AOF staging buffer
-# behind its own compile-time `guard` mutex.
+# Per-shard write-ahead log buffers (AOF durability + live replication staging).
+struct ShardLog:
+    aof_enabled: Bool
+    aof_pending: ByteBuffer
+    mut capture_tail: Bool
+    tail_staged: ByteBuffer
+    mut repl_enabled: Bool
+    repl_pending: ByteBuffer
+    mut active: Bool
+
+# One shard of the engine, wrapping a lock-free `Keyspace` and AOF/replication
+# staging buffers behind its own compile-time `guard` mutex.
 pub struct Shard:
     frozen id: Int
     frozen aof_ch: Channel[AofMsg]
     frozen latest_seq: AtomicInt
     frozen synced_seq: AtomicInt
+    frozen repl_offset: AtomicInt
+    frozen repl_notified: AtomicInt
     guard mu:
         store: Keyspace
-        mut aof_enabled: Bool
-        aof_pending: ByteBuffer
-        mut capture_tail: Bool
-        tail_staged: ByteBuffer
+        log: ShardLog
 
 # Striped sharded engine safe to share across any number of client green tasks.
 pub struct Engine:
@@ -83,6 +92,10 @@ pub struct Engine:
     frozen fsync_policy: FsyncPolicy
     frozen encrypted: Bool
     frozen save_interval_secs: Int
+    # Non-zero while at least one replica stream is actively subscribed.
+    pub frozen repl_active: AtomicInt
+    # Coalesced shard-id wakeup channel drained by the replication dispatcher.
+    pub frozen repl_notify: Channel[Int]
     # FIFO waiter registry for `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX`.
     pub frozen blocking: BlockingBroker
     # Optimistic-concurrency key version tracker for `WATCH`/`EXEC`.
@@ -99,9 +112,9 @@ pub struct Engine:
 fn drain_shard_pending(shard: Shard) -> (Bytes, Int):
     locked shard.mu:
         seq := shard.latest_seq.load()
-        if shard.aof_pending.len() == 0:
+        if shard.log.aof_pending.len() == 0:
             return (bytes.empty(), seq)
-        return (shard.aof_pending.take_bytes(), seq)
+        return (shard.log.aof_pending.take_bytes(), seq)
 
 fn write_staged_to_fd(fd: Int, codec: FrameCodec, out_buf: ByteBuffer, staged: Bytes) -> Bool:
     if staged.is_empty() or fd < 0:
@@ -226,20 +239,24 @@ fn run_shard_aof_writer(shard: Shard, init_fd: Int, init_codec: FrameCodec, poli
                 shard.synced_seq.store(written_seq)
     return 0
 
-fn aof_encode_and_append(
-    pending: ByteBuffer,
+fn log_shard_write(
+    log: ShardLog,
     latest_seq: AtomicInt,
-    capture_tail: Bool,
-    tail_staged: ByteBuffer,
+    repl_offset: AtomicInt,
     rec: AofRecord
 ) -> Int:
     raw := pf.encode_aof_record(rec) catch:
-        return pending.len()
-    pf.stage_raw_record(pending, raw)
-    if capture_tail:
-        pf.stage_raw_record(tail_staged, raw)
-    latest_seq.fetch_add(1)
-    return pending.len()
+        return log.aof_pending.len()
+    if log.aof_enabled:
+        pf.stage_raw_record(log.aof_pending, raw)
+        if log.capture_tail:
+            pf.stage_raw_record(log.tail_staged, raw)
+        latest_seq.fetch_add(1)
+    if log.repl_enabled:
+        off := repl_offset.fetch_add(1) + 1
+        log.repl_pending.write_word(off, 8)
+        pf.stage_raw_record(log.repl_pending, raw)
+    return log.aof_pending.len()
 
 fn notify_aof(shard: Shard, sync_always: Bool, pending_len: Int):
     if pending_len >= AOF_MAX_PENDING_BYTES:
@@ -266,13 +283,13 @@ fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKe
     mut do_aof := false
     locked shard.mu:
         entries = shard.store.export_snap_entries()
-        do_aof = shard.aof_enabled
+        do_aof = shard.log.aof_enabled
         if do_aof:
-            shard.capture_tail = true
-            shard.tail_staged.clear()
+            shard.log.capture_tail = true
+            shard.log.tail_staged.clear()
             raw_cp := pf.encode_aof_record(AofRecord.Checkpoint(snap_id)) catch bytes.empty()
             if not raw_cp.is_empty():
-                pf.stage_raw_record(shard.aof_pending, raw_cp)
+                pf.stage_raw_record(shard.log.aof_pending, raw_cp)
                 shard.latest_seq.fetch_add(1)
 
     if do_aof:
@@ -285,8 +302,8 @@ fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKe
     if snap_res.is_err:
         if do_aof:
             locked shard.mu:
-                shard.capture_tail = false
-                shard.tail_staged.clear()
+                shard.log.capture_tail = false
+                shard.log.tail_staged.clear()
         fail snap_res.err
 
     if not do_aof:
@@ -301,18 +318,18 @@ fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKe
     if fresh_res.is_err:
         reopened := sys.open_append(persist.aof_path(engine.data_dir, shard.id)) catch -1
         locked shard.mu:
-            shard.capture_tail = false
-            shard.tail_staged.clear()
+            shard.log.capture_tail = false
+            shard.log.tail_staged.clear()
         resume.send(SwapTarget(fd: reopened, codec: none))
         fail fresh_res.err
 
     (new_fd, new_codec) := fresh_res.ok
     locked shard.mu:
-        captured := shard.tail_staged.take_bytes()
-        shard.capture_tail = false
-        shard.aof_pending.clear()
+        captured := shard.log.tail_staged.take_bytes()
+        shard.log.capture_tail = false
+        shard.log.aof_pending.clear()
         if not captured.is_empty():
-            shard.aof_pending.write(captured) catch 0
+            shard.log.aof_pending.write(captured) catch 0
             shard.latest_seq.fetch_add(1)
     resume.send(SwapTarget(fd: new_fd, codec: new_codec))
     return true
@@ -392,16 +409,24 @@ pub fn new_engine_with_persistence(
     for sid in 0..count:
         cfg := KeyspaceConfig(max_memory: per_shard_mem, eviction: eviction)
         store := ks.new_keyspace(cfg)
+        slog := ShardLog(
+            aof_enabled: append_only,
+            aof_pending: bytes.buffer_with_capacity(if append_only: 16384 else: 0),
+            capture_tail: false,
+            tail_staged: bytes.buffer_with_capacity(0),
+            repl_enabled: false,
+            repl_pending: bytes.buffer_with_capacity(0),
+            active: append_only
+        )
         shard := Shard(
             id: sid,
             aof_ch: Channel[AofMsg](128),
             latest_seq: AtomicInt(0),
             synced_seq: AtomicInt(0),
+            repl_offset: AtomicInt(0),
+            repl_notified: AtomicInt(0),
             store: store,
-            aof_enabled: append_only,
-            aof_pending: bytes.buffer_with_capacity(if append_only: 16384 else: 0),
-            capture_tail: false,
-            tail_staged: bytes.buffer_with_capacity(0)
+            log: slog
         )
         list.push(shard)
 
@@ -451,6 +476,8 @@ pub fn new_engine_with_persistence(
         fsync_policy: pcfg.fsync_policy,
         encrypted: pcfg.encryption_key != none,
         save_interval_secs: pcfg.save_interval_secs,
+        repl_active: AtomicInt(0),
+        repl_notify: Channel[Int](max(64, count * 4)),
         blocking: blocking.new_blocking_broker(),
         watches: blocking.new_watch_tracker(),
         lock_fd: lock_fd,
@@ -475,6 +502,8 @@ pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -
         fsync_policy: FsyncPolicy.EverySec,
         encrypted: false,
         save_interval_secs: 0,
+        repl_active: AtomicInt(0),
+        repl_notify: Channel[Int](64),
         blocking: blocking.new_blocking_broker(),
         watches: blocking.new_watch_tracker(),
         lock_fd: -1,
@@ -537,24 +566,200 @@ impl Engine:
     pub fn fsync_policy_str() -> String:
         return persist.fsync_policy_name(self.fsync_policy)
 
+    fn has_write_hooks() -> Bool:
+        return self.aof_enabled or self.repl_active.load() != 0
+
+    fn notify_write(shard: Shard, pending_len: Int):
+        if self.aof_enabled and pending_len >= 0:
+            notify_aof(shard, self.aof_always, pending_len)
+        if self.repl_active.load() != 0:
+            if shard.repl_notified.compare_set(0, 1):
+                self.repl_notify.try_send(shard.id)
+
+    # Enable or disable per-shard replication staging across all shards.
+    pub fn set_repl_active(active: Bool):
+        self.repl_active.store(if active: 1 else: 0)
+        for shard in self.shards:
+            locked shard.mu:
+                shard.log.repl_enabled = active
+                shard.log.active = shard.log.aof_enabled or active
+                if not active:
+                    shard.log.repl_pending.clear()
+            if not active:
+                shard.repl_notified.store(0)
+
+    # Clear the coalesced notification bit for `sid` before draining staged replication bytes.
+    pub fn clear_repl_notified(sid: Int):
+        if sid >= 0 and sid < self.shard_count:
+            self.shards[sid].repl_notified.store(0)
+
+    # Drain all staged `[offset: 8B][rec_len: 4B][raw_aof_bytes]` records from shard `sid`.
+    pub fn drain_shard_repl(sid: Int) -> Bytes:
+        if sid < 0 or sid >= self.shard_count:
+            return bytes.empty()
+        shard := self.shards[sid]
+        locked shard.mu:
+            if shard.log.repl_pending.len() == 0:
+                return bytes.empty()
+            return shard.log.repl_pending.take_bytes()
+
+    # Current per-shard replication offsets (indexed by shard id).
+    pub fn shard_repl_offsets() -> List[Int]:
+        mut out: List[Int] := []
+        for shard in self.shards:
+            out.push(shard.repl_offset.load())
+        return out
+
+    # Sum of per-shard replication offsets across all shards.
+    pub fn total_repl_offset() -> Int:
+        mut total := 0
+        for shard in self.shards:
+            total += shard.repl_offset.load()
+        return total
+
+    # Snapshot shard `sid` atomically with its current replication offset for full sync.
+    pub fn snapshot_shard_for_repl(sid: Int) -> (Int, List[SnapEntry]):
+        shard := self.shards[sid]
+        locked shard.mu:
+            off := shard.repl_offset.load()
+            entries := shard.store.export_snap_entries()
+            return (off, entries)
+
+    # Clear shard `sid` before loading incoming full-sync snapshot chunks on a replica.
+    pub fn clear_shard_for_sync(sid: Int):
+        shard := self.shards[sid]
+        mut pending_len := -1
+        locked shard.mu:
+            shard.store.flush()
+            if shard.log.aof_enabled:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.FlushAll)
+        if pending_len >= 0 and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+
+    # Load one decoded full-sync snapshot chunk into shard `sid` on a replica.
+    pub fn load_shard_sync_entries(sid: Int, entries: List[SnapEntry], keep_expired: Bool):
+        shard := self.shards[sid]
+        locked shard.mu:
+            for e in entries:
+                shard.store.restore_snap_entry(e, keep_expired)
+
+    # Finish full-sync load for shard `sid`, purging any expired entries if requested.
+    pub fn finish_shard_sync(sid: Int, purge: Bool):
+        shard := self.shards[sid]
+        locked shard.mu:
+            if purge:
+                shard.store.purge_expired()
+        if self.watches.has_watches():
+            self.watches.touch_all()
+
+    # Apply one replicated raw `AofRecord` payload directly to shard `sid` on a replica.
+    pub fn apply_replicated_record(sid: Int, raw: Bytes) -> Bool!:
+        rec := pf.decode_aof_record(raw)!
+        shard := self.shards[sid]
+        mut pending_len := -1
+        locked shard.mu:
+            shard.store.apply_aof_record(rec)
+            if shard.log.aof_enabled:
+                pf.stage_raw_record(shard.log.aof_pending, raw)
+                if shard.log.capture_tail:
+                    pf.stage_raw_record(shard.log.tail_staged, raw)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0 and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        if self.watches.has_watches():
+            self.watches.touch_all()
+        return true
+
+    # Count live keys across all shards belonging to hash `slot`.
+    pub fn count_keys_in_slot(slot: Int) -> Int:
+        mut total := 0
+        for shard in self.shards:
+            locked shard.mu:
+                total += shard.store.count_keys_in_slot(slot)
+        return total
+
+    # Return up to `limit` live keys across all shards belonging to hash `slot`.
+    pub fn get_keys_in_slot(slot: Int, limit: Int) -> List[Bytes]:
+        if limit <= 0:
+            return []
+        mut out: List[Bytes] := []
+        for shard in self.shards:
+            rem := limit - out.len()
+            if rem <= 0:
+                break
+            mut part: List[Bytes] := []
+            locked shard.mu:
+                part = shard.store.get_keys_in_slot(slot, rem)
+            for k in part:
+                out.push(k)
+        return out
+
+    # Return `true` if `key` currently exists and is live (used by cluster `ASK` check).
+    pub fn key_exists_raw(key: Bytes) -> Bool:
+        shard := self.shard_for(key)
+        locked shard.mu:
+            return shard.store.exists(key)
+
+    # Serialize live `key` into `(payload, ttl_ms)` for `DUMP` / `MIGRATE`.
+    pub fn dump_key(key: Bytes) -> (Bytes, Int)?!:
+        shard := self.shard_for(key)
+        locked shard.mu:
+            return shard.store.dump_key(key)
+
+    # Restore `key` from `DUMP` payload with optional `ttl_ms` and `replace` flag.
+    pub fn restore_key(key: Bytes, ttl_ms: Int, payload: Bytes, replace: Bool) -> Bool!:
+        shard := self.shard_for(key)
+        mut res: Bool! := false
+        mut pending_len := -1
+        locked shard.mu:
+            res = shard.store.restore_key(key, ttl_ms, payload, replace)
+            if res.is_ok and shard.log.active:
+                pending_len = log_shard_write(
+                    shard.log, shard.latest_seq, shard.repl_offset,
+                    AofRecord.Restore(key, ttl_ms, payload)
+                )
+        if res.is_ok and pending_len >= 0:
+            self.notify_write(shard, pending_len)
+        if res.is_ok and self.watches.has_watches():
+            self.watches.touch_key(key)
+        return res!
+
+    # Delete `key` across its owning shard and log to AOF / replication if removed.
+    pub fn del_key_raw(key: Bytes) -> Bool:
+        shard := self.shard_for(key)
+        mut removed := false
+        mut pending_len := -1
+        locked shard.mu:
+            removed = shard.store.del(key)
+            if removed and shard.log.active:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Del(key))
+        if removed and pending_len >= 0:
+            self.notify_write(shard, pending_len)
+        if removed and self.watches.has_watches():
+            self.watches.touch_key(key)
+        return removed
+
+    # Wake every client currently blocked in `BLPOP`/`BRPOP`/`BZPOPMIN`/`BZPOPMAX`.
+    pub fn drop_blocked_waiters():
+        self.blocking.notify_all()
+
     # Try popping one list element from the first non-empty key in `keys` (`BLPOP`/`BRPOP`).
     pub fn try_lpop_keys(keys: List[Bytes], left: Bool) -> (Bytes, Bytes)?!:
         for key in keys:
             shard := self.shard_for(key)
             mut res: List[Bytes]! := []
-            mut pending_len := 0
+            mut pending_len := -1
             locked shard.mu:
                 res = shard.store.list_pop(key, 1, left)
-                if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                if res.is_ok and not res.ok.is_empty() and shard.log.active:
                     rec := if left: AofRecord.LPop(key) else: AofRecord.RPop(key)
-                    pending_len = aof_encode_and_append(
-                        shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec
-                    )
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
             if res.is_err:
                 fail res.err
             if not res.ok.is_empty():
-                if self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                if pending_len >= 0:
+                    self.notify_write(shard, pending_len)
                 if self.watches.has_watches():
                     self.watches.touch_key(key)
                 return (key, res.ok[0])
@@ -565,19 +770,19 @@ impl Engine:
         for key in keys:
             shard := self.shard_for(key)
             mut res: List[ScoredMember]! := []
-            mut pending_len := 0
+            mut pending_len := -1
             locked shard.mu:
                 res = shard.store.zpop(key, 1, is_max)
-                if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
-                    pending_len = aof_encode_and_append(
-                        shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged,
+                if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                    pending_len = log_shard_write(
+                        shard.log, shard.latest_seq, shard.repl_offset,
                         AofRecord.ZRem(key, [res.ok[0].member])
                     )
             if res.is_err:
                 fail res.err
             if not res.ok.is_empty():
-                if self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                if pending_len >= 0:
+                    self.notify_write(shard, pending_len)
                 if self.watches.has_watches():
                     self.watches.touch_key(key)
                 return (key, res.ok[0])
@@ -611,17 +816,22 @@ impl Engine:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         mut rc := 0
-        mut pending_len := 0
+        mut pending_len := -1
         locked shard.mu:
             rc = shard.store.set_raw(buf, ks_start, ks_end, val)
-            if rc == 0 and shard.aof_enabled:
-                pf.stage_set_record(shard.aof_pending, buf, ks_start, ks_end, val, -1)
-                if shard.capture_tail:
-                    pf.stage_set_record(shard.tail_staged, buf, ks_start, ks_end, val, -1)
-                shard.latest_seq.fetch_add(1)
-                pending_len = shard.aof_pending.len()
-        if rc == 0 and self.aof_enabled:
-            notify_aof(shard, self.aof_always, pending_len)
+            if rc == 0 and shard.log.active:
+                if shard.log.aof_enabled:
+                    pf.stage_set_record(shard.log.aof_pending, buf, ks_start, ks_end, val, -1)
+                    if shard.log.capture_tail:
+                        pf.stage_set_record(shard.log.tail_staged, buf, ks_start, ks_end, val, -1)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_set_record(shard.log.repl_pending, buf, ks_start, ks_end, val, -1)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
         if rc == 0 and self.watches.has_watches():
             self.watches.touch_range(buf, ks_start, ks_end)
         return rc
@@ -631,17 +841,22 @@ impl Engine:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         mut removed := 0
-        mut pending_len := 0
+        mut pending_len := -1
         locked shard.mu:
             removed = shard.store.del_range(buf, ks_start, ks_end)
-            if removed > 0 and shard.aof_enabled:
-                pf.stage_del_record(shard.aof_pending, buf, ks_start, ks_end)
-                if shard.capture_tail:
-                    pf.stage_del_record(shard.tail_staged, buf, ks_start, ks_end)
-                shard.latest_seq.fetch_add(1)
-                pending_len = shard.aof_pending.len()
-        if removed > 0 and self.aof_enabled:
-            notify_aof(shard, self.aof_always, pending_len)
+            if removed > 0 and shard.log.active:
+                if shard.log.aof_enabled:
+                    pf.stage_del_record(shard.log.aof_pending, buf, ks_start, ks_end)
+                    if shard.log.capture_tail:
+                        pf.stage_del_record(shard.log.tail_staged, buf, ks_start, ks_end)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_del_record(shard.log.repl_pending, buf, ks_start, ks_end)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
         if removed > 0 and self.watches.has_watches():
             self.watches.touch_range(buf, ks_start, ks_end)
         return removed
@@ -651,17 +866,22 @@ impl Engine:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         mut res: Int! := 0
-        mut pending_len := 0
+        mut pending_len := -1
         locked shard.mu:
             res = shard.store.incr_range(buf, ks_start, ks_end, delta)
-            if res.is_ok and shard.aof_enabled:
-                pf.stage_incr_record(shard.aof_pending, buf, ks_start, ks_end, delta)
-                if shard.capture_tail:
-                    pf.stage_incr_record(shard.tail_staged, buf, ks_start, ks_end, delta)
-                shard.latest_seq.fetch_add(1)
-                pending_len = shard.aof_pending.len()
-        if res.is_ok and self.aof_enabled:
-            notify_aof(shard, self.aof_always, pending_len)
+            if res.is_ok and shard.log.active:
+                if shard.log.aof_enabled:
+                    pf.stage_incr_record(shard.log.aof_pending, buf, ks_start, ks_end, delta)
+                    if shard.log.capture_tail:
+                        pf.stage_incr_record(shard.log.tail_staged, buf, ks_start, ks_end, delta)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_incr_record(shard.log.repl_pending, buf, ks_start, ks_end, delta)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
         if res.is_ok and self.watches.has_watches():
             self.watches.touch_range(buf, ks_start, ks_end)
         return res!
@@ -671,17 +891,22 @@ impl Engine:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         mut res: Int! := 0
-        mut pending_len := 0
+        mut pending_len := -1
         locked shard.mu:
             res = shard.store.list_push_one_range(buf, ks_start, ks_end, val, left)
-            if res.is_ok and shard.aof_enabled:
-                pf.stage_lpush_one_record(shard.aof_pending, buf, ks_start, ks_end, val, left)
-                if shard.capture_tail:
-                    pf.stage_lpush_one_record(shard.tail_staged, buf, ks_start, ks_end, val, left)
-                shard.latest_seq.fetch_add(1)
-                pending_len = shard.aof_pending.len()
-        if res.is_ok and self.aof_enabled:
-            notify_aof(shard, self.aof_always, pending_len)
+            if res.is_ok and shard.log.active:
+                if shard.log.aof_enabled:
+                    pf.stage_lpush_one_record(shard.log.aof_pending, buf, ks_start, ks_end, val, left)
+                    if shard.log.capture_tail:
+                        pf.stage_lpush_one_record(shard.log.tail_staged, buf, ks_start, ks_end, val, left)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_lpush_one_record(shard.log.repl_pending, buf, ks_start, ks_end, val, left)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
         if res.is_ok and self.blocking.has_waiters():
             self.blocking.notify_key(buf.slice(ks_start, ks_end))
         if res.is_ok and self.watches.has_watches():
@@ -701,17 +926,22 @@ impl Engine:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         mut res: Int! := 0
-        mut pending_len := 0
+        mut pending_len := -1
         locked shard.mu:
             res = shard.store.hset_one_range(buf, ks_start, ks_end, fs, fe, vs, ve)
-            if res.is_ok and shard.aof_enabled:
-                pf.stage_hset_one_record(shard.aof_pending, buf, ks_start, ks_end, fs, fe, vs, ve)
-                if shard.capture_tail:
-                    pf.stage_hset_one_record(shard.tail_staged, buf, ks_start, ks_end, fs, fe, vs, ve)
-                shard.latest_seq.fetch_add(1)
-                pending_len = shard.aof_pending.len()
-        if res.is_ok and self.aof_enabled:
-            notify_aof(shard, self.aof_always, pending_len)
+            if res.is_ok and shard.log.active:
+                if shard.log.aof_enabled:
+                    pf.stage_hset_one_record(shard.log.aof_pending, buf, ks_start, ks_end, fs, fe, vs, ve)
+                    if shard.log.capture_tail:
+                        pf.stage_hset_one_record(shard.log.tail_staged, buf, ks_start, ks_end, fs, fe, vs, ve)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_hset_one_record(shard.log.repl_pending, buf, ks_start, ks_end, fs, fe, vs, ve)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
         if res.is_ok and self.watches.has_watches():
             self.watches.touch_range(buf, ks_start, ks_end)
         return res!
@@ -721,17 +951,22 @@ impl Engine:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         mut res: Int! := 0
-        mut pending_len := 0
+        mut pending_len := -1
         locked shard.mu:
             res = shard.store.sadd_one_range(buf, ks_start, ks_end, ms, me)
-            if res.is_ok and res.ok > 0 and shard.aof_enabled:
-                pf.stage_sadd_one_record(shard.aof_pending, buf, ks_start, ks_end, ms, me)
-                if shard.capture_tail:
-                    pf.stage_sadd_one_record(shard.tail_staged, buf, ks_start, ks_end, ms, me)
-                shard.latest_seq.fetch_add(1)
-                pending_len = shard.aof_pending.len()
-        if res.is_ok and res.ok > 0 and self.aof_enabled:
-            notify_aof(shard, self.aof_always, pending_len)
+            if res.is_ok and res.ok > 0 and shard.log.active:
+                if shard.log.aof_enabled:
+                    pf.stage_sadd_one_record(shard.log.aof_pending, buf, ks_start, ks_end, ms, me)
+                    if shard.log.capture_tail:
+                        pf.stage_sadd_one_record(shard.log.tail_staged, buf, ks_start, ks_end, ms, me)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_sadd_one_record(shard.log.repl_pending, buf, ks_start, ks_end, ms, me)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
         if res.is_ok and res.ok > 0 and self.watches.has_watches():
             self.watches.touch_range(buf, ks_start, ks_end)
         return res!
@@ -741,17 +976,22 @@ impl Engine:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         mut res: Int! := 0
-        mut pending_len := 0
+        mut pending_len := -1
         locked shard.mu:
             res = shard.store.zadd_one_range(buf, ks_start, ks_end, score, ms, me)
-            if res.is_ok and shard.aof_enabled:
-                pf.stage_zadd_one_record(shard.aof_pending, buf, ks_start, ks_end, score, ms, me)
-                if shard.capture_tail:
-                    pf.stage_zadd_one_record(shard.tail_staged, buf, ks_start, ks_end, score, ms, me)
-                shard.latest_seq.fetch_add(1)
-                pending_len = shard.aof_pending.len()
-        if res.is_ok and self.aof_enabled:
-            notify_aof(shard, self.aof_always, pending_len)
+            if res.is_ok and shard.log.active:
+                if shard.log.aof_enabled:
+                    pf.stage_zadd_one_record(shard.log.aof_pending, buf, ks_start, ks_end, score, ms, me)
+                    if shard.log.capture_tail:
+                        pf.stage_zadd_one_record(shard.log.tail_staged, buf, ks_start, ks_end, score, ms, me)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_zadd_one_record(shard.log.repl_pending, buf, ks_start, ks_end, score, ms, me)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
         if res.is_ok and self.blocking.has_waiters():
             self.blocking.notify_key(buf.slice(ks_start, ks_end))
         if res.is_ok and self.watches.has_watches():
@@ -769,15 +1009,13 @@ impl Engine:
     # Remove all keys from every shard.
     pub fn flush():
         for shard in self.shards:
-            mut pending_len := 0
+            mut pending_len := -1
             locked shard.mu:
                 shard.store.flush()
-                if shard.aof_enabled:
-                    pending_len = aof_encode_and_append(
-                        shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.FlushAll
-                    )
-            if self.aof_enabled:
-                notify_aof(shard, self.aof_always, pending_len)
+                if shard.log.active:
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.FlushAll)
+            if pending_len >= 0:
+                self.notify_write(shard, pending_len)
         if self.watches.has_watches():
             self.watches.touch_all()
 
@@ -1016,24 +1254,22 @@ impl Engine:
             mut removed := false
             locked dst_shard.mu:
                 removed = dst_shard.store.del(dest)
-                if removed and dst_shard.aof_enabled:
-                    pending_len = aof_encode_and_append(
-                        dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.Del(dest)
+                if removed and dst_shard.log.active:
+                    pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.Del(dest)
                     )
-            if removed and self.aof_enabled:
-                notify_aof(dst_shard, self.aof_always, pending_len)
+            if removed and self.has_write_hooks():
+                self.notify_write(dst_shard, pending_len)
             resp.write_integer(out, 0)
             return
         mut rc := 0
         mut pending_len := 0
         locked dst_shard.mu:
             rc = dst_shard.store.set_raw(dest, 0, dest.len(), result)
-            if rc == 0 and dst_shard.aof_enabled:
-                pending_len = aof_encode_and_append(
-                    dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.Set(dest, result, -1)
+            if rc == 0 and dst_shard.log.active:
+                pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.Set(dest, result, -1)
                 )
-        if rc == 0 and self.aof_enabled:
-            notify_aof(dst_shard, self.aof_always, pending_len)
+        if rc == 0 and self.has_write_hooks():
+            self.notify_write(dst_shard, pending_len)
         if rc != 0:
             resp.write_error(out, ks.OOM_ERR)
         else:
@@ -1060,13 +1296,13 @@ impl Engine:
                         err_msg = pushed.err
                     else:
                         moved = elem
-                        if shard.aof_enabled:
+                        if shard.log.active:
                             pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
                             push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
-                            aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, pop_rec)
-                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, push_rec)
-            if moved != none and self.aof_enabled:
-                notify_aof(shard, self.aof_always, pending_len)
+                            log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, pop_rec)
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, push_rec)
+            if moved != none and self.has_write_hooks():
+                self.notify_write(shard, pending_len)
             if moved != none and self.blocking.has_waiters():
                 self.blocking.notify_key(dst)
             if err_msg != "":
@@ -1081,39 +1317,39 @@ impl Engine:
         mut s_pending := 0
         locked s_shard.mu:
             popped_res = s_shard.store.list_pop(src, 1, from_left)
-            if popped_res.is_ok and not popped_res.ok.is_empty() and s_shard.aof_enabled:
+            if popped_res.is_ok and not popped_res.ok.is_empty() and s_shard.log.active:
                 pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
-                s_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, pop_rec)
+                s_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, pop_rec)
         if popped_res.is_err:
             resp.write_error(out, popped_res.err)
             return
         if popped_res.ok.is_empty():
             resp.write_null(out)
             return
-        if self.aof_enabled:
-            notify_aof(s_shard, self.aof_always, s_pending)
+        if self.has_write_hooks():
+            self.notify_write(s_shard, s_pending)
         elem := popped_res.ok[0]
         d_shard := self.shards[dst_sh]
         mut push_res: Int! := 0
         mut d_pending := 0
         locked d_shard.mu:
             push_res = d_shard.store.list_push(dst, [elem], to_left)
-            if push_res.is_ok and d_shard.aof_enabled:
+            if push_res.is_ok and d_shard.log.active:
                 push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
-                d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, push_rec)
+                d_pending = log_shard_write(d_shard.log, d_shard.latest_seq, d_shard.repl_offset, push_rec)
         if push_res.is_err:
             mut rb_pending := 0
             locked s_shard.mu:
                 s_shard.store.list_push(src, [elem], from_left) catch 0
-                if s_shard.aof_enabled:
+                if s_shard.log.active:
                     rb_rec := if from_left: AofRecord.LPush(src, [elem]) else: AofRecord.RPush(src, [elem])
-                    rb_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, rb_rec)
-            if self.aof_enabled:
-                notify_aof(s_shard, self.aof_always, rb_pending)
+                    rb_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, rb_rec)
+            if self.has_write_hooks():
+                self.notify_write(s_shard, rb_pending)
             resp.write_error(out, push_res.err)
             return
-        if self.aof_enabled:
-            notify_aof(d_shard, self.aof_always, d_pending)
+        if self.has_write_hooks():
+            self.notify_write(d_shard, d_pending)
         if self.blocking.has_waiters():
             self.blocking.notify_key(dst)
         resp.write_bulk(out, elem)
@@ -1137,11 +1373,11 @@ impl Engine:
                         err_msg = add.err
                     else:
                         moved = 1
-                        if shard.aof_enabled:
-                            aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SRem(src, [member]))
-                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SAdd(dst, [member]))
-            if moved == 1 and self.aof_enabled:
-                notify_aof(shard, self.aof_always, pending_len)
+                        if shard.log.active:
+                            log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SRem(src, [member]))
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SAdd(dst, [member]))
+            if moved == 1 and self.has_write_hooks():
+                self.notify_write(shard, pending_len)
             if err_msg != "":
                 resp.write_error(out, err_msg)
             else:
@@ -1152,35 +1388,35 @@ impl Engine:
         mut s_pending := 0
         locked s_shard.mu:
             rem_res = s_shard.store.srem(src, [member])
-            if rem_res.is_ok and rem_res.ok > 0 and s_shard.aof_enabled:
-                s_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, AofRecord.SRem(src, [member]))
+            if rem_res.is_ok and rem_res.ok > 0 and s_shard.log.active:
+                s_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, AofRecord.SRem(src, [member]))
         if rem_res.is_err:
             resp.write_error(out, rem_res.err)
             return
         if rem_res.ok == 0:
             resp.write_integer(out, 0)
             return
-        if self.aof_enabled:
-            notify_aof(s_shard, self.aof_always, s_pending)
+        if self.has_write_hooks():
+            self.notify_write(s_shard, s_pending)
         d_shard := self.shards[dst_sh]
         mut add_res: Int! := 0
         mut d_pending := 0
         locked d_shard.mu:
             add_res = d_shard.store.sadd(dst, [member])
-            if add_res.is_ok and add_res.ok > 0 and d_shard.aof_enabled:
-                d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, AofRecord.SAdd(dst, [member]))
+            if add_res.is_ok and add_res.ok > 0 and d_shard.log.active:
+                d_pending = log_shard_write(d_shard.log, d_shard.latest_seq, d_shard.repl_offset, AofRecord.SAdd(dst, [member]))
         if add_res.is_err:
             mut rb_pending := 0
             locked s_shard.mu:
                 s_shard.store.sadd(src, [member]) catch 0
-                if s_shard.aof_enabled:
-                    rb_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, AofRecord.SAdd(src, [member]))
-            if self.aof_enabled:
-                notify_aof(s_shard, self.aof_always, rb_pending)
+                if s_shard.log.active:
+                    rb_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, AofRecord.SAdd(src, [member]))
+            if self.has_write_hooks():
+                self.notify_write(s_shard, rb_pending)
             resp.write_error(out, add_res.err)
             return
-        if add_res.ok > 0 and self.aof_enabled:
-            notify_aof(d_shard, self.aof_always, d_pending)
+        if add_res.ok > 0 and self.has_write_hooks():
+            self.notify_write(d_shard, d_pending)
         resp.write_integer(out, 1)
 
     fn load_set_members(key: Bytes) -> List[Bytes]!:
@@ -1267,25 +1503,25 @@ impl Engine:
         mut d_pending := 0
         locked d_shard.mu:
             stored = d_shard.store.restore_snapshot(dst, snap.value(), not nx)
-            if stored.is_ok and stored.ok and d_shard.aof_enabled:
+            if stored.is_ok and stored.ok and d_shard.log.active:
                 if let se = d_shard.store.export_key_snap(dst):
                     if let rrec = make_restore_record(dst, se):
-                        d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, rrec)
+                        d_pending = log_shard_write(d_shard.log, d_shard.latest_seq, d_shard.repl_offset, rrec)
         if stored.is_err:
             resp.write_error(out, stored.err)
             return
         if not stored.ok:
             resp.write_integer(out, 0)
             return
-        if self.aof_enabled:
-            notify_aof(d_shard, self.aof_always, d_pending)
+        if self.has_write_hooks():
+            self.notify_write(d_shard, d_pending)
         mut s_pending := 0
         locked s_shard.mu:
             s_shard.store.del(src)
-            if s_shard.aof_enabled:
-                s_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, AofRecord.Del(src))
-        if self.aof_enabled:
-            notify_aof(s_shard, self.aof_always, s_pending)
+            if s_shard.log.active:
+                s_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, AofRecord.Del(src))
+        if self.has_write_hooks():
+            self.notify_write(s_shard, s_pending)
         if nx:
             resp.write_integer(out, 1)
         else:
@@ -1304,12 +1540,12 @@ impl Engine:
         mut d_pending := 0
         locked d_shard.mu:
             stored = d_shard.store.restore_snapshot(dst, snap.value(), replace)
-            if stored.is_ok and stored.ok and d_shard.aof_enabled:
+            if stored.is_ok and stored.ok and d_shard.log.active:
                 if let se = d_shard.store.export_key_snap(dst):
                     if let rrec = make_restore_record(dst, se):
-                        d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, rrec)
-        if stored.is_ok and stored.ok and self.aof_enabled:
-            notify_aof(d_shard, self.aof_always, d_pending)
+                        d_pending = log_shard_write(d_shard.log, d_shard.latest_seq, d_shard.repl_offset, rrec)
+        if stored.is_ok and stored.ok and self.has_write_hooks():
+            self.notify_write(d_shard, d_pending)
         if stored.is_err:
             resp.write_error(out, stored.err)
         else:
@@ -1374,14 +1610,14 @@ impl Engine:
                         match res.ok:
                             SetOutcome.Ok(_) =>
                                 wrote = true
-                                if shard.aof_enabled:
+                                if shard.log.active:
                                     rem_ms := shard.store.pttl(key)
                                     rec := if rem_ms == -2: AofRecord.Del(key) elif rem_ms >= 0: AofRecord.SetExpireAt(key, val, time.now() + rem_ms) else: AofRecord.Set(key, val, -1)
-                                    pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
                             _ =>
                                 wrote = false
-                if wrote and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                if wrote and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1410,10 +1646,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.getdel(key)
-                    if res.is_ok and res.ok != none and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Del(key))
-                if res.is_ok and res.ok != none and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok != none and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Del(key))
+                if res.is_ok and res.ok != none and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_opt_bytes_result(out, res)
             Command.GetSet(key, val) =>
                 shard := self.shard_for(key)
@@ -1421,10 +1657,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.getset(key, val)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Set(key, val, -1))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Set(key, val, -1))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_opt_bytes_result(out, res)
             Command.GetEx(key, exp, clear_ttl) =>
                 shard := self.shard_for(key)
@@ -1433,17 +1669,17 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.getex(key, exp, clear_ttl)
-                    if res.is_ok and res.ok != none and shard.aof_enabled:
+                    if res.is_ok and res.ok != none and shard.log.active:
                         if clear_ttl:
                             changed = true
-                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Persist(key))
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Persist(key))
                         elif exp != SetExpire.None:
                             changed = true
                             rem_ms := shard.store.pttl(key)
                             rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
-                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
-                if changed and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+                if changed and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_opt_bytes_result(out, res)
             Command.Incr(key) =>
                 write_int_result(out, self.incr_range(key, 0, key.len(), 1))
@@ -1462,13 +1698,13 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.incr_by_float(key, delta)
-                    if res.is_ok and shard.aof_enabled:
+                    if res.is_ok and shard.log.active:
                         val_b := bytes.from_string_utf8(res.ok)
                         rem_ms := shard.store.pttl(key)
                         rec := if rem_ms >= 0: AofRecord.SetExpireAt(key, val_b, time.now() + rem_ms) else: AofRecord.Set(key, val_b, -1)
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1479,10 +1715,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.append(key, suffix)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Append(key, suffix))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Append(key, suffix))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.Strlen(key) =>
                 shard := self.shard_for(key)
@@ -1505,10 +1741,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.setrange(key, offset, val)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SetRange(key, offset, val))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SetRange(key, offset, val))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.MGet(keys) =>
                 resp.write_array_header(out, keys.len())
@@ -1559,10 +1795,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.setbit(key, offset, bit)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SetBit(key, offset, bit))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SetBit(key, offset, bit))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.BitCount(key, has_range, start, end, is_bit) =>
                 shard := self.shard_for(key)
@@ -1599,12 +1835,12 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, secs <= 0)
-                    if ok and shard.aof_enabled:
+                    if ok and shard.log.active:
                         rem_ms := shard.store.pttl(key)
                         rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
-                if ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+                if ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.PExpire(key, ms) =>
                 shard := self.shard_for(key)
@@ -1613,12 +1849,12 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, ms <= 0)
-                    if ok and shard.aof_enabled:
+                    if ok and shard.log.active:
                         rem_ms := shard.store.pttl(key)
                         rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
-                if ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+                if ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.ExpireAt(key, unix_secs) =>
                 shard := self.shard_for(key)
@@ -1627,12 +1863,12 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, unix_secs <= 0)
-                    if ok and shard.aof_enabled:
+                    if ok and shard.log.active:
                         rem_ms := shard.store.pttl(key)
                         rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, unix_secs * 1000)
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
-                if ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+                if ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.PExpireAt(key, unix_ms) =>
                 shard := self.shard_for(key)
@@ -1641,12 +1877,12 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, unix_ms <= 0)
-                    if ok and shard.aof_enabled:
+                    if ok and shard.log.active:
                         rem_ms := shard.store.pttl(key)
                         rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, unix_ms)
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
-                if ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+                if ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.Ttl(key) =>
                 shard := self.shard_for(key)
@@ -1666,10 +1902,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.persist(key)
-                    if ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Persist(key))
-                if ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Persist(key))
+                if ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.Type(key) =>
                 shard := self.shard_for(key)
@@ -1746,12 +1982,12 @@ impl Engine:
                         dst_shard.store.del(dst)
                         if not items.is_empty():
                             stored = dst_shard.store.list_push(dst, items, false)
-                        if dst_shard.aof_enabled:
-                            pending_len = aof_encode_and_append(dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.Del(dst))
+                        if dst_shard.log.active:
+                            pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.Del(dst))
                             if not items.is_empty() and stored.is_ok:
-                                pending_len = aof_encode_and_append(dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.RPush(dst, items))
-                    if self.aof_enabled:
-                        notify_aof(dst_shard, self.aof_always, pending_len)
+                                pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.RPush(dst, items))
+                    if self.has_write_hooks():
+                        self.notify_write(dst_shard, pending_len)
                     write_int_result(out, stored)
                 else:
                     write_bytes_array(out, res.ok)
@@ -1762,10 +1998,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_push(key, vals, true)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LPush(key, vals))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LPush(key, vals))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_ok and self.blocking.has_waiters():
                     self.blocking.notify_key(key)
                 write_int_result(out, res)
@@ -1775,10 +2011,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_push(key, vals, false)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.RPush(key, vals))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.RPush(key, vals))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_ok and self.blocking.has_waiters():
                     self.blocking.notify_key(key)
                 write_int_result(out, res)
@@ -1789,11 +2025,11 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_pop(key, n, true)
-                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
                         for _ in 0..res.ok.len():
-                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LPop(key))
-                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LPop(key))
+                if res.is_ok and not res.ok.is_empty() and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif cnt == none:
@@ -1812,11 +2048,11 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_pop(key, n, false)
-                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
                         for _ in 0..res.ok.len():
-                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.RPop(key))
-                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.RPop(key))
+                if res.is_ok and not res.ok.is_empty() and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif cnt == none:
@@ -1855,10 +2091,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.lset(key, idx, val)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LSet(key, idx, val))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LSet(key, idx, val))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1869,10 +2105,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.ltrim(key, start, stop)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LTrim(key, start, stop))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LTrim(key, start, stop))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1883,10 +2119,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.lrem(key, count, target)
-                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LRem(key, count, target))
-                if res.is_ok and res.ok > 0 and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok > 0 and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LRem(key, count, target))
+                if res.is_ok and res.ok > 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.LPos(key, target, rank, count, maxlen) =>
                 shard := self.shard_for(key)
@@ -1911,10 +2147,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.linsert(key, before, pivot, val)
-                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LInsert(key, before, pivot, val))
-                if res.is_ok and res.ok > 0 and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok > 0 and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LInsert(key, before, pivot, val))
+                if res.is_ok and res.ok > 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.LMove(src, dst, from_left, to_left) =>
                 self.exec_lmove(src, dst, from_left, to_left, out)
@@ -1925,10 +2161,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hset(key, fields, vals)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HSet(key, fields, vals))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.HSet(key, fields, vals))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif as_ok:
@@ -1941,10 +2177,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hsetnx(key, field, val)
-                    if res.is_ok and res.ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HSet(key, [field], [val]))
-                if res.is_ok and res.ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.HSet(key, [field], [val]))
+                if res.is_ok and res.ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1975,10 +2211,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hdel(key, fields)
-                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HDel(key, fields))
-                if res.is_ok and res.ok > 0 and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok > 0 and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.HDel(key, fields))
+                if res.is_ok and res.ok > 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.HExists(key, field) =>
                 shard := self.shard_for(key)
@@ -2028,10 +2264,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hincrby(key, field, delta)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HIncrBy(key, field, delta))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.HIncrBy(key, field, delta))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.HIncrByFloat(key, field, delta) =>
                 shard := self.shard_for(key)
@@ -2039,13 +2275,12 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hincrbyfloat(key, field, delta)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(
-                            shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged,
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
                             AofRecord.HSet(key, [field], [bytes.from_string_utf8(res.ok)])
                         )
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -2084,10 +2319,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.sadd(key, members)
-                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SAdd(key, members))
-                if res.is_ok and res.ok > 0 and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok > 0 and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SAdd(key, members))
+                if res.is_ok and res.ok > 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.SRem(key, members) =>
                 shard := self.shard_for(key)
@@ -2095,10 +2330,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.srem(key, members)
-                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SRem(key, members))
-                if res.is_ok and res.ok > 0 and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok > 0 and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SRem(key, members))
+                if res.is_ok and res.ok > 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.SMembers(key) =>
                 shard := self.shard_for(key)
@@ -2142,10 +2377,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.spop(key, n)
-                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SRem(key, res.ok))
-                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SRem(key, res.ok))
+                if res.is_ok and not res.ok.is_empty() and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif cnt == none:
@@ -2198,10 +2433,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zadd(key, members, scores, flags)
-                    if res.is_ok and shard.aof_enabled:
+                    if res.is_ok and shard.log.active:
                         if not flags.nx and not flags.xx and not flags.gt and not flags.lt:
                             logged = true
-                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, scores, members))
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZAdd(key, scores, members))
                         else:
                             mut actual_scores: List[Float] := []
                             mut actual_members: List[Bytes] := []
@@ -2212,9 +2447,9 @@ impl Engine:
                                     actual_members.push(m)
                             if not actual_members.is_empty():
                                 logged = true
-                                pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, actual_scores, actual_members))
-                if logged and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZAdd(key, actual_scores, actual_members))
+                if logged and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_ok and self.blocking.has_waiters():
                     self.blocking.notify_key(key)
                 write_int_result(out, res)
@@ -2224,10 +2459,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zrem(key, members)
-                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZRem(key, members))
-                if res.is_ok and res.ok > 0 and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok > 0 and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZRem(key, members))
+                if res.is_ok and res.ok > 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 write_int_result(out, res)
             Command.ZScore(key, member) =>
                 shard := self.shard_for(key)
@@ -2301,10 +2536,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zincrby(key, delta, member)
-                    if res.is_ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, [res.ok], [member]))
-                if res.is_ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZAdd(key, [res.ok], [member]))
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_ok and self.blocking.has_waiters():
                     self.blocking.notify_key(key)
                 if res.is_err:
@@ -2317,13 +2552,13 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zpop(key, cnt, is_max)
-                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
                         mut popped_members: List[Bytes] := []
                         for sm in res.ok:
                             popped_members.push(sm.member)
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZRem(key, popped_members))
-                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZRem(key, popped_members))
+                if res.is_ok and not res.ok.is_empty() and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -2347,10 +2582,10 @@ impl Engine:
                 mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.pfadd(key, elems)
-                    if res.is_ok and res.ok and shard.aof_enabled:
-                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.PfAdd(key, elems))
-                if res.is_ok and res.ok and self.aof_enabled:
-                    notify_aof(shard, self.aof_always, pending_len)
+                    if res.is_ok and res.ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.PfAdd(key, elems))
+                if res.is_ok and res.ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -2402,13 +2637,12 @@ impl Engine:
                     mut pending_len := 0
                     locked dst_shard.mu:
                         stored = dst_shard.store.pfstore(dest, merged)
-                        if stored.is_ok and dst_shard.aof_enabled:
-                            pending_len = aof_encode_and_append(
-                                dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged,
+                        if stored.is_ok and dst_shard.log.active:
+                            pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset,
                                 AofRecord.PfSetRegisters(dest, merged.to_dense_bytes())
                             )
-                    if stored.is_ok and self.aof_enabled:
-                        notify_aof(dst_shard, self.aof_always, pending_len)
+                    if stored.is_ok and self.has_write_hooks():
+                        self.notify_write(dst_shard, pending_len)
                     if stored.is_err:
                         resp.write_error(out, stored.err)
                     else:

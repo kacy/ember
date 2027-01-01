@@ -106,7 +106,16 @@ fn build_cli() -> cli.Cli:
             cli.option("tls-cert-file", "", "PEM server certificate file for TLS", ""),
             cli.option("tls-key-file", "", "PEM private key file for TLS", ""),
             cli.option("tls-ca-cert-file", "", "PEM CA certificate bundle for mTLS client verification", ""),
-            cli.option("tls-auth-clients", "", "Require client certificates: auto | yes | no", "auto")
+            cli.option("tls-auth-clients", "", "Require client certificates: auto | yes | no", "auto"),
+            cli.flag("cluster-enabled", "", "Enable Redis-compatible cluster mode with SWIM gossip"),
+            cli.flag("cluster-bootstrap", "", "Bootstrap a single-node cluster owning all 16,384 slots"),
+            cli.option("cluster-port-offset", "", "UDP gossip bus port offset (data_port + offset)", "10000"),
+            cli.option("cluster-node-timeout", "", "Cluster failure detection timeout in milliseconds", "5000"),
+            cli.option("cluster-auth-pass", "", "Shared secret for cluster gossip and replication HMAC auth", ""),
+            cli.option("cluster-auth-pass-file", "", "Path to 0600 file containing cluster auth secret", ""),
+            cli.option("cluster-announce-ip", "", "IP address advertised to cluster peers", ""),
+            cli.option("repl-port", "", "Standalone replication server TCP port (0 = off unless cluster)", "0"),
+            cli.option("replicaof", "", "Replicate from primary at host:port (e.g. 127.0.0.1:16381)", "")
         ],
         [],
         []
@@ -151,9 +160,36 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
     tls_key := parsed.values.get("tls-key-file").unwrap_or("").trim()
     tls_ca := parsed.values.get("tls-ca-cert-file").unwrap_or("").trim()
     tls_auth := resolve_tls_auth_clients(parsed.values.get("tls-auth-clients").unwrap_or("auto"), not tls_ca.is_empty())!
+    cluster_enabled := parsed.flags.contains("cluster-enabled")
+    cluster_bootstrap := parsed.flags.contains("cluster-bootstrap")
+    cluster_port_offset := parse_int(parsed.values.get("cluster-port-offset").unwrap_or("10000")) catch:
+        fail "invalid --cluster-port-offset value"
+    cluster_node_timeout := parse_int(parsed.values.get("cluster-node-timeout").unwrap_or("5000")) catch:
+        fail "invalid --cluster-node-timeout value"
+    cluster_auth_pass := parsed.values.get("cluster-auth-pass").unwrap_or("")
+    cluster_auth_pass_file := parsed.values.get("cluster-auth-pass-file").unwrap_or("").trim()
+    cluster_announce_ip := parsed.values.get("cluster-announce-ip").unwrap_or("").trim()
+    repl_port := parse_int(parsed.values.get("repl-port").unwrap_or("0")) catch:
+        fail "invalid --repl-port value"
+    replicaof_raw := parsed.values.get("replicaof").unwrap_or("").trim()
+    mut replicaof_host := ""
+    mut replicaof_port := 0
+    if not replicaof_raw.is_empty():
+        colon := replicaof_raw.last_index_of(":")
+        if colon <= 0:
+            fail "invalid --replicaof '{replicaof_raw}' (expected host:port)"
+        replicaof_host = replicaof_raw.substring(0, colon)
+        replicaof_port = parse_int(replicaof_raw.substring(colon + 1, replicaof_raw.len())) catch:
+            fail "invalid --replicaof port in '{replicaof_raw}'"
+        if replicaof_port < 1 or replicaof_port > 65535:
+            fail "--replicaof port out of range: {replicaof_port}"
 
     if port < 0 or port > 65535:
         fail "port out of range: {port}"
+    if repl_port < 0 or repl_port > 65535:
+        fail "repl-port out of range: {repl_port}"
+    if cluster_node_timeout < 200:
+        fail "--cluster-node-timeout must be at least 200 ms"
     if metrics_port < 0 or metrics_port > 65535:
         fail "metrics-port out of range: {metrics_port}"
     if tls_port < 0 or tls_port > 65535:
@@ -199,7 +235,17 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
         tls_cert_file: tls_cert,
         tls_key_file: tls_key,
         tls_ca_cert_file: tls_ca,
-        tls_auth_clients: tls_auth
+        tls_auth_clients: tls_auth,
+        cluster_enabled: cluster_enabled,
+        cluster_bootstrap: cluster_bootstrap,
+        cluster_port_offset: cluster_port_offset,
+        cluster_node_timeout_ms: cluster_node_timeout,
+        cluster_auth_pass: cluster_auth_pass,
+        cluster_auth_pass_file: cluster_auth_pass_file,
+        cluster_announce_ip: cluster_announce_ip,
+        repl_port: repl_port,
+        replicaof_host: replicaof_host,
+        replicaof_port: replicaof_port
     )
 
 fn main() -> Int!:

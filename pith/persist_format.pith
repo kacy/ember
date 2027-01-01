@@ -444,6 +444,16 @@ impl BinCursor:
         raw := self.read_i64()!
         return float_from_bits(raw)
 
+    # Read `n` raw bytes from the cursor, failing on unexpected EOF.
+    pub fn read_exact(n: Int) -> Bytes!:
+        if n < 0 or self.pos + n > self.data.len():
+            fail "unexpected end of record"
+        if n == 0:
+            return bytes.empty()
+        out := self.data.slice(self.pos, self.pos + n)
+        self.pos += n
+        return out
+
     # Read a `[len: u32 LE][bytes]` field with `MAX_FIELD_LEN` enforcement.
     pub fn read_bytes() -> Bytes!:
         blen := self.read_u32()!

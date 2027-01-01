@@ -7,6 +7,7 @@
 import acl as acl
 import bitmap as bitmap
 import resp as resp
+import slots as slots
 import std.bytes as bytes
 import zset as zs
 from bitmap import BitOpKind
@@ -192,6 +193,35 @@ pub enum Command:
     ConfigGet(String)
     ConfigSet(String, String)
     Time
+    # Cluster & Replication (Phase 5)
+    ClusterInfo
+    ClusterNodes
+    ClusterSlots
+    ClusterMyId
+    ClusterKeySlot(Bytes)
+    ClusterMeet(String, Int)
+    ClusterAddSlots(List[Int])
+    ClusterAddSlotsRange(List[(Int, Int)])
+    ClusterDelSlots(List[Int])
+    ClusterForget(String)
+    ClusterSetSlotImporting(Int, String)
+    ClusterSetSlotMigrating(Int, String)
+    ClusterSetSlotNode(Int, String)
+    ClusterSetSlotStable(Int)
+    ClusterCountKeysInSlot(Int)
+    ClusterGetKeysInSlot(Int, Int)
+    ClusterReplicate(String)
+    ClusterReplicas(String)
+    ClusterFailover(Bool, Bool)
+    Asking
+    Dump(Bytes)
+    Restore(Bytes, Int, Bytes, Bool)
+    Migrate(String, Int, Bytes, Int, Int, Bool, Bool, String?, String?)
+    ReplicaOf(String?, Int?)
+    Wait(Int, Int)
+    Role
+    ReadOnly
+    ReadWrite
 
 fn wrong_arity(name: String) -> String:
     return "ERR wrong number of arguments for '{name}' command"
@@ -1055,6 +1085,213 @@ fn parse_zset_command(name: String, items: List[Frame]) -> Command?!:
     return none
 
 # Decode a RESP request frame into a typed Ember `Command`.
+fn parse_slot_arg(frame: Frame) -> Int!:
+    n := parse_i64_arg(frame)!
+    if n < 0 or n >= slots.SLOT_COUNT:
+        fail "ERR Invalid or out of range slot {n}"
+    return n
+
+fn parse_cluster_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 2:
+        fail wrong_arity("cluster")
+    sub := frame_keyword(items[1])!
+    if sub == "INFO":
+        if argc != 2:
+            fail wrong_arity("cluster|info")
+        return Command.ClusterInfo
+    if sub == "NODES":
+        if argc != 2:
+            fail wrong_arity("cluster|nodes")
+        return Command.ClusterNodes
+    if sub == "SLOTS":
+        if argc != 2:
+            fail wrong_arity("cluster|slots")
+        return Command.ClusterSlots
+    if sub == "MYID":
+        if argc != 2:
+            fail wrong_arity("cluster|myid")
+        return Command.ClusterMyId
+    if sub == "KEYSLOT":
+        if argc != 3:
+            fail wrong_arity("cluster|keyslot")
+        return Command.ClusterKeySlot(frame_bytes(items[2])!)
+    if sub == "MEET":
+        if argc != 4:
+            fail wrong_arity("cluster|meet")
+        ip := frame_text(items[2])!
+        port := parse_i64_arg(items[3])!
+        if port < 1 or port > 65535:
+            fail "ERR invalid port number"
+        return Command.ClusterMeet(ip, port)
+    if sub == "ADDSLOTS" or sub == "DELSLOTS":
+        if argc < 3:
+            fail wrong_arity("cluster")
+        mut list: List[Int] := []
+        mut i := 2
+        while i < argc:
+            list.push(parse_slot_arg(items[i])!)
+            i += 1
+        return if sub == "ADDSLOTS": Command.ClusterAddSlots(list) else: Command.ClusterDelSlots(list)
+    if sub == "ADDSLOTSRANGE":
+        if argc < 4 or (argc - 2) % 2 != 0:
+            fail wrong_arity("cluster|addslotsrange")
+        mut ranges: List[(Int, Int)] := []
+        mut total := 0
+        mut i := 2
+        while i < argc:
+            s := parse_slot_arg(items[i])!
+            e := parse_slot_arg(items[i + 1])!
+            if s > e:
+                fail "ERR invalid slot range: start must be <= end"
+            total += (e - s) + 1
+            if total > slots.SLOT_COUNT:
+                fail "ERR slot ranges overlap"
+            ranges.push((s, e))
+            i += 2
+        return Command.ClusterAddSlotsRange(ranges)
+    if sub == "FORGET":
+        if argc != 3:
+            fail wrong_arity("cluster|forget")
+        return Command.ClusterForget(frame_text(items[2])!)
+    if sub == "REPLICATE":
+        if argc != 3:
+            fail wrong_arity("cluster|replicate")
+        return Command.ClusterReplicate(frame_text(items[2])!)
+    if sub == "REPLICAS" or sub == "SLAVES":
+        if argc != 3:
+            fail wrong_arity("cluster|replicas")
+        return Command.ClusterReplicas(frame_text(items[2])!)
+    if sub == "COUNTKEYSINSLOT":
+        if argc != 3:
+            fail wrong_arity("cluster|countkeysinslot")
+        return Command.ClusterCountKeysInSlot(parse_slot_arg(items[2])!)
+    if sub == "GETKEYSINSLOT":
+        if argc != 4:
+            fail wrong_arity("cluster|getkeysinslot")
+        sl := parse_slot_arg(items[2])!
+        cnt := parse_i64_arg(items[3])!
+        if cnt < 0:
+            fail "ERR invalid count"
+        return Command.ClusterGetKeysInSlot(sl, cnt)
+    if sub == "SETSLOT":
+        if argc < 4:
+            fail wrong_arity("cluster|setslot")
+        sl := parse_slot_arg(items[2])!
+        act := frame_keyword(items[3])!
+        if act == "IMPORTING":
+            if argc != 5:
+                fail wrong_arity("cluster|setslot")
+            return Command.ClusterSetSlotImporting(sl, frame_text(items[4])!)
+        if act == "MIGRATING":
+            if argc != 5:
+                fail wrong_arity("cluster|setslot")
+            return Command.ClusterSetSlotMigrating(sl, frame_text(items[4])!)
+        if act == "NODE":
+            if argc != 5:
+                fail wrong_arity("cluster|setslot")
+            return Command.ClusterSetSlotNode(sl, frame_text(items[4])!)
+        if act == "STABLE":
+            if argc != 4:
+                fail wrong_arity("cluster|setslot")
+            return Command.ClusterSetSlotStable(sl)
+        fail "ERR unknown CLUSTER SETSLOT action '{act}'"
+    if sub == "FAILOVER":
+        mut force := false
+        mut takeover := false
+        mut i := 2
+        while i < argc:
+            opt := frame_keyword(items[i])!
+            if opt == "FORCE":
+                force = true
+            elif opt == "TAKEOVER":
+                takeover = true
+            else:
+                fail "ERR unknown CLUSTER FAILOVER option '{opt}'"
+            i += 1
+        return Command.ClusterFailover(force, takeover)
+    fail "ERR unknown CLUSTER subcommand '{sub}'"
+
+fn parse_migrate_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 6:
+        fail wrong_arity("migrate")
+    host := frame_text(items[1])!
+    port := parse_i64_arg(items[2])!
+    if port < 1 or port > 65535:
+        fail "ERR invalid port number"
+    key := frame_bytes(items[3])!
+    db := parse_i64_arg(items[4])!
+    if db < 0:
+        fail "ERR invalid db number"
+    timeout_ms := parse_i64_arg(items[5])!
+    if timeout_ms < 0:
+        fail "ERR timeout is negative"
+    mut copy := false
+    mut replace := false
+    mut auth_user: String? := none
+    mut auth_pass: String? := none
+    mut i := 6
+    while i < argc:
+        opt := frame_keyword(items[i])!
+        if opt == "COPY":
+            copy = true
+            i += 1
+        elif opt == "REPLACE":
+            replace = true
+            i += 1
+        elif opt == "AUTH":
+            if i + 1 >= argc:
+                fail wrong_arity("migrate")
+            auth_user = none
+            auth_pass = frame_text(items[i + 1])!
+            i += 2
+        elif opt == "AUTH2":
+            if i + 2 >= argc:
+                fail wrong_arity("migrate")
+            auth_user = frame_text(items[i + 1])!
+            auth_pass = frame_text(items[i + 2])!
+            i += 3
+        else:
+            fail "ERR unknown MIGRATE option '{opt}'"
+    return Command.Migrate(host, port, key, db, timeout_ms, copy, replace, auth_user, auth_pass)
+
+fn parse_restore_cmd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 4:
+        fail wrong_arity("restore")
+    key := frame_bytes(items[1])!
+    ttl_ms := parse_i64_arg(items[2])!
+    if ttl_ms < 0:
+        fail "ERR Invalid TTL value, must be >= 0"
+    payload := frame_bytes(items[3])!
+    mut replace := false
+    mut i := 4
+    while i < argc:
+        opt := frame_keyword(items[i])!
+        if opt == "REPLACE":
+            replace = true
+            i += 1
+        elif opt == "ABSTTL":
+            i += 1
+        else:
+            fail "ERR syntax error"
+    return Command.Restore(key, ttl_ms, payload, replace)
+
+fn parse_replicaof_cmd(items: List[Frame], name: String) -> Command!:
+    if items.len() != 3:
+        fail wrong_arity(name.to_lower())
+    arg1 := frame_text(items[1])!
+    arg2 := frame_text(items[2])!
+    if arg1.to_upper() == "NO" and arg2.to_upper() == "ONE":
+        return Command.ReplicaOf(none, none)
+    port := parse_int(arg2) catch:
+        fail "ERR value is not an integer or out of range"
+    if port < 1 or port > 65535:
+        fail "ERR invalid port number"
+    return Command.ReplicaOf(arg1, port)
+
+# Decode a parsed RESP array frame into a validated typed `Command`.
 pub fn parse_command(frame: Frame) -> Command!:
     items := match frame:
         Frame.Array(xs) => xs
@@ -1399,6 +1636,43 @@ pub fn parse_command(frame: Frame) -> Command!:
         return parse_client_cmd(items)!
     if name == "CONFIG":
         return parse_config_cmd(items)!
+    # Cluster & Replication
+    if name == "CLUSTER":
+        return parse_cluster_cmd(items)!
+    if name == "ASKING":
+        if argc != 1:
+            fail wrong_arity("asking")
+        return Command.Asking
+    if name == "DUMP":
+        if argc != 2:
+            fail wrong_arity("dump")
+        return Command.Dump(frame_bytes(items[1])!)
+    if name == "RESTORE":
+        return parse_restore_cmd(items)!
+    if name == "MIGRATE":
+        return parse_migrate_cmd(items)!
+    if name == "REPLICAOF" or name == "SLAVEOF":
+        return parse_replicaof_cmd(items, name)!
+    if name == "WAIT":
+        if argc != 3:
+            fail wrong_arity("wait")
+        num := parse_i64_arg(items[1])!
+        tms := parse_i64_arg(items[2])!
+        if num < 0 or tms < 0:
+            fail "ERR timeout or numreplicas cannot be negative"
+        return Command.Wait(num, tms)
+    if name == "ROLE":
+        if argc != 1:
+            fail wrong_arity("role")
+        return Command.Role
+    if name == "READONLY":
+        if argc != 1:
+            fail wrong_arity("readonly")
+        return Command.ReadOnly
+    if name == "READWRITE":
+        if argc != 1:
+            fail wrong_arity("readwrite")
+        return Command.ReadWrite
     fail "ERR unknown command '{name}'"
 
 # Extract string argument list from a parsed RESP request frame (for SLOWLOG/MONITOR).
@@ -1567,6 +1841,34 @@ pub fn command_meta(cmd: Command) -> (String, Int):
         Command.ClientKill(_, _, _, _, _) => ("client", acl.CAT_ADMIN + acl.CAT_CONNECTION + acl.CAT_DANGEROUS + acl.CAT_SLOW)
         Command.ConfigGet(_) => ("config", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
         Command.ConfigSet(_, _) => ("config", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterInfo => ("cluster|info", acl.CAT_CLUSTER + acl.CAT_SLOW)
+        Command.ClusterNodes => ("cluster|nodes", acl.CAT_CLUSTER + acl.CAT_SLOW)
+        Command.ClusterSlots => ("cluster|slots", acl.CAT_CLUSTER + acl.CAT_SLOW)
+        Command.ClusterMyId => ("cluster|myid", acl.CAT_CLUSTER + acl.CAT_FAST)
+        Command.ClusterKeySlot(_) => ("cluster|keyslot", acl.CAT_CLUSTER + acl.CAT_FAST)
+        Command.ClusterMeet(_, _) => ("cluster|meet", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterAddSlots(_) => ("cluster|addslots", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterAddSlotsRange(_) => ("cluster|addslotsrange", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterDelSlots(_) => ("cluster|delslots", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterForget(_) => ("cluster|forget", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterSetSlotImporting(_, _) => ("cluster|setslot", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterSetSlotMigrating(_, _) => ("cluster|setslot", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterSetSlotNode(_, _) => ("cluster|setslot", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterSetSlotStable(_) => ("cluster|setslot", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterCountKeysInSlot(_) => ("cluster|countkeysinslot", acl.CAT_CLUSTER + acl.CAT_READ + acl.CAT_FAST)
+        Command.ClusterGetKeysInSlot(_, _) => ("cluster|getkeysinslot", acl.CAT_CLUSTER + acl.CAT_READ + acl.CAT_SLOW)
+        Command.ClusterReplicate(_) => ("cluster|replicate", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.ClusterReplicas(_) => ("cluster|replicas", acl.CAT_CLUSTER + acl.CAT_READ + acl.CAT_FAST)
+        Command.ClusterFailover(_, _) => ("cluster|failover", acl.CAT_ADMIN + acl.CAT_CLUSTER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.Asking => ("asking", acl.CAT_CLUSTER + acl.CAT_FAST)
+        Command.Dump(_) => ("dump", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW)
+        Command.Restore(_, _, _, _) => ("restore", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_SLOW + acl.CAT_DANGEROUS)
+        Command.Migrate(_, _, _, _, _, _, _, _, _) => ("migrate", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_SLOW + acl.CAT_DANGEROUS)
+        Command.ReplicaOf(_, _) => ("replicaof", acl.CAT_ADMIN + acl.CAT_SERVER + acl.CAT_DANGEROUS + acl.CAT_SLOW)
+        Command.Wait(_, _) => ("wait", acl.CAT_KEYSPACE + acl.CAT_SLOW)
+        Command.Role => ("role", acl.CAT_SERVER + acl.CAT_FAST + acl.CAT_DANGEROUS)
+        Command.ReadOnly => ("readonly", acl.CAT_CLUSTER + acl.CAT_FAST)
+        Command.ReadWrite => ("readwrite", acl.CAT_CLUSTER + acl.CAT_FAST)
 
 # Return all key names accessed by `cmd` (for ACL `~pattern` enforcement).
 pub fn command_keys(cmd: Command) -> List[Bytes]:
@@ -1679,6 +1981,9 @@ pub fn command_keys(cmd: Command) -> List[Bytes]:
             out.extend(srcs)
             return out
         Command.Watch(ks) => ks
+        Command.Dump(k) => [k]
+        Command.Restore(k, _, _, _) => [k]
+        Command.Migrate(_, _, k, _, _, _, _, _, _) => [k]
         _ => []
 
 # Return `(channels_or_patterns, is_pattern_subscribe)` accessed by `cmd` (for ACL `&pattern` checks).

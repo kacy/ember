@@ -60,9 +60,9 @@ Proves the architecture, ergonomics, safety, memory footprint, and head-to-head 
 - **Observability (`observability.pith`, `server_cmds.pith`):** `SLOWLOG GET|LEN|RESET`, `MONITOR` streaming with secret redaction, `CLIENT ID|GETNAME|SETNAME|LIST|KILL`, `CONFIG GET|SET`, `TIME`, and Prometheus `/metrics` + JSON `/health` HTTP server (`--metrics-port`).
 - **TLS & mTLS (`server.pith`, `main.pith`):** Full native TLS 1.3/1.2 + mTLS client-certificate verification via `std.net.tls` (`--tls-port`, `--tls-cert-file`, `--tls-key-file`, `--tls-ca-cert-file`, `--tls-auth-clients`), off-loop async handshakes, beating Rust `tokio-rustls` by +47% on TLS GET!
 
-### Phase 5 — Clustering & Replication
-- **Replication:** Master-replica async streaming (`PSYNC`, replication backlog, `REPLCONF`, `WAIT`, read-only replicas).
-- **Cluster:** 16,384-slot map, `MOVED`/`ASK` redirects, `ASKING`, `MIGRATE`/`DUMP`/`RESTORE`, SWIM gossip over `std.net.udp`, Raft metadata consensus, automatic failover.
+### Phase 5 — Clustering & Replication *(Done)*
+- **Replication (`replication.pith`, `engine.pith`):** Byte-for-byte Rust Ember v5 binary primary → replica protocol (`ClusterSecret` mutual HMAC-SHA256 challenge-response, chunked `ESNP` v6 full-sync snapshots, zero-alloc per-shard write staging with coalesced `repl_notify` & batched replica `MSG_ACK`s, `WAIT`, `ROLE`, `REPLICAOF`/`SLAVEOF`, `READONLY`/`READWRITE`, `INFO replication`, live Rust Primary → Pith Replica wire interop verified).
+- **Cluster (`cluster.pith`, `server_cmds.pith`, `server.pith`):** 16,384-slot map with lock-free per-slot primary fast path (`slot_fast`, +64% SET / +81% GET vs Rust in cluster mode), `MOVED`/`ASK`/`CROSSSLOT`/`CLUSTERDOWN`/`TRYAGAIN`, `ASKING`, `DUMP`/`RESTORE`/`MIGRATE` (with SSRF guard & optimistic concurrency retry), SWIM UDP gossip over `std.net.udp` with indirect probes and HMAC auth, atomic `0600` `nodes.conf` persistence, epoch-voted automatic failover on primary crash, and manual `CLUSTER FAILOVER [FORCE|TAKEOVER]`.
 
 ### Phase 6 — Optional Modules, Client SDK & CLI
 - **Vector search (`VADD`/`VSIM`/`VREM`):** `extern "usearch_c"` C FFI binding (matching Rust's `usearch` dependency).
