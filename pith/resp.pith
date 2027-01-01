@@ -1,0 +1,479 @@
+# RESP3 wire protocol parser and serializer.
+#
+# Enforces the same security limits as Rust Ember: bounded nesting depth,
+# bounded array/bulk/inline sizes, strict CRLF framing, HTTP-on-RESP
+# smuggling rejection, and CR/LF sanitization on simple/error frames.
+
+import std.bytes as bytes
+from std.bytes import ByteBuffer
+
+# Maximum nested array depth accepted from clients.
+pub MAX_NESTING_DEPTH := 64
+
+# Maximum elements in a single RESP array (1,048,576).
+pub MAX_ARRAY_ELEMENTS := 1048576
+
+# Maximum bulk string payload length (512 MiB).
+pub MAX_BULK_LEN := 536870912
+
+# Maximum inline command line length (64 KiB).
+pub MAX_INLINE_LEN := 65536
+
+# Maximum bytes in a RESP length/integer header line before CRLF.
+pub MAX_LENGTH_LINE := 32
+
+# ASCII byte constants used on the wire.
+CR := 13
+LF := 10
+CRLF_WORD := 2573
+INT64_MIN_DIV10 := -922337203685477580
+
+# A parsed RESP2/RESP3 protocol frame.
+pub enum Frame:
+    Simple(String)
+    Error(String)
+    Integer(Int)
+    Bulk(Bytes)
+    Null
+    Array(List[Frame])
+
+# Outcome of parsing a single frame from a byte buffer.
+pub enum ParseResult:
+    Complete(Frame, Int)
+    Incomplete
+
+# Find the byte offset of `\r\n` starting at `start` within `buf[0..limit]`, or -1.
+pub fn find_crlf(buf: Bytes, start: Int, limit: Int) -> Int:
+    mut pos := start
+    stop := limit - 1
+    while pos < stop:
+        cr := bytes.index_of_byte_from(buf, CR, pos)
+        if cr < 0 or cr >= stop:
+            return -1
+        if bytes.get(buf, cr + 1) == LF:
+            return cr
+        pos = cr + 1
+    return -1
+
+# Parse a strict signed 64-bit base-10 integer from `buf[start..end]`.
+# Accepts optional leading `-`, ASCII digits only, full i64 range.
+pub fn parse_i64_bytes(buf: Bytes, start: Int, end: Int) -> Int!:
+    if start >= end:
+        fail "invalid integer"
+    mut i := start
+    mut neg := false
+    if bytes.get(buf, i) == 45:
+        neg = true
+        i += 1
+        if i >= end:
+            fail "invalid integer"
+    # Accumulate negatively so i64::MIN (-9223372036854775808) never overflows.
+    mut acc := 0
+    while i < end:
+        c := bytes.get(buf, i)
+        if c < 48 or c > 57:
+            fail "invalid integer"
+        d := c - 48
+        if acc < INT64_MIN_DIV10:
+            fail "integer out of range"
+        if acc == INT64_MIN_DIV10:
+            if neg:
+                if d > 8:
+                    fail "integer out of range"
+            else:
+                if d > 7:
+                    fail "integer out of range"
+        acc = acc * 10 - d
+        i += 1
+    if neg:
+        return acc
+    return 0 - acc
+
+# Parse a non-negative base-10 integer from `buf[start..end]` bounded by `max_val`.
+pub fn parse_nonneg_bytes(buf: Bytes, start: Int, end: Int, max_val: Int) -> Int!:
+    if start >= end:
+        fail "invalid length"
+    mut val := 0
+    mut i := start
+    while i < end:
+        c := bytes.get(buf, i)
+        if c < 48 or c > 57:
+            fail "invalid length"
+        d := c - 48
+        if val > (max_val - d) / 10:
+            fail "length exceeds limit"
+        val = val * 10 + d
+        i += 1
+    return val
+
+# Parse a RESP length header (`-1` or non-negative integer up to `max_val`).
+fn parse_resp_len(buf: Bytes, start: Int, end: Int, max_val: Int) -> Int!:
+    if end - start > MAX_LENGTH_LINE:
+        fail "length line too long"
+    if end - start == 2 and bytes.get(buf, start) == 45 and bytes.get(buf, start + 1) == 49:
+        return -1
+    if start < end and bytes.get(buf, start) == 45:
+        fail "invalid negative length"
+    return parse_nonneg_bytes(buf, start, end, max_val)!
+
+# Parse one RESP frame starting at `pos` within `buf[0..limit]` with bounded nesting.
+fn parse_frame_at(buf: Bytes, pos: Int, limit: Int, depth: Int) -> ParseResult!:
+    if depth > MAX_NESTING_DEPTH:
+        fail "nesting depth exceeded"
+    if pos >= limit:
+        return ParseResult.Incomplete
+    prefix := bytes.get(buf, pos)
+    if prefix == 43:
+        # '+' Simple string
+        line_end := find_crlf(buf, pos + 1, limit)
+        if line_end < 0:
+            if limit - pos > MAX_INLINE_LEN:
+                fail "simple string too long"
+            return ParseResult.Incomplete
+        text := bytes.substring_utf8(buf, pos + 1, line_end) catch:
+            fail "invalid UTF-8 in simple string"
+        return ParseResult.Complete(Frame.Simple(text), line_end + 2 - pos)
+    if prefix == 45:
+        # '-' Error
+        line_end := find_crlf(buf, pos + 1, limit)
+        if line_end < 0:
+            if limit - pos > MAX_INLINE_LEN:
+                fail "error line too long"
+            return ParseResult.Incomplete
+        text := bytes.substring_utf8(buf, pos + 1, line_end) catch:
+            fail "invalid UTF-8 in error"
+        return ParseResult.Complete(Frame.Error(text), line_end + 2 - pos)
+    if prefix == 58:
+        # ':' Integer
+        line_end := find_crlf(buf, pos + 1, limit)
+        if line_end < 0:
+            if limit - pos > MAX_LENGTH_LINE + 2:
+                fail "integer line too long"
+            return ParseResult.Incomplete
+        if line_end - (pos + 1) > MAX_LENGTH_LINE:
+            fail "integer line too long"
+        n := parse_i64_bytes(buf, pos + 1, line_end)!
+        return ParseResult.Complete(Frame.Integer(n), line_end + 2 - pos)
+    if prefix == 36:
+        # '$' Bulk string
+        line_end := find_crlf(buf, pos + 1, limit)
+        if line_end < 0:
+            if limit - pos > MAX_LENGTH_LINE + 2:
+                fail "bulk length line too long"
+            return ParseResult.Incomplete
+        blen := parse_resp_len(buf, pos + 1, line_end, MAX_BULK_LEN)!
+        if blen == -1:
+            return ParseResult.Complete(Frame.Null, line_end + 2 - pos)
+        body_start := line_end + 2
+        body_end := body_start + blen
+        if body_end + 2 > limit:
+            return ParseResult.Incomplete
+        if bytes.get(buf, body_end) != CR or bytes.get(buf, body_end + 1) != LF:
+            fail "missing CRLF after bulk payload"
+        return ParseResult.Complete(Frame.Bulk(buf.slice(body_start, body_end)), body_end + 2 - pos)
+    if prefix == 42:
+        # '*' Array
+        line_end := find_crlf(buf, pos + 1, limit)
+        if line_end < 0:
+            if limit - pos > MAX_LENGTH_LINE + 2:
+                fail "array length line too long"
+            return ParseResult.Incomplete
+        count := parse_resp_len(buf, pos + 1, line_end, MAX_ARRAY_ELEMENTS)!
+        if count == -1:
+            return ParseResult.Complete(Frame.Null, line_end + 2 - pos)
+        mut cur := line_end + 2
+        mut items: List[Frame] := []
+        for _ in 0..count:
+            res := parse_frame_at(buf, cur, limit, depth + 1)!
+            match res:
+                ParseResult.Incomplete => return ParseResult.Incomplete
+                ParseResult.Complete(item, used) =>
+                    items.push(item)
+                    cur += used
+        return ParseResult.Complete(Frame.Array(items), cur - pos)
+    if prefix == 95:
+        # '_' RESP3 Null
+        if pos + 3 > limit:
+            return ParseResult.Incomplete
+        if bytes.get(buf, pos + 1) != CR or bytes.get(buf, pos + 2) != LF:
+            fail "malformed RESP3 null"
+        return ParseResult.Complete(Frame.Null, 3)
+    fail "unexpected RESP prefix byte {prefix}"
+
+# Parse a complete RESP frame from the start of `buf`.
+pub fn parse_frame(buf: Bytes) -> ParseResult!:
+    return parse_frame_at(buf, 0, buf.len(), 0)!
+
+# Check whether an inline token matches `POST` or `Host:` (cross-protocol HTTP attack).
+fn is_http_smuggling_token(tok: Bytes) -> Bool:
+    n := tok.len()
+    if n == 4:
+        return bytes.get(tok, 0) == 80 and bytes.get(tok, 1) == 79 and bytes.get(tok, 2) == 83 and bytes.get(tok, 3) == 84
+    if n == 5:
+        b0 := bytes.get(tok, 0)
+        b1 := bytes.get(tok, 1)
+        b2 := bytes.get(tok, 2)
+        b3 := bytes.get(tok, 3)
+        b4 := bytes.get(tok, 4)
+        return (b0 == 72 or b0 == 104) and (b1 == 79 or b1 == 111) and (b2 == 83 or b2 == 115) and (b3 == 84 or b3 == 116) and b4 == 58
+    return false
+
+fn hex_nibble(b: Int) -> Int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    return -1
+
+# Parse an inline Redis command line (terminated by `\n` or `\r\n`) into an Array of Bulk frames.
+fn parse_inline(buf: Bytes, pos: Int, limit: Int) -> ParseResult!:
+    lf := bytes.index_of_byte_from(buf, LF, pos)
+    if lf < 0 or lf >= limit:
+        if limit - pos > MAX_INLINE_LEN:
+            fail "inline command too long"
+        return ParseResult.Incomplete
+    line_len := lf - pos
+    if line_len > MAX_INLINE_LEN:
+        fail "inline command too long"
+    mut end := lf
+    if end > pos and bytes.get(buf, end - 1) == CR:
+        end -= 1
+    mut args: List[Frame] := []
+    mut i := pos
+    tok_buf := bytes.buffer_with_capacity(64)
+    defer tok_buf.free()
+    while i < end:
+        # Skip whitespace (space, tab).
+        while i < end and (bytes.get(buf, i) == 32 or bytes.get(buf, i) == 9):
+            i += 1
+        if i >= end:
+            break
+        tok_buf.clear()
+        ch := bytes.get(buf, i)
+        if ch == 34:
+            # Double-quoted argument with escapes.
+            i += 1
+            mut closed := false
+            while i < end:
+                b := bytes.get(buf, i)
+                if b == 34:
+                    i += 1
+                    closed = true
+                    break
+                if b == 92 and i + 1 < end:
+                    esc := bytes.get(buf, i + 1)
+                    if esc == 110:
+                        tok_buf.write_byte(10) catch 0
+                        i += 2
+                    elif esc == 114:
+                        tok_buf.write_byte(13) catch 0
+                        i += 2
+                    elif esc == 116:
+                        tok_buf.write_byte(9) catch 0
+                        i += 2
+                    elif esc == 98:
+                        tok_buf.write_byte(8) catch 0
+                        i += 2
+                    elif esc == 97:
+                        tok_buf.write_byte(7) catch 0
+                        i += 2
+                    elif esc == 120 and i + 3 < end:
+                        hi := hex_nibble(bytes.get(buf, i + 2))
+                        lo := hex_nibble(bytes.get(buf, i + 3))
+                        if hi >= 0 and lo >= 0:
+                            tok_buf.write_byte(hi * 16 + lo) catch 0
+                            i += 4
+                        else:
+                            tok_buf.write_byte(esc) catch 0
+                            i += 2
+                    else:
+                        tok_buf.write_byte(esc) catch 0
+                        i += 2
+                else:
+                    tok_buf.write_byte(b) catch 0
+                    i += 1
+            if not closed:
+                fail "unbalanced quotes in inline request"
+            if i < end and bytes.get(buf, i) != 32 and bytes.get(buf, i) != 9:
+                fail "unbalanced quotes in inline request"
+        elif ch == 39:
+            # Single-quoted literal argument.
+            i += 1
+            mut closed := false
+            while i < end:
+                b := bytes.get(buf, i)
+                if b == 39:
+                    i += 1
+                    closed = true
+                    break
+                if b == 92 and i + 1 < end and bytes.get(buf, i + 1) == 39:
+                    tok_buf.write_byte(39) catch 0
+                    i += 2
+                else:
+                    tok_buf.write_byte(b) catch 0
+                    i += 1
+            if not closed:
+                fail "unbalanced quotes in inline request"
+            if i < end and bytes.get(buf, i) != 32 and bytes.get(buf, i) != 9:
+                fail "unbalanced quotes in inline request"
+        else:
+            start := i
+            while i < end and bytes.get(buf, i) != 32 and bytes.get(buf, i) != 9:
+                if bytes.get(buf, i) == 34 or bytes.get(buf, i) == 39:
+                    fail "unbalanced quotes in inline request"
+                i += 1
+            tok_buf.write_range(buf, start, i - start)
+        tok := tok_buf.bytes()
+        if args.is_empty() and is_http_smuggling_token(tok):
+            fail "possible cross-protocol HTTP attack detected"
+        args.push(Frame.Bulk(tok))
+    return ParseResult.Complete(Frame.Array(args), lf + 1 - pos)
+
+# Parse one client request (either RESP multibulk `*` or inline text command)
+# starting at `pos` inside `buf[0..limit]`.
+pub fn parse_request_at(buf: Bytes, pos: Int, limit: Int) -> ParseResult!:
+    if pos >= limit:
+        return ParseResult.Incomplete
+    if bytes.get(buf, pos) == 42:
+        return parse_frame_at(buf, pos, limit, 0)!
+    return parse_inline(buf, pos, limit)!
+
+# Parse one client request from the start of `buf`.
+pub fn parse_request(buf: Bytes) -> ParseResult!:
+    return parse_request_at(buf, 0, buf.len())!
+
+# Append `+OK\r\n` to `out`.
+pub fn write_ok(out: ByteBuffer):
+    out.write_string_utf8("+OK\r\n") catch 0
+
+# Append `+PONG\r\n` to `out`.
+pub fn write_pong(out: ByteBuffer):
+    out.write_string_utf8("+PONG\r\n") catch 0
+
+# Append `_\r\n` (RESP3 null) to `out`.
+pub fn write_null(out: ByteBuffer):
+    out.write_string_utf8("_\r\n") catch 0
+
+# Write a single-line status/error payload with CR/LF stripped to spaces to prevent
+# RESP response-splitting injection.
+fn write_sanitized_line(out: ByteBuffer, prefix: Int, msg: String):
+    out.write_word(prefix, 1)
+    if msg.contains("\r") or msg.contains("\n"):
+        cleaned := msg.replace("\r", " ").replace("\n", " ")
+        out.write_string_utf8(cleaned) catch 0
+    else:
+        out.write_string_utf8(msg) catch 0
+    out.write_word(CRLF_WORD, 2)
+
+# Append a RESP simple string `+<msg>\r\n` to `out` (CR/LF sanitized).
+pub fn write_simple(out: ByteBuffer, msg: String):
+    write_sanitized_line(out, 43, msg)
+
+# Append a RESP error `-<msg>\r\n` to `out` (CR/LF sanitized).
+pub fn write_error(out: ByteBuffer, msg: String):
+    write_sanitized_line(out, 45, msg)
+
+# Append a RESP integer `:<n>\r\n` to `out` using fused integer formatting.
+pub fn write_integer(out: ByteBuffer, n: Int):
+    out.write_word(58, 1)
+    out.write_string_utf8(n.to_string()) catch 0
+    out.write_word(CRLF_WORD, 2)
+
+# Append a RESP bulk string `$<len>\r\n<data>\r\n` to `out`.
+pub fn write_bulk(out: ByteBuffer, data: Bytes):
+    out.write_word(36, 1)
+    out.write_string_utf8(data.len().to_string()) catch 0
+    out.write_word(CRLF_WORD, 2)
+    if data.len() > 0:
+        out.write(data) catch 0
+    out.write_word(CRLF_WORD, 2)
+
+# Append a UTF-8 string as a RESP bulk string to `out`.
+pub fn write_bulk_str(out: ByteBuffer, text: String):
+    out.write_word(36, 1)
+    out.write_string_utf8(text.len().to_string()) catch 0
+    out.write_word(CRLF_WORD, 2)
+    if text.len() > 0:
+        out.write_string_utf8(text) catch 0
+    out.write_word(CRLF_WORD, 2)
+
+# Append `buf[start..end]` as a RESP bulk string without slicing `buf`.
+pub fn write_bulk_range(out: ByteBuffer, buf: Bytes, start: Int, end: Int):
+    blen := end - start
+    out.write_word(36, 1)
+    out.write_string_utf8(blen.to_string()) catch 0
+    out.write_word(CRLF_WORD, 2)
+    if blen > 0:
+        out.write_range(buf, start, blen)
+    out.write_word(CRLF_WORD, 2)
+
+# Append a RESP array header `*<count>\r\n` to `out`.
+pub fn write_array_header(out: ByteBuffer, count: Int):
+    out.write_word(42, 1)
+    out.write_string_utf8(count.to_string()) catch 0
+    out.write_word(CRLF_WORD, 2)
+
+# Serialize `frame` into `out`.
+pub fn write_frame(out: ByteBuffer, frame: Frame):
+    match frame:
+        Frame.Simple(s) => write_simple(out, s)
+        Frame.Error(s) => write_error(out, s)
+        Frame.Integer(n) => write_integer(out, n)
+        Frame.Bulk(b) => write_bulk(out, b)
+        Frame.Null => write_null(out)
+        Frame.Array(items) =>
+            write_array_header(out, items.len())
+            for item in items:
+                write_frame(out, item)
+
+test "parse_frame round-trips all RESP types":
+    out := bytes.buffer_with_capacity(256)
+    defer out.free()
+    frame := Frame.Array([
+        Frame.Simple("OK"),
+        Frame.Error("ERR boom"),
+        Frame.Integer(-42),
+        Frame.Bulk(bytes.from_string_utf8("hello\r\nworld")),
+        Frame.Null
+    ])
+    write_frame(out, frame)
+    wire := out.bytes()
+    res := parse_frame(wire)!
+    match res:
+        ParseResult.Complete(parsed, used) =>
+            assert_eq(used, wire.len())
+            assert_eq(parsed, frame)
+        ParseResult.Incomplete => assert(false)
+
+test "parse_request handles inline quotes, escapes, and rejects HTTP smuggling":
+    res := parse_request(bytes.from_string_utf8("SET \"my key\" 'val\\'1'\r\n"))!
+    match res:
+        ParseResult.Complete(Frame.Array(items), _) =>
+            assert_eq(items.len(), 3)
+            assert_eq(items[0], Frame.Bulk(bytes.from_string_utf8("SET")))
+            assert_eq(items[1], Frame.Bulk(bytes.from_string_utf8("my key")))
+            assert_eq(items[2], Frame.Bulk(bytes.from_string_utf8("val'1")))
+        _ => assert(false)
+    post_err := parse_request(bytes.from_string_utf8("POST / HTTP/1.1\r\n"))
+    assert(post_err.is_err)
+    host_err := parse_request(bytes.from_string_utf8("Host: evil.com\r\n"))
+    assert(host_err.is_err)
+
+test "write_simple and write_error sanitize CR and LF":
+    out := bytes.buffer_with_capacity(64)
+    defer out.free()
+    write_simple(out, "OK\r\n+INJECTED")
+    assert_eq(out.string(), "+OK  +INJECTED\r\n")
+    out.clear()
+    write_error(out, "ERR bad\nline")
+    assert_eq(out.string(), "-ERR bad line\r\n")
+
+test "parse_i64_bytes covers extremes and rejects malformed inputs":
+    assert_eq(parse_i64_bytes(bytes.from_string_utf8("0"), 0, 1)!, 0)
+    assert_eq(parse_i64_bytes(bytes.from_string_utf8("9223372036854775807"), 0, 19)!, 9223372036854775807)
+    assert_eq(parse_i64_bytes(bytes.from_string_utf8("-9223372036854775808"), 0, 20)!, -9223372036854775807 - 1)
+    assert(parse_i64_bytes(bytes.from_string_utf8("9223372036854775808"), 0, 19).is_err)
+    assert(parse_i64_bytes(bytes.from_string_utf8("12a"), 0, 3).is_err)
+    assert(parse_i64_bytes(bytes.from_string_utf8("+5"), 0, 2).is_err)

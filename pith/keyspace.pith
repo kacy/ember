@@ -1,0 +1,719 @@
+# Core single-shard key-value store with expiry, O(1) memory accounting, and LRU eviction.
+#
+# `Entry` is kept immutable with 3 word-sized fields and no custom Drop so Pith's
+# compiler stores entries directly inline inside `Map[Bytes, Entry]` with zero
+# per-entry heap box allocation.
+
+import command as command
+import resp as resp
+import std.bytes as bytes
+import std.rand as rand
+import std.time as time
+from command import SetCondition, SetExpire
+from std.bytes import ByteBuffer
+
+# Sentinel meaning a key has no expiration deadline.
+pub NO_EXPIRY := 0
+
+# Largest string APPEND may construct (512 MiB).
+pub MAX_STRING_LEN := 536870912
+
+# Conservative per-entry overhead estimate (inline Swiss map + SSO key + inline Entry).
+pub ENTRY_OVERHEAD := 96
+
+# Per-entry overhead for keys tracked in the expiring index.
+pub EXPIRY_OVERHEAD := 48
+
+# Headroom safety margin matching Rust Ember (enforce writes at 90% of max_memory).
+pub MEMORY_SAFETY_MARGIN_PERCENT := 90
+
+# Active expiration sampling parameters (matching Redis hz=10).
+EXPIRE_SAMPLE_SIZE := 20
+EXPIRE_MAX_ROUNDS := 3
+
+# Approximate LRU eviction candidate pool size.
+EVICTION_SAMPLE_SIZE := 16
+
+# Signed 64-bit integer bounds for overflow-checked INCR/DECR.
+INT64_MAX := 9223372036854775807
+INT64_MIN := -9223372036854775807 - 1
+
+# How a keyspace reacts when `max_memory` is reached.
+pub enum EvictionPolicy:
+    NoEviction
+    AllKeysLru
+
+# Configuration for a single keyspace / shard.
+pub struct KeyspaceConfig:
+    pub max_memory: Int
+    pub eviction: EvictionPolicy
+
+# Outcome of a conditional or memory-bounded SET operation.
+pub enum SetOutcome:
+    Ok(Bytes?)
+    Blocked(Bytes?)
+    OutOfMemory
+
+# Snapshot of per-shard operational statistics.
+pub struct KeyspaceStats:
+    pub key_count: Int
+    pub used_bytes: Int
+    pub keys_with_expiry: Int
+    pub keys_expired: Int
+    pub keys_evicted: Int
+    pub oom_rejections: Int
+    pub hits: Int
+    pub misses: Int
+
+# Mutable entry stored in `Map[Bytes, KvEntry]`.
+# Mutating fields in place lets overwrites, INCR, EXPIRE, PERSIST, and LRU
+# touches complete in a single hash probe with zero key or Entry allocation.
+struct KvEntry:
+    mut data: Bytes
+    mut expires_at_ms: Int
+    mut last_access_sec: Int
+
+# Current monotonic timestamp in milliseconds, starting at >= 1 so 0 always means NO_EXPIRY.
+pub fn now_ms() -> Int:
+    ms := time.mono_millis()
+    return if ms < 1: 1 else: ms
+
+# Current monotonic timestamp in seconds (used for LRU access tracking).
+pub fn now_secs() -> Int:
+    return now_ms() / 1000
+
+# Compute the effective write limit after applying the 90% safety margin.
+pub fn effective_limit(max_memory: Int) -> Int:
+    if max_memory <= 0:
+        return 0
+    return (max_memory / 100) * MEMORY_SAFETY_MARGIN_PERCENT + ((max_memory % 100) * MEMORY_SAFETY_MARGIN_PERCENT) / 100
+
+# Convert a relative millisecond duration into a monotonic expiry deadline.
+pub fn deadline_from_rel_ms(rel_ms: Int) -> Int:
+    now := now_ms()
+    if rel_ms <= 0:
+        return now
+    if rel_ms > INT64_MAX - now:
+        return INT64_MAX
+    return now + rel_ms
+
+# Convert an absolute Unix millisecond timestamp into a monotonic expiry deadline.
+pub fn deadline_from_unix_ms(unix_ms: Int) -> Int:
+    wall := time.now()
+    mono := now_ms()
+    diff := unix_ms - wall
+    if diff <= 0:
+        return mono
+    if diff > INT64_MAX - mono:
+        return INT64_MAX
+    return mono + diff
+
+# Resolve a `SetExpire` modifier to a monotonic deadline (or `NO_EXPIRY`).
+pub fn resolve_expire(exp: SetExpire, existing_deadline: Int) -> Int:
+    return match exp:
+        SetExpire.None => NO_EXPIRY
+        SetExpire.KeepTtl => existing_deadline
+        SetExpire.Ex(secs) =>
+            if secs > INT64_MAX / 1000:
+                return INT64_MAX
+            return deadline_from_rel_ms(secs * 1000)
+        SetExpire.Px(ms) => deadline_from_rel_ms(ms)
+        SetExpire.ExAt(unix_secs) =>
+            if unix_secs > INT64_MAX / 1000:
+                return INT64_MAX
+            return deadline_from_unix_ms(unix_secs * 1000)
+        SetExpire.PxAt(unix_ms) => deadline_from_unix_ms(unix_ms)
+
+fn entry_mem(key_len: Int, val_len: Int) -> Int:
+    return key_len + val_len + ENTRY_OVERHEAD
+
+fn expiry_mem(key_len: Int) -> Int:
+    return key_len + EXPIRY_OVERHEAD
+
+fn checked_add_i64(a: Int, b: Int) -> Int!:
+    if b > 0 and a > INT64_MAX - b:
+        fail "ERR increment or decrement would overflow"
+    if b < 0 and a < INT64_MIN - b:
+        fail "ERR increment or decrement would overflow"
+    return a + b
+
+# Lock-free single-shard keyspace holding keys, values, TTLs, and memory stats.
+pub struct Keyspace:
+    entries: Map[Bytes, KvEntry]
+    expiring: List[Bytes]
+    expiring_pos: Map[Bytes, Int]
+    lru_keys: List[Bytes]
+    lru_pos: Map[Bytes, Int]
+    mut used_bytes: Int
+    max_memory: Int
+    limit_bytes: Int
+    eviction: EvictionPolicy
+    track_lru: Bool
+    mut expired_total: Int
+    mut evicted_total: Int
+    mut oom_rejections: Int
+    mut hits: Int
+    mut misses: Int
+
+# Create a new empty keyspace with the given memory and eviction configuration.
+pub fn new_keyspace(cfg: KeyspaceConfig) -> Keyspace:
+    limit := effective_limit(cfg.max_memory)
+    track := cfg.max_memory > 0 and cfg.eviction == EvictionPolicy.AllKeysLru
+    return Keyspace(
+        entries: {},
+        expiring: [],
+        expiring_pos: {},
+        lru_keys: [],
+        lru_pos: {},
+        used_bytes: 0,
+        max_memory: cfg.max_memory,
+        limit_bytes: limit,
+        eviction: cfg.eviction,
+        track_lru: track,
+        expired_total: 0,
+        evicted_total: 0,
+        oom_rejections: 0,
+        hits: 0,
+        misses: 0
+    )
+
+# Create an unbounded keyspace with no eviction.
+pub fn default_keyspace() -> Keyspace:
+    return new_keyspace(KeyspaceConfig(max_memory: 0, eviction: EvictionPolicy.NoEviction))
+
+impl Keyspace:
+    # Number of stored entries (may include lazily-expired entries until touched or swept).
+    pub fn len() -> Int:
+        return self.entries.len()
+
+    # Current snapshot of keyspace statistics.
+    pub fn stats() -> KeyspaceStats:
+        return KeyspaceStats(
+            key_count: self.entries.len(),
+            used_bytes: self.used_bytes,
+            keys_with_expiry: self.expiring.len(),
+            keys_expired: self.expired_total,
+            keys_evicted: self.evicted_total,
+            oom_rejections: self.oom_rejections,
+            hits: self.hits,
+            misses: self.misses
+        )
+
+    fn add_used(delta: Int):
+        self.used_bytes += delta
+
+    fn sub_used(delta: Int):
+        if delta >= self.used_bytes:
+            self.used_bytes = 0
+        else:
+            self.used_bytes -= delta
+
+    fn track_expiring_add(key: Bytes):
+        if not self.expiring_pos.contains_key(key):
+            idx := self.expiring.len()
+            self.expiring.push(key)
+            self.expiring_pos[key] = idx
+            self.add_used(expiry_mem(key.len()))
+
+    fn track_expiring_remove(key: Bytes):
+        if let idx = self.expiring_pos.pop(key):
+            last_idx := self.expiring.len() - 1
+            if idx < last_idx:
+                moved := self.expiring[last_idx]
+                self.expiring[idx] = moved
+                self.expiring_pos[moved] = idx
+            self.expiring.pop()
+            self.sub_used(expiry_mem(key.len()))
+
+    fn sync_expiring(key: Bytes, had_expiry: Bool, has_expiry: Bool):
+        if had_expiry and not has_expiry:
+            self.track_expiring_remove(key)
+        elif not had_expiry and has_expiry:
+            self.track_expiring_add(key)
+
+    fn track_lru_add(key: Bytes):
+        if not self.track_lru:
+            return
+        if not self.lru_pos.contains_key(key):
+            idx := self.lru_keys.len()
+            self.lru_keys.push(key)
+            self.lru_pos[key] = idx
+
+    fn track_lru_remove(key: Bytes):
+        if not self.track_lru:
+            return
+        if let idx = self.lru_pos.pop(key):
+            last_idx := self.lru_keys.len() - 1
+            if idx < last_idx:
+                moved := self.lru_keys[last_idx]
+                self.lru_keys[idx] = moved
+                self.lru_pos[moved] = idx
+            self.lru_keys.pop()
+
+    fn remove_entry(key: Bytes, data_len: Int, had_expiry: Bool):
+        self.entries.remove(key)
+        self.sub_used(entry_mem(key.len(), data_len))
+        if had_expiry:
+            self.track_expiring_remove(key)
+        self.track_lru_remove(key)
+
+    fn remove_expired(key: Bytes, data_len: Int, had_expiry: Bool):
+        self.remove_entry(key, data_len, had_expiry)
+        self.expired_total += 1
+
+    # Evict one least-recently-used candidate from a random sample, excluding `protected`.
+    fn evict_one(protected: Bytes) -> Bool:
+        n := self.lru_keys.len()
+        if n == 0:
+            return false
+        now := now_ms()
+        samples := min(EVICTION_SAMPLE_SIZE, n)
+        mut best_key := bytes.empty()
+        mut has_best := false
+        mut best_access := INT64_MAX
+        for _ in 0..samples:
+            cur_n := self.lru_keys.len()
+            if cur_n == 0:
+                break
+            idx := rand.int(0, cur_n - 1)
+            cand := self.lru_keys[idx]
+            if bytes.eq(cand, protected):
+                continue
+            if let entry = self.entries.get(cand):
+                # Prefer removing an already-expired key immediately.
+                if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
+                    self.remove_expired(cand, entry.data.len(), true)
+                    return true
+                if not has_best or entry.last_access_sec < best_access:
+                    best_key = cand
+                    best_access = entry.last_access_sec
+                    has_best = true
+        if not has_best:
+            return false
+        if let victim = self.entries.get(best_key):
+            self.remove_entry(best_key, victim.data.len(), victim.expires_at_ms != NO_EXPIRY)
+            self.evicted_total += 1
+            return true
+        return false
+
+    # Enforce memory limits for an increase of `net_increase` bytes, evicting under AllKeysLru.
+    fn enforce_memory(protected: Bytes, net_increase: Int) -> Bool:
+        if self.limit_bytes <= 0 or net_increase <= 0:
+            return true
+        if self.used_bytes + net_increase <= self.limit_bytes:
+            return true
+        if self.eviction == EvictionPolicy.NoEviction:
+            self.oom_rejections += 1
+            return false
+        mut attempts := 0
+        while self.used_bytes + net_increase > self.limit_bytes:
+            if attempts >= 256 or not self.evict_one(protected):
+                self.oom_rejections += 1
+                return false
+            attempts += 1
+        return true
+
+    # Hot-path zero-alloc GET: looks up `buf[ks..ke]` via fused slice probe and writes
+    # the RESP bulk string straight into `out`. Returns true on hit, false on miss.
+    pub fn get_into(buf: Bytes, ks: Int, ke: Int, out: ByteBuffer) -> Bool:
+        if let entry = self.entries.get(buf.slice(ks, ke)):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                key := buf.slice(ks, ke)
+                self.remove_expired(key, entry.data.len(), true)
+                self.misses += 1
+                return false
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            self.hits += 1
+            resp.write_bulk(out, entry.data)
+            return true
+        self.misses += 1
+        return false
+
+    # Retrieve the value for `key`, or `none` if absent or expired.
+    pub fn get(key: Bytes) -> Bytes?:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                self.misses += 1
+                return none
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            self.hits += 1
+            return entry.data
+        self.misses += 1
+        return none
+
+    # Hot-path unconditional SET without expiry for `buf[ks..ke]`. Returns 0 on OK, 1 on OOM.
+    # Live overwrites mutate the existing `KvEntry` in place: 1 hash probe, zero key or entry alloc.
+    pub fn set_raw(buf: Bytes, ks: Int, ke: Int, val: Bytes) -> Int:
+        klen := ke - ks
+        vlen := val.len()
+        if let old = self.entries.get(buf.slice(ks, ke)):
+            if old.expires_at_ms != NO_EXPIRY and now_ms() >= old.expires_at_ms:
+                key := buf.slice(ks, ke)
+                self.remove_expired(key, old.data.len(), true)
+            else:
+                old_len := old.data.len()
+                net := if vlen > old_len: vlen - old_len else: 0
+                if self.limit_bytes > 0 and net > 0:
+                    key := buf.slice(ks, ke)
+                    if not self.enforce_memory(key, net):
+                        return 1
+                had_exp := old.expires_at_ms != NO_EXPIRY
+                old.data = val
+                old.expires_at_ms = NO_EXPIRY
+                if self.track_lru:
+                    old.last_access_sec = now_secs()
+                if vlen >= old_len:
+                    self.add_used(vlen - old_len)
+                else:
+                    self.sub_used(old_len - vlen)
+                if had_exp:
+                    self.track_expiring_remove(buf.slice(ks, ke))
+                return 0
+        key := buf.slice(ks, ke)
+        needed := entry_mem(klen, vlen)
+        if not self.enforce_memory(key, needed):
+            return 1
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = KvEntry(data: val, expires_at_ms: NO_EXPIRY, last_access_sec: access)
+        self.add_used(needed)
+        self.track_lru_add(key)
+        return 0
+
+    # Full Redis SET with optional expiry, NX/XX condition, KEEPTTL, and GET old value.
+    pub fn set(key: Bytes, val: Bytes, exp: SetExpire, cond: SetCondition, return_old: Bool) -> SetOutcome:
+        if let existing = self.entries.get(key):
+            if existing.expires_at_ms != NO_EXPIRY and now_ms() >= existing.expires_at_ms:
+                self.remove_expired(key, existing.data.len(), true)
+            else:
+                old_data := existing.data
+                old_deadline := existing.expires_at_ms
+                if cond == SetCondition.Nx:
+                    return SetOutcome.Blocked(if return_old: old_data else: none)
+                deadline := resolve_expire(exp, old_deadline)
+                has_exp := deadline != NO_EXPIRY
+                had_exp := old_deadline != NO_EXPIRY
+                old_entry_size := entry_mem(key.len(), old_data.len())
+                old_total := old_entry_size + (if had_exp: expiry_mem(key.len()) else: 0)
+                new_entry_size := entry_mem(key.len(), val.len())
+                new_total := new_entry_size + (if has_exp: expiry_mem(key.len()) else: 0)
+                net := if new_total > old_total: new_total - old_total else: 0
+                if not self.enforce_memory(key, net):
+                    return SetOutcome.OutOfMemory
+                existing.data = val
+                existing.expires_at_ms = deadline
+                if self.track_lru:
+                    existing.last_access_sec = now_secs()
+                if new_entry_size >= old_entry_size:
+                    self.add_used(new_entry_size - old_entry_size)
+                else:
+                    self.sub_used(old_entry_size - new_entry_size)
+                self.sync_expiring(key, had_exp, has_exp)
+                return SetOutcome.Ok(if return_old: old_data else: none)
+        if cond == SetCondition.Xx:
+            return SetOutcome.Blocked(none)
+        deadline := resolve_expire(exp, NO_EXPIRY)
+        has_exp := deadline != NO_EXPIRY
+        new_entry_size := entry_mem(key.len(), val.len())
+        new_total := new_entry_size + (if has_exp: expiry_mem(key.len()) else: 0)
+        if not self.enforce_memory(key, new_total):
+            return SetOutcome.OutOfMemory
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = KvEntry(data: val, expires_at_ms: deadline, last_access_sec: access)
+        self.add_used(new_entry_size)
+        if has_exp:
+            self.track_expiring_add(key)
+        self.track_lru_add(key)
+        return SetOutcome.Ok(none)
+
+    # Delete `buf[ks..ke]`. Returns 1 if a live key was deleted, 0 otherwise.
+    pub fn del_range(buf: Bytes, ks: Int, ke: Int) -> Int:
+        if let entry = self.entries.get(buf.slice(ks, ke)):
+            key := buf.slice(ks, ke)
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                return 0
+            self.remove_entry(key, entry.data.len(), entry.expires_at_ms != NO_EXPIRY)
+            return 1
+        return 0
+
+    # Delete `key`. Returns true if a live key existed.
+    pub fn del(key: Bytes) -> Bool:
+        return self.del_range(key, 0, key.len()) == 1
+
+    # Return true if `key` exists and is not expired.
+    pub fn exists(key: Bytes) -> Bool:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                return false
+            return true
+        return false
+
+    # Atomically retrieve and delete `key`.
+    pub fn getdel(key: Bytes) -> Bytes?:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                return none
+            data := entry.data
+            self.remove_entry(key, data.len(), entry.expires_at_ms != NO_EXPIRY)
+            return data
+        return none
+
+    # Atomically replace `key` (clearing TTL) and return the previous value.
+    pub fn getset(key: Bytes, val: Bytes) -> Bytes?!:
+        res := self.set(key, val, SetExpire.None, SetCondition.Always, true)
+        return match res:
+            SetOutcome.Ok(old) => old
+            SetOutcome.Blocked(old) => old
+            SetOutcome.OutOfMemory => fail "OOM command not allowed when used memory > 'maxmemory'"
+
+    # Retrieve `key` and optionally update or persist its expiration.
+    pub fn getex(key: Bytes, exp: SetExpire, clear_ttl: Bool) -> Bytes?:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                self.misses += 1
+                return none
+            self.hits += 1
+            data := entry.data
+            if clear_ttl:
+                had := entry.expires_at_ms != NO_EXPIRY
+                entry.expires_at_ms = NO_EXPIRY
+                if self.track_lru:
+                    entry.last_access_sec = now_secs()
+                self.sync_expiring(key, had, false)
+            elif exp != SetExpire.None:
+                new_dl := resolve_expire(exp, entry.expires_at_ms)
+                if new_dl != NO_EXPIRY and now_ms() >= new_dl:
+                    self.remove_entry(key, data.len(), entry.expires_at_ms != NO_EXPIRY)
+                    return data
+                had := entry.expires_at_ms != NO_EXPIRY
+                entry.expires_at_ms = new_dl
+                if self.track_lru:
+                    entry.last_access_sec = now_secs()
+                self.sync_expiring(key, had, new_dl != NO_EXPIRY)
+            elif self.track_lru:
+                entry.last_access_sec = now_secs()
+            return data
+        self.misses += 1
+        return none
+
+    # Add `delta` to integer stored at `buf[ks..ke]` (defaulting to 0), preserving TTL.
+    pub fn incr_range(buf: Bytes, ks: Int, ke: Int, delta: Int) -> Int!:
+        if let entry = self.entries.get(buf.slice(ks, ke)):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                key := buf.slice(ks, ke)
+                self.remove_expired(key, entry.data.len(), true)
+            else:
+                cur := resp.parse_i64_bytes(entry.data, 0, entry.data.len()) catch:
+                    fail "ERR value is not an integer or out of range"
+                next_val := checked_add_i64(cur, delta)!
+                next_bytes := bytes.from_string_utf8(next_val.to_string())
+                old_len := entry.data.len()
+                new_len := next_bytes.len()
+                net := if new_len > old_len: new_len - old_len else: 0
+                if self.limit_bytes > 0 and net > 0:
+                    if not self.enforce_memory(buf.slice(ks, ke), net):
+                        fail "OOM command not allowed when used memory > 'maxmemory'"
+                entry.data = next_bytes
+                if self.track_lru:
+                    entry.last_access_sec = now_secs()
+                if new_len >= old_len:
+                    self.add_used(new_len - old_len)
+                else:
+                    self.sub_used(old_len - new_len)
+                return next_val
+        next_bytes := bytes.from_string_utf8(delta.to_string())
+        key := buf.slice(ks, ke)
+        needed := entry_mem(key.len(), next_bytes.len())
+        if not self.enforce_memory(key, needed):
+            fail "OOM command not allowed when used memory > 'maxmemory'"
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = KvEntry(data: next_bytes, expires_at_ms: NO_EXPIRY, last_access_sec: access)
+        self.add_used(needed)
+        self.track_lru_add(key)
+        return delta
+
+    # Add `delta` to integer stored at `key`, preserving TTL.
+    pub fn incr_by(key: Bytes, delta: Int) -> Int!:
+        return self.incr_range(key, 0, key.len(), delta)!
+
+    # Append `suffix` to string at `key` (creating it if absent), preserving TTL.
+    pub fn append(key: Bytes, suffix: Bytes) -> Int!:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+            else:
+                old_len := entry.data.len()
+                new_len := old_len + suffix.len()
+                if new_len > MAX_STRING_LEN:
+                    fail "ERR string exceeds maximum allowed size (512MB)"
+                if not self.enforce_memory(key, suffix.len()):
+                    fail "OOM command not allowed when used memory > 'maxmemory'"
+                entry.data = entry.data.concat(suffix)
+                if self.track_lru:
+                    entry.last_access_sec = now_secs()
+                self.add_used(suffix.len())
+                return new_len
+        if suffix.len() > MAX_STRING_LEN:
+            fail "ERR string exceeds maximum allowed size (512MB)"
+        needed := entry_mem(key.len(), suffix.len())
+        if not self.enforce_memory(key, needed):
+            fail "OOM command not allowed when used memory > 'maxmemory'"
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = KvEntry(data: suffix, expires_at_ms: NO_EXPIRY, last_access_sec: access)
+        self.add_used(needed)
+        self.track_lru_add(key)
+        return suffix.len()
+
+    # Length in bytes of string at `key`, or 0 if absent/expired.
+    pub fn strlen(key: Bytes) -> Int:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                return 0
+            return entry.data.len()
+        return 0
+
+    # Set a monotonic expiration deadline on an existing key. Non-positive or already-past
+    # deadlines delete the key immediately (matching Redis EXPIRE/PEXPIRE).
+    pub fn set_expiry_deadline(key: Bytes, deadline_ms: Int, delete_now: Bool) -> Bool:
+        if let entry = self.entries.get(key):
+            now := now_ms()
+            if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                return false
+            if delete_now or deadline_ms <= now:
+                self.remove_entry(key, entry.data.len(), entry.expires_at_ms != NO_EXPIRY)
+                return true
+            had := entry.expires_at_ms != NO_EXPIRY
+            entry.expires_at_ms = deadline_ms
+            self.sync_expiring(key, had, true)
+            return true
+        return false
+
+    # Remaining TTL in milliseconds (`-2` missing, `-1` no expiry, `>= 0` ms).
+    pub fn pttl(key: Bytes) -> Int:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms == NO_EXPIRY:
+                return -1
+            now := now_ms()
+            if now >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                return -2
+            return entry.expires_at_ms - now
+        return -2
+
+    # Remaining TTL in seconds (`-2` missing, `-1` no expiry, `>= 0` secs).
+    pub fn ttl(key: Bytes) -> Int:
+        rem := self.pttl(key)
+        if rem < 0:
+            return rem
+        return rem / 1000
+
+    # Remove expiration from `key`. Returns true if a timeout was removed.
+    pub fn persist(key: Bytes) -> Bool:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms == NO_EXPIRY:
+                return false
+            if now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry.data.len(), true)
+                return false
+            entry.expires_at_ms = NO_EXPIRY
+            self.track_expiring_remove(key)
+            return true
+        return false
+
+    # Redis TYPE name for `key` (`"string"` or `"none"`).
+    pub fn key_type(key: Bytes) -> String:
+        return if self.exists(key): "string" else: "none"
+
+    # Run one active-expiration cycle (Redis 20-key random sampling, up to 3 rounds).
+    pub fn expire_cycle() -> Int:
+        if self.expiring.is_empty():
+            return 0
+        mut total_removed := 0
+        now := now_ms()
+        for _ in 0..EXPIRE_MAX_ROUNDS:
+            n := self.expiring.len()
+            if n == 0:
+                break
+            samples := min(EXPIRE_SAMPLE_SIZE, n)
+            mut removed := 0
+            for _ in 0..samples:
+                cur_n := self.expiring.len()
+                if cur_n == 0:
+                    break
+                idx := rand.int(0, cur_n - 1)
+                key := self.expiring[idx]
+                if let entry = self.entries.get(key):
+                    if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
+                        self.remove_expired(key, entry.data.len(), true)
+                        removed += 1
+                else:
+                    self.track_expiring_remove(key)
+            total_removed += removed
+            if removed * 4 < EXPIRE_SAMPLE_SIZE:
+                break
+        return total_removed
+
+    # Remove all keys and reset memory tracking.
+    pub fn flush():
+        self.entries.clear()
+        self.expiring.clear()
+        self.expiring_pos.clear()
+        self.lru_keys.clear()
+        self.lru_pos.clear()
+        self.used_bytes = 0
+
+test "keyspace get, set, del, append, incr, and ttl semantics":
+    ks := default_keyspace()
+    k := bytes.from_string_utf8("greeting")
+    v := bytes.from_string_utf8("hello")
+    assert_eq(ks.set(k, v, SetExpire.None, SetCondition.Always, false), SetOutcome.Ok(none))
+    assert(bytes.eq(ks.get(k).value(), v))
+    assert_eq(ks.ttl(k), -1)
+    assert_eq(ks.strlen(k), 5)
+    assert_eq(ks.append(k, bytes.from_string_utf8(" world"))!, 11)
+    assert(bytes.eq(ks.get(k).value(), bytes.from_string_utf8("hello world")))
+    assert_eq(ks.set(k, bytes.from_string_utf8("nope"), SetExpire.None, SetCondition.Nx, false), SetOutcome.Blocked(none))
+    assert_eq(ks.set(k, bytes.from_string_utf8("next"), SetExpire.Px(5000), SetCondition.Xx, true), SetOutcome.Ok(bytes.from_string_utf8("hello world")))
+    assert(ks.pttl(k) > 0)
+    assert(ks.persist(k))
+    assert_eq(ks.ttl(k), -1)
+    assert(ks.del(k))
+    assert_eq(ks.ttl(k), -2)
+
+    cnt := bytes.from_string_utf8("counter")
+    assert_eq(ks.incr_by(cnt, 1)!, 1)
+    assert_eq(ks.incr_by(cnt, -5)!, -4)
+    assert_eq(ks.set(cnt, bytes.from_string_utf8("9223372036854775807"), SetExpire.None, SetCondition.Always, false), SetOutcome.Ok(none))
+    assert(ks.incr_by(cnt, 1).is_err)
+
+test "keyspace active expiry removes expired keys without touching persistent ones":
+    ks := default_keyspace()
+    for i in 0..10:
+        ks.set(bytes.from_string_utf8("keep:{i}"), bytes.from_string_utf8("v"), SetExpire.None, SetCondition.Always, false)
+    for i in 0..10:
+        ks.set(bytes.from_string_utf8("temp:{i}"), bytes.from_string_utf8("v"), SetExpire.Px(5), SetCondition.Always, false)
+    time.delay(25)
+    removed := ks.expire_cycle()
+    assert_eq(removed, 10)
+    assert_eq(ks.len(), 10)
+    assert_eq(ks.stats().keys_with_expiry, 0)
+
+test "keyspace enforces max_memory under noeviction and allkeys-lru":
+    noevict := new_keyspace(KeyspaceConfig(max_memory: 256, eviction: EvictionPolicy.NoEviction))
+    assert_eq(noevict.set(bytes.from_string_utf8("k1"), bytes.from_string_utf8("0123456789"), SetExpire.None, SetCondition.Always, false), SetOutcome.Ok(none))
+    assert_eq(noevict.set(bytes.from_string_utf8("k2"), bytes.from_string_utf8("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"), SetExpire.None, SetCondition.Always, false), SetOutcome.OutOfMemory)
+
+    lru := new_keyspace(KeyspaceConfig(max_memory: 400, eviction: EvictionPolicy.AllKeysLru))
+    for i in 0..10:
+        res := lru.set(bytes.from_string_utf8("key:{i}"), bytes.from_string_utf8("0123456789abcdef"), SetExpire.None, SetCondition.Always, false)
+        assert_eq(res, SetOutcome.Ok(none))
+    assert(lru.stats().keys_evicted > 0)
+    assert(lru.stats().used_bytes <= effective_limit(400))

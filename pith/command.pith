@@ -1,0 +1,361 @@
+# Typed command AST and decoder for Phase 1 core Ember commands.
+#
+# Decodes parsed RESP arrays into strongly typed commands with Redis-compatible
+# arity checks, option validation, and case-insensitive keyword matching.
+
+import resp as resp
+import std.bytes as bytes
+from resp import Frame
+
+# Condition controlling whether SET creates or overwrites a key.
+pub enum SetCondition:
+    Always
+    Nx
+    Xx
+
+# Expiration option carried by SET / GETEX.
+pub enum SetExpire:
+    None
+    Ex(Int)
+    Px(Int)
+    ExAt(Int)
+    PxAt(Int)
+    KeepTtl
+
+# A validated Phase 1 Ember command.
+pub enum Command:
+    Ping(Bytes?)
+    Echo(Bytes)
+    Get(Bytes)
+    Set(Bytes, Bytes, SetExpire, SetCondition, Bool)
+    GetDel(Bytes)
+    GetSet(Bytes, Bytes)
+    GetEx(Bytes, SetExpire, Bool)
+    Del(List[Bytes])
+    Unlink(List[Bytes])
+    Exists(List[Bytes])
+    Incr(Bytes)
+    Decr(Bytes)
+    IncrBy(Bytes, Int)
+    DecrBy(Bytes, Int)
+    Append(Bytes, Bytes)
+    Strlen(Bytes)
+    MGet(List[Bytes])
+    MSet(List[Bytes], List[Bytes])
+    Expire(Bytes, Int)
+    PExpire(Bytes, Int)
+    ExpireAt(Bytes, Int)
+    PExpireAt(Bytes, Int)
+    Ttl(Bytes)
+    PTtl(Bytes)
+    Persist(Bytes)
+    Type(Bytes)
+    DbSize
+    FlushDb
+    Info(String?)
+    CommandInfo(String?)
+    Quit
+
+fn wrong_arity(name: String) -> String:
+    return "ERR wrong number of arguments for '{name}' command"
+
+fn frame_bytes(frame: Frame) -> Bytes!:
+    return match frame:
+        Frame.Bulk(b) => b
+        Frame.Simple(s) => bytes.from_string_utf8(s)
+        _ => fail "ERR protocol error: expected string argument"
+
+fn frame_keyword(frame: Frame) -> String!:
+    raw := frame_bytes(frame)!
+    text := bytes.to_string_utf8(raw) catch:
+        fail "ERR invalid UTF-8 in keyword"
+    return text.to_upper()
+
+fn parse_i64_arg(frame: Frame) -> Int!:
+    raw := frame_bytes(frame)!
+    val := resp.parse_i64_bytes(raw, 0, raw.len()) catch:
+        fail "ERR value is not an integer or out of range"
+    return val
+
+fn parse_positive_ttl(frame: Frame, cmd: String) -> Int!:
+    n := parse_i64_arg(frame)!
+    if n <= 0:
+        fail "ERR invalid expire time in '{cmd}' command"
+    return n
+
+fn parse_nonneg_ts(frame: Frame, cmd: String) -> Int!:
+    n := parse_i64_arg(frame)!
+    if n < 0:
+        fail "ERR invalid expire time in '{cmd}' command"
+    return n
+
+fn parse_set(items: List[Frame]) -> Command!:
+    if items.len() < 3:
+        fail wrong_arity("set")
+    key := frame_bytes(items[1])!
+    val := frame_bytes(items[2])!
+    mut expire := SetExpire.None
+    mut has_expire := false
+    mut nx := false
+    mut xx := false
+    mut get_old := false
+    mut i := 3
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if kw == "NX":
+            nx = true
+            i += 1
+        elif kw == "XX":
+            xx = true
+            i += 1
+        elif kw == "GET":
+            get_old = true
+            i += 1
+        elif kw == "KEEPTTL":
+            if has_expire:
+                fail "ERR syntax error"
+            expire = SetExpire.KeepTtl
+            has_expire = true
+            i += 1
+        elif kw == "EX" or kw == "PX" or kw == "EXAT" or kw == "PXAT":
+            if has_expire or i + 1 >= items.len():
+                fail "ERR syntax error"
+            n := if kw == "EX" or kw == "PX": parse_positive_ttl(items[i + 1], "set")! else: parse_nonneg_ts(items[i + 1], "set")!
+            expire = match kw:
+                "EX" => SetExpire.Ex(n)
+                "PX" => SetExpire.Px(n)
+                "EXAT" => SetExpire.ExAt(n)
+                _ => SetExpire.PxAt(n)
+            has_expire = true
+            i += 2
+        else:
+            fail "ERR syntax error"
+    if nx and xx:
+        fail "ERR XX and NX options at the same time are not compatible"
+    cond := if nx: SetCondition.Nx elif xx: SetCondition.Xx else: SetCondition.Always
+    return Command.Set(key, val, expire, cond, get_old)
+
+fn parse_getex(items: List[Frame]) -> Command!:
+    if items.len() < 2:
+        fail wrong_arity("getex")
+    key := frame_bytes(items[1])!
+    if items.len() == 2:
+        return Command.GetEx(key, SetExpire.None, false)
+    kw := frame_keyword(items[2])!
+    if items.len() == 3:
+        if kw == "PERSIST":
+            return Command.GetEx(key, SetExpire.None, true)
+        fail "ERR syntax error"
+    if items.len() == 4:
+        if kw == "EX":
+            return Command.GetEx(key, SetExpire.Ex(parse_positive_ttl(items[3], "getex")!), false)
+        if kw == "PX":
+            return Command.GetEx(key, SetExpire.Px(parse_positive_ttl(items[3], "getex")!), false)
+        if kw == "EXAT":
+            return Command.GetEx(key, SetExpire.ExAt(parse_nonneg_ts(items[3], "getex")!), false)
+        if kw == "PXAT":
+            return Command.GetEx(key, SetExpire.PxAt(parse_nonneg_ts(items[3], "getex")!), false)
+    fail "ERR syntax error"
+
+fn collect_keys(items: List[Frame], start: Int) -> List[Bytes]!:
+    mut keys: List[Bytes] := []
+    mut i := start
+    while i < items.len():
+        keys.push(frame_bytes(items[i])!)
+        i += 1
+    return keys
+
+# Decode a RESP request frame into a typed Phase 1 `Command`.
+pub fn parse_command(frame: Frame) -> Command!:
+    items := match frame:
+        Frame.Array(xs) => xs
+        _ => fail "ERR protocol error: expected array"
+    if items.is_empty():
+        fail "ERR empty command"
+    name := frame_keyword(items[0])!
+    argc := items.len()
+    if name == "PING":
+        if argc == 1:
+            return Command.Ping(none)
+        if argc == 2:
+            return Command.Ping(frame_bytes(items[1])!)
+        fail wrong_arity("ping")
+    if name == "ECHO":
+        if argc != 2:
+            fail wrong_arity("echo")
+        return Command.Echo(frame_bytes(items[1])!)
+    if name == "GET":
+        if argc != 2:
+            fail wrong_arity("get")
+        return Command.Get(frame_bytes(items[1])!)
+    if name == "SET":
+        return parse_set(items)!
+    if name == "SETEX":
+        if argc != 4:
+            fail wrong_arity("setex")
+        ttl := parse_positive_ttl(items[2], "setex")!
+        return Command.Set(frame_bytes(items[1])!, frame_bytes(items[3])!, SetExpire.Ex(ttl), SetCondition.Always, false)
+    if name == "PSETEX":
+        if argc != 4:
+            fail wrong_arity("psetex")
+        ttl := parse_positive_ttl(items[2], "psetex")!
+        return Command.Set(frame_bytes(items[1])!, frame_bytes(items[3])!, SetExpire.Px(ttl), SetCondition.Always, false)
+    if name == "GETDEL":
+        if argc != 2:
+            fail wrong_arity("getdel")
+        return Command.GetDel(frame_bytes(items[1])!)
+    if name == "GETSET":
+        if argc != 3:
+            fail wrong_arity("getset")
+        return Command.GetSet(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "GETEX":
+        return parse_getex(items)!
+    if name == "DEL":
+        if argc < 2:
+            fail wrong_arity("del")
+        return Command.Del(collect_keys(items, 1)!)
+    if name == "UNLINK":
+        if argc < 2:
+            fail wrong_arity("unlink")
+        return Command.Unlink(collect_keys(items, 1)!)
+    if name == "EXISTS":
+        if argc < 2:
+            fail wrong_arity("exists")
+        return Command.Exists(collect_keys(items, 1)!)
+    if name == "INCR":
+        if argc != 2:
+            fail wrong_arity("incr")
+        return Command.Incr(frame_bytes(items[1])!)
+    if name == "DECR":
+        if argc != 2:
+            fail wrong_arity("decr")
+        return Command.Decr(frame_bytes(items[1])!)
+    if name == "INCRBY":
+        if argc != 3:
+            fail wrong_arity("incrby")
+        return Command.IncrBy(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "DECRBY":
+        if argc != 3:
+            fail wrong_arity("decrby")
+        return Command.DecrBy(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "APPEND":
+        if argc != 3:
+            fail wrong_arity("append")
+        return Command.Append(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "STRLEN":
+        if argc != 2:
+            fail wrong_arity("strlen")
+        return Command.Strlen(frame_bytes(items[1])!)
+    if name == "MGET":
+        if argc < 2:
+            fail wrong_arity("mget")
+        return Command.MGet(collect_keys(items, 1)!)
+    if name == "MSET":
+        if argc < 3 or (argc - 1) % 2 != 0:
+            fail wrong_arity("mset")
+        mut keys: List[Bytes] := []
+        mut vals: List[Bytes] := []
+        mut i := 1
+        while i < argc:
+            keys.push(frame_bytes(items[i])!)
+            vals.push(frame_bytes(items[i + 1])!)
+            i += 2
+        return Command.MSet(keys, vals)
+    if name == "EXPIRE":
+        if argc != 3:
+            fail wrong_arity("expire")
+        return Command.Expire(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "PEXPIRE":
+        if argc != 3:
+            fail wrong_arity("pexpire")
+        return Command.PExpire(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "EXPIREAT":
+        if argc != 3:
+            fail wrong_arity("expireat")
+        return Command.ExpireAt(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "PEXPIREAT":
+        if argc != 3:
+            fail wrong_arity("pexpireat")
+        return Command.PExpireAt(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "TTL":
+        if argc != 2:
+            fail wrong_arity("ttl")
+        return Command.Ttl(frame_bytes(items[1])!)
+    if name == "PTTL":
+        if argc != 2:
+            fail wrong_arity("pttl")
+        return Command.PTtl(frame_bytes(items[1])!)
+    if name == "PERSIST":
+        if argc != 2:
+            fail wrong_arity("persist")
+        return Command.Persist(frame_bytes(items[1])!)
+    if name == "TYPE":
+        if argc != 2:
+            fail wrong_arity("type")
+        return Command.Type(frame_bytes(items[1])!)
+    if name == "DBSIZE":
+        if argc != 1:
+            fail wrong_arity("dbsize")
+        return Command.DbSize
+    if name == "FLUSHDB" or name == "FLUSHALL":
+        if argc == 1:
+            return Command.FlushDb
+        if argc == 2 and (frame_keyword(items[1])! == "ASYNC" or frame_keyword(items[1])! == "SYNC"):
+            return Command.FlushDb
+        fail wrong_arity(name.to_lower())
+    if name == "INFO":
+        if argc == 1:
+            return Command.Info(none)
+        if argc == 2:
+            return Command.Info(frame_keyword(items[1])!)
+        fail wrong_arity("info")
+    if name == "COMMAND":
+        if argc == 1:
+            return Command.CommandInfo(none)
+        return Command.CommandInfo(frame_keyword(items[1])!)
+    if name == "QUIT":
+        return Command.Quit
+    fail "ERR unknown command '{name}'"
+
+test "parse_command decodes SET options and rejects conflicting NX+XX":
+    frame := Frame.Array([
+        Frame.Bulk(bytes.from_string_utf8("set")),
+        Frame.Bulk(bytes.from_string_utf8("k")),
+        Frame.Bulk(bytes.from_string_utf8("v")),
+        Frame.Bulk(bytes.from_string_utf8("ex")),
+        Frame.Bulk(bytes.from_string_utf8("60")),
+        Frame.Bulk(bytes.from_string_utf8("nx")),
+        Frame.Bulk(bytes.from_string_utf8("get"))
+    ])
+    cmd := parse_command(frame)!
+    match cmd:
+        Command.Set(k, v, SetExpire.Ex(60), SetCondition.Nx, true) =>
+            assert(bytes.eq(k, bytes.from_string_utf8("k")))
+            assert(bytes.eq(v, bytes.from_string_utf8("v")))
+        _ => assert(false)
+
+    bad := Frame.Array([
+        Frame.Bulk(bytes.from_string_utf8("SET")),
+        Frame.Bulk(bytes.from_string_utf8("k")),
+        Frame.Bulk(bytes.from_string_utf8("v")),
+        Frame.Bulk(bytes.from_string_utf8("NX")),
+        Frame.Bulk(bytes.from_string_utf8("XX"))
+    ])
+    assert(parse_command(bad).is_err)
+
+test "parse_command checks arity for MSET and INCRBY":
+    odd_mset := Frame.Array([
+        Frame.Bulk(bytes.from_string_utf8("MSET")),
+        Frame.Bulk(bytes.from_string_utf8("k1"))
+    ])
+    assert(parse_command(odd_mset).is_err)
+    ok_incr := parse_command(Frame.Array([
+        Frame.Bulk(bytes.from_string_utf8("incrby")),
+        Frame.Bulk(bytes.from_string_utf8("counter")),
+        Frame.Bulk(bytes.from_string_utf8("-5"))
+    ]))!
+    match ok_incr:
+        Command.IncrBy(k, delta) =>
+            assert(bytes.eq(k, bytes.from_string_utf8("counter")))
+            assert_eq(delta, -5)
+        _ => assert(false)

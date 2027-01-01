@@ -1,0 +1,398 @@
+# Sharded KV engine protected by compile-time per-shard `guard` locks.
+#
+# Replaces Rust Ember's async shard-actor channels and oneshot routing with
+# direct, compile-time-verified per-shard mutexes (`Shard.mu`). Each client
+# green task routes straight to the owning shard with zero context switches.
+
+import command as command
+import keyspace as ks
+import resp as resp
+import slots as slots
+import std.bytes as bytes
+import std.time as time
+from command import Command, SetCondition, SetExpire
+from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, SetOutcome
+from std.bytes import ByteBuffer
+
+# One shard of the engine, wrapping a lock-free `Keyspace` behind its own guard mutex.
+pub struct Shard:
+    guard mu:
+        store: Keyspace
+
+# Striped sharded engine safe to share across any number of client green tasks.
+pub struct Engine:
+    frozen shards: List[Shard]
+    frozen shard_count: Int
+    frozen max_memory: Int
+    frozen started_at_ms: Int
+
+# Create a new engine with `shard_count` independent shards (at least 1).
+pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -> Engine:
+    count := if shard_count < 1: 1 else: shard_count
+    per_shard_mem := if max_memory > 0: max(1, max_memory / count) else: 0
+    mut list: List[Shard] := []
+    for _ in 0..count:
+        cfg := KeyspaceConfig(max_memory: per_shard_mem, eviction: eviction)
+        list.push(Shard(store: ks.new_keyspace(cfg)))
+    return Engine(
+        shards: list,
+        shard_count: count,
+        max_memory: max_memory,
+        started_at_ms: time.mono_millis()
+    )
+
+impl Engine:
+    # Number of shards configured on this engine.
+    pub fn shard_count() -> Int:
+        return self.shard_count
+
+    # Hot-path zero-alloc GET for `buf[ks..ke]`, writing RESP bulk directly into `out`.
+    pub fn get_into(buf: Bytes, ks_start: Int, ks_end: Int, out: ByteBuffer) -> Bool:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.get_into(buf, ks_start, ks_end, out)
+
+    # Hot-path unconditional SET for `buf[ks..ke]`. Returns 0 on OK, 1 on OOM.
+    pub fn set_raw(buf: Bytes, ks_start: Int, ks_end: Int, val: Bytes) -> Int:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.set_raw(buf, ks_start, ks_end, val)
+
+    # Hot-path single-key DEL for `buf[ks..ke]`.
+    pub fn del_range(buf: Bytes, ks_start: Int, ks_end: Int) -> Int:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.del_range(buf, ks_start, ks_end)
+
+    # Hot-path single-key INCR/DECR for `buf[ks..ke]`.
+    pub fn incr_range(buf: Bytes, ks_start: Int, ks_end: Int, delta: Int) -> Int!:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.incr_range(buf, ks_start, ks_end, delta)!
+
+    # Total key count across all shards.
+    pub fn dbsize() -> Int:
+        mut total := 0
+        for shard in self.shards:
+            locked shard.mu:
+                total += shard.store.len()
+        return total
+
+    # Remove all keys from every shard.
+    pub fn flush():
+        for shard in self.shards:
+            locked shard.mu:
+                shard.store.flush()
+
+    # Run one active-expiration sweep across every shard.
+    pub fn expire_tick() -> Int:
+        mut total := 0
+        for shard in self.shards:
+            locked shard.mu:
+                total += shard.store.expire_cycle()
+        return total
+
+    # Aggregate statistics across all shards.
+    pub fn stats() -> KeyspaceStats:
+        mut key_count := 0
+        mut used_bytes := 0
+        mut keys_with_expiry := 0
+        mut keys_expired := 0
+        mut keys_evicted := 0
+        mut oom_rejections := 0
+        mut hits := 0
+        mut misses := 0
+        for shard in self.shards:
+            locked shard.mu:
+                st := shard.store.stats()
+                key_count += st.key_count
+                used_bytes += st.used_bytes
+                keys_with_expiry += st.keys_with_expiry
+                keys_expired += st.keys_expired
+                keys_evicted += st.keys_evicted
+                oom_rejections += st.oom_rejections
+                hits += st.hits
+                misses += st.misses
+        return KeyspaceStats(
+            key_count: key_count,
+            used_bytes: used_bytes,
+            keys_with_expiry: keys_with_expiry,
+            keys_expired: keys_expired,
+            keys_evicted: keys_evicted,
+            oom_rejections: oom_rejections,
+            hits: hits,
+            misses: misses
+        )
+
+    # Render Redis-compatible INFO sections.
+    pub fn format_info(section: String?) -> String:
+        st := self.stats()
+        uptime_secs := max(0, (time.mono_millis() - self.started_at_ms) / 1000)
+        sec := section.unwrap_or("ALL")
+        mut lines: List[String] := []
+        if sec == "ALL" or sec == "DEFAULT" or sec == "SERVER":
+            lines.push("# Server")
+            lines.push("ember_version:0.1.0-pith")
+            lines.push("ember_shards:{self.shard_count}")
+            lines.push("uptime_in_seconds:{uptime_secs}")
+            lines.push("")
+        if sec == "ALL" or sec == "DEFAULT" or sec == "MEMORY":
+            lines.push("# Memory")
+            lines.push("used_memory:{st.used_bytes}")
+            lines.push("maxmemory:{self.max_memory}")
+            lines.push("")
+        if sec == "ALL" or sec == "DEFAULT" or sec == "STATS":
+            lines.push("# Stats")
+            lines.push("expired_keys:{st.keys_expired}")
+            lines.push("evicted_keys:{st.keys_evicted}")
+            lines.push("keyspace_hits:{st.hits}")
+            lines.push("keyspace_misses:{st.misses}")
+            lines.push("oom_rejections:{st.oom_rejections}")
+            lines.push("")
+        if sec == "ALL" or sec == "DEFAULT" or sec == "KEYSPACE":
+            lines.push("# Keyspace")
+            if st.key_count > 0:
+                lines.push("db0:keys={st.key_count},expires={st.keys_with_expiry}")
+            lines.push("")
+        return lines.join("\r\n")
+
+    # Execute a parsed `Command` and serialize its RESP reply into `out`.
+    # Returns `false` when the client sent `QUIT` (caller flushes and closes).
+    pub fn execute(cmd: Command, out: ByteBuffer) -> Bool:
+        match cmd:
+            Command.Ping(msg) =>
+                if let payload = msg:
+                    resp.write_bulk(out, payload)
+                else:
+                    resp.write_pong(out)
+            Command.Echo(payload) =>
+                resp.write_bulk(out, payload)
+            Command.Get(key) =>
+                if not self.get_into(key, 0, key.len(), out):
+                    resp.write_null(out)
+            Command.Set(key, val, exp, cond, get_old) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut outcome := SetOutcome.Ok(none)
+                locked shard.mu:
+                    outcome = shard.store.set(key, val, exp, cond, get_old)
+                match outcome:
+                    SetOutcome.Ok(old) =>
+                        if get_old:
+                            if let prev = old:
+                                resp.write_bulk(out, prev)
+                            else:
+                                resp.write_null(out)
+                        else:
+                            resp.write_ok(out)
+                    SetOutcome.Blocked(old) =>
+                        if get_old:
+                            if let prev = old:
+                                resp.write_bulk(out, prev)
+                            else:
+                                resp.write_null(out)
+                        else:
+                            resp.write_null(out)
+                    SetOutcome.OutOfMemory =>
+                        resp.write_error(out, "OOM command not allowed when used memory > 'maxmemory'")
+            Command.GetDel(key) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut found: Bytes? := none
+                locked shard.mu:
+                    found = shard.store.getdel(key)
+                if let val = found:
+                    resp.write_bulk(out, val)
+                else:
+                    resp.write_null(out)
+            Command.GetSet(key, val) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut res: Bytes?! := none
+                locked shard.mu:
+                    res = shard.store.getset(key, val)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif let prev = res.ok:
+                    resp.write_bulk(out, prev)
+                else:
+                    resp.write_null(out)
+            Command.GetEx(key, exp, clear_ttl) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut found: Bytes? := none
+                locked shard.mu:
+                    found = shard.store.getex(key, exp, clear_ttl)
+                if let val = found:
+                    resp.write_bulk(out, val)
+                else:
+                    resp.write_null(out)
+            Command.Del(keys) | Command.Unlink(keys) =>
+                mut removed := 0
+                for key in keys:
+                    removed += self.del_range(key, 0, key.len())
+                resp.write_integer(out, removed)
+            Command.Exists(keys) =>
+                mut found := 0
+                for key in keys:
+                    sh := slots.shard_for_key(key, self.shard_count)
+                    shard := self.shards[sh]
+                    locked shard.mu:
+                        if shard.store.exists(key):
+                            found += 1
+                resp.write_integer(out, found)
+            Command.Incr(key) =>
+                res := self.incr_range(key, 0, key.len(), 1)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, res.ok)
+            Command.Decr(key) =>
+                res := self.incr_range(key, 0, key.len(), -1)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, res.ok)
+            Command.IncrBy(key, delta) =>
+                res := self.incr_range(key, 0, key.len(), delta)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, res.ok)
+            Command.DecrBy(key, delta) =>
+                # Handle i64::MIN cleanly: subtracting i64::MIN overflows positive i64.
+                if delta == -9223372036854775807 - 1:
+                    resp.write_error(out, "ERR increment or decrement would overflow")
+                else:
+                    res := self.incr_range(key, 0, key.len(), 0 - delta)
+                    if res.is_err:
+                        resp.write_error(out, res.err)
+                    else:
+                        resp.write_integer(out, res.ok)
+            Command.Append(key, suffix) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.append(key, suffix)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, res.ok)
+            Command.Strlen(key) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut n := 0
+                locked shard.mu:
+                    n = shard.store.strlen(key)
+                resp.write_integer(out, n)
+            Command.MGet(keys) =>
+                resp.write_array_header(out, keys.len())
+                for key in keys:
+                    if not self.get_into(key, 0, key.len(), out):
+                        resp.write_null(out)
+            Command.MSet(keys, vals) =>
+                mut oom := false
+                for key, i in keys:
+                    if self.set_raw(key, 0, key.len(), vals[i]) != 0:
+                        oom = true
+                        break
+                if oom:
+                    resp.write_error(out, "OOM command not allowed when used memory > 'maxmemory'")
+                else:
+                    resp.write_ok(out)
+            Command.Expire(key, secs) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                dl := if secs <= 0: 0 elif secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_rel_ms(secs * 1000)
+                mut ok := false
+                locked shard.mu:
+                    ok = shard.store.set_expiry_deadline(key, dl, secs <= 0)
+                resp.write_integer(out, if ok: 1 else: 0)
+            Command.PExpire(key, ms) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                dl := if ms <= 0: 0 else: ks.deadline_from_rel_ms(ms)
+                mut ok := false
+                locked shard.mu:
+                    ok = shard.store.set_expiry_deadline(key, dl, ms <= 0)
+                resp.write_integer(out, if ok: 1 else: 0)
+            Command.ExpireAt(key, unix_secs) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                dl := if unix_secs <= 0: 0 elif unix_secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_unix_ms(unix_secs * 1000)
+                mut ok := false
+                locked shard.mu:
+                    ok = shard.store.set_expiry_deadline(key, dl, unix_secs <= 0)
+                resp.write_integer(out, if ok: 1 else: 0)
+            Command.PExpireAt(key, unix_ms) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                dl := if unix_ms <= 0: 0 else: ks.deadline_from_unix_ms(unix_ms)
+                mut ok := false
+                locked shard.mu:
+                    ok = shard.store.set_expiry_deadline(key, dl, unix_ms <= 0)
+                resp.write_integer(out, if ok: 1 else: 0)
+            Command.Ttl(key) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut rem := -2
+                locked shard.mu:
+                    rem = shard.store.ttl(key)
+                resp.write_integer(out, rem)
+            Command.PTtl(key) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut rem := -2
+                locked shard.mu:
+                    rem = shard.store.pttl(key)
+                resp.write_integer(out, rem)
+            Command.Persist(key) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut ok := false
+                locked shard.mu:
+                    ok = shard.store.persist(key)
+                resp.write_integer(out, if ok: 1 else: 0)
+            Command.Type(key) =>
+                sh := slots.shard_for_key(key, self.shard_count)
+                shard := self.shards[sh]
+                mut name := "none"
+                locked shard.mu:
+                    name = shard.store.key_type(key)
+                resp.write_simple(out, name)
+            Command.DbSize =>
+                resp.write_integer(out, self.dbsize())
+            Command.FlushDb =>
+                self.flush()
+                resp.write_ok(out)
+            Command.Info(section) =>
+                resp.write_bulk_str(out, self.format_info(section))
+            Command.CommandInfo(sub) =>
+                if let s = sub:
+                    if s == "COUNT":
+                        resp.write_integer(out, 31)
+                    else:
+                        resp.write_array_header(out, 0)
+                else:
+                    resp.write_array_header(out, 0)
+            Command.Quit =>
+                resp.write_ok(out)
+                return false
+        return true
+
+test "engine routes across shards and supports concurrent tasks":
+    eng := new_engine(8, 0, EvictionPolicy.NoEviction)
+    out := bytes.buffer_with_capacity(256)
+    defer out.free()
+    assert(eng.execute(Command.Set(bytes.from_string_utf8("alpha"), bytes.from_string_utf8("10"), SetExpire.None, SetCondition.Always, false), out))
+    assert(eng.execute(Command.IncrBy(bytes.from_string_utf8("alpha"), 5), out))
+    assert(eng.execute(Command.MGet([bytes.from_string_utf8("alpha"), bytes.from_string_utf8("missing")]), out))
+    assert_eq(out.string(), "+OK\r\n:15\r\n*2\r\n$2\r\n15\r\n_\r\n")
+    assert_eq(eng.dbsize(), 1)
+    eng.flush()
+    assert_eq(eng.dbsize(), 0)

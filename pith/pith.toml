@@ -1,0 +1,7 @@
+[package]
+name = "ember"
+version = "0.1.0"
+description = "Ember in-memory key-value store rewritten in Pith"
+root = "main.pith"
+license = "MIT"
+pith = ">=0.2.20"

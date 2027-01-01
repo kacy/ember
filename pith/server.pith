@@ -1,0 +1,403 @@
+# Pipelined RESP3 TCP server with zero-alloc hot path and graceful shutdown.
+#
+# Hot commands (`GET`, `SET k v`, `DEL k`, `INCR k`, `DECR k`, `PING`, `DBSIZE`)
+# are scanned directly off the socket buffer into stack spans with zero Frame or
+# Command allocation. All other commands and inline requests fall through to the
+# full RESP3 parser and typed command executor.
+
+import command as command
+import engine as eng
+import keyspace as ks
+import resp as resp
+import std.bytes as bytes
+import std.net.tcp as tcp
+import std.shutdown as shutdown
+from engine import Engine
+from keyspace import EvictionPolicy
+from resp import ParseResult
+from std.bytes import ByteBuffer
+
+# Initial socket read size (small for low P=1 allocation overhead, adapts up on pipelines).
+MIN_READ_CHUNK := 16384
+
+# Maximum socket read size when draining large pipelines.
+MAX_READ_CHUNK := 65536
+
+# Flush pipelined replies early once the output buffer exceeds 1 MiB.
+OUTPUT_FLUSH_BYTES := 1048576
+
+# Maximum retained connection read buffer before rejecting an abusive client (64 MiB).
+MAX_CONN_READ_BUF := 67108864
+
+# Active expiration tick interval (100 ms, matching Redis hz=10).
+EXPIRY_TICK_MS := 100
+
+# Configuration for the Ember TCP server.
+pub struct ServerConfig:
+    pub host: String
+    pub port: Int
+    pub shards: Int
+    pub max_memory: Int
+    pub eviction: EvictionPolicy
+    pub max_clients: Int
+    pub read_timeout_ms: Int
+    pub write_timeout_ms: Int
+
+# Return a sensible default server configuration.
+pub fn default_config() -> ServerConfig:
+    return ServerConfig(
+        host: "127.0.0.1",
+        port: 6379,
+        shards: 16,
+        max_memory: 0,
+        eviction: EvictionPolicy.NoEviction,
+        max_clients: 10000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 300000
+    )
+
+# Uppercase a single ASCII byte.
+fn to_upper(b: Int) -> Int:
+    if b >= 97 and b <= 122:
+        return b - 32
+    return b
+
+# Fast classification of hot commands without allocating a String:
+#   1=GET, 2=SET, 3=DEL, 4=INCR, 5=DECR, 6=PING, 7=DBSIZE, 0=general fallback
+fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
+    clen := e - s
+    if clen == 3:
+        b0 := to_upper(bytes.get(buf, s))
+        b1 := to_upper(bytes.get(buf, s + 1))
+        b2 := to_upper(bytes.get(buf, s + 2))
+        if b0 == 71 and b1 == 69 and b2 == 84:
+            return 1
+        if b0 == 83 and b1 == 69 and b2 == 84:
+            return 2
+        if b0 == 68 and b1 == 69 and b2 == 76:
+            return 3
+        return 0
+    if clen == 4:
+        b0 := to_upper(bytes.get(buf, s))
+        b1 := to_upper(bytes.get(buf, s + 1))
+        b2 := to_upper(bytes.get(buf, s + 2))
+        b3 := to_upper(bytes.get(buf, s + 3))
+        if b0 == 73 and b1 == 78 and b2 == 67 and b3 == 82:
+            return 4
+        if b0 == 68 and b1 == 69 and b2 == 67 and b3 == 82:
+            return 5
+        if b0 == 80 and b1 == 73 and b2 == 78 and b3 == 71:
+            return 6
+        return 0
+    if clen == 6:
+        b0 := to_upper(bytes.get(buf, s))
+        b1 := to_upper(bytes.get(buf, s + 1))
+        b2 := to_upper(bytes.get(buf, s + 2))
+        b3 := to_upper(bytes.get(buf, s + 3))
+        b4 := to_upper(bytes.get(buf, s + 4))
+        b5 := to_upper(bytes.get(buf, s + 5))
+        if b0 == 68 and b1 == 66 and b2 == 83 and b3 == 73 and b4 == 90 and b5 == 69:
+            return 7
+    return 0
+
+# Fast non-negative decimal integer parse for RESP length headers; returns -1 if invalid.
+fn scan_small_len(buf: Bytes, start: Int, end: Int, max_val: Int) -> Int:
+    if start >= end or end - start > resp.MAX_LENGTH_LINE:
+        return -1
+    mut val := 0
+    mut i := start
+    while i < end:
+        c := bytes.get(buf, i)
+        if c < 48 or c > 57:
+            return -1
+        d := c - 48
+        if val > (max_val - d) / 10:
+            return -1
+        val = val * 10 + d
+        i += 1
+    return val
+
+# Process every complete request in `buf[0..n]`, writing RESP replies into `out`.
+# Returns:
+#   >= 0  bytes consumed from `buf`
+#   -1    fatal protocol framing error (an `-ERR` reply has been appended to `out`)
+#   -2    client sent `QUIT` (an `+OK` reply has been appended to `out`)
+pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> Int:
+    mut pos := 0
+    while pos < n:
+        # Fast path: 1..=3 element multibulk array of bulk strings for hot commands.
+        if bytes.get(buf, pos) == 42:
+            line_end := resp.find_crlf(buf, pos + 1, n)
+            if line_end < 0:
+                if n - pos > resp.MAX_LENGTH_LINE + 2:
+                    resp.write_error(out, "ERR Protocol error: array length line too long")
+                    return -1
+                break
+            argc := scan_small_len(buf, pos + 1, line_end, resp.MAX_ARRAY_ELEMENTS)
+            if argc >= 1 and argc <= 3:
+                mut cur := line_end + 2
+                mut spans := Array[Int, 6](0)
+                mut fast_ok := true
+                mut incomplete := false
+                for ai in 0..argc:
+                    if cur >= n:
+                        incomplete = true
+                        break
+                    if bytes.get(buf, cur) != 36:
+                        fast_ok = false
+                        break
+                    bl_end := resp.find_crlf(buf, cur + 1, n)
+                    if bl_end < 0:
+                        if n - cur > resp.MAX_LENGTH_LINE + 2:
+                            resp.write_error(out, "ERR Protocol error: bulk length line too long")
+                            return -1
+                        incomplete = true
+                        break
+                    blen := scan_small_len(buf, cur + 1, bl_end, resp.MAX_BULK_LEN)
+                    if blen < 0:
+                        fast_ok = false
+                        break
+                    p_start := bl_end + 2
+                    p_end := p_start + blen
+                    if p_end + 2 > n:
+                        incomplete = true
+                        break
+                    if bytes.get(buf, p_end) != 13 or bytes.get(buf, p_end + 1) != 10:
+                        resp.write_error(out, "ERR Protocol error: missing CRLF after bulk string")
+                        return -1
+                    spans[ai * 2] = p_start
+                    spans[ai * 2 + 1] = p_end
+                    cur = p_end + 2
+                if incomplete:
+                    break
+                if fast_ok:
+                    kind := classify_fast_cmd(buf, spans[0], spans[1])
+                    if kind == 1 and argc == 2:
+                        if not engine.get_into(buf, spans[2], spans[3], out):
+                            resp.write_null(out)
+                        pos = cur
+                        continue
+                    if kind == 2 and argc == 3:
+                        val := buf.slice(spans[4], spans[5])
+                        if engine.set_raw(buf, spans[2], spans[3], val) == 0:
+                            resp.write_ok(out)
+                        else:
+                            resp.write_error(out, "OOM command not allowed when used memory > 'maxmemory'")
+                        pos = cur
+                        continue
+                    if kind == 3 and argc == 2:
+                        resp.write_integer(out, engine.del_range(buf, spans[2], spans[3]))
+                        pos = cur
+                        continue
+                    if kind == 4 and argc == 2:
+                        res := engine.incr_range(buf, spans[2], spans[3], 1)
+                        if res.is_err:
+                            resp.write_error(out, res.err)
+                        else:
+                            resp.write_integer(out, res.ok)
+                        pos = cur
+                        continue
+                    if kind == 5 and argc == 2:
+                        res := engine.incr_range(buf, spans[2], spans[3], -1)
+                        if res.is_err:
+                            resp.write_error(out, res.err)
+                        else:
+                            resp.write_integer(out, res.ok)
+                        pos = cur
+                        continue
+                    if kind == 6:
+                        if argc == 1:
+                            resp.write_pong(out)
+                            pos = cur
+                            continue
+                        if argc == 2:
+                            resp.write_bulk_range(out, buf, spans[2], spans[3])
+                            pos = cur
+                            continue
+                    if kind == 7 and argc == 1:
+                        resp.write_integer(out, engine.dbsize())
+                        pos = cur
+                        continue
+
+        # General path: full RESP3 multibulk, inline protocol, and all Phase 1 commands.
+        parsed := resp.parse_request_at(buf, pos, n)
+        if parsed.is_err:
+            resp.write_error(out, "ERR Protocol error: {parsed.err}")
+            return -1
+        match parsed.ok:
+            ParseResult.Incomplete => break
+            ParseResult.Complete(frame, used) =>
+                pos += used
+                # Empty inline line (blank CRLF): silently ignore like Redis.
+                match frame:
+                    resp.Frame.Array(items) =>
+                        if items.is_empty():
+                            continue
+                    _ =>
+                        resp.write_error(out, "ERR Protocol error: expected array")
+                        return -1
+                cmd_res := command.parse_command(frame)
+                if cmd_res.is_err:
+                    resp.write_error(out, cmd_res.err)
+                else:
+                    if not engine.execute(cmd_res.ok, out):
+                        return -2
+    return pos
+
+fn flush_out(fd: Int, out: ByteBuffer, write_timeout_ms: Int) -> Bool:
+    if out.len() == 0:
+        return true
+    if write_timeout_ms > 0:
+        tcp.set_write_deadline(fd, write_timeout_ms)
+    wrote := tcp.write_all_bytes(fd, out.take_bytes())
+    if write_timeout_ms > 0:
+        tcp.set_write_deadline(fd, 0)
+    return wrote.is_ok
+
+fn serve_client_loop(fd: Int, engine: Engine, read_timeout_ms: Int, write_timeout_ms: Int) -> Int!:
+    if read_timeout_ms > 0:
+        tcp.set_timeout(fd, read_timeout_ms)
+    in_buf := bytes.buffer_with_capacity(MIN_READ_CHUNK)
+    out_buf := bytes.buffer_with_capacity(MIN_READ_CHUNK)
+    defer in_buf.free()
+    defer out_buf.free()
+    mut chunk_size := MIN_READ_CHUNK
+    while true:
+        chunk := tcp_read_bytes(fd, chunk_size)!
+        clen := chunk.len()
+        if clen == 0:
+            return 0
+        # Grow read chunk when a pipeline fills it; drop back down on small P=1 requests.
+        if clen == chunk_size and chunk_size < MAX_READ_CHUNK:
+            chunk_size = MAX_READ_CHUNK
+        elif clen < MIN_READ_CHUNK / 2 and chunk_size > MIN_READ_CHUNK:
+            chunk_size = MIN_READ_CHUNK
+
+        mut work := chunk
+        mut wlen := clen
+        if in_buf.len() > 0:
+            if in_buf.len() + clen > MAX_CONN_READ_BUF:
+                resp.write_error(out_buf, "ERR max client input buffer exceeded")
+                flush_out(fd, out_buf, write_timeout_ms)
+                return 0
+            in_buf.write(chunk) catch 0
+            work = in_buf.bytes()
+            wlen = work.len()
+            in_buf.clear()
+
+        consumed := process_buffer(engine, work, wlen, out_buf)
+        if not flush_out(fd, out_buf, write_timeout_ms):
+            return 0
+        if consumed < 0:
+            return 0
+        if consumed < wlen:
+            if wlen - consumed > MAX_CONN_READ_BUF:
+                return 0
+            if not in_buf.write_range(work, consumed, wlen - consumed):
+                return 0
+    return 0
+
+fn serve_client(fd: Int, engine: Engine, active: AtomicInt, read_timeout_ms: Int, write_timeout_ms: Int) -> Int:
+    defer shutdown.leave()
+    defer active.fetch_sub(1)
+    defer tcp.close(fd)
+    serve_client_loop(fd, engine, read_timeout_ms, write_timeout_ms) catch 0
+    return 0
+
+fn run_expiry_loop(engine: Engine) -> Int:
+    while not shutdown.wait_requested(EXPIRY_TICK_MS):
+        engine.expire_tick()
+    return 0
+
+# Start the Ember TCP server on `cfg.host:cfg.port` and serve until graceful shutdown.
+pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
+    engine := eng.new_engine(cfg.shards, cfg.max_memory, cfg.eviction)
+    listener := tcp.listen(cfg.host, cfg.port)!
+    shutdown.register_listener(listener)
+    defer shutdown.close_listener(listener)
+    active := AtomicInt(0)
+    spawn run_expiry_loop(engine)
+    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory}")
+    mut failures := 0
+    while not shutdown.requested():
+        accepted := tcp.accept(listener)
+        if accepted.is_err:
+            if shutdown.requested():
+                break
+            failures += 1
+            tcp.back_off_after_accept_failure(failures, accepted.err)!
+            continue
+        failures = 0
+        client_fd := accepted.ok
+        prev := active.fetch_add(1)
+        if cfg.max_clients > 0 and prev >= cfg.max_clients:
+            active.fetch_sub(1)
+            tcp.write_all(client_fd, "-ERR max number of clients reached\r\n") catch 0
+            tcp.close(client_fd)
+            continue
+        shutdown.enter()
+        spawn serve_client(client_fd, engine, active, cfg.read_timeout_ms, cfg.write_timeout_ms)
+    shutdown.close_listener(listener)
+    shutdown.drain_default()
+    return 0
+
+test "process_buffer handles pipelined hot path, general commands, partial frames, and QUIT":
+    engine := eng.new_engine(4, 0, EvictionPolicy.NoEviction)
+    out := bytes.buffer_with_capacity(512)
+    defer out.free()
+    wire := bytes.from_string_utf8(
+        "*1\r\n$4\r\nPING\r\n" +
+        "*3\r\n$3\r\nSET\r\n$1\r\na\r\n$3\r\n100\r\n" +
+        "*2\r\n$4\r\nINCR\r\n$1\r\na\r\n" +
+        "*2\r\n$3\r\nGET\r\n$1\r\na\r\n" +
+        "*2\r\n$3\r\nGET\r\n$4\r\nmiss\r\n" +
+        "ECHO hi\r\n" +
+        "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$2\r\nxy\r\n"
+    )
+    # Feed a truncated prefix first to verify partial-frame handling.
+    cut := wire.len() - 4
+    used1 := process_buffer(engine, wire, cut, out)
+    assert(used1 > 0 and used1 < cut)
+    rest := wire.slice(used1, wire.len())
+    used2 := process_buffer(engine, rest, rest.len(), out)
+    assert_eq(used2, rest.len())
+    assert_eq(out.string(), "+PONG\r\n+OK\r\n:101\r\n$3\r\n101\r\n_\r\n$2\r\nhi\r\n+OK\r\n")
+    out.clear()
+    quit_res := process_buffer(engine, bytes.from_string_utf8("QUIT\r\n"), 6, out)
+    assert_eq(quit_res, -2)
+    assert_eq(out.string(), "+OK\r\n")
+
+fn accept_one_for_test(listener: Int, engine: Engine, active: AtomicInt) -> Int:
+    cfd := tcp.accept(listener) catch -1
+    if cfd > 0:
+        shutdown.enter()
+        serve_client(cfd, engine, active, 5000, 5000)
+    return 0
+
+test "tcp server serves pipelined clients and shuts down cleanly":
+    shutdown.reset()
+    engine := eng.new_engine(4, 0, EvictionPolicy.NoEviction)
+    mut port := 23790
+    mut listener := -1
+    for p in 23790..23850:
+        l := tcp.listen("127.0.0.1", p) catch:
+            continue
+        listener = l
+        port = p
+        break
+    assert(listener > 0)
+    shutdown.register_listener(listener)
+    active := AtomicInt(0)
+
+    # Accept one client in a background task.
+    srv := spawn accept_one_for_test(listener, engine, active)
+
+    cli := tcp.connect("127.0.0.1", port)!
+    defer tcp.close(cli)
+    tcp.set_timeout(cli, 5000)
+    tcp.write_all(cli, "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n*1\r\n$4\r\nQUIT\r\n")!
+    reply := tcp_read_bytes(cli, 4096)!
+    assert_eq(bytes.to_string_utf8(reply)!, "+OK\r\n$3\r\nbar\r\n+OK\r\n")
+    await srv
+    shutdown.close_listener(listener)
+    shutdown.reset()
