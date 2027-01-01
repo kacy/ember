@@ -1,0 +1,253 @@
+# Double-ended ring buffer backing Redis List keys.
+#
+# Provides O(1) amortized LPUSH/RPUSH/LPOP/RPOP/LINDEX/LSET/LLEN with exact
+# O(1) payload byte tracking and zero reference cycles.
+
+import bitmap as bitmap
+import std.bytes as bytes
+
+# Estimated fixed per-element overhead in a ring-buffer list.
+pub LIST_ELEM_OVERHEAD := 16
+
+# Base memory overhead for a list value.
+pub LIST_BASE_OVERHEAD := 48
+
+# Double-ended list stored as a power-of-two circular buffer.
+pub struct ListValue:
+    mut slots: List[Bytes]
+    mut head: Int
+    mut count: Int
+    mut payload_bytes: Int
+
+# Create a new empty `ListValue`.
+pub fn new_list() -> ListValue:
+    return ListValue(slots: [], head: 0, count: 0, payload_bytes: 0)
+
+impl ListValue:
+    # Number of elements in the list.
+    pub fn len() -> Int:
+        return self.count
+
+    # True when the list holds zero elements.
+    pub fn is_empty() -> Bool:
+        return self.count == 0
+
+    # Estimated total memory usage in bytes.
+    pub fn memory_usage() -> Int:
+        return LIST_BASE_OVERHEAD + self.payload_bytes + self.count * LIST_ELEM_OVERHEAD
+
+    fn grow():
+        old_cap := self.slots.len()
+        new_cap := if old_cap == 0: 8 else: old_cap * 2
+        mut next: List[Bytes] := []
+        empty := bytes.empty()
+        for i in 0..self.count:
+            idx := bit_and(self.head + i, old_cap - 1)
+            next.push(self.slots[idx])
+        for _ in self.count..new_cap:
+            next.push(empty)
+        self.slots = next
+        self.head = 0
+
+    fn phys(logical: Int) -> Int:
+        return bit_and(self.head + logical, self.slots.len() - 1)
+
+    # Push `val` onto the left (head) of the list.
+    pub fn push_front(val: Bytes):
+        if self.count == self.slots.len():
+            self.grow()
+        mask := self.slots.len() - 1
+        self.head = bit_and(self.head - 1, mask)
+        self.slots[self.head] = val
+        self.count += 1
+        self.payload_bytes += val.len()
+
+    # Push `val` onto the right (tail) of the list.
+    pub fn push_back(val: Bytes):
+        if self.count == self.slots.len():
+            self.grow()
+        idx := self.phys(self.count)
+        self.slots[idx] = val
+        self.count += 1
+        self.payload_bytes += val.len()
+
+    # Pop and return the leftmost element, or `none` if empty.
+    pub fn pop_front() -> Bytes?:
+        if self.count == 0:
+            return none
+        val := self.slots[self.head]
+        self.slots[self.head] = bytes.empty()
+        self.head = bit_and(self.head + 1, self.slots.len() - 1)
+        self.count -= 1
+        self.payload_bytes -= val.len()
+        return val
+
+    # Pop and return the rightmost element, or `none` if empty.
+    pub fn pop_back() -> Bytes?:
+        if self.count == 0:
+            return none
+        idx := self.phys(self.count - 1)
+        val := self.slots[idx]
+        self.slots[idx] = bytes.empty()
+        self.count -= 1
+        self.payload_bytes -= val.len()
+        return val
+
+    # Return element at Redis index `index` (negative counts from tail), or `none`.
+    pub fn index(index: Int) -> Bytes?:
+        pos := if index < 0: self.count + index else: index
+        if pos < 0 or pos >= self.count:
+            return none
+        return self.slots[self.phys(pos)]
+
+    # Replace element at Redis index `index`. Returns false if out of range.
+    pub fn set_index(index: Int, val: Bytes) -> Bool:
+        pos := if index < 0: self.count + index else: index
+        if pos < 0 or pos >= self.count:
+            return false
+        slot := self.phys(pos)
+        old_len := self.slots[slot].len()
+        self.slots[slot] = val
+        self.payload_bytes = self.payload_bytes - old_len + val.len()
+        return true
+
+    # Return elements in inclusive Redis range `[start, stop]`.
+    pub fn range(start: Int, stop: Int) -> List[Bytes]:
+        (s, e) := bitmap.normalize_range(start, stop, self.count)
+        if s > e:
+            return []
+        mut out: List[Bytes] := []
+        for i in s..=e:
+            out.push(self.slots[self.phys(i)])
+        return out
+
+    # Trim the list in place to inclusive Redis range `[start, stop]`.
+    pub fn trim(start: Int, stop: Int):
+        (s, e) := bitmap.normalize_range(start, stop, self.count)
+        if s > e:
+            self.slots.clear()
+            self.head = 0
+            self.count = 0
+            self.payload_bytes = 0
+            return
+        empty := bytes.empty()
+        for _ in 0..s:
+            old := self.slots[self.head]
+            self.slots[self.head] = empty
+            self.head = bit_and(self.head + 1, self.slots.len() - 1)
+            self.count -= 1
+            self.payload_bytes -= old.len()
+        keep := e - s + 1
+        while self.count > keep:
+            idx := self.phys(self.count - 1)
+            old := self.slots[idx]
+            self.slots[idx] = empty
+            self.count -= 1
+            self.payload_bytes -= old.len()
+
+    # Remove up to `abs(count)` occurrences equal to `target` (count>0 from head,
+    # count<0 from tail, count==0 all). Returns number of removed elements.
+    pub fn remove(count: Int, target: Bytes) -> Int:
+        if self.count == 0:
+            return 0
+        mut items := self.range(0, self.count - 1)
+        mut removed := 0
+        mut kept: List[Bytes] := []
+        if count >= 0:
+            limit := count
+            for item in items:
+                if (limit == 0 or removed < limit) and bytes.eq(item, target):
+                    removed += 1
+                else:
+                    kept.push(item)
+        else:
+            limit := 0 - count
+            mut i := items.len() - 1
+            while i >= 0:
+                item := items[i]
+                if removed < limit and bytes.eq(item, target):
+                    removed += 1
+                else:
+                    kept.push(item)
+                i -= 1
+            kept.reverse()
+        if removed == 0:
+            return 0
+        self.slots.clear()
+        self.head = 0
+        self.count = 0
+        self.payload_bytes = 0
+        for item in kept:
+            self.push_back(item)
+        return removed
+
+    # Return indices of elements matching `target` honoring Redis LPOS rank/count/maxlen.
+    pub fn positions(target: Bytes, rank: Int, max_matches: Int, maxlen: Int) -> List[Int]:
+        mut out: List[Int] := []
+        if self.count == 0 or rank == 0:
+            return out
+        from_tail := rank < 0
+        mut skip := (if from_tail: 0 - rank else: rank) - 1
+        mut inspected := 0
+        mut i := if from_tail: self.count - 1 else: 0
+        while i >= 0 and i < self.count:
+            if maxlen > 0 and inspected >= maxlen:
+                break
+            inspected += 1
+            if bytes.eq(self.slots[self.phys(i)], target):
+                if skip > 0:
+                    skip -= 1
+                else:
+                    out.push(i)
+                    if max_matches > 0 and out.len() >= max_matches:
+                        break
+            i = if from_tail: i - 1 else: i + 1
+        return out
+
+    # Insert `val` before or after the first occurrence of `pivot`.
+    # Returns new length, or `-1` if `pivot` was not found.
+    pub fn insert_relative(before: Bool, pivot: Bytes, val: Bytes) -> Int:
+        mut found := -1
+        for i in 0..self.count:
+            if bytes.eq(self.slots[self.phys(i)], pivot):
+                found = i
+                break
+        if found < 0:
+            return -1
+        items := self.range(0, self.count - 1)
+        pos := if before: found else: found + 1
+        self.slots.clear()
+        self.head = 0
+        self.count = 0
+        self.payload_bytes = 0
+        for item, i in items:
+            if i == pos:
+                self.push_back(val)
+            self.push_back(item)
+        if pos == items.len():
+            self.push_back(val)
+        return self.count
+
+    # Deep-copy this list (for COPY command).
+    pub fn clone() -> ListValue:
+        copy := new_list()
+        for i in 0..self.count:
+            copy.push_back(self.slots[self.phys(i)])
+        return copy
+
+test "list ring buffer handles push, pop, growth, trim, rem, pos, and insert":
+    lv := new_list()
+    for i in 0..20:
+        lv.push_back(bytes.from_string_utf8("v{i}"))
+    lv.push_front(bytes.from_string_utf8("head"))
+    assert_eq(lv.len(), 21)
+    assert(bytes.eq(lv.index(0).value(), bytes.from_string_utf8("head")))
+    assert(bytes.eq(lv.index(-1).value(), bytes.from_string_utf8("v19")))
+    assert(bytes.eq(lv.pop_front().value(), bytes.from_string_utf8("head")))
+    assert(bytes.eq(lv.pop_back().value(), bytes.from_string_utf8("v19")))
+    lv.trim(0, 3)
+    assert_eq(lv.len(), 4)
+    assert_eq(lv.insert_relative(true, bytes.from_string_utf8("v2"), bytes.from_string_utf8("x")), 5)
+    assert_eq(lv.positions(bytes.from_string_utf8("x"), 1, 1, 0), [2])
+    assert_eq(lv.remove(1, bytes.from_string_utf8("x")), 1)
+    assert_eq(lv.len(), 4)

@@ -1,0 +1,224 @@
+# Redis-compatible bitmap operations over `Bytes` (big-endian bit order).
+#
+# Bit 0 is the most significant bit of byte 0 (`byte = offset / 8`,
+# `bit_pos = 7 - (offset % 8)`). Uses a static 256-entry popcount lookup table.
+
+import std.bytes as bytes
+
+# Largest bitmap byte length allowed by Redis / Ember (512 MiB).
+pub MAX_BITMAP_BYTES := 536870912
+
+# Largest bit offset allowed by SETBIT (2^32 - 1).
+pub MAX_BIT_OFFSET := 4294967295
+
+# Precomputed popcount table for every byte value 0..255.
+POPCNT: Array[UInt8, 256] := [
+    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
+    4, 5, 5, 6, 5, 6, 6, 7, 5, 6, 6, 7, 6, 7, 7, 8
+]
+
+# Bitwise operation kind for BITOP.
+pub enum BitOpKind:
+    And
+    Or
+    Xor
+    Not
+
+# Read the bit at `offset` (0 or 1); returns 0 past the end of `data`.
+pub fn get_bit(data: Bytes, offset: Int) -> Int:
+    if offset < 0:
+        return 0
+    byte_idx := offset / 8
+    if byte_idx >= data.len():
+        return 0
+    bit_pos := 7 - (offset % 8)
+    return bit_and(bit_shr(bytes.get(data, byte_idx), bit_pos), 1)
+
+# Return `(new_bytes, old_bit)` after setting bit at `offset` to `bit` (0 or 1).
+pub fn set_bit(data: Bytes, offset: Int, bit: Int) -> (Bytes, Int)!:
+    if offset < 0 or offset > MAX_BIT_OFFSET:
+        fail "ERR bit offset is not an integer or out of range"
+    byte_idx := offset / 8
+    bit_pos := 7 - (offset % 8)
+    mask := bit_shl(1, bit_pos)
+    old_len := data.len()
+    old_bit := if byte_idx < old_len: bit_and(bit_shr(bytes.get(data, byte_idx), bit_pos), 1) else: 0
+    new_len := max(old_len, byte_idx + 1)
+    if new_len > MAX_BITMAP_BYTES:
+        fail "ERR string exceeds maximum allowed size (512MB)"
+    arr := bytes.array_with_capacity(new_len)
+    if old_len > 0:
+        arr.write(data)!
+    for _ in old_len..new_len:
+        arr.push(0)!
+    cur := arr.get(byte_idx)
+    updated := if bit == 1: bit_or(cur, mask) else: bit_and(cur, bit_xor(mask, 255))
+    arr.set(byte_idx, updated)
+    return (arr.bytes(), old_bit)
+
+# Normalize inclusive `[start, end]` against `total` (supports negative indices).
+# Returns `(s, e)` with `s > e` when the range is empty.
+pub fn normalize_range(start: Int, end: Int, total: Int) -> (Int, Int):
+    if total <= 0:
+        return (1, 0)
+    mut s := if start < 0: total + start else: start
+    mut e := if end < 0: total + end else: end
+    if s < 0:
+        s = 0
+    if e >= total:
+        e = total - 1
+    if s > e or s >= total or e < 0:
+        return (1, 0)
+    return (s, e)
+
+# Count set bits across `data` within optional `[start, end]` in bytes (`is_bit=false`) or bits (`is_bit=true`).
+pub fn bit_count(data: Bytes, has_range: Bool, start: Int, end: Int, is_bit: Bool) -> Int:
+    n := data.len()
+    if n == 0:
+        return 0
+    if not has_range:
+        mut total := 0
+        for i in 0..n:
+            total += POPCNT[bytes.get(data, i)].to_int()
+        return total
+    if not is_bit:
+        (s, e) := normalize_range(start, end, n)
+        if s > e:
+            return 0
+        mut total := 0
+        for i in s..=e:
+            total += POPCNT[bytes.get(data, i)].to_int()
+        return total
+    (sb, eb) := normalize_range(start, end, n * 8)
+    if sb > eb:
+        return 0
+    first_byte := sb / 8
+    last_byte := eb / 8
+    first_shift := sb % 8
+    last_keep := (eb % 8) + 1
+    if first_byte == last_byte:
+        top_mask := bit_shr(255, first_shift)
+        bot_mask := bit_and(bit_shl(255, 8 - last_keep), 255)
+        masked := bit_and(bytes.get(data, first_byte), bit_and(top_mask, bot_mask))
+        return POPCNT[masked].to_int()
+    mut total := POPCNT[bit_and(bytes.get(data, first_byte), bit_shr(255, first_shift))].to_int()
+    for i in (first_byte + 1)..last_byte:
+        total += POPCNT[bytes.get(data, i)].to_int()
+    bot_mask := bit_and(bit_shl(255, 8 - last_keep), 255)
+    total += POPCNT[bit_and(bytes.get(data, last_byte), bot_mask)].to_int()
+    return total
+
+fn first_set_bit_in_byte(b: Int) -> Int:
+    mut mask := 128
+    for i in 0..8:
+        if bit_and(b, mask) != 0:
+            return i
+        mask = bit_shr(mask, 1)
+    return -1
+
+# Find the position of the first `bit` (0 or 1) in `data`, honoring Redis explicit-end rules.
+pub fn bit_pos(data: Bytes, bit: Int, has_range: Bool, start: Int, end: Int, is_bit: Bool, explicit_end: Bool) -> Int:
+    n := data.len()
+    if n == 0:
+        return -1
+    if has_range and is_bit:
+        (sb, eb) := normalize_range(start, end, n * 8)
+        if sb > eb:
+            return -1
+        for pos in sb..=eb:
+            if get_bit(data, pos) == bit:
+                return pos
+        return -1
+    mut s := 0
+    mut e := n - 1
+    if has_range:
+        (ns, ne) := normalize_range(start, end, n)
+        if ns > ne:
+            return -1
+        s = ns
+        e = ne
+    for i in s..=e:
+        raw := bytes.get(data, i)
+        probe := if bit == 1: raw else: bit_xor(raw, 255)
+        if probe != 0:
+            return i * 8 + first_set_bit_in_byte(probe)
+    if bit == 0 and not explicit_end:
+        return n * 8
+    return -1
+
+# Compute bitwise `op` across `sources`, returning the resulting `Bytes`.
+pub fn bit_op(op: BitOpKind, sources: List[Bytes]) -> Bytes!:
+    if sources.is_empty():
+        return bytes.empty()
+    mut max_len := 0
+    for src in sources:
+        if src.len() > max_len:
+            max_len = src.len()
+    if max_len == 0:
+        return bytes.empty()
+    out := bytes.buffer_with_capacity(max_len)
+    defer out.free()
+    match op:
+        BitOpKind.Not =>
+            src := sources[0]
+            for i in 0..max_len:
+                out.write_byte(bit_xor(bytes.get(src, i), 255))!
+        BitOpKind.And =>
+            for i in 0..max_len:
+                mut acc := 255
+                for src in sources:
+                    b := if i < src.len(): bytes.get(src, i) else: 0
+                    acc = bit_and(acc, b)
+                out.write_byte(acc)!
+        BitOpKind.Or =>
+            for i in 0..max_len:
+                mut acc := 0
+                for src in sources:
+                    if i < src.len():
+                        acc = bit_or(acc, bytes.get(src, i))
+                out.write_byte(acc)!
+        BitOpKind.Xor =>
+            for i in 0..max_len:
+                mut acc := 0
+                for src in sources:
+                    if i < src.len():
+                        acc = bit_xor(acc, bytes.get(src, i))
+                out.write_byte(acc)!
+    return out.take_bytes()
+
+test "bitmap get_bit, set_bit, bit_count, bit_pos, and bit_op match Redis":
+    (b1, old1) := set_bit(bytes.empty(), 7, 1)!
+    assert_eq(old1, 0)
+    assert_eq(get_bit(b1, 7), 1)
+    assert_eq(get_bit(b1, 6), 0)
+    (b2, old2) := set_bit(b1, 10, 1)!
+    assert_eq(old2, 0)
+    assert_eq(b2.len(), 2)
+    assert_eq(bit_count(b2, false, 0, -1, false), 2)
+    assert_eq(bit_count(b2, true, 7, 10, true), 2)
+    assert_eq(bit_count(b2, true, 8, 9, true), 0)
+    assert_eq(bit_pos(b2, 1, false, 0, -1, false, false), 7)
+    assert_eq(bit_pos(b2, 0, false, 0, -1, false, false), 0)
+    # Use set_bit to build 0xFF cleanly without hex string escapes.
+    mut ff := bytes.empty()
+    for i in 0..8:
+        (next_ff, _) := set_bit(ff, i, 1)!
+        ff = next_ff
+    assert_eq(bit_pos(ff, 0, false, 0, -1, false, false), 8)
+    assert_eq(bit_pos(ff, 0, true, 0, -1, false, true), -1)
+    xored := bit_op(BitOpKind.Xor, [b1, ff])!
+    assert_eq(bit_count(xored, false, 0, -1, false), 7)

@@ -1,0 +1,210 @@
+# Hash collection backing Redis Hash keys (`HSET`, `HGET`, `HDEL`, `HSCAN`, etc.).
+#
+# Uses Pith's SSO Swiss `Map[Bytes, Bytes]` plus an O(1) swap-remove key list
+# for O(1) `HRANDFIELD` and cursor-based `HSCAN`, with exact O(1) memory tracking.
+
+import glob as glob
+import resp as resp
+import std.bytes as bytes
+import std.rand as rand
+
+# Per-field overhead estimate for a Hash entry.
+pub HASH_FIELD_OVERHEAD := 64
+
+# Base memory overhead for a HashValue.
+pub HASH_BASE_OVERHEAD := 64
+
+# Format a finite float cleanly without `-0` or unnecessary `.0` suffix.
+pub fn format_float(val: Float) -> String:
+    if val == 0.0:
+        return "0"
+    if val == floor(val) and val >= -9007199254740992.0 and val <= 9007199254740992.0:
+        return val.to_int().to_string()
+    return val.to_string()
+
+# Return true when `x` is finite (neither NaN nor +/-Inf).
+pub fn is_finite(x: Float) -> Bool:
+    return x == x and (x - x) == 0.0
+
+# Redis Hash data structure with O(1) field ops, random sampling, and scan.
+pub struct HashValue:
+    fields: Map[Bytes, Bytes]
+    keys: List[Bytes]
+    key_pos: Map[Bytes, Int]
+    mut payload_bytes: Int
+
+# Create a new empty `HashValue`.
+pub fn new_hash() -> HashValue:
+    return HashValue(fields: {}, keys: [], key_pos: {}, payload_bytes: 0)
+
+impl HashValue:
+    # Number of fields in the hash.
+    pub fn len() -> Int:
+        return self.fields.len()
+
+    # True when the hash has zero fields.
+    pub fn is_empty() -> Bool:
+        return self.fields.len() == 0
+
+    # Estimated total memory usage in bytes.
+    pub fn memory_usage() -> Int:
+        return HASH_BASE_OVERHEAD + self.payload_bytes + self.fields.len() * HASH_FIELD_OVERHEAD
+
+    # Set `field` to `val`. Returns `true` if `field` was newly added, `false` if updated.
+    pub fn set(field: Bytes, val: Bytes) -> Bool:
+        if let old = self.fields.get(field):
+            self.payload_bytes = self.payload_bytes - old.len() + val.len()
+            self.fields[field] = val
+            return false
+        idx := self.keys.len()
+        self.keys.push(field)
+        self.key_pos[field] = idx
+        self.fields[field] = val
+        self.payload_bytes += field.len() + val.len()
+        return true
+
+    # Set `field` only if absent (`HSETNX`). Returns true if added.
+    pub fn set_nx(field: Bytes, val: Bytes) -> Bool:
+        if self.fields.contains_key(field):
+            return false
+        return self.set(field, val)
+
+    # Retrieve the value stored at `field`, or `none`.
+    pub fn get(field: Bytes) -> Bytes?:
+        return self.fields.get(field)
+
+    # Return true if `field` exists in the hash.
+    pub fn exists(field: Bytes) -> Bool:
+        return self.fields.contains_key(field)
+
+    # Remove `field`. Returns true if it existed.
+    pub fn remove(field: Bytes) -> Bool:
+        if let old = self.fields.pop(field):
+            self.payload_bytes -= field.len() + old.len()
+            if let idx = self.key_pos.pop(field):
+                last := self.keys.len() - 1
+                if idx < last:
+                    moved := self.keys[last]
+                    self.keys[idx] = moved
+                    self.key_pos[moved] = idx
+                self.keys.pop()
+            return true
+        return false
+
+    # Increment integer field by `delta` with overflow checking.
+    pub fn incr_by(field: Bytes, delta: Int) -> Int!:
+        mut cur := 0
+        if let raw = self.fields.get(field):
+            cur = resp.parse_i64_bytes(raw, 0, raw.len()) catch:
+                fail "ERR hash value is not an integer"
+        if delta > 0 and cur > 9223372036854775807 - delta:
+            fail "ERR increment or decrement would overflow"
+        if delta < 0 and cur < (-9223372036854775807 - 1) - delta:
+            fail "ERR increment or decrement would overflow"
+        next_val := cur + delta
+        self.set(field, bytes.from_string_utf8(next_val.to_string()))
+        return next_val
+
+    # Increment floating-point field by `delta`, rejecting NaN/Infinity.
+    pub fn incr_by_float(field: Bytes, delta: Float) -> String!:
+        mut cur := 0.0
+        if let raw = self.fields.get(field):
+            text := bytes.to_string_utf8(raw) catch:
+                fail "ERR hash value is not a float"
+            cur = parse_float(text.trim()) catch:
+                fail "ERR hash value is not a float"
+            if not is_finite(cur):
+                fail "ERR hash value is not a float"
+        next_val := cur + delta
+        if not is_finite(next_val):
+            fail "ERR increment would produce NaN or Infinity"
+        formatted := format_float(next_val)
+        self.set(field, bytes.from_string_utf8(formatted))
+        return formatted
+
+    # Return all field names in compact storage order.
+    pub fn all_keys() -> List[Bytes]:
+        return self.keys.copy()
+
+    # Return all field values.
+    pub fn all_vals() -> List[Bytes]:
+        mut out: List[Bytes] := []
+        for k in self.keys:
+            if let v = self.fields.get(k):
+                out.push(v)
+        return out
+
+    # Return interleaved `[field, value, ...]` pairs.
+    pub fn all_pairs() -> List[Bytes]:
+        mut out: List[Bytes] := []
+        for k in self.keys:
+            if let v = self.fields.get(k):
+                out.push(k)
+                out.push(v)
+        return out
+
+    # Cursor-based HSCAN returning `(next_cursor, [field, val, ...])`.
+    pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+        target := if count <= 0: 10 else: count
+        n := self.keys.len()
+        mut pos := if cursor <= 0 or cursor > n: n else: cursor
+        mut out: List[Bytes] := []
+        mut matched := 0
+        while pos > 0 and matched < target:
+            pos -= 1
+            k := self.keys[pos]
+            mut ok := true
+            if let pat = pattern:
+                ok = glob.glob_match(pat, k)
+            if ok:
+                if let v = self.fields.get(k):
+                    out.push(k)
+                    out.push(v)
+                    matched += 1
+        return (pos, out)
+
+    # Return random fields (count > 0 distinct, count < 0 with replacement).
+    pub fn rand_fields(count: Int) -> List[Bytes]:
+        n := self.keys.len()
+        if n == 0 or count == 0:
+            return []
+        mut out: List[Bytes] := []
+        if count < 0:
+            reps := 0 - count
+            for _ in 0..reps:
+                out.push(self.keys[rand.int(0, n - 1)])
+            return out
+        want := min(count, n)
+        if want == n:
+            return self.keys.copy()
+        mut picked: Set[Int] := {}
+        while out.len() < want:
+            idx := rand.int(0, n - 1)
+            if not picked.contains(idx):
+                picked.add(idx)
+                out.push(self.keys[idx])
+        return out
+
+    # Deep-copy this hash (for COPY command).
+    pub fn clone() -> HashValue:
+        copy := new_hash()
+        for k in self.keys:
+            if let v = self.fields.get(k):
+                copy.set(k, v)
+        return copy
+
+test "hash supports set, get, del, incr, incr_float, scan, and rand_fields":
+    h := new_hash()
+    f1 := bytes.from_string_utf8("name")
+    f2 := bytes.from_string_utf8("score")
+    assert(h.set(f1, bytes.from_string_utf8("ada")))
+    assert(not h.set(f1, bytes.from_string_utf8("grace")))
+    assert(bytes.eq(h.get(f1).value(), bytes.from_string_utf8("grace")))
+    assert_eq(h.incr_by(f2, 10)!, 10)
+    assert_eq(h.incr_by_float(f2, 0.5)!, "10.5")
+    (cur, pairs) := h.scan(0, 10, none)
+    assert_eq(cur, 0)
+    assert_eq(pairs.len(), 4)
+    assert_eq(h.rand_fields(2).len(), 2)
+    assert(h.remove(f1))
+    assert_eq(h.len(), 1)

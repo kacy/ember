@@ -1,0 +1,477 @@
+# Augmented index-pool SkipList + hash map backing Redis Sorted Sets (ZSET).
+#
+# Stores nodes in a flat arena (`List[SkipNode]`) indexed by integer IDs so
+# there are zero reference cycles and zero `weak` pointers while preserving
+# O(1) ZSCORE/ZCARD and O(log N) ZADD/ZREM/ZRANK/ZREVRANK/ZRANGE/ZCOUNT/ZPOP.
+
+import bitmap as bitmap
+import glob as glob
+import std.bytes as bytes
+import std.rand as rand
+
+MAX_LEVEL := 16
+
+# Per-member memory overhead estimate for a SortedSet entry.
+pub ZSET_MEMBER_OVERHEAD := 112
+
+# Base memory overhead for a SortedSet.
+pub ZSET_BASE_OVERHEAD := 96
+
+# Flags modifying ZADD behavior.
+pub struct ZAddFlags:
+    pub nx: Bool
+    pub xx: Bool
+    pub gt: Bool
+    pub lt: Bool
+    pub ch: Bool
+
+# Default ZADD flags (unconditional upsert, returning newly-added count).
+pub fn default_zadd_flags() -> ZAddFlags:
+    return ZAddFlags(nx: false, xx: false, gt: false, lt: false, ch: false)
+
+# Inclusive/exclusive score bound for ZRANGEBYSCORE / ZCOUNT / ZREMRANGEBYSCORE.
+pub enum ScoreBound:
+    NegInf
+    PosInf
+    Inclusive(Float)
+    Exclusive(Float)
+
+# A single `(member, score)` entry returned by range/pop/scan queries.
+pub struct ScoredMember:
+    pub member: Bytes
+    pub score: Float
+
+# Lexicographic unsigned byte comparison: <0 if a<b, 0 if a==b, >0 if a>b.
+pub fn cmp_bytes(a: Bytes, b: Bytes) -> Int:
+    al := a.len()
+    bl := b.len()
+    limit := min(al, bl)
+    for i in 0..limit:
+        ba := bytes.get(a, i)
+        bb := bytes.get(b, i)
+        if ba != bb:
+            return ba - bb
+    return al - bl
+
+# Total order on `(score, member)`: true iff `(s1, m1) < (s2, m2)`.
+fn order_lt(s1: Float, m1: Bytes, s2: Float, m2: Bytes) -> Bool:
+    if s1 < s2:
+        return true
+    if s1 > s2:
+        return false
+    return cmp_bytes(m1, m2) < 0
+
+# Check if `score` satisfies the lower bound `min_b`.
+fn matches_min(score: Float, min_b: ScoreBound) -> Bool:
+    return match min_b:
+        ScoreBound.NegInf => true
+        ScoreBound.PosInf => false
+        ScoreBound.Inclusive(v) => score >= v
+        ScoreBound.Exclusive(v) => score > v
+
+# Check if `score` satisfies the upper bound `max_b`.
+fn matches_max(score: Float, max_b: ScoreBound) -> Bool:
+    return match max_b:
+        ScoreBound.PosInf => true
+        ScoreBound.NegInf => false
+        ScoreBound.Inclusive(v) => score <= v
+        ScoreBound.Exclusive(v) => score < v
+
+struct SkipNode:
+    mut member: Bytes
+    mut score: Float
+    mut backward: Int
+    forward: List[Int]
+    span: List[Int]
+
+fn make_node(member: Bytes, score: Float, levels: Int) -> SkipNode:
+    mut fwd: List[Int] := []
+    mut sp: List[Int] := []
+    for _ in 0..levels:
+        fwd.push(-1)
+        sp.push(0)
+    return SkipNode(member: member, score: score, backward: -1, forward: fwd, span: sp)
+
+fn random_level() -> Int:
+    mut lvl := 1
+    while lvl < MAX_LEVEL and rand.int(0, 3) == 0:
+        lvl += 1
+    return lvl
+
+# Redis Sorted Set backed by a `Map[Bytes, Float]` and an augmented SkipList.
+pub struct SortedSet:
+    scores: Map[Bytes, Float]
+    nodes: List[SkipNode]
+    free_ids: List[Int]
+    mut level: Int
+    mut tail: Int
+    mut count: Int
+    mut payload_bytes: Int
+
+# Create a new empty `SortedSet`.
+pub fn new_zset() -> SortedSet:
+    # Node 0 is the permanent sentinel header with MAX_LEVEL forward links.
+    header := make_node(bytes.empty(), 0.0, MAX_LEVEL)
+    return SortedSet(
+        scores: {},
+        nodes: [header],
+        free_ids: [],
+        level: 1,
+        tail: -1,
+        count: 0,
+        payload_bytes: 0
+    )
+
+impl SortedSet:
+    # Number of members in the sorted set.
+    pub fn len() -> Int:
+        return self.count
+
+    # True when the sorted set is empty.
+    pub fn is_empty() -> Bool:
+        return self.count == 0
+
+    # Estimated total memory usage in bytes.
+    pub fn memory_usage() -> Int:
+        return ZSET_BASE_OVERHEAD + self.payload_bytes + self.count * ZSET_MEMBER_OVERHEAD
+
+    # Return score for `member`, or `none`.
+    pub fn score(member: Bytes) -> Float?:
+        return self.scores.get(member)
+
+    fn alloc_node(member: Bytes, score: Float, lvl: Int) -> Int:
+        if let id = self.free_ids.pop():
+            self.nodes[id] = make_node(member, score, lvl)
+            return id
+        id := self.nodes.len()
+        self.nodes.push(make_node(member, score, lvl))
+        return id
+
+    fn sl_insert(member: Bytes, score: Float):
+        mut update := Array[Int, 16](0)
+        mut rank := Array[Int, 16](0)
+        mut cur := 0
+        mut i := self.level - 1
+        while i >= 0:
+            rank[i] = if i == self.level - 1: 0 else: rank[i + 1]
+            while true:
+                nxt := self.nodes[cur].forward[i]
+                if nxt < 0:
+                    break
+                if order_lt(self.nodes[nxt].score, self.nodes[nxt].member, score, member):
+                    rank[i] += self.nodes[cur].span[i]
+                    cur = nxt
+                else:
+                    break
+            update[i] = cur
+            i -= 1
+        lvl := random_level()
+        if lvl > self.level:
+            for j in self.level..lvl:
+                rank[j] = 0
+                update[j] = 0
+                self.nodes[0].span[j] = self.count
+            self.level = lvl
+        nid := self.alloc_node(member, score, lvl)
+        for j in 0..lvl:
+            u := update[j]
+            self.nodes[nid].forward[j] = self.nodes[u].forward[j]
+            self.nodes[u].forward[j] = nid
+            self.nodes[nid].span[j] = self.nodes[u].span[j] - (rank[0] - rank[j])
+            self.nodes[u].span[j] = (rank[0] - rank[j]) + 1
+        for j in lvl..self.level:
+            self.nodes[update[j]].span[j] += 1
+        self.nodes[nid].backward = if update[0] == 0: -1 else: update[0]
+        next0 := self.nodes[nid].forward[0]
+        if next0 >= 0:
+            self.nodes[next0].backward = nid
+        else:
+            self.tail = nid
+        self.count += 1
+
+    fn sl_delete(member: Bytes, score: Float) -> Bool:
+        mut update := Array[Int, 16](0)
+        mut cur := 0
+        mut i := self.level - 1
+        while i >= 0:
+            while true:
+                nxt := self.nodes[cur].forward[i]
+                if nxt < 0:
+                    break
+                if order_lt(self.nodes[nxt].score, self.nodes[nxt].member, score, member):
+                    cur = nxt
+                else:
+                    break
+            update[i] = cur
+            i -= 1
+        target := self.nodes[cur].forward[0]
+        if target < 0 or self.nodes[target].score != score or not bytes.eq(self.nodes[target].member, member):
+            return false
+        for j in 0..self.level:
+            u := update[j]
+            if self.nodes[u].forward[j] == target:
+                self.nodes[u].span[j] += self.nodes[target].span[j] - 1
+                self.nodes[u].forward[j] = self.nodes[target].forward[j]
+            else:
+                self.nodes[u].span[j] -= 1
+        next0 := self.nodes[target].forward[0]
+        if next0 >= 0:
+            self.nodes[next0].backward = self.nodes[target].backward
+        else:
+            self.tail = self.nodes[target].backward
+        while self.level > 1 and self.nodes[0].forward[self.level - 1] < 0:
+            self.level -= 1
+        self.count -= 1
+        self.nodes[target].member = bytes.empty()
+        self.free_ids.push(target)
+        return true
+
+    # Add or update `member` with `score` according to `flags`.
+    # Returns `1` if newly added, `2` if score updated, `0` if unchanged.
+    pub fn add_with_flags(member: Bytes, score: Float, flags: ZAddFlags) -> Int:
+        if let old_score = self.scores.get(member):
+            if flags.nx:
+                return 0
+            if flags.gt and score <= old_score:
+                return 0
+            if flags.lt and score >= old_score:
+                return 0
+            if score == old_score:
+                return 0
+            self.sl_delete(member, old_score)
+            self.sl_insert(member, score)
+            self.scores[member] = score
+            return 2
+        if flags.xx:
+            return 0
+        self.sl_insert(member, score)
+        self.scores[member] = score
+        self.payload_bytes += member.len()
+        return 1
+
+    # Remove `member`. Returns true if it was present.
+    pub fn remove(member: Bytes) -> Bool:
+        if let old_score = self.scores.pop(member):
+            self.sl_delete(member, old_score)
+            self.payload_bytes -= member.len()
+            return true
+        return false
+
+    # Increment `member`'s score by `delta` (creating it at `delta` if missing).
+    pub fn incr_by(member: Bytes, delta: Float) -> Float!:
+        mut next_score := delta
+        if let old = self.scores.get(member):
+            next_score = old + delta
+            if next_score != next_score:
+                fail "ERR resulting score is not a number (NaN)"
+            self.sl_delete(member, old)
+            self.sl_insert(member, next_score)
+            self.scores[member] = next_score
+            return next_score
+        if next_score != next_score:
+            fail "ERR resulting score is not a number (NaN)"
+        self.sl_insert(member, next_score)
+        self.scores[member] = next_score
+        self.payload_bytes += member.len()
+        return next_score
+
+    # 0-based ascending rank of `member`, or `none` if absent.
+    pub fn rank(member: Bytes) -> Int?:
+        if let sc = self.scores.get(member):
+            mut r := 0
+            mut cur := 0
+            mut i := self.level - 1
+            while i >= 0:
+                while true:
+                    nxt := self.nodes[cur].forward[i]
+                    if nxt < 0:
+                        break
+                    ns := self.nodes[nxt].score
+                    nm := self.nodes[nxt].member
+                    if ns < sc or (ns == sc and cmp_bytes(nm, member) <= 0):
+                        r += self.nodes[cur].span[i]
+                        cur = nxt
+                    else:
+                        break
+                if cur != 0 and bytes.eq(self.nodes[cur].member, member):
+                    return r - 1
+                i -= 1
+        return none
+
+    # 0-based descending rank of `member`, or `none` if absent.
+    pub fn rev_rank(member: Bytes) -> Int?:
+        if let r = self.rank(member):
+            return self.count - 1 - r
+        return none
+
+    # Find node ID at 1-based rank `target_rank` (`1..=count`), or -1.
+    fn node_by_rank(target_rank: Int) -> Int:
+        if target_rank < 1 or target_rank > self.count:
+            return -1
+        mut traversed := 0
+        mut cur := 0
+        mut i := self.level - 1
+        while i >= 0:
+            while self.nodes[cur].forward[i] >= 0 and traversed + self.nodes[cur].span[i] <= target_rank:
+                traversed += self.nodes[cur].span[i]
+                cur = self.nodes[cur].forward[i]
+            if traversed == target_rank:
+                return cur
+            i -= 1
+        return -1
+
+    # Ascending rank range `[start, stop]` (inclusive, supports negative indices).
+    pub fn range_by_rank(start: Int, stop: Int) -> List[ScoredMember]:
+        (s, e) := bitmap.normalize_range(start, stop, self.count)
+        if s > e:
+            return []
+        mut out: List[ScoredMember] := []
+        mut cur := self.node_by_rank(s + 1)
+        mut rem := e - s + 1
+        while cur >= 0 and rem > 0:
+            out.push(ScoredMember(member: self.nodes[cur].member, score: self.nodes[cur].score))
+            cur = self.nodes[cur].forward[0]
+            rem -= 1
+        return out
+
+    # Descending rank range `[start, stop]` (inclusive, supports negative indices).
+    pub fn rev_range_by_rank(start: Int, stop: Int) -> List[ScoredMember]:
+        (s, e) := bitmap.normalize_range(start, stop, self.count)
+        if s > e:
+            return []
+        mut out: List[ScoredMember] := []
+        mut cur := self.node_by_rank(self.count - s)
+        mut rem := e - s + 1
+        while cur >= 0 and rem > 0:
+            out.push(ScoredMember(member: self.nodes[cur].member, score: self.nodes[cur].score))
+            cur = self.nodes[cur].backward
+            rem -= 1
+        return out
+
+    fn first_in_score_range(min_b: ScoreBound) -> Int:
+        mut cur := 0
+        mut i := self.level - 1
+        while i >= 0:
+            while true:
+                nxt := self.nodes[cur].forward[i]
+                if nxt < 0:
+                    break
+                if not matches_min(self.nodes[nxt].score, min_b):
+                    cur = nxt
+                else:
+                    break
+            i -= 1
+        return self.nodes[cur].forward[0]
+
+    # Members with scores in `[min_b, max_b]` in ascending order (optional offset/limit).
+    pub fn range_by_score(min_b: ScoreBound, max_b: ScoreBound, offset: Int, limit: Int) -> List[ScoredMember]:
+        mut out: List[ScoredMember] := []
+        if self.count == 0 or offset < 0 or limit == 0:
+            return out
+        mut cur := self.first_in_score_range(min_b)
+        mut skipped := 0
+        while cur >= 0 and matches_max(self.nodes[cur].score, max_b):
+            if skipped < offset:
+                skipped += 1
+            else:
+                out.push(ScoredMember(member: self.nodes[cur].member, score: self.nodes[cur].score))
+                if limit > 0 and out.len() >= limit:
+                    break
+            cur = self.nodes[cur].forward[0]
+        return out
+
+    # Count members whose scores lie within `[min_b, max_b]`.
+    pub fn count_by_score(min_b: ScoreBound, max_b: ScoreBound) -> Int:
+        if self.count == 0:
+            return 0
+        mut cur := self.first_in_score_range(min_b)
+        mut n := 0
+        while cur >= 0 and matches_max(self.nodes[cur].score, max_b):
+            n += 1
+            cur = self.nodes[cur].forward[0]
+        return n
+
+    # Pop up to `count` lowest-scoring members.
+    pub fn pop_min(count: Int) -> List[ScoredMember]:
+        mut out: List[ScoredMember] := []
+        if count <= 0:
+            return out
+        for _ in 0..count:
+            first := self.nodes[0].forward[0]
+            if first < 0:
+                break
+            m := self.nodes[first].member
+            sc := self.nodes[first].score
+            self.remove(m)
+            out.push(ScoredMember(member: m, score: sc))
+        return out
+
+    # Pop up to `count` highest-scoring members.
+    pub fn pop_max(count: Int) -> List[ScoredMember]:
+        mut out: List[ScoredMember] := []
+        if count <= 0:
+            return out
+        for _ in 0..count:
+            if self.tail < 0:
+                break
+            m := self.nodes[self.tail].member
+            sc := self.nodes[self.tail].score
+            self.remove(m)
+            out.push(ScoredMember(member: m, score: sc))
+        return out
+
+    # Cursor-based ZSCAN returning `(next_cursor, items)`.
+    pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[ScoredMember]):
+        target := if count <= 0: 10 else: count
+        start := if cursor < 0: 0 else: cursor
+        if start >= self.count:
+            return (0, [])
+        mut out: List[ScoredMember] := []
+        mut pos := start
+        mut cur := self.node_by_rank(start + 1)
+        while cur >= 0 and out.len() < target:
+            pos += 1
+            m := self.nodes[cur].member
+            mut ok := true
+            if let pat = pattern:
+                ok = glob.glob_match(pat, m)
+            if ok:
+                out.push(ScoredMember(member: m, score: self.nodes[cur].score))
+            cur = self.nodes[cur].forward[0]
+        next_cur := if pos >= self.count: 0 else: pos
+        return (next_cur, out)
+
+    # Deep-copy this sorted set (for COPY command).
+    pub fn clone() -> SortedSet:
+        copy := new_zset()
+        flags := default_zadd_flags()
+        mut cur := self.nodes[0].forward[0]
+        while cur >= 0:
+            copy.add_with_flags(self.nodes[cur].member, self.nodes[cur].score, flags)
+            cur = self.nodes[cur].forward[0]
+        return copy
+
+test "sorted set maintains exact rank, score order, tie-breaking, pop, and scan":
+    zs := new_zset()
+    f := default_zadd_flags()
+    assert_eq(zs.add_with_flags(bytes.from_string_utf8("c"), 2.0, f), 1)
+    assert_eq(zs.add_with_flags(bytes.from_string_utf8("a"), 1.0, f), 1)
+    assert_eq(zs.add_with_flags(bytes.from_string_utf8("b"), 1.0, f), 1)
+    assert_eq(zs.add_with_flags(bytes.from_string_utf8("d"), 3.0, f), 1)
+    assert_eq(zs.rank(bytes.from_string_utf8("a")).value(), 0)
+    assert_eq(zs.rank(bytes.from_string_utf8("b")).value(), 1)
+    assert_eq(zs.rev_rank(bytes.from_string_utf8("d")).value(), 0)
+    rng := zs.range_by_rank(0, -1)
+    assert_eq(rng.len(), 4)
+    assert(bytes.eq(rng[0].member, bytes.from_string_utf8("a")))
+    assert(bytes.eq(rng[1].member, bytes.from_string_utf8("b")))
+    assert(bytes.eq(rng[3].member, bytes.from_string_utf8("d")))
+    assert_eq(zs.count_by_score(ScoreBound.Inclusive(1.0), ScoreBound.Exclusive(3.0)), 3)
+    assert_eq(zs.incr_by(bytes.from_string_utf8("a"), 10.0)!, 11.0)
+    assert_eq(zs.rev_rank(bytes.from_string_utf8("a")).value(), 0)
+    top := zs.pop_max(1)
+    assert_eq(top.len(), 1)
+    assert(bytes.eq(top[0].member, bytes.from_string_utf8("a")))
+    low := zs.pop_min(1)
+    assert(bytes.eq(low[0].member, bytes.from_string_utf8("b")))
+    assert_eq(zs.len(), 2)

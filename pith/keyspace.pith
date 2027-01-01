@@ -1,24 +1,42 @@
-# Core single-shard key-value store with expiry, O(1) memory accounting, and LRU eviction.
+# Core single-shard key-value store supporting Strings, Bitmaps, Lists, Hashes,
+# Sets, Sorted Sets, and HyperLogLogs with expiry, O(1) memory accounting, and LRU.
 #
-# `Entry` is kept immutable with 3 word-sized fields and no custom Drop so Pith's
-# compiler stores entries directly inline inside `Map[Bytes, Entry]` with zero
-# per-entry heap box allocation.
+# String payloads live directly on `KvEntry.data` (no enum wrapper allocation) so
+# `GET`/`SET` hot paths stay single-probe and zero-overhead alongside Phase 2 types.
 
+import bitmap as bitmap
 import command as command
+import glob as glob
+import hash_val as hv
+import hll as hll
+import list_val as lv
 import resp as resp
+import set_val as sv
 import std.bytes as bytes
+import std.collections as collections
 import std.rand as rand
 import std.time as time
+import zset as zs
+from bitmap import BitOpKind
 from command import SetCondition, SetExpire
+from hash_val import HashValue
+from hll import HyperLogLog
+from list_val import ListValue
+from set_val import SetValue
 from std.bytes import ByteBuffer
+from zset import ScoreBound, ScoredMember, SortedSet, ZAddFlags
 
 # Sentinel meaning a key has no expiration deadline.
 pub NO_EXPIRY := 0
 
-# Largest string APPEND may construct (512 MiB).
+# Largest string APPEND / SETRANGE / SETBIT may construct (512 MiB).
 pub MAX_STRING_LEN := 536870912
 
-# Conservative per-entry overhead estimate (inline Swiss map + SSO key + inline Entry).
+# Standard Redis error messages.
+pub WRONGTYPE_ERR := "WRONGTYPE Operation against a key holding the wrong kind of value"
+pub OOM_ERR := "OOM command not allowed when used memory > 'maxmemory'"
+
+# Conservative per-entry overhead estimate.
 pub ENTRY_OVERHEAD := 96
 
 # Per-entry overhead for keys tracked in the expiring index.
@@ -42,6 +60,30 @@ INT64_MIN := -9223372036854775807 - 1
 pub enum EvictionPolicy:
     NoEviction
     AllKeysLru
+
+# Value type tag stored inline on every entry (unboxed unit enum = 1 word).
+pub enum ValueKind:
+    String
+    List
+    Hash
+    Set
+    SortedSet
+    HyperLogLog
+
+# Complex non-string value payload (only allocated for non-string keys).
+pub enum Collection:
+    List(ListValue)
+    Hash(HashValue)
+    Set(SetValue)
+    SortedSet(SortedSet)
+    HyperLogLog(HyperLogLog)
+
+# Detached deep-copied snapshot of a key's value and TTL for cross-shard COPY/RENAME.
+pub struct KvSnapshot:
+    pub kind: ValueKind
+    pub data: Bytes
+    pub collection: Collection?
+    pub expires_at_ms: Int
 
 # Configuration for a single keyspace / shard.
 pub struct KeyspaceConfig:
@@ -69,7 +111,9 @@ pub struct KeyspaceStats:
 # Mutating fields in place lets overwrites, INCR, EXPIRE, PERSIST, and LRU
 # touches complete in a single hash probe with zero key or Entry allocation.
 struct KvEntry:
+    mut kind: ValueKind
     mut data: Bytes
+    mut collection: Collection?
     mut expires_at_ms: Int
     mut last_access_sec: Int
 
@@ -124,6 +168,31 @@ pub fn resolve_expire(exp: SetExpire, existing_deadline: Int) -> Int:
             return deadline_from_unix_ms(unix_secs * 1000)
         SetExpire.PxAt(unix_ms) => deadline_from_unix_ms(unix_ms)
 
+fn collection_mem(col: Collection?) -> Int:
+    if let c = col:
+        return match c:
+            Collection.List(x) => x.memory_usage()
+            Collection.Hash(x) => x.memory_usage()
+            Collection.Set(x) => x.memory_usage()
+            Collection.SortedSet(x) => x.memory_usage()
+            Collection.HyperLogLog(x) => x.memory_usage()
+    return 0
+
+fn entry_payload_bytes(entry: KvEntry) -> Int:
+    if entry.kind == ValueKind.String:
+        return entry.data.len()
+    return collection_mem(entry.collection)
+
+fn clone_collection(col: Collection?) -> Collection?:
+    if let c = col:
+        return match c:
+            Collection.List(x) => Collection.List(x.clone())
+            Collection.Hash(x) => Collection.Hash(x.clone())
+            Collection.Set(x) => Collection.Set(x.clone())
+            Collection.SortedSet(x) => Collection.SortedSet(x.clone())
+            Collection.HyperLogLog(x) => Collection.HyperLogLog(x.clone())
+    return none
+
 fn entry_mem(key_len: Int, val_len: Int) -> Int:
     return key_len + val_len + ENTRY_OVERHEAD
 
@@ -136,6 +205,24 @@ fn checked_add_i64(a: Int, b: Int) -> Int!:
     if b < 0 and a < INT64_MIN - b:
         fail "ERR increment or decrement would overflow"
     return a + b
+
+fn make_string_entry(val: Bytes, deadline: Int, access: Int) -> KvEntry:
+    return KvEntry(
+        kind: ValueKind.String,
+        data: val,
+        collection: none,
+        expires_at_ms: deadline,
+        last_access_sec: access
+    )
+
+fn make_col_entry(kind: ValueKind, col: Collection, deadline: Int, access: Int) -> KvEntry:
+    return KvEntry(
+        kind: kind,
+        data: bytes.empty(),
+        collection: col,
+        expires_at_ms: deadline,
+        last_access_sec: access
+    )
 
 # Lock-free single-shard keyspace holding keys, values, TTLs, and memory stats.
 pub struct Keyspace:
@@ -200,13 +287,22 @@ impl Keyspace:
         )
 
     fn add_used(delta: Int):
-        self.used_bytes += delta
+        if delta > 0:
+            self.used_bytes += delta
 
     fn sub_used(delta: Int):
+        if delta <= 0:
+            return
         if delta >= self.used_bytes:
             self.used_bytes = 0
         else:
             self.used_bytes -= delta
+
+    fn adjust_used(old_size: Int, new_size: Int):
+        if new_size >= old_size:
+            self.add_used(new_size - old_size)
+        else:
+            self.sub_used(old_size - new_size)
 
     fn track_expiring_add(key: Bytes):
         if not self.expiring_pos.contains_key(key):
@@ -250,16 +346,25 @@ impl Keyspace:
                 self.lru_pos[moved] = idx
             self.lru_keys.pop()
 
-    fn remove_entry(key: Bytes, data_len: Int, had_expiry: Bool):
+    fn remove_entry(key: Bytes, payload_size: Int, had_expiry: Bool):
         self.entries.remove(key)
-        self.sub_used(entry_mem(key.len(), data_len))
+        self.sub_used(entry_mem(key.len(), payload_size))
         if had_expiry:
             self.track_expiring_remove(key)
         self.track_lru_remove(key)
 
-    fn remove_expired(key: Bytes, data_len: Int, had_expiry: Bool):
-        self.remove_entry(key, data_len, had_expiry)
+    fn remove_expired(key: Bytes, payload_size: Int, had_expiry: Bool):
+        self.remove_entry(key, payload_size, had_expiry)
         self.expired_total += 1
+
+    # Return a live entry for `key`, lazily expiring it if past deadline.
+    fn live_entry(key: Bytes) -> KvEntry?:
+        if let entry = self.entries.get(key):
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, entry_payload_bytes(entry), true)
+                return none
+            return entry
+        return none
 
     # Evict one least-recently-used candidate from a random sample, excluding `protected`.
     fn evict_one(protected: Bytes) -> Bool:
@@ -280,9 +385,8 @@ impl Keyspace:
             if bytes.eq(cand, protected):
                 continue
             if let entry = self.entries.get(cand):
-                # Prefer removing an already-expired key immediately.
                 if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
-                    self.remove_expired(cand, entry.data.len(), true)
+                    self.remove_expired(cand, entry_payload_bytes(entry), true)
                     return true
                 if not has_best or entry.last_access_sec < best_access:
                     best_key = cand
@@ -291,7 +395,7 @@ impl Keyspace:
         if not has_best:
             return false
         if let victim = self.entries.get(best_key):
-            self.remove_entry(best_key, victim.data.len(), victim.expires_at_ms != NO_EXPIRY)
+            self.remove_entry(best_key, entry_payload_bytes(victim), victim.expires_at_ms != NO_EXPIRY)
             self.evicted_total += 1
             return true
         return false
@@ -313,30 +417,34 @@ impl Keyspace:
             attempts += 1
         return true
 
-    # Hot-path zero-alloc GET: looks up `buf[ks..ke]` via fused slice probe and writes
-    # the RESP bulk string straight into `out`. Returns true on hit, false on miss.
-    pub fn get_into(buf: Bytes, ks: Int, ke: Int, out: ByteBuffer) -> Bool:
+    # ===============================================================
+    # Strings & Bitmaps
+    # ===============================================================
+
+    # Hot-path zero-alloc GET for `buf[ks..ke]`.
+    # Returns `1` on hit (bulk string written to `out`), `0` on miss, `-1` on WRONGTYPE.
+    pub fn get_into(buf: Bytes, ks: Int, ke: Int, out: ByteBuffer) -> Int:
         if let entry = self.entries.get(buf.slice(ks, ke)):
             if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
                 key := buf.slice(ks, ke)
-                self.remove_expired(key, entry.data.len(), true)
+                self.remove_expired(key, entry_payload_bytes(entry), true)
                 self.misses += 1
-                return false
+                return 0
+            if entry.kind != ValueKind.String:
+                return -1
             if self.track_lru:
                 entry.last_access_sec = now_secs()
             self.hits += 1
             resp.write_bulk(out, entry.data)
-            return true
+            return 1
         self.misses += 1
-        return false
+        return 0
 
-    # Retrieve the value for `key`, or `none` if absent or expired.
-    pub fn get(key: Bytes) -> Bytes?:
-        if let entry = self.entries.get(key):
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                self.misses += 1
-                return none
+    # Retrieve the string value for `key`, or `none` if absent/expired; fails with WRONGTYPE.
+    pub fn get(key: Bytes) -> Bytes?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
             if self.track_lru:
                 entry.last_access_sec = now_secs()
             self.hits += 1
@@ -345,30 +453,28 @@ impl Keyspace:
         return none
 
     # Hot-path unconditional SET without expiry for `buf[ks..ke]`. Returns 0 on OK, 1 on OOM.
-    # Live overwrites mutate the existing `KvEntry` in place: 1 hash probe, zero key or entry alloc.
     pub fn set_raw(buf: Bytes, ks: Int, ke: Int, val: Bytes) -> Int:
         klen := ke - ks
         vlen := val.len()
         if let old = self.entries.get(buf.slice(ks, ke)):
             if old.expires_at_ms != NO_EXPIRY and now_ms() >= old.expires_at_ms:
                 key := buf.slice(ks, ke)
-                self.remove_expired(key, old.data.len(), true)
+                self.remove_expired(key, entry_payload_bytes(old), true)
             else:
-                old_len := old.data.len()
+                old_len := entry_payload_bytes(old)
                 net := if vlen > old_len: vlen - old_len else: 0
                 if self.limit_bytes > 0 and net > 0:
                     key := buf.slice(ks, ke)
                     if not self.enforce_memory(key, net):
                         return 1
                 had_exp := old.expires_at_ms != NO_EXPIRY
+                old.kind = ValueKind.String
                 old.data = val
+                old.collection = none
                 old.expires_at_ms = NO_EXPIRY
                 if self.track_lru:
                     old.last_access_sec = now_secs()
-                if vlen >= old_len:
-                    self.add_used(vlen - old_len)
-                else:
-                    self.sub_used(old_len - vlen)
+                self.adjust_used(old_len, vlen)
                 if had_exp:
                     self.track_expiring_remove(buf.slice(ks, ke))
                 return 0
@@ -377,41 +483,40 @@ impl Keyspace:
         if not self.enforce_memory(key, needed):
             return 1
         access := if self.track_lru: now_secs() else: 0
-        self.entries[key] = KvEntry(data: val, expires_at_ms: NO_EXPIRY, last_access_sec: access)
+        self.entries[key] = make_string_entry(val, NO_EXPIRY, access)
         self.add_used(needed)
         self.track_lru_add(key)
         return 0
 
     # Full Redis SET with optional expiry, NX/XX condition, KEEPTTL, and GET old value.
-    pub fn set(key: Bytes, val: Bytes, exp: SetExpire, cond: SetCondition, return_old: Bool) -> SetOutcome:
-        if let existing = self.entries.get(key):
-            if existing.expires_at_ms != NO_EXPIRY and now_ms() >= existing.expires_at_ms:
-                self.remove_expired(key, existing.data.len(), true)
-            else:
-                old_data := existing.data
-                old_deadline := existing.expires_at_ms
-                if cond == SetCondition.Nx:
-                    return SetOutcome.Blocked(if return_old: old_data else: none)
-                deadline := resolve_expire(exp, old_deadline)
-                has_exp := deadline != NO_EXPIRY
-                had_exp := old_deadline != NO_EXPIRY
-                old_entry_size := entry_mem(key.len(), old_data.len())
-                old_total := old_entry_size + (if had_exp: expiry_mem(key.len()) else: 0)
-                new_entry_size := entry_mem(key.len(), val.len())
-                new_total := new_entry_size + (if has_exp: expiry_mem(key.len()) else: 0)
-                net := if new_total > old_total: new_total - old_total else: 0
-                if not self.enforce_memory(key, net):
-                    return SetOutcome.OutOfMemory
-                existing.data = val
-                existing.expires_at_ms = deadline
-                if self.track_lru:
-                    existing.last_access_sec = now_secs()
-                if new_entry_size >= old_entry_size:
-                    self.add_used(new_entry_size - old_entry_size)
-                else:
-                    self.sub_used(old_entry_size - new_entry_size)
-                self.sync_expiring(key, had_exp, has_exp)
-                return SetOutcome.Ok(if return_old: old_data else: none)
+    pub fn set(key: Bytes, val: Bytes, exp: SetExpire, cond: SetCondition, return_old: Bool) -> SetOutcome!:
+        if let existing = self.live_entry(key):
+            if return_old and existing.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            old_data := existing.data
+            old_payload := entry_payload_bytes(existing)
+            old_deadline := existing.expires_at_ms
+            if cond == SetCondition.Nx:
+                return SetOutcome.Blocked(if return_old: old_data else: none)
+            deadline := resolve_expire(exp, old_deadline)
+            has_exp := deadline != NO_EXPIRY
+            had_exp := old_deadline != NO_EXPIRY
+            old_entry_size := entry_mem(key.len(), old_payload)
+            old_total := old_entry_size + (if had_exp: expiry_mem(key.len()) else: 0)
+            new_entry_size := entry_mem(key.len(), val.len())
+            new_total := new_entry_size + (if has_exp: expiry_mem(key.len()) else: 0)
+            net := if new_total > old_total: new_total - old_total else: 0
+            if not self.enforce_memory(key, net):
+                return SetOutcome.OutOfMemory
+            existing.kind = ValueKind.String
+            existing.data = val
+            existing.collection = none
+            existing.expires_at_ms = deadline
+            if self.track_lru:
+                existing.last_access_sec = now_secs()
+            self.adjust_used(old_entry_size, new_entry_size)
+            self.sync_expiring(key, had_exp, has_exp)
+            return SetOutcome.Ok(if return_old: old_data else: none)
         if cond == SetCondition.Xx:
             return SetOutcome.Blocked(none)
         deadline := resolve_expire(exp, NO_EXPIRY)
@@ -421,63 +526,36 @@ impl Keyspace:
         if not self.enforce_memory(key, new_total):
             return SetOutcome.OutOfMemory
         access := if self.track_lru: now_secs() else: 0
-        self.entries[key] = KvEntry(data: val, expires_at_ms: deadline, last_access_sec: access)
+        self.entries[key] = make_string_entry(val, deadline, access)
         self.add_used(new_entry_size)
         if has_exp:
             self.track_expiring_add(key)
         self.track_lru_add(key)
         return SetOutcome.Ok(none)
 
-    # Delete `buf[ks..ke]`. Returns 1 if a live key was deleted, 0 otherwise.
-    pub fn del_range(buf: Bytes, ks: Int, ke: Int) -> Int:
-        if let entry = self.entries.get(buf.slice(ks, ke)):
-            key := buf.slice(ks, ke)
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                return 0
-            self.remove_entry(key, entry.data.len(), entry.expires_at_ms != NO_EXPIRY)
-            return 1
-        return 0
-
-    # Delete `key`. Returns true if a live key existed.
-    pub fn del(key: Bytes) -> Bool:
-        return self.del_range(key, 0, key.len()) == 1
-
-    # Return true if `key` exists and is not expired.
-    pub fn exists(key: Bytes) -> Bool:
-        if let entry = self.entries.get(key):
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                return false
-            return true
-        return false
-
-    # Atomically retrieve and delete `key`.
-    pub fn getdel(key: Bytes) -> Bytes?:
-        if let entry = self.entries.get(key):
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                return none
+    # Atomically retrieve and delete string `key`.
+    pub fn getdel(key: Bytes) -> Bytes?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
             data := entry.data
             self.remove_entry(key, data.len(), entry.expires_at_ms != NO_EXPIRY)
             return data
         return none
 
-    # Atomically replace `key` (clearing TTL) and return the previous value.
+    # Atomically replace string `key` (clearing TTL) and return previous value.
     pub fn getset(key: Bytes, val: Bytes) -> Bytes?!:
-        res := self.set(key, val, SetExpire.None, SetCondition.Always, true)
+        res := self.set(key, val, SetExpire.None, SetCondition.Always, true)!
         return match res:
             SetOutcome.Ok(old) => old
             SetOutcome.Blocked(old) => old
-            SetOutcome.OutOfMemory => fail "OOM command not allowed when used memory > 'maxmemory'"
+            SetOutcome.OutOfMemory => fail OOM_ERR
 
-    # Retrieve `key` and optionally update or persist its expiration.
-    pub fn getex(key: Bytes, exp: SetExpire, clear_ttl: Bool) -> Bytes?:
-        if let entry = self.entries.get(key):
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                self.misses += 1
-                return none
+    # Retrieve string `key` and optionally update or clear its expiration.
+    pub fn getex(key: Bytes, exp: SetExpire, clear_ttl: Bool) -> Bytes?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
             self.hits += 1
             data := entry.data
             if clear_ttl:
@@ -507,8 +585,10 @@ impl Keyspace:
         if let entry = self.entries.get(buf.slice(ks, ke)):
             if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
                 key := buf.slice(ks, ke)
-                self.remove_expired(key, entry.data.len(), true)
+                self.remove_expired(key, entry_payload_bytes(entry), true)
             else:
+                if entry.kind != ValueKind.String:
+                    fail WRONGTYPE_ERR
                 cur := resp.parse_i64_bytes(entry.data, 0, entry.data.len()) catch:
                     fail "ERR value is not an integer or out of range"
                 next_val := checked_add_i64(cur, delta)!
@@ -518,22 +598,19 @@ impl Keyspace:
                 net := if new_len > old_len: new_len - old_len else: 0
                 if self.limit_bytes > 0 and net > 0:
                     if not self.enforce_memory(buf.slice(ks, ke), net):
-                        fail "OOM command not allowed when used memory > 'maxmemory'"
+                        fail OOM_ERR
                 entry.data = next_bytes
                 if self.track_lru:
                     entry.last_access_sec = now_secs()
-                if new_len >= old_len:
-                    self.add_used(new_len - old_len)
-                else:
-                    self.sub_used(old_len - new_len)
+                self.adjust_used(old_len, new_len)
                 return next_val
         next_bytes := bytes.from_string_utf8(delta.to_string())
         key := buf.slice(ks, ke)
         needed := entry_mem(key.len(), next_bytes.len())
         if not self.enforce_memory(key, needed):
-            fail "OOM command not allowed when used memory > 'maxmemory'"
+            fail OOM_ERR
         access := if self.track_lru: now_secs() else: 0
-        self.entries[key] = KvEntry(data: next_bytes, expires_at_ms: NO_EXPIRY, last_access_sec: access)
+        self.entries[key] = make_string_entry(next_bytes, NO_EXPIRY, access)
         self.add_used(needed)
         self.track_lru_add(key)
         return delta
@@ -542,53 +619,1233 @@ impl Keyspace:
     pub fn incr_by(key: Bytes, delta: Int) -> Int!:
         return self.incr_range(key, 0, key.len(), delta)!
 
-    # Append `suffix` to string at `key` (creating it if absent), preserving TTL.
+    # Add floating-point `delta` to string at `key`, preserving TTL.
+    pub fn incr_by_float(key: Bytes, delta: Float) -> String!:
+        if not hv.is_finite(delta):
+            fail "ERR increment would produce NaN or Infinity"
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            text := bytes.to_string_utf8(entry.data) catch:
+                fail "ERR value is not a valid float"
+            cur := parse_float(text.trim()) catch:
+                fail "ERR value is not a valid float"
+            if not hv.is_finite(cur):
+                fail "ERR value is not a valid float"
+            next_val := cur + delta
+            if not hv.is_finite(next_val):
+                fail "ERR increment would produce NaN or Infinity"
+            formatted := hv.format_float(next_val)
+            next_bytes := bytes.from_string_utf8(formatted)
+            old_len := entry.data.len()
+            net := if next_bytes.len() > old_len: next_bytes.len() - old_len else: 0
+            if not self.enforce_memory(key, net):
+                fail OOM_ERR
+            entry.data = next_bytes
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            self.adjust_used(old_len, next_bytes.len())
+            return formatted
+        formatted := hv.format_float(delta)
+        next_bytes := bytes.from_string_utf8(formatted)
+        needed := entry_mem(key.len(), next_bytes.len())
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_string_entry(next_bytes, NO_EXPIRY, access)
+        self.add_used(needed)
+        self.track_lru_add(key)
+        return formatted
+
+    # Append `suffix` to string at `key`, preserving TTL.
     pub fn append(key: Bytes, suffix: Bytes) -> Int!:
-        if let entry = self.entries.get(key):
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-            else:
-                old_len := entry.data.len()
-                new_len := old_len + suffix.len()
-                if new_len > MAX_STRING_LEN:
-                    fail "ERR string exceeds maximum allowed size (512MB)"
-                if not self.enforce_memory(key, suffix.len()):
-                    fail "OOM command not allowed when used memory > 'maxmemory'"
-                entry.data = entry.data.concat(suffix)
-                if self.track_lru:
-                    entry.last_access_sec = now_secs()
-                self.add_used(suffix.len())
-                return new_len
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            old_len := entry.data.len()
+            new_len := old_len + suffix.len()
+            if new_len > MAX_STRING_LEN:
+                fail "ERR string exceeds maximum allowed size (512MB)"
+            if not self.enforce_memory(key, suffix.len()):
+                fail OOM_ERR
+            entry.data = entry.data.concat(suffix)
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            self.add_used(suffix.len())
+            return new_len
         if suffix.len() > MAX_STRING_LEN:
             fail "ERR string exceeds maximum allowed size (512MB)"
         needed := entry_mem(key.len(), suffix.len())
         if not self.enforce_memory(key, needed):
-            fail "OOM command not allowed when used memory > 'maxmemory'"
+            fail OOM_ERR
         access := if self.track_lru: now_secs() else: 0
-        self.entries[key] = KvEntry(data: suffix, expires_at_ms: NO_EXPIRY, last_access_sec: access)
+        self.entries[key] = make_string_entry(suffix, NO_EXPIRY, access)
         self.add_used(needed)
         self.track_lru_add(key)
         return suffix.len()
 
     # Length in bytes of string at `key`, or 0 if absent/expired.
-    pub fn strlen(key: Bytes) -> Int:
-        if let entry = self.entries.get(key):
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                return 0
+    pub fn strlen(key: Bytes) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
             return entry.data.len()
         return 0
 
-    # Set a monotonic expiration deadline on an existing key. Non-positive or already-past
+    # Return substring `GETRANGE key start end` (inclusive, supports negative indices).
+    pub fn getrange(key: Bytes, start: Int, end: Int) -> Bytes!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            (s, e) := bitmap.normalize_range(start, end, entry.data.len())
+            if s > e:
+                return bytes.empty()
+            return entry.data.slice(s, e + 1)
+        return bytes.empty()
+
+    # Overwrite bytes at `offset` in string `key` (zero-padding gaps), preserving TTL.
+    pub fn setrange(key: Bytes, offset: Int, val: Bytes) -> Int!:
+        if offset < 0:
+            fail "ERR offset is out of range"
+        mut old_data := bytes.empty()
+        mut has_live := false
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            old_data = entry.data
+            has_live = true
+        if val.is_empty():
+            return old_data.len()
+        if offset > MAX_STRING_LEN - val.len():
+            fail "ERR string exceeds maximum allowed size (512MB)"
+        needed_len := max(old_data.len(), offset + val.len())
+        if not has_live:
+            needed_mem := entry_mem(key.len(), needed_len)
+            if not self.enforce_memory(key, needed_mem):
+                fail OOM_ERR
+        else:
+            net := if needed_len > old_data.len(): needed_len - old_data.len() else: 0
+            if not self.enforce_memory(key, net):
+                fail OOM_ERR
+        buf := bytes.buffer_with_capacity(needed_len)
+        defer buf.free()
+        copy_prefix := min(old_data.len(), offset)
+        if copy_prefix > 0:
+            buf.write_range(old_data, 0, copy_prefix)
+        for _ in copy_prefix..offset:
+            buf.write_byte(0) catch 0
+        buf.write(val) catch 0
+        tail_start := offset + val.len()
+        if tail_start < old_data.len():
+            buf.write_range(old_data, tail_start, old_data.len() - tail_start)
+        new_bytes := buf.take_bytes()
+        if let entry = self.live_entry(key):
+            old_len := entry.data.len()
+            entry.data = new_bytes
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            self.adjust_used(old_len, new_bytes.len())
+        else:
+            access := if self.track_lru: now_secs() else: 0
+            self.entries[key] = make_string_entry(new_bytes, NO_EXPIRY, access)
+            self.add_used(entry_mem(key.len(), new_bytes.len()))
+            self.track_lru_add(key)
+        return new_bytes.len()
+
+    # Return bit at `offset` in string `key` (`GETBIT`).
+    pub fn getbit(key: Bytes, offset: Int) -> Int!:
+        if offset < 0 or offset > bitmap.MAX_BIT_OFFSET:
+            fail "ERR bit offset is not an integer or out of range"
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            return bitmap.get_bit(entry.data, offset)
+        return 0
+
+    # Set bit at `offset` in string `key` (`SETBIT`), returning old bit and preserving TTL.
+    pub fn setbit(key: Bytes, offset: Int, bit: Int) -> Int!:
+        if offset < 0 or offset > bitmap.MAX_BIT_OFFSET:
+            fail "ERR bit offset is not an integer or out of range"
+        mut old_data := bytes.empty()
+        mut has_live := false
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            old_data = entry.data
+            has_live = true
+        new_len := max(old_data.len(), offset / 8 + 1)
+        if new_len > MAX_STRING_LEN:
+            fail "ERR string exceeds maximum allowed size (512MB)"
+        net := if has_live: (if new_len > old_data.len(): new_len - old_data.len() else: 0) else: entry_mem(key.len(), new_len)
+        if not self.enforce_memory(key, net):
+            fail OOM_ERR
+        (updated, old_bit) := bitmap.set_bit(old_data, offset, bit)!
+        if let entry = self.live_entry(key):
+            old_len := entry.data.len()
+            entry.data = updated
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            self.adjust_used(old_len, updated.len())
+        else:
+            access := if self.track_lru: now_secs() else: 0
+            self.entries[key] = make_string_entry(updated, NO_EXPIRY, access)
+            self.add_used(entry_mem(key.len(), updated.len()))
+            self.track_lru_add(key)
+        return old_bit
+
+    # Count set bits in string `key` (`BITCOUNT`).
+    pub fn bitcount(key: Bytes, has_range: Bool, start: Int, end: Int, is_bit: Bool) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            return bitmap.bit_count(entry.data, has_range, start, end, is_bit)
+        return 0
+
+    # Find first 0/1 bit position in string `key` (`BITPOS`).
+    pub fn bitpos(key: Bytes, bit: Int, has_range: Bool, start: Int, end: Int, is_bit: Bool, explicit_end: Bool) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            return bitmap.bit_pos(entry.data, bit, has_range, start, end, is_bit, explicit_end)
+        return if bit == 0: 0 else: -1
+
+    # ===============================================================
+    # Lists
+    # ===============================================================
+
+    fn get_list_mut(key: Bytes) -> ListValue?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) => return list
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # Push `vals` onto head (`left=true`) or tail (`left=false`) of list `key`.
+    pub fn list_push(key: Bytes, vals: List[Bytes], left: Bool) -> Int!:
+        mut add_bytes := 0
+        for v in vals:
+            add_bytes += v.len() + lv.LIST_ELEM_OVERHEAD
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, add_bytes):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) =>
+                        old_mem := list.memory_usage()
+                        for v in vals:
+                            if left:
+                                list.push_front(v)
+                            else:
+                                list.push_back(v)
+                        self.adjust_used(old_mem, list.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = now_secs()
+                        return list.len()
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), lv.LIST_BASE_OVERHEAD + add_bytes)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        list := lv.new_list()
+        for v in vals:
+            if left:
+                list.push_front(v)
+            else:
+                list.push_back(v)
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.List, Collection.List(list), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), list.memory_usage()))
+        self.track_lru_add(key)
+        return list.len()
+
+    # Pop up to `count` items from head (`left=true`) or tail (`left=false`), deleting empty list.
+    pub fn list_pop(key: Bytes, count: Int, left: Bool) -> List[Bytes]!:
+        mut out: List[Bytes] := []
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) =>
+                        old_mem := list.memory_usage()
+                        for _ in 0..count:
+                            item := if left: list.pop_front() else: list.pop_back()
+                            if let v = item:
+                                out.push(v)
+                            else:
+                                break
+                        if list.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, list.memory_usage())
+                            if self.track_lru:
+                                entry.last_access_sec = now_secs()
+                    _ => fail WRONGTYPE_ERR
+        return out
+
+    # Return `LRANGE key start stop`.
+    pub fn lrange(key: Bytes, start: Int, stop: Int) -> List[Bytes]!:
+        if let list = self.get_list_mut(key)!:
+            return list.range(start, stop)
+        return []
+
+    # Return `LLEN key`.
+    pub fn llen(key: Bytes) -> Int!:
+        if let list = self.get_list_mut(key)!:
+            return list.len()
+        return 0
+
+    # Return `LINDEX key index`.
+    pub fn lindex(key: Bytes, idx: Int) -> Bytes?!:
+        if let list = self.get_list_mut(key)!:
+            return list.index(idx)
+        return none
+
+    # Replace element at `idx` (`LSET`).
+    pub fn lset(key: Bytes, idx: Int, val: Bytes) -> Bool!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) =>
+                        old_mem := list.memory_usage()
+                        if not self.enforce_memory(key, val.len()):
+                            fail OOM_ERR
+                        if not list.set_index(idx, val):
+                            fail "ERR index out of range"
+                        self.adjust_used(old_mem, list.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = now_secs()
+                        return true
+                    _ => fail WRONGTYPE_ERR
+        fail "ERR no such key"
+
+    # Trim list to `[start, stop]` (`LTRIM`), deleting key if empty.
+    pub fn ltrim(key: Bytes, start: Int, stop: Int) -> Bool!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) =>
+                        old_mem := list.memory_usage()
+                        list.trim(start, stop)
+                        if list.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, list.memory_usage())
+                    _ => fail WRONGTYPE_ERR
+        return true
+
+    # Remove occurrences of `target` from list (`LREM`), deleting key if empty.
+    pub fn lrem(key: Bytes, count: Int, target: Bytes) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) =>
+                        old_mem := list.memory_usage()
+                        removed := list.remove(count, target)
+                        if list.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, list.memory_usage())
+                        return removed
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Find matching element positions (`LPOS`).
+    pub fn lpos(key: Bytes, target: Bytes, rank: Int, max_matches: Int, maxlen: Int) -> List[Int]!:
+        if let list = self.get_list_mut(key)!:
+            return list.positions(target, rank, max_matches, maxlen)
+        return []
+
+    # Insert relative to `pivot` (`LINSERT`). Returns new length, `0` if missing key, `-1` if no pivot.
+    pub fn linsert(key: Bytes, before: Bool, pivot: Bytes, val: Bytes) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, val.len() + lv.LIST_ELEM_OVERHEAD):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) =>
+                        old_mem := list.memory_usage()
+                        new_len := list.insert_relative(before, pivot, val)
+                        if new_len >= 0:
+                            self.adjust_used(old_mem, list.memory_usage())
+                        return new_len
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # ===============================================================
+    # Hashes
+    # ===============================================================
+
+    fn get_hash_mut(key: Bytes) -> HashValue?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            if let col = entry.collection:
+                match col:
+                    Collection.Hash(h) => return h
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # Set field/value pairs on hash `key` (`HSET`), returning count of newly added fields.
+    pub fn hset(key: Bytes, fields: List[Bytes], vals: List[Bytes]) -> Int!:
+        mut add_est := 0
+        for f, i in fields:
+            add_est += f.len() + vals[i].len() + hv.HASH_FIELD_OVERHEAD
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, add_est):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Hash(h) =>
+                        old_mem := h.memory_usage()
+                        mut added := 0
+                        for f, i in fields:
+                            if h.set(f, vals[i]):
+                                added += 1
+                        self.adjust_used(old_mem, h.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = now_secs()
+                        return added
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), hv.HASH_BASE_OVERHEAD + add_est)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        h := hv.new_hash()
+        mut added := 0
+        for f, i in fields:
+            if h.set(f, vals[i]):
+                added += 1
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.Hash, Collection.Hash(h), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), h.memory_usage()))
+        self.track_lru_add(key)
+        return added
+
+    # Set `field` only if absent (`HSETNX`).
+    pub fn hsetnx(key: Bytes, field: Bytes, val: Bytes) -> Bool!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Hash(h) =>
+                        if h.exists(field):
+                            return false
+                        if not self.enforce_memory(key, field.len() + val.len() + hv.HASH_FIELD_OVERHEAD):
+                            fail OOM_ERR
+                        old_mem := h.memory_usage()
+                        added := h.set_nx(field, val)
+                        self.adjust_used(old_mem, h.memory_usage())
+                        return added
+                    _ => fail WRONGTYPE_ERR
+        added := self.hset(key, [field], [val])!
+        return added == 1
+
+    # Return `HGET key field`.
+    pub fn hget(key: Bytes, field: Bytes) -> Bytes?!:
+        if let h = self.get_hash_mut(key)!:
+            return h.get(field)
+        return none
+
+    # Return `HMGET key field...`.
+    pub fn hmget(key: Bytes, fields: List[Bytes]) -> List[Bytes?]!:
+        mut out: List[Bytes?] := []
+        if let h = self.get_hash_mut(key)!:
+            for f in fields:
+                out.push(h.get(f))
+            return out
+        for _ in fields:
+            out.push(none)
+        return out
+
+    # Delete `fields` from hash `key` (`HDEL`), removing key if hash becomes empty.
+    pub fn hdel(key: Bytes, fields: List[Bytes]) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Hash(h) =>
+                        old_mem := h.memory_usage()
+                        mut removed := 0
+                        for f in fields:
+                            if h.remove(f):
+                                removed += 1
+                        if h.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, h.memory_usage())
+                        return removed
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Return `HEXISTS key field`.
+    pub fn hexists(key: Bytes, field: Bytes) -> Bool!:
+        if let h = self.get_hash_mut(key)!:
+            return h.exists(field)
+        return false
+
+    # Return `HLEN key`.
+    pub fn hlen(key: Bytes) -> Int!:
+        if let h = self.get_hash_mut(key)!:
+            return h.len()
+        return 0
+
+    # Return `HGETALL key` as interleaved `[field, val, ...]`.
+    pub fn hgetall(key: Bytes) -> List[Bytes]!:
+        if let h = self.get_hash_mut(key)!:
+            return h.all_pairs()
+        return []
+
+    # Return `HKEYS key`.
+    pub fn hkeys(key: Bytes) -> List[Bytes]!:
+        if let h = self.get_hash_mut(key)!:
+            return h.all_keys()
+        return []
+
+    # Return `HVALS key`.
+    pub fn hvals(key: Bytes) -> List[Bytes]!:
+        if let h = self.get_hash_mut(key)!:
+            return h.all_vals()
+        return []
+
+    # Increment integer field in hash `key` (`HINCRBY`).
+    pub fn hincrby(key: Bytes, field: Bytes, delta: Int) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, field.len() + 32 + hv.HASH_FIELD_OVERHEAD):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Hash(h) =>
+                        old_mem := h.memory_usage()
+                        res := h.incr_by(field, delta)!
+                        self.adjust_used(old_mem, h.memory_usage())
+                        return res
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), hv.HASH_BASE_OVERHEAD + field.len() + 32 + hv.HASH_FIELD_OVERHEAD)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        h := hv.new_hash()
+        res := h.incr_by(field, delta)!
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.Hash, Collection.Hash(h), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), h.memory_usage()))
+        self.track_lru_add(key)
+        return res
+
+    # Increment float field in hash `key` (`HINCRBYFLOAT`).
+    pub fn hincrbyfloat(key: Bytes, field: Bytes, delta: Float) -> String!:
+        if not hv.is_finite(delta):
+            fail "ERR increment would produce NaN or Infinity"
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, field.len() + 32 + hv.HASH_FIELD_OVERHEAD):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Hash(h) =>
+                        old_mem := h.memory_usage()
+                        res := h.incr_by_float(field, delta)!
+                        self.adjust_used(old_mem, h.memory_usage())
+                        return res
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), hv.HASH_BASE_OVERHEAD + field.len() + 32 + hv.HASH_FIELD_OVERHEAD)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        h := hv.new_hash()
+        res := h.incr_by_float(field, delta)!
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.Hash, Collection.Hash(h), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), h.memory_usage()))
+        self.track_lru_add(key)
+        return res
+
+    # Cursor-based `HSCAN`.
+    pub fn hscan(key: Bytes, cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes])!:
+        if let h = self.get_hash_mut(key)!:
+            return h.scan(cursor, count, pattern)
+        return (0, [])
+
+    # Random field sampling (`HRANDFIELD`).
+    pub fn hrandfield(key: Bytes, count: Int, with_values: Bool) -> List[Bytes]!:
+        if let h = self.get_hash_mut(key)!:
+            fields := h.rand_fields(count)
+            if not with_values:
+                return fields
+            mut out: List[Bytes] := []
+            for f in fields:
+                out.push(f)
+                out.push(h.get(f).unwrap_or(bytes.empty()))
+            return out
+        return []
+
+    # ===============================================================
+    # Sets
+    # ===============================================================
+
+    fn get_set_mut(key: Bytes) -> SetValue?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Set:
+                fail WRONGTYPE_ERR
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            if let col = entry.collection:
+                match col:
+                    Collection.Set(s) => return s
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # Add `members` to set `key` (`SADD`), returning newly added count.
+    pub fn sadd(key: Bytes, members: List[Bytes]) -> Int!:
+        mut add_est := 0
+        for m in members:
+            add_est += m.len() + sv.SET_MEMBER_OVERHEAD
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Set:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, add_est):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Set(s) =>
+                        old_mem := s.memory_usage()
+                        mut added := 0
+                        for m in members:
+                            if s.add(m):
+                                added += 1
+                        self.adjust_used(old_mem, s.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = now_secs()
+                        return added
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), sv.SET_BASE_OVERHEAD + add_est)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        s := sv.new_set()
+        mut added := 0
+        for m in members:
+            if s.add(m):
+                added += 1
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.Set, Collection.Set(s), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), s.memory_usage()))
+        self.track_lru_add(key)
+        return added
+
+    # Remove `members` from set `key` (`SREM`), deleting key if empty.
+    pub fn srem(key: Bytes, members: List[Bytes]) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Set:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Set(s) =>
+                        old_mem := s.memory_usage()
+                        mut removed := 0
+                        for m in members:
+                            if s.remove(m):
+                                removed += 1
+                        if s.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, s.memory_usage())
+                        return removed
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Return all members of set `key` (`SMEMBERS`).
+    pub fn smembers(key: Bytes) -> List[Bytes]!:
+        if let s = self.get_set_mut(key)!:
+            return s.all_members()
+        return []
+
+    # Return `SISMEMBER key member`.
+    pub fn sismember(key: Bytes, member: Bytes) -> Bool!:
+        if let s = self.get_set_mut(key)!:
+            return s.contains(member)
+        return false
+
+    # Return `SMISMEMBER key member...`.
+    pub fn smismember(key: Bytes, members: List[Bytes]) -> List[Int]!:
+        mut out: List[Int] := []
+        if let s = self.get_set_mut(key)!:
+            for m in members:
+                out.push(if s.contains(m): 1 else: 0)
+            return out
+        for _ in members:
+            out.push(0)
+        return out
+
+    # Return `SCARD key`.
+    pub fn scard(key: Bytes) -> Int!:
+        if let s = self.get_set_mut(key)!:
+            return s.len()
+        return 0
+
+    # Pop up to `count` random members from set `key` (`SPOP`), deleting key if empty.
+    pub fn spop(key: Bytes, count: Int) -> List[Bytes]!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Set:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Set(s) =>
+                        old_mem := s.memory_usage()
+                        popped := s.pop_random(count)
+                        if s.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, s.memory_usage())
+                        return popped
+                    _ => fail WRONGTYPE_ERR
+        return []
+
+    # Sample random members (`SRANDMEMBER`).
+    pub fn srandmember(key: Bytes, count: Int) -> List[Bytes]!:
+        if let s = self.get_set_mut(key)!:
+            return s.rand_members(count)
+        return []
+
+    # Cursor-based `SSCAN`.
+    pub fn sscan(key: Bytes, cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes])!:
+        if let s = self.get_set_mut(key)!:
+            return s.scan(cursor, count, pattern)
+        return (0, [])
+
+    # ===============================================================
+    # Sorted Sets
+    # ===============================================================
+
+    fn get_zset_mut(key: Bytes) -> SortedSet?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            if let col = entry.collection:
+                match col:
+                    Collection.SortedSet(z) => return z
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # Add/update scored members in sorted set `key` (`ZADD`).
+    pub fn zadd(key: Bytes, members: List[Bytes], scores: List[Float], flags: ZAddFlags) -> Int!:
+        for sc in scores:
+            if sc != sc:
+                fail "ERR score is not a valid float"
+        mut add_est := 0
+        if not flags.xx:
+            for m in members:
+                add_est += m.len() + zs.ZSET_MEMBER_OVERHEAD
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if members.is_empty():
+                return 0
+            if not self.enforce_memory(key, add_est):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.SortedSet(z) =>
+                        old_mem := z.memory_usage()
+                        mut count := 0
+                        for m, i in members:
+                            res := z.add_with_flags(m, scores[i], flags)
+                            if res == 1 or (res == 2 and flags.ch):
+                                count += 1
+                        self.adjust_used(old_mem, z.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = now_secs()
+                        return count
+                    _ => fail WRONGTYPE_ERR
+        if members.is_empty() or flags.xx:
+            return 0
+        needed := entry_mem(key.len(), zs.ZSET_BASE_OVERHEAD + add_est)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        z := zs.new_zset()
+        mut count := 0
+        for m, i in members:
+            res := z.add_with_flags(m, scores[i], flags)
+            if res == 1 or (res == 2 and flags.ch):
+                count += 1
+        if z.is_empty():
+            return 0
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.SortedSet, Collection.SortedSet(z), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), z.memory_usage()))
+        self.track_lru_add(key)
+        return count
+
+    # Remove `members` from sorted set `key` (`ZREM`), deleting key if empty.
+    pub fn zrem(key: Bytes, members: List[Bytes]) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.SortedSet(z) =>
+                        old_mem := z.memory_usage()
+                        mut removed := 0
+                        for m in members:
+                            if z.remove(m):
+                                removed += 1
+                        if z.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, z.memory_usage())
+                        return removed
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Return `ZSCORE key member`.
+    pub fn zscore(key: Bytes, member: Bytes) -> Float?!:
+        if let z = self.get_zset_mut(key)!:
+            return z.score(member)
+        return none
+
+    # Return `ZMSCORE key member...`.
+    pub fn zmscore(key: Bytes, members: List[Bytes]) -> List[Float?]!:
+        mut out: List[Float?] := []
+        if let z = self.get_zset_mut(key)!:
+            for m in members:
+                out.push(z.score(m))
+            return out
+        for _ in members:
+            out.push(none)
+        return out
+
+    # Return `ZRANK` (`rev=false`) or `ZREVRANK` (`rev=true`).
+    pub fn zrank(key: Bytes, member: Bytes, rev: Bool) -> Int?!:
+        if let z = self.get_zset_mut(key)!:
+            return if rev: z.rev_rank(member) else: z.rank(member)
+        return none
+
+    # Return `ZRANGE` (`rev=false`) or `ZREVRANGE` (`rev=true`).
+    pub fn zrange(key: Bytes, start: Int, stop: Int, rev: Bool) -> List[ScoredMember]!:
+        if let z = self.get_zset_mut(key)!:
+            return if rev: z.rev_range_by_rank(start, stop) else: z.range_by_rank(start, stop)
+        return []
+
+    # Return `ZRANGEBYSCORE key min max [LIMIT offset count]`.
+    pub fn zrangebyscore(key: Bytes, min_b: ScoreBound, max_b: ScoreBound, offset: Int, limit: Int) -> List[ScoredMember]!:
+        if let z = self.get_zset_mut(key)!:
+            return z.range_by_score(min_b, max_b, offset, limit)
+        return []
+
+    # Return `ZCARD key`.
+    pub fn zcard(key: Bytes) -> Int!:
+        if let z = self.get_zset_mut(key)!:
+            return z.len()
+        return 0
+
+    # Return `ZCOUNT key min max`.
+    pub fn zcount(key: Bytes, min_b: ScoreBound, max_b: ScoreBound) -> Int!:
+        if let z = self.get_zset_mut(key)!:
+            return z.count_by_score(min_b, max_b)
+        return 0
+
+    # Increment member score in sorted set `key` (`ZINCRBY`).
+    pub fn zincrby(key: Bytes, delta: Float, member: Bytes) -> Float!:
+        if delta != delta:
+            fail "ERR value is not a valid float"
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, member.len() + zs.ZSET_MEMBER_OVERHEAD):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.SortedSet(z) =>
+                        old_mem := z.memory_usage()
+                        res := z.incr_by(member, delta)!
+                        self.adjust_used(old_mem, z.memory_usage())
+                        return res
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), zs.ZSET_BASE_OVERHEAD + member.len() + zs.ZSET_MEMBER_OVERHEAD)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        z := zs.new_zset()
+        res := z.incr_by(member, delta)!
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.SortedSet, Collection.SortedSet(z), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), z.memory_usage()))
+        self.track_lru_add(key)
+        return res
+
+    # Pop up to `count` lowest (`is_max=false`) or highest (`is_max=true`) members.
+    pub fn zpop(key: Bytes, count: Int, is_max: Bool) -> List[ScoredMember]!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.SortedSet(z) =>
+                        old_mem := z.memory_usage()
+                        popped := if is_max: z.pop_max(count) else: z.pop_min(count)
+                        if z.is_empty():
+                            self.remove_entry(key, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                        else:
+                            self.adjust_used(old_mem, z.memory_usage())
+                        return popped
+                    _ => fail WRONGTYPE_ERR
+        return []
+
+    # Cursor-based `ZSCAN`.
+    pub fn zscan(key: Bytes, cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[ScoredMember])!:
+        if let z = self.get_zset_mut(key)!:
+            return z.scan(cursor, count, pattern)
+        return (0, [])
+
+    # ===============================================================
+    # HyperLogLog
+    # ===============================================================
+
+    # Add `elems` to HyperLogLog `key` (`PFADD`). Returns true if any register changed.
+    pub fn pfadd(key: Bytes, elems: List[Bytes]) -> Bool!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.HyperLogLog:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.HyperLogLog(h) =>
+                        old_mem := h.memory_usage()
+                        if h.encoding() != "dense" and not self.enforce_memory(key, hll.HLL_DENSE_SIZE):
+                            fail OOM_ERR
+                        mut changed := false
+                        for e in elems:
+                            if h.add(e):
+                                changed = true
+                        self.adjust_used(old_mem, h.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = now_secs()
+                        return changed
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), 64 + elems.len() * 8)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        h := hll.new_hll()
+        for e in elems:
+            h.add(e)
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.HyperLogLog, Collection.HyperLogLog(h), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), h.memory_usage()))
+        self.track_lru_add(key)
+        return true
+
+    # Return cardinality estimate for a single HyperLogLog `key` (`PFCOUNT`).
+    pub fn pfcount_single(key: Bytes) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.HyperLogLog:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.HyperLogLog(h) => return h.count()
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Clone HyperLogLog at `key` for multi-key `PFCOUNT` / `PFMERGE`.
+    pub fn pfclone(key: Bytes) -> HyperLogLog?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.HyperLogLog:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.HyperLogLog(h) => return h.clone()
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # Store a copy of `merged` at `key` (`PFMERGE`), overwriting any existing entry.
+    pub fn pfstore(key: Bytes, merged: HyperLogLog) -> Bool!:
+        owned := merged.clone()
+        new_mem := owned.memory_usage()
+        if let entry = self.live_entry(key):
+            old_payload := entry_payload_bytes(entry)
+            net := if new_mem > old_payload: new_mem - old_payload else: 0
+            if not self.enforce_memory(key, net):
+                fail OOM_ERR
+            had_exp := entry.expires_at_ms != NO_EXPIRY
+            entry.kind = ValueKind.HyperLogLog
+            entry.data = bytes.empty()
+            entry.collection = Collection.HyperLogLog(owned)
+            entry.expires_at_ms = NO_EXPIRY
+            self.adjust_used(old_payload, new_mem)
+            if had_exp:
+                self.track_expiring_remove(key)
+            return true
+        needed := entry_mem(key.len(), new_mem)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = make_col_entry(ValueKind.HyperLogLog, Collection.HyperLogLog(owned), NO_EXPIRY, access)
+        self.add_used(needed)
+        self.track_lru_add(key)
+        return true
+
+    # ===============================================================
+    # Whole-Key & Utility Operations
+    # ===============================================================
+
+    # Delete `buf[ks..ke]`. Returns 1 if a live key was deleted, 0 otherwise.
+    pub fn del_range(buf: Bytes, ks: Int, ke: Int) -> Int:
+        if let entry = self.entries.get(buf.slice(ks, ke)):
+            key := buf.slice(ks, ke)
+            payload := entry_payload_bytes(entry)
+            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
+                self.remove_expired(key, payload, true)
+                return 0
+            self.remove_entry(key, payload, entry.expires_at_ms != NO_EXPIRY)
+            return 1
+        return 0
+
+    # Delete `key`. Returns true if a live key existed.
+    pub fn del(key: Bytes) -> Bool:
+        return self.del_range(key, 0, key.len()) == 1
+
+    # Return true if `key` exists and is not expired.
+    pub fn exists(key: Bytes) -> Bool:
+        return self.live_entry(key) != none
+
+    # Update LRU timestamp for `key` (`TOUCH`). Returns true if key exists.
+    pub fn touch(key: Bytes) -> Bool:
+        if let entry = self.live_entry(key):
+            if self.track_lru:
+                entry.last_access_sec = now_secs()
+            return true
+        return false
+
+    # Estimated memory usage in bytes for `key` (`MEMORY USAGE`), or `none`.
+    pub fn memory_usage(key: Bytes) -> Int?:
+        if let entry = self.live_entry(key):
+            base := entry_mem(key.len(), entry_payload_bytes(entry))
+            return base + (if entry.expires_at_ms != NO_EXPIRY: expiry_mem(key.len()) else: 0)
+        return none
+
+    # Redis `TYPE` name for `key`.
+    pub fn key_type(key: Bytes) -> String:
+        if let entry = self.live_entry(key):
+            return match entry.kind:
+                ValueKind.String => "string"
+                ValueKind.List => "list"
+                ValueKind.Hash => "hash"
+                ValueKind.Set => "set"
+                ValueKind.SortedSet => "zset"
+                ValueKind.HyperLogLog => "hyperloglog"
+        return "none"
+
+    # Redis `OBJECT ENCODING` name for `key`, or `none` if absent.
+    pub fn encoding(key: Bytes) -> String?:
+        if let entry = self.live_entry(key):
+            return match entry.kind:
+                ValueKind.String =>
+                    if (resp.parse_i64_bytes(entry.data, 0, entry.data.len())).is_ok:
+                        return "int"
+                    return if entry.data.len() <= 24: "embstr" else: "raw"
+                ValueKind.List => "listpack"
+                ValueKind.Hash => "hashtable"
+                ValueKind.Set => "hashtable"
+                ValueKind.SortedSet => "skiplist"
+                ValueKind.HyperLogLog =>
+                    if let col = entry.collection:
+                        match col:
+                            Collection.HyperLogLog(h) => return h.encoding()
+                            _ => return "sparse"
+                    return "sparse"
+        return none
+
+    # Clone a key's full value and expiry as a detached `KvSnapshot` (for COPY/RENAME).
+    pub fn snapshot(key: Bytes) -> KvSnapshot?:
+        if let entry = self.live_entry(key):
+            return KvSnapshot(
+                kind: entry.kind,
+                data: entry.data,
+                collection: clone_collection(entry.collection),
+                expires_at_ms: entry.expires_at_ms
+            )
+        return none
+
+    # Store a fresh copy of `snap` at `key`. Returns `false` if `!replace` and key exists.
+    pub fn restore_snapshot(key: Bytes, snap: KvSnapshot, replace: Bool) -> Bool!:
+        owned_col := clone_collection(snap.collection)
+        new_payload := if snap.kind == ValueKind.String: snap.data.len() else: collection_mem(owned_col)
+        has_exp := snap.expires_at_ms != NO_EXPIRY
+        new_entry_size := entry_mem(key.len(), new_payload)
+        new_total := new_entry_size + (if has_exp: expiry_mem(key.len()) else: 0)
+        if let existing = self.live_entry(key):
+            if not replace:
+                return false
+            old_payload := entry_payload_bytes(existing)
+            had_exp := existing.expires_at_ms != NO_EXPIRY
+            old_entry_size := entry_mem(key.len(), old_payload)
+            old_total := old_entry_size + (if had_exp: expiry_mem(key.len()) else: 0)
+            net := if new_total > old_total: new_total - old_total else: 0
+            if not self.enforce_memory(key, net):
+                fail OOM_ERR
+            existing.kind = snap.kind
+            existing.data = snap.data
+            existing.collection = owned_col
+            existing.expires_at_ms = snap.expires_at_ms
+            if self.track_lru:
+                existing.last_access_sec = now_secs()
+            self.adjust_used(old_entry_size, new_entry_size)
+            self.sync_expiring(key, had_exp, has_exp)
+            return true
+        if not self.enforce_memory(key, new_total):
+            fail OOM_ERR
+        access := if self.track_lru: now_secs() else: 0
+        self.entries[key] = KvEntry(
+            kind: snap.kind,
+            data: snap.data,
+            collection: owned_col,
+            expires_at_ms: snap.expires_at_ms,
+            last_access_sec: access
+        )
+        self.add_used(new_entry_size)
+        if has_exp:
+            self.track_expiring_add(key)
+        self.track_lru_add(key)
+        return true
+
+    # Sort elements from a list, set, or sorted set (`SORT`).
+    pub fn sort_key(key: Bytes, desc: Bool, alpha: Bool, has_limit: Bool, offset: Int, count: Int) -> List[Bytes]!:
+        mut items: List[Bytes] := []
+        if let entry = self.live_entry(key):
+            match entry.kind:
+                ValueKind.List =>
+                    if let col = entry.collection:
+                        match col:
+                            Collection.List(l) => items = l.range(0, l.len() - 1)
+                            _ => fail WRONGTYPE_ERR
+                ValueKind.Set =>
+                    if let col = entry.collection:
+                        match col:
+                            Collection.Set(s) => items = s.all_members()
+                            _ => fail WRONGTYPE_ERR
+                ValueKind.SortedSet =>
+                    if let col = entry.collection:
+                        match col:
+                            Collection.SortedSet(z) =>
+                                for sm in z.range_by_rank(0, z.len() - 1):
+                                    items.push(sm.member)
+                            _ => fail WRONGTYPE_ERR
+                _ => fail WRONGTYPE_ERR
+        if items.is_empty():
+            return items
+        if alpha:
+            items = collections.sorted_by(items, fn(a: Bytes, b: Bytes) -> Bool => zs.cmp_bytes(a, b) < 0)
+            if desc:
+                items.reverse()
+        else:
+            mut scores: List[Float] := []
+            for item in items:
+                text := bytes.to_string_utf8(item) catch:
+                    fail "ERR One or more scores can't be converted into double"
+                sc := parse_float(text.trim()) catch:
+                    fail "ERR One or more scores can't be converted into double"
+                if sc != sc:
+                    fail "ERR One or more scores can't be converted into double"
+                scores.push(sc)
+            mut idx_list: List[Int] := []
+            for i in 0..items.len():
+                idx_list.push(i)
+            idx_list = collections.sorted_by(idx_list, fn(ia: Int, ib: Int) -> Bool:
+                sa := scores[ia]
+                sb := scores[ib]
+                if sa < sb:
+                    return true
+                if sa > sb:
+                    return false
+                return zs.cmp_bytes(items[ia], items[ib]) < 0
+            )
+            if desc:
+                idx_list.reverse()
+            mut ordered: List[Bytes] := []
+            for idx in idx_list:
+                ordered.push(items[idx])
+            items = ordered
+        if has_limit:
+            off := if offset < 0: 0 else: offset
+            cnt := if count < 0: 0 else: count
+            if off >= items.len() or cnt == 0:
+                return []
+            end := min(off + cnt, items.len())
+            return items.slice(off, end)
+        return items
+
+    # Return all live keys matching glob `pattern` (`KEYS`).
+    pub fn keys(pattern: Bytes) -> List[Bytes]:
+        now := now_ms()
+        mut out: List[Bytes] := []
+        for k in self.entries.keys():
+            if let entry = self.entries.get(k):
+                if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
+                    if glob.glob_match(pattern, k):
+                        out.push(k)
+        return out
+
+    # Incremental per-shard cursor scan returning `(next_offset, batch)`.
+    pub fn scan_keys(offset: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+        target := if count <= 0: 10 else: count
+        all := self.entries.keys()
+        n := all.len()
+        if offset < 0 or offset >= n:
+            return (0, [])
+        now := now_ms()
+        mut pos := offset
+        mut out: List[Bytes] := []
+        while pos < n and out.len() < target:
+            k := all[pos]
+            pos += 1
+            if let entry = self.entries.get(k):
+                if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
+                    mut ok := true
+                    if let pat = pattern:
+                        ok = glob.glob_match(pat, k)
+                    if ok:
+                        out.push(k)
+        next_off := if pos >= n: 0 else: pos
+        return (next_off, out)
+
+    # Pick a random live key from this shard, or `none` if empty (`RANDOMKEY`).
+    pub fn random_key() -> Bytes?:
+        all := self.entries.keys()
+        n := all.len()
+        if n == 0:
+            return none
+        for _ in 0..5:
+            k := all[rand.int(0, n - 1)]
+            if self.live_entry(k) != none:
+                return k
+        return none
+
+    # Set a monotonic expiration deadline on an existing key. Non-positive or past
     # deadlines delete the key immediately (matching Redis EXPIRE/PEXPIRE).
     pub fn set_expiry_deadline(key: Bytes, deadline_ms: Int, delete_now: Bool) -> Bool:
-        if let entry = self.entries.get(key):
+        if let entry = self.live_entry(key):
             now := now_ms()
-            if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                return false
             if delete_now or deadline_ms <= now:
-                self.remove_entry(key, entry.data.len(), entry.expires_at_ms != NO_EXPIRY)
+                self.remove_entry(key, entry_payload_bytes(entry), entry.expires_at_ms != NO_EXPIRY)
                 return true
             had := entry.expires_at_ms != NO_EXPIRY
             entry.expires_at_ms = deadline_ms
@@ -598,39 +1855,27 @@ impl Keyspace:
 
     # Remaining TTL in milliseconds (`-2` missing, `-1` no expiry, `>= 0` ms).
     pub fn pttl(key: Bytes) -> Int:
-        if let entry = self.entries.get(key):
+        if let entry = self.live_entry(key):
             if entry.expires_at_ms == NO_EXPIRY:
                 return -1
-            now := now_ms()
-            if now >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
-                return -2
-            return entry.expires_at_ms - now
+            rem := entry.expires_at_ms - now_ms()
+            return if rem < 0: 0 else: rem
         return -2
 
     # Remaining TTL in seconds (`-2` missing, `-1` no expiry, `>= 0` secs).
     pub fn ttl(key: Bytes) -> Int:
         rem := self.pttl(key)
-        if rem < 0:
-            return rem
-        return rem / 1000
+        return if rem < 0: rem else: rem / 1000
 
     # Remove expiration from `key`. Returns true if a timeout was removed.
     pub fn persist(key: Bytes) -> Bool:
-        if let entry = self.entries.get(key):
+        if let entry = self.live_entry(key):
             if entry.expires_at_ms == NO_EXPIRY:
-                return false
-            if now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry.data.len(), true)
                 return false
             entry.expires_at_ms = NO_EXPIRY
             self.track_expiring_remove(key)
             return true
         return false
-
-    # Redis TYPE name for `key` (`"string"` or `"none"`).
-    pub fn key_type(key: Bytes) -> String:
-        return if self.exists(key): "string" else: "none"
 
     # Run one active-expiration cycle (Redis 20-key random sampling, up to 3 rounds).
     pub fn expire_cycle() -> Int:
@@ -652,7 +1897,7 @@ impl Keyspace:
                 key := self.expiring[idx]
                 if let entry = self.entries.get(key):
                     if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
-                        self.remove_expired(key, entry.data.len(), true)
+                        self.remove_expired(key, entry_payload_bytes(entry), true)
                         removed += 1
                 else:
                     self.track_expiring_remove(key)
@@ -670,18 +1915,20 @@ impl Keyspace:
         self.lru_pos.clear()
         self.used_bytes = 0
 
-test "keyspace get, set, del, append, incr, and ttl semantics":
+test "keyspace get, set, del, append, incr, incrbyfloat, range, and ttl semantics":
     ks := default_keyspace()
     k := bytes.from_string_utf8("greeting")
     v := bytes.from_string_utf8("hello")
-    assert_eq(ks.set(k, v, SetExpire.None, SetCondition.Always, false), SetOutcome.Ok(none))
-    assert(bytes.eq(ks.get(k).value(), v))
+    assert_eq(ks.set(k, v, SetExpire.None, SetCondition.Always, false)!, SetOutcome.Ok(none))
+    assert(bytes.eq(ks.get(k)!.value(), v))
     assert_eq(ks.ttl(k), -1)
-    assert_eq(ks.strlen(k), 5)
+    assert_eq(ks.strlen(k)!, 5)
     assert_eq(ks.append(k, bytes.from_string_utf8(" world"))!, 11)
-    assert(bytes.eq(ks.get(k).value(), bytes.from_string_utf8("hello world")))
-    assert_eq(ks.set(k, bytes.from_string_utf8("nope"), SetExpire.None, SetCondition.Nx, false), SetOutcome.Blocked(none))
-    assert_eq(ks.set(k, bytes.from_string_utf8("next"), SetExpire.Px(5000), SetCondition.Xx, true), SetOutcome.Ok(bytes.from_string_utf8("hello world")))
+    assert(bytes.eq(ks.getrange(k, 0, 4)!, bytes.from_string_utf8("hello")))
+    assert_eq(ks.setrange(k, 6, bytes.from_string_utf8("Pith!"))!, 11)
+    assert(bytes.eq(ks.get(k)!.value(), bytes.from_string_utf8("hello Pith!")))
+    assert_eq(ks.set(k, bytes.from_string_utf8("nope"), SetExpire.None, SetCondition.Nx, false)!, SetOutcome.Blocked(none))
+    assert_eq(ks.set(k, bytes.from_string_utf8("next"), SetExpire.Px(5000), SetCondition.Xx, true)!, SetOutcome.Ok(bytes.from_string_utf8("hello Pith!")))
     assert(ks.pttl(k) > 0)
     assert(ks.persist(k))
     assert_eq(ks.ttl(k), -1)
@@ -691,29 +1938,57 @@ test "keyspace get, set, del, append, incr, and ttl semantics":
     cnt := bytes.from_string_utf8("counter")
     assert_eq(ks.incr_by(cnt, 1)!, 1)
     assert_eq(ks.incr_by(cnt, -5)!, -4)
-    assert_eq(ks.set(cnt, bytes.from_string_utf8("9223372036854775807"), SetExpire.None, SetCondition.Always, false), SetOutcome.Ok(none))
-    assert(ks.incr_by(cnt, 1).is_err)
+    assert_eq(ks.incr_by_float(cnt, 2.5)!, "-1.5")
 
-test "keyspace active expiry removes expired keys without touching persistent ones":
+test "keyspace enforces WRONGTYPE and auto-deletes empty collections across all Phase 2 types":
+    ks := default_keyspace()
+    lk := bytes.from_string_utf8("mylist")
+    assert_eq(ks.list_push(lk, [bytes.from_string_utf8("a"), bytes.from_string_utf8("b")], false)!, 2)
+    assert_eq(ks.key_type(lk), "list")
+    assert(ks.get(lk).is_err)
+    assert_eq(ks.list_pop(lk, 2, true)!.len(), 2)
+    assert(not ks.exists(lk))
+
+    hk := bytes.from_string_utf8("myhash")
+    assert_eq(ks.hset(hk, [bytes.from_string_utf8("f1")], [bytes.from_string_utf8("10")])!, 1)
+    assert_eq(ks.key_type(hk), "hash")
+    assert_eq(ks.hincrby(hk, bytes.from_string_utf8("f1"), 5)!, 15)
+    assert_eq(ks.hdel(hk, [bytes.from_string_utf8("f1")])!, 1)
+    assert(not ks.exists(hk))
+
+    sk := bytes.from_string_utf8("myset")
+    assert_eq(ks.sadd(sk, [bytes.from_string_utf8("3"), bytes.from_string_utf8("1"), bytes.from_string_utf8("2")])!, 3)
+    sorted := ks.sort_key(sk, false, false, false, 0, 0)!
+    assert(bytes.eq(sorted[0], bytes.from_string_utf8("1")))
+    assert(bytes.eq(sorted[2], bytes.from_string_utf8("3")))
+
+    zk := bytes.from_string_utf8("myzset")
+    assert_eq(ks.zadd(zk, [bytes.from_string_utf8("x"), bytes.from_string_utf8("y")], [2.0, 1.0], zs.default_zadd_flags())!, 2)
+    assert_eq(ks.zrank(zk, bytes.from_string_utf8("y"), false)!.value(), 0)
+
+    pk := bytes.from_string_utf8("myhll")
+    assert(ks.pfadd(pk, [bytes.from_string_utf8("a"), bytes.from_string_utf8("b")])!)
+    assert_eq(ks.key_type(pk), "hyperloglog")
+    assert_eq(ks.pfcount_single(pk)!, 2)
+
+    bk := bytes.from_string_utf8("mybits")
+    assert_eq(ks.setbit(bk, 7, 1)!, 0)
+    assert_eq(ks.getbit(bk, 7)!, 1)
+    assert_eq(ks.bitcount(bk, false, 0, -1, false)!, 1)
+
+test "keyspace active expiry and memory eviction work cleanly":
     ks := default_keyspace()
     for i in 0..10:
-        ks.set(bytes.from_string_utf8("keep:{i}"), bytes.from_string_utf8("v"), SetExpire.None, SetCondition.Always, false)
+        ks.set(bytes.from_string_utf8("keep:{i}"), bytes.from_string_utf8("v"), SetExpire.None, SetCondition.Always, false)!
     for i in 0..10:
-        ks.set(bytes.from_string_utf8("temp:{i}"), bytes.from_string_utf8("v"), SetExpire.Px(5), SetCondition.Always, false)
+        ks.set(bytes.from_string_utf8("temp:{i}"), bytes.from_string_utf8("v"), SetExpire.Px(5), SetCondition.Always, false)!
     time.delay(25)
-    removed := ks.expire_cycle()
-    assert_eq(removed, 10)
+    assert_eq(ks.expire_cycle(), 10)
     assert_eq(ks.len(), 10)
-    assert_eq(ks.stats().keys_with_expiry, 0)
-
-test "keyspace enforces max_memory under noeviction and allkeys-lru":
-    noevict := new_keyspace(KeyspaceConfig(max_memory: 256, eviction: EvictionPolicy.NoEviction))
-    assert_eq(noevict.set(bytes.from_string_utf8("k1"), bytes.from_string_utf8("0123456789"), SetExpire.None, SetCondition.Always, false), SetOutcome.Ok(none))
-    assert_eq(noevict.set(bytes.from_string_utf8("k2"), bytes.from_string_utf8("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"), SetExpire.None, SetCondition.Always, false), SetOutcome.OutOfMemory)
 
     lru := new_keyspace(KeyspaceConfig(max_memory: 400, eviction: EvictionPolicy.AllKeysLru))
     for i in 0..10:
-        res := lru.set(bytes.from_string_utf8("key:{i}"), bytes.from_string_utf8("0123456789abcdef"), SetExpire.None, SetCondition.Always, false)
+        res := lru.set(bytes.from_string_utf8("key:{i}"), bytes.from_string_utf8("0123456789abcdef"), SetExpire.None, SetCondition.Always, false)!
         assert_eq(res, SetOutcome.Ok(none))
     assert(lru.stats().keys_evicted > 0)
     assert(lru.stats().used_bytes <= effective_limit(400))

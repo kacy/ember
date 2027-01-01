@@ -16,7 +16,7 @@ All PRs for this effort merge into `exp/pith-rewrite`; `main` stays untouched.
 
 ## Phased Roadmap
 
-### Phase 1 — Proof of Concept: Core RESP3 + Sharded KV Server *(Current)*
+### Phase 1 — Proof of Concept: Core RESP3 + Sharded KV Server *(Done)*
 Proves the architecture, ergonomics, safety, memory footprint, and head-to-head performance against Rust `ember-server` using the existing `ember-cli benchmark` harness.
 
 | Pith Module (`pith/`) | Scope | Replaces (Rust) |
@@ -39,13 +39,13 @@ Proves the architecture, ergonomics, safety, memory footprint, and head-to-head 
 
 ---
 
-### Phase 2 — Full Data Types & Key Commands
-- **List:** Chunked block-list (`block_list.pith`) for O(1) head/tail push/pop and fast range/trim (`LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LREM`, `LPOS`, `LMOVE`).
-- **Hash:** Small packed byte buffer promoting to `Map[Bytes, Bytes]` (`HSET`, `HGET`, `HDEL`, `HGETALL`, `HMGET`, `HEXISTS`, `HLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HSCAN`, `HRANDFIELD`).
-- **Set:** `Set[Bytes]` (`SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SCARD`, `SPOP`, `SRANDMEMBER`, `SUNION`, `SINTER`, `SDIFF`, `SSCAN`).
-- **Sorted Set:** Pure-Pith skiplist + `Map[Bytes, Float]` (`ZADD`, `ZREM`, `ZSCORE`, `ZRANK`, `ZRANGE`, `ZCARD`, `ZINCRBY`, `ZPOPMIN/MAX`, `ZCOUNT`, `ZSCAN`).
-- **Bitmap & HyperLogLog:** `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`; Sparse/Dense 12 KiB `Array[UInt8, 12288]` HLL (`PFADD`, `PFCOUNT`, `PFMERGE`).
-- **Keyspace utilities:** `SCAN`, `KEYS` (`std.glob`), `RENAME`/`RENAMENX`, `COPY`, `RANDOMKEY`, `TOUCH`, `MEMORY USAGE`, `SORT`, `OBJECT ENCODING`, `INCRBYFLOAT`, `GETRANGE`, `SETRANGE`, `MSETNX`.
+### Phase 2 — Full Data Types & Key Commands *(Done)*
+- **List (`list_val.pith`):** Circular ring-buffer deque with O(1) head/tail push/pop (`LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LREM`, `LPOS`, `LINSERT`, `LMOVE`).
+- **Hash (`hash_val.pith`):** `Map[Bytes, Bytes]` + swap-remove key index (`HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HEXISTS`, `HLEN`, `HGETALL`, `HKEYS`, `HVALS`, `HINCRBY`, `HINCRBYFLOAT`, `HSCAN`, `HRANDFIELD`).
+- **Set (`set_val.pith`):** Dense swap-remove member list + index map (`SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SPOP`, `SRANDMEMBER`, `SMOVE`, `SUNION`, `SINTER`, `SDIFF`, `SSCAN`).
+- **Sorted Set (`zset.pith`):** Zero-cycle index-pool augmented SkipList + `Map[Bytes, Float]` (`ZADD` w/ `NX`/`XX`/`GT`/`LT`/`CH`, `ZREM`, `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZCARD`, `ZCOUNT`, `ZINCRBY`, `ZPOPMIN`, `ZPOPMAX`, `ZSCAN`).
+- **Bitmap & HyperLogLog (`bitmap.pith`, `hll.pith`):** `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`; Sparse/Dense 12 KiB `ByteArray` MurmurHash64A HLL (`PFADD`, `PFCOUNT`, `PFMERGE`).
+- **Keyspace utilities (`glob.pith`, `keyspace.pith`, `engine.pith`):** `SCAN`, `KEYS`, `RENAME`/`RENAMENX`, `COPY`, `RANDOMKEY`, `TOUCH`, `MEMORY USAGE`, `SORT`, `OBJECT ENCODING`, `INCRBYFLOAT`, `GETRANGE`, `SETRANGE`, `MSETNX`.
 
 ### Phase 3 — Persistence & Encryption at Rest
 - Thin `pith/sys.pith` `extern "c"` `blocking fn` wrappers for `fsync`, `fdatasync`, `ftruncate`, `flock`, `fsync` on parent directories.

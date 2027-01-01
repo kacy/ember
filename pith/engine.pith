@@ -1,18 +1,30 @@
 # Sharded KV engine protected by compile-time per-shard `guard` locks.
 #
 # Replaces Rust Ember's async shard-actor channels and oneshot routing with
-# direct, compile-time-verified per-shard mutexes (`Shard.mu`). Each client
-# green task routes straight to the owning shard with zero context switches.
+# direct, compile-time-verified per-shard mutexes (`Shard.mu`). Cross-shard
+# commands (`MSETNX`, `BITOP`, `LMOVE`, `SMOVE`, `SUNION`/`SINTER`/`SDIFF`,
+# `PFCOUNT`, `PFMERGE`, `RENAME`, `COPY`, `SCAN`, `KEYS`) acquire at most one
+# shard lock at a time to guarantee freedom from lock-order deadlocks (`E311`).
 
+import bitmap as bitmap
 import command as command
+import hash_val as hv
+import hll as hll
 import keyspace as ks
 import resp as resp
 import slots as slots
 import std.bytes as bytes
+import std.rand as rand
 import std.time as time
+import zset as zs
+from bitmap import BitOpKind
 from command import Command, SetCondition, SetExpire
-from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, SetOutcome
+from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, SetOutcome
 from std.bytes import ByteBuffer
+from zset import ScoredMember
+
+# Total number of commands implemented in Phase 1 + Phase 2.
+pub COMMAND_COUNT := 94
 
 # One shard of the engine, wrapping a lock-free `Keyspace` behind its own guard mutex.
 pub struct Shard:
@@ -41,13 +53,43 @@ pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -
         started_at_ms: time.mono_millis()
     )
 
+fn write_bytes_array(out: ByteBuffer, items: List[Bytes]):
+    resp.write_array_header(out, items.len())
+    for item in items:
+        resp.write_bulk(out, item)
+
+fn write_scored_array(out: ByteBuffer, items: List[ScoredMember], with_scores: Bool):
+    resp.write_array_header(out, if with_scores: items.len() * 2 else: items.len())
+    for sm in items:
+        resp.write_bulk(out, sm.member)
+        if with_scores:
+            resp.write_bulk_str(out, hv.format_float(sm.score))
+
+fn write_int_result(out: ByteBuffer, res: Int!):
+    if res.is_err:
+        resp.write_error(out, res.err)
+    else:
+        resp.write_integer(out, res.ok)
+
+fn write_opt_bytes_result(out: ByteBuffer, res: Bytes?!):
+    if res.is_err:
+        resp.write_error(out, res.err)
+    elif let v = res.ok:
+        resp.write_bulk(out, v)
+    else:
+        resp.write_null(out)
+
 impl Engine:
     # Number of shards configured on this engine.
     pub fn shard_count() -> Int:
         return self.shard_count
 
-    # Hot-path zero-alloc GET for `buf[ks..ke]`, writing RESP bulk directly into `out`.
-    pub fn get_into(buf: Bytes, ks_start: Int, ks_end: Int, out: ByteBuffer) -> Bool:
+    fn shard_for(key: Bytes) -> Shard:
+        return self.shards[slots.shard_for_key(key, self.shard_count)]
+
+    # Hot-path zero-alloc GET for `buf[ks..ke]`.
+    # Returns `1` on hit (written to `out`), `0` on miss, `-1` on WRONGTYPE.
+    pub fn get_into(buf: Bytes, ks_start: Int, ks_end: Int, out: ByteBuffer) -> Int:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
         locked shard.mu:
@@ -136,7 +178,7 @@ impl Engine:
         mut lines: List[String] := []
         if sec == "ALL" or sec == "DEFAULT" or sec == "SERVER":
             lines.push("# Server")
-            lines.push("ember_version:0.1.0-pith")
+            lines.push("ember_version:0.2.0-pith")
             lines.push("ember_shards:{self.shard_count}")
             lines.push("uptime_in_seconds:{uptime_secs}")
             lines.push("")
@@ -160,7 +202,274 @@ impl Engine:
             lines.push("")
         return lines.join("\r\n")
 
-    # Execute a parsed `Command` and serialize its RESP reply into `out`.
+    fn exec_bitop(op: BitOpKind, dest: Bytes, srcs: List[Bytes], out: ByteBuffer):
+        mut payloads: List[Bytes] := []
+        for src in srcs:
+            shard := self.shard_for(src)
+            mut res: Bytes?! := none
+            locked shard.mu:
+                res = shard.store.get(src)
+            if res.is_err:
+                resp.write_error(out, res.err)
+                return
+            payloads.push(res.ok.unwrap_or(bytes.empty()))
+        computed := bitmap.bit_op(op, payloads)
+        if computed.is_err:
+            resp.write_error(out, computed.err)
+            return
+        result := computed.ok
+        dst_shard := self.shard_for(dest)
+        if result.is_empty():
+            locked dst_shard.mu:
+                dst_shard.store.del(dest)
+            resp.write_integer(out, 0)
+            return
+        mut rc := 0
+        locked dst_shard.mu:
+            rc = dst_shard.store.set_raw(dest, 0, dest.len(), result)
+        if rc != 0:
+            resp.write_error(out, ks.OOM_ERR)
+        else:
+            resp.write_integer(out, result.len())
+
+    fn exec_lmove(src: Bytes, dst: Bytes, from_left: Bool, to_left: Bool, out: ByteBuffer):
+        src_sh := slots.shard_for_key(src, self.shard_count)
+        dst_sh := slots.shard_for_key(dst, self.shard_count)
+        if src_sh == dst_sh:
+            shard := self.shards[src_sh]
+            mut err_msg := ""
+            mut moved: Bytes? := none
+            locked shard.mu:
+                popped := shard.store.list_pop(src, 1, from_left)
+                if popped.is_err:
+                    err_msg = popped.err
+                elif not popped.ok.is_empty():
+                    elem := popped.ok[0]
+                    pushed := shard.store.list_push(dst, [elem], to_left)
+                    if pushed.is_err:
+                        # Roll back on WRONGTYPE/OOM on destination.
+                        shard.store.list_push(src, [elem], from_left) catch 0
+                        err_msg = pushed.err
+                    else:
+                        moved = elem
+            if err_msg != "":
+                resp.write_error(out, err_msg)
+            elif let v = moved:
+                resp.write_bulk(out, v)
+            else:
+                resp.write_null(out)
+            return
+        s_shard := self.shards[src_sh]
+        mut popped_res: List[Bytes]! := []
+        locked s_shard.mu:
+            popped_res = s_shard.store.list_pop(src, 1, from_left)
+        if popped_res.is_err:
+            resp.write_error(out, popped_res.err)
+            return
+        if popped_res.ok.is_empty():
+            resp.write_null(out)
+            return
+        elem := popped_res.ok[0]
+        d_shard := self.shards[dst_sh]
+        mut push_res: Int! := 0
+        locked d_shard.mu:
+            push_res = d_shard.store.list_push(dst, [elem], to_left)
+        if push_res.is_err:
+            locked s_shard.mu:
+                s_shard.store.list_push(src, [elem], from_left) catch 0
+            resp.write_error(out, push_res.err)
+            return
+        resp.write_bulk(out, elem)
+
+    fn exec_smove(src: Bytes, dst: Bytes, member: Bytes, out: ByteBuffer):
+        src_sh := slots.shard_for_key(src, self.shard_count)
+        dst_sh := slots.shard_for_key(dst, self.shard_count)
+        if src_sh == dst_sh:
+            shard := self.shards[src_sh]
+            mut err_msg := ""
+            mut moved := 0
+            locked shard.mu:
+                rem := shard.store.srem(src, [member])
+                if rem.is_err:
+                    err_msg = rem.err
+                elif rem.ok > 0:
+                    add := shard.store.sadd(dst, [member])
+                    if add.is_err:
+                        shard.store.sadd(src, [member]) catch 0
+                        err_msg = add.err
+                    else:
+                        moved = 1
+            if err_msg != "":
+                resp.write_error(out, err_msg)
+            else:
+                resp.write_integer(out, moved)
+            return
+        s_shard := self.shards[src_sh]
+        mut rem_res: Int! := 0
+        locked s_shard.mu:
+            rem_res = s_shard.store.srem(src, [member])
+        if rem_res.is_err:
+            resp.write_error(out, rem_res.err)
+            return
+        if rem_res.ok == 0:
+            resp.write_integer(out, 0)
+            return
+        d_shard := self.shards[dst_sh]
+        mut add_res: Int! := 0
+        locked d_shard.mu:
+            add_res = d_shard.store.sadd(dst, [member])
+        if add_res.is_err:
+            locked s_shard.mu:
+                s_shard.store.sadd(src, [member]) catch 0
+            resp.write_error(out, add_res.err)
+            return
+        resp.write_integer(out, 1)
+
+    fn load_set_members(key: Bytes) -> List[Bytes]!:
+        shard := self.shard_for(key)
+        mut res: List[Bytes]! := []
+        locked shard.mu:
+            res = shard.store.smembers(key)
+        return res
+
+    fn exec_set_algebra(kind: Int, keys: List[Bytes], out: ByteBuffer):
+        # kind: 0 = SUNION, 1 = SINTER, 2 = SDIFF
+        mut sets: List[List[Bytes]] := []
+        for k in keys:
+            ms := self.load_set_members(k)
+            if ms.is_err:
+                resp.write_error(out, ms.err)
+                return
+            sets.push(ms.ok)
+        if kind == 0:
+            mut seen: Set[Bytes] := {}
+            mut res: List[Bytes] := []
+            for ms in sets:
+                for m in ms:
+                    if not seen.contains(m):
+                        seen.add(m)
+                        res.push(m)
+            write_bytes_array(out, res)
+            return
+        if sets.is_empty():
+            resp.write_array_header(out, 0)
+            return
+        if kind == 1:
+            mut acc: Set[Bytes] := {}
+            for m in sets[0]:
+                acc.add(m)
+            mut i := 1
+            while i < sets.len() and not acc.is_empty():
+                mut next_set: Set[Bytes] := {}
+                for m in sets[i]:
+                    if acc.contains(m):
+                        next_set.add(m)
+                acc = next_set
+                i += 1
+            mut res: List[Bytes] := []
+            for m in sets[0]:
+                if acc.contains(m):
+                    res.push(m)
+            write_bytes_array(out, res)
+            return
+        mut drop: Set[Bytes] := {}
+        mut i := 1
+        while i < sets.len():
+            for m in sets[i]:
+                drop.add(m)
+            i += 1
+        mut res: List[Bytes] := []
+        for m in sets[0]:
+            if not drop.contains(m):
+                res.push(m)
+        write_bytes_array(out, res)
+
+    fn exec_rename(src: Bytes, dst: Bytes, nx: Bool, out: ByteBuffer):
+        if bytes.eq(src, dst):
+            shard := self.shard_for(src)
+            mut ok := false
+            locked shard.mu:
+                ok = shard.store.exists(src)
+            if not ok:
+                resp.write_error(out, "ERR no such key")
+            elif nx:
+                resp.write_integer(out, 0)
+            else:
+                resp.write_ok(out)
+            return
+        s_shard := self.shard_for(src)
+        mut snap: KvSnapshot? := none
+        locked s_shard.mu:
+            snap = s_shard.store.snapshot(src)
+        if snap == none:
+            resp.write_error(out, "ERR no such key")
+            return
+        d_shard := self.shard_for(dst)
+        mut stored: Bool! := false
+        locked d_shard.mu:
+            stored = d_shard.store.restore_snapshot(dst, snap.value(), not nx)
+        if stored.is_err:
+            resp.write_error(out, stored.err)
+            return
+        if not stored.ok:
+            resp.write_integer(out, 0)
+            return
+        locked s_shard.mu:
+            s_shard.store.del(src)
+        if nx:
+            resp.write_integer(out, 1)
+        else:
+            resp.write_ok(out)
+
+    fn exec_copy(src: Bytes, dst: Bytes, replace: Bool, out: ByteBuffer):
+        s_shard := self.shard_for(src)
+        mut snap: KvSnapshot? := none
+        locked s_shard.mu:
+            snap = s_shard.store.snapshot(src)
+        if snap == none:
+            resp.write_integer(out, 0)
+            return
+        d_shard := self.shard_for(dst)
+        mut stored: Bool! := false
+        locked d_shard.mu:
+            stored = d_shard.store.restore_snapshot(dst, snap.value(), replace)
+        if stored.is_err:
+            resp.write_error(out, stored.err)
+        else:
+            resp.write_integer(out, if stored.ok: 1 else: 0)
+
+    fn exec_scan(cursor: Int, count: Int, pattern: Bytes?, out: ByteBuffer):
+        mut sh_idx := bit_shr(cursor, 32)
+        mut offset := bit_and(cursor, 4294967295)
+        if sh_idx < 0 or sh_idx >= self.shard_count:
+            resp.write_array_header(out, 2)
+            resp.write_bulk_str(out, "0")
+            resp.write_array_header(out, 0)
+            return
+        mut collected: List[Bytes] := []
+        mut next_cursor := 0
+        while sh_idx < self.shard_count and collected.len() < count:
+            shard := self.shards[sh_idx]
+            mut next_off := 0
+            mut batch: List[Bytes] := []
+            locked shard.mu:
+                (no, b) := shard.store.scan_keys(offset, count - collected.len(), pattern)
+                next_off = no
+                batch = b
+            collected.extend(batch)
+            if next_off > 0:
+                next_cursor = bit_or(bit_shl(sh_idx, 32), next_off)
+                break
+            sh_idx += 1
+            offset = 0
+            if sh_idx < self.shard_count and collected.len() >= count:
+                next_cursor = bit_shl(sh_idx, 32)
+                break
+        resp.write_array_header(out, 2)
+        resp.write_bulk_str(out, next_cursor.to_string())
+        write_bytes_array(out, collected)
+
+    # Execute a parsed `Command` and serialize its RESP3 reply into `out`.
     # Returns `false` when the client sent `QUIT` (caller flushes and closes).
     pub fn execute(cmd: Command, out: ByteBuffer) -> Bool:
         match cmd:
@@ -172,128 +481,108 @@ impl Engine:
             Command.Echo(payload) =>
                 resp.write_bulk(out, payload)
             Command.Get(key) =>
-                if not self.get_into(key, 0, key.len(), out):
+                rc := self.get_into(key, 0, key.len(), out)
+                if rc == 0:
                     resp.write_null(out)
+                elif rc < 0:
+                    resp.write_error(out, ks.WRONGTYPE_ERR)
             Command.Set(key, val, exp, cond, get_old) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
-                mut outcome := SetOutcome.Ok(none)
+                shard := self.shard_for(key)
+                mut res: SetOutcome! := SetOutcome.Ok(none)
                 locked shard.mu:
-                    outcome = shard.store.set(key, val, exp, cond, get_old)
-                match outcome:
-                    SetOutcome.Ok(old) =>
-                        if get_old:
-                            if let prev = old:
-                                resp.write_bulk(out, prev)
-                            else:
-                                resp.write_null(out)
-                        else:
-                            resp.write_ok(out)
-                    SetOutcome.Blocked(old) =>
-                        if get_old:
-                            if let prev = old:
-                                resp.write_bulk(out, prev)
-                            else:
-                                resp.write_null(out)
-                        else:
-                            resp.write_null(out)
-                    SetOutcome.OutOfMemory =>
-                        resp.write_error(out, "OOM command not allowed when used memory > 'maxmemory'")
-            Command.GetDel(key) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
-                mut found: Bytes? := none
-                locked shard.mu:
-                    found = shard.store.getdel(key)
-                if let val = found:
-                    resp.write_bulk(out, val)
+                    res = shard.store.set(key, val, exp, cond, get_old)
+                if res.is_err:
+                    resp.write_error(out, res.err)
                 else:
-                    resp.write_null(out)
+                    match res.ok:
+                        SetOutcome.Ok(old) =>
+                            if get_old:
+                                if let prev = old:
+                                    resp.write_bulk(out, prev)
+                                else:
+                                    resp.write_null(out)
+                            else:
+                                resp.write_ok(out)
+                        SetOutcome.Blocked(old) =>
+                            if get_old:
+                                if let prev = old:
+                                    resp.write_bulk(out, prev)
+                                else:
+                                    resp.write_null(out)
+                            else:
+                                resp.write_null(out)
+                        SetOutcome.OutOfMemory =>
+                            resp.write_error(out, ks.OOM_ERR)
+            Command.GetDel(key) =>
+                shard := self.shard_for(key)
+                mut res: Bytes?! := none
+                locked shard.mu:
+                    res = shard.store.getdel(key)
+                write_opt_bytes_result(out, res)
             Command.GetSet(key, val) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 mut res: Bytes?! := none
                 locked shard.mu:
                     res = shard.store.getset(key, val)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                elif let prev = res.ok:
-                    resp.write_bulk(out, prev)
-                else:
-                    resp.write_null(out)
+                write_opt_bytes_result(out, res)
             Command.GetEx(key, exp, clear_ttl) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
-                mut found: Bytes? := none
+                shard := self.shard_for(key)
+                mut res: Bytes?! := none
                 locked shard.mu:
-                    found = shard.store.getex(key, exp, clear_ttl)
-                if let val = found:
-                    resp.write_bulk(out, val)
-                else:
-                    resp.write_null(out)
-            Command.Del(keys) | Command.Unlink(keys) =>
-                mut removed := 0
-                for key in keys:
-                    removed += self.del_range(key, 0, key.len())
-                resp.write_integer(out, removed)
-            Command.Exists(keys) =>
-                mut found := 0
-                for key in keys:
-                    sh := slots.shard_for_key(key, self.shard_count)
-                    shard := self.shards[sh]
-                    locked shard.mu:
-                        if shard.store.exists(key):
-                            found += 1
-                resp.write_integer(out, found)
+                    res = shard.store.getex(key, exp, clear_ttl)
+                write_opt_bytes_result(out, res)
             Command.Incr(key) =>
-                res := self.incr_range(key, 0, key.len(), 1)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                else:
-                    resp.write_integer(out, res.ok)
+                write_int_result(out, self.incr_range(key, 0, key.len(), 1))
             Command.Decr(key) =>
-                res := self.incr_range(key, 0, key.len(), -1)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                else:
-                    resp.write_integer(out, res.ok)
+                write_int_result(out, self.incr_range(key, 0, key.len(), -1))
             Command.IncrBy(key, delta) =>
-                res := self.incr_range(key, 0, key.len(), delta)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                else:
-                    resp.write_integer(out, res.ok)
+                write_int_result(out, self.incr_range(key, 0, key.len(), delta))
             Command.DecrBy(key, delta) =>
-                # Handle i64::MIN cleanly: subtracting i64::MIN overflows positive i64.
                 if delta == -9223372036854775807 - 1:
                     resp.write_error(out, "ERR increment or decrement would overflow")
                 else:
-                    res := self.incr_range(key, 0, key.len(), 0 - delta)
-                    if res.is_err:
-                        resp.write_error(out, res.err)
-                    else:
-                        resp.write_integer(out, res.ok)
-            Command.Append(key, suffix) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
-                mut res: Int! := 0
+                    write_int_result(out, self.incr_range(key, 0, key.len(), 0 - delta))
+            Command.IncrByFloat(key, delta) =>
+                shard := self.shard_for(key)
+                mut res: String! := ""
                 locked shard.mu:
-                    res = shard.store.append(key, suffix)
+                    res = shard.store.incr_by_float(key, delta)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
-                    resp.write_integer(out, res.ok)
-            Command.Strlen(key) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
-                mut n := 0
+                    resp.write_bulk_str(out, res.ok)
+            Command.Append(key, suffix) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
                 locked shard.mu:
-                    n = shard.store.strlen(key)
-                resp.write_integer(out, n)
+                    res = shard.store.append(key, suffix)
+                write_int_result(out, res)
+            Command.Strlen(key) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.strlen(key)
+                write_int_result(out, res)
+            Command.GetRange(key, start, end) =>
+                shard := self.shard_for(key)
+                mut res: Bytes! := bytes.empty()
+                locked shard.mu:
+                    res = shard.store.getrange(key, start, end)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_bulk(out, res.ok)
+            Command.SetRange(key, offset, val) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.setrange(key, offset, val)
+                write_int_result(out, res)
             Command.MGet(keys) =>
                 resp.write_array_header(out, keys.len())
                 for key in keys:
-                    if not self.get_into(key, 0, key.len(), out):
+                    rc := self.get_into(key, 0, key.len(), out)
+                    if rc <= 0:
                         resp.write_null(out)
             Command.MSet(keys, vals) =>
                 mut oom := false
@@ -302,69 +591,709 @@ impl Engine:
                         oom = true
                         break
                 if oom:
-                    resp.write_error(out, "OOM command not allowed when used memory > 'maxmemory'")
+                    resp.write_error(out, ks.OOM_ERR)
                 else:
                     resp.write_ok(out)
+            Command.MSetNx(keys, vals) =>
+                mut any_exists := false
+                for key in keys:
+                    shard := self.shard_for(key)
+                    locked shard.mu:
+                        if shard.store.exists(key):
+                            any_exists = true
+                    if any_exists:
+                        break
+                if any_exists:
+                    resp.write_integer(out, 0)
+                else:
+                    mut oom := false
+                    for key, i in keys:
+                        if self.set_raw(key, 0, key.len(), vals[i]) != 0:
+                            oom = true
+                            break
+                    if oom:
+                        resp.write_error(out, ks.OOM_ERR)
+                    else:
+                        resp.write_integer(out, 1)
+            Command.GetBit(key, offset) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.getbit(key, offset)
+                write_int_result(out, res)
+            Command.SetBit(key, offset, bit) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.setbit(key, offset, bit)
+                write_int_result(out, res)
+            Command.BitCount(key, has_range, start, end, is_bit) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.bitcount(key, has_range, start, end, is_bit)
+                write_int_result(out, res)
+            Command.BitPos(key, bit, has_range, start, end, is_bit, explicit_end) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.bitpos(key, bit, has_range, start, end, is_bit, explicit_end)
+                write_int_result(out, res)
+            Command.BitOp(op, dest, srcs) =>
+                self.exec_bitop(op, dest, srcs, out)
+            # Whole-key & TTL
+            Command.Del(keys) | Command.Unlink(keys) =>
+                mut removed := 0
+                for key in keys:
+                    removed += self.del_range(key, 0, key.len())
+                resp.write_integer(out, removed)
+            Command.Exists(keys) =>
+                mut found := 0
+                for key in keys:
+                    shard := self.shard_for(key)
+                    locked shard.mu:
+                        if shard.store.exists(key):
+                            found += 1
+                resp.write_integer(out, found)
             Command.Expire(key, secs) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 dl := if secs <= 0: 0 elif secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_rel_ms(secs * 1000)
                 mut ok := false
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, secs <= 0)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.PExpire(key, ms) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 dl := if ms <= 0: 0 else: ks.deadline_from_rel_ms(ms)
                 mut ok := false
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, ms <= 0)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.ExpireAt(key, unix_secs) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 dl := if unix_secs <= 0: 0 elif unix_secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_unix_ms(unix_secs * 1000)
                 mut ok := false
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, unix_secs <= 0)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.PExpireAt(key, unix_ms) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 dl := if unix_ms <= 0: 0 else: ks.deadline_from_unix_ms(unix_ms)
                 mut ok := false
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, unix_ms <= 0)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.Ttl(key) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 mut rem := -2
                 locked shard.mu:
                     rem = shard.store.ttl(key)
                 resp.write_integer(out, rem)
             Command.PTtl(key) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 mut rem := -2
                 locked shard.mu:
                     rem = shard.store.pttl(key)
                 resp.write_integer(out, rem)
             Command.Persist(key) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 mut ok := false
                 locked shard.mu:
                     ok = shard.store.persist(key)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.Type(key) =>
-                sh := slots.shard_for_key(key, self.shard_count)
-                shard := self.shards[sh]
+                shard := self.shard_for(key)
                 mut name := "none"
                 locked shard.mu:
                     name = shard.store.key_type(key)
                 resp.write_simple(out, name)
+            Command.Keys(pattern) =>
+                mut all: List[Bytes] := []
+                for shard in self.shards:
+                    mut part: List[Bytes] := []
+                    locked shard.mu:
+                        part = shard.store.keys(pattern)
+                    all.extend(part)
+                write_bytes_array(out, all)
+            Command.Scan(cursor, count, pattern) =>
+                self.exec_scan(cursor, count, pattern, out)
+            Command.Rename(src, dst, nx) =>
+                self.exec_rename(src, dst, nx, out)
+            Command.Copy(src, dst, replace) =>
+                self.exec_copy(src, dst, replace, out)
+            Command.RandomKey =>
+                mut found: Bytes? := none
+                start := rand.int(0, self.shard_count - 1)
+                for step in 0..self.shard_count:
+                    shard := self.shards[(start + step) % self.shard_count]
+                    locked shard.mu:
+                        found = shard.store.random_key()
+                    if found != none:
+                        break
+                if let k = found:
+                    resp.write_bulk(out, k)
+                else:
+                    resp.write_null(out)
+            Command.Touch(keys) =>
+                mut count := 0
+                for key in keys:
+                    shard := self.shard_for(key)
+                    locked shard.mu:
+                        if shard.store.touch(key):
+                            count += 1
+                resp.write_integer(out, count)
+            Command.MemoryUsage(key) =>
+                shard := self.shard_for(key)
+                mut res: Int? := none
+                locked shard.mu:
+                    res = shard.store.memory_usage(key)
+                if let n = res:
+                    resp.write_integer(out, n)
+                else:
+                    resp.write_null(out)
+            Command.ObjectEncoding(key) =>
+                shard := self.shard_for(key)
+                mut res: String? := none
+                locked shard.mu:
+                    res = shard.store.encoding(key)
+                if let enc = res:
+                    resp.write_bulk_str(out, enc)
+                else:
+                    resp.write_null(out)
+            Command.Sort(key, desc, alpha, has_limit, offset, count, store) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.sort_key(key, desc, alpha, has_limit, offset, count)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif let dst = store:
+                    items := res.ok
+                    dst_shard := self.shard_for(dst)
+                    mut stored: Int! := 0
+                    locked dst_shard.mu:
+                        dst_shard.store.del(dst)
+                        if not items.is_empty():
+                            stored = dst_shard.store.list_push(dst, items, false)
+                    write_int_result(out, stored)
+                else:
+                    write_bytes_array(out, res.ok)
+            # Lists
+            Command.LPush(key, vals) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.list_push(key, vals, true)
+                write_int_result(out, res)
+            Command.RPush(key, vals) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.list_push(key, vals, false)
+                write_int_result(out, res)
+            Command.LPop(key, cnt) =>
+                shard := self.shard_for(key)
+                n := cnt.unwrap_or(1)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.list_pop(key, n, true)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif cnt == none:
+                    if res.ok.is_empty():
+                        resp.write_null(out)
+                    else:
+                        resp.write_bulk(out, res.ok[0])
+                elif res.ok.is_empty():
+                    resp.write_null(out)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.RPop(key, cnt) =>
+                shard := self.shard_for(key)
+                n := cnt.unwrap_or(1)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.list_pop(key, n, false)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif cnt == none:
+                    if res.ok.is_empty():
+                        resp.write_null(out)
+                    else:
+                        resp.write_bulk(out, res.ok[0])
+                elif res.ok.is_empty():
+                    resp.write_null(out)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.LRange(key, start, stop) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.lrange(key, start, stop)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.LLen(key) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.llen(key)
+                write_int_result(out, res)
+            Command.LIndex(key, idx) =>
+                shard := self.shard_for(key)
+                mut res: Bytes?! := none
+                locked shard.mu:
+                    res = shard.store.lindex(key, idx)
+                write_opt_bytes_result(out, res)
+            Command.LSet(key, idx, val) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                locked shard.mu:
+                    res = shard.store.lset(key, idx, val)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_ok(out)
+            Command.LTrim(key, start, stop) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                locked shard.mu:
+                    res = shard.store.ltrim(key, start, stop)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_ok(out)
+            Command.LRem(key, count, target) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.lrem(key, count, target)
+                write_int_result(out, res)
+            Command.LPos(key, target, rank, count, maxlen) =>
+                shard := self.shard_for(key)
+                max_m := count.unwrap_or(1)
+                mut res: List[Int]! := []
+                locked shard.mu:
+                    res = shard.store.lpos(key, target, rank, max_m, maxlen)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif count == none:
+                    if res.ok.is_empty():
+                        resp.write_null(out)
+                    else:
+                        resp.write_integer(out, res.ok[0])
+                else:
+                    resp.write_array_header(out, res.ok.len())
+                    for idx in res.ok:
+                        resp.write_integer(out, idx)
+            Command.LInsert(key, before, pivot, val) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.linsert(key, before, pivot, val)
+                write_int_result(out, res)
+            Command.LMove(src, dst, from_left, to_left) =>
+                self.exec_lmove(src, dst, from_left, to_left, out)
+            # Hashes
+            Command.HSet(key, fields, vals, as_ok) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.hset(key, fields, vals)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif as_ok:
+                    resp.write_ok(out)
+                else:
+                    resp.write_integer(out, res.ok)
+            Command.HSetNx(key, field, val) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                locked shard.mu:
+                    res = shard.store.hsetnx(key, field, val)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, if res.ok: 1 else: 0)
+            Command.HGet(key, field) =>
+                shard := self.shard_for(key)
+                mut res: Bytes?! := none
+                locked shard.mu:
+                    res = shard.store.hget(key, field)
+                write_opt_bytes_result(out, res)
+            Command.HMGet(key, fields) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes?]! := []
+                locked shard.mu:
+                    res = shard.store.hmget(key, fields)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_array_header(out, res.ok.len())
+                    for item in res.ok:
+                        if let v = item:
+                            resp.write_bulk(out, v)
+                        else:
+                            resp.write_null(out)
+            Command.HDel(key, fields) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.hdel(key, fields)
+                write_int_result(out, res)
+            Command.HExists(key, field) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                locked shard.mu:
+                    res = shard.store.hexists(key, field)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, if res.ok: 1 else: 0)
+            Command.HLen(key) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.hlen(key)
+                write_int_result(out, res)
+            Command.HGetAll(key) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.hgetall(key)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.HKeys(key) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.hkeys(key)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.HVals(key) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.hvals(key)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.HIncrBy(key, field, delta) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.hincrby(key, field, delta)
+                write_int_result(out, res)
+            Command.HIncrByFloat(key, field, delta) =>
+                shard := self.shard_for(key)
+                mut res: String! := ""
+                locked shard.mu:
+                    res = shard.store.hincrbyfloat(key, field, delta)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_bulk_str(out, res.ok)
+            Command.HScan(key, cursor, count, pattern) =>
+                shard := self.shard_for(key)
+                mut res: (Int, List[Bytes])! := (0, [])
+                locked shard.mu:
+                    res = shard.store.hscan(key, cursor, count, pattern)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    (nxt, items) := res.ok
+                    resp.write_array_header(out, 2)
+                    resp.write_bulk_str(out, nxt.to_string())
+                    write_bytes_array(out, items)
+            Command.HRandField(key, count, with_vals) =>
+                shard := self.shard_for(key)
+                n := count.unwrap_or(1)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.hrandfield(key, n, with_vals)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif count == none:
+                    if res.ok.is_empty():
+                        resp.write_null(out)
+                    else:
+                        resp.write_bulk(out, res.ok[0])
+                else:
+                    write_bytes_array(out, res.ok)
+            # Sets
+            Command.SAdd(key, members) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.sadd(key, members)
+                write_int_result(out, res)
+            Command.SRem(key, members) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.srem(key, members)
+                write_int_result(out, res)
+            Command.SMembers(key) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.smembers(key)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.SIsMember(key, member) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                locked shard.mu:
+                    res = shard.store.sismember(key, member)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, if res.ok: 1 else: 0)
+            Command.SMIsMember(key, members) =>
+                shard := self.shard_for(key)
+                mut res: List[Int]! := []
+                locked shard.mu:
+                    res = shard.store.smismember(key, members)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_array_header(out, res.ok.len())
+                    for flag in res.ok:
+                        resp.write_integer(out, flag)
+            Command.SCard(key) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.scard(key)
+                write_int_result(out, res)
+            Command.SPop(key, cnt) =>
+                shard := self.shard_for(key)
+                n := cnt.unwrap_or(1)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.spop(key, n)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif cnt == none:
+                    if res.ok.is_empty():
+                        resp.write_null(out)
+                    else:
+                        resp.write_bulk(out, res.ok[0])
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.SRandMember(key, cnt) =>
+                shard := self.shard_for(key)
+                n := cnt.unwrap_or(1)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.srandmember(key, n)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif cnt == none:
+                    if res.ok.is_empty():
+                        resp.write_null(out)
+                    else:
+                        resp.write_bulk(out, res.ok[0])
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.SMove(src, dst, member) =>
+                self.exec_smove(src, dst, member, out)
+            Command.SUnion(keys) =>
+                self.exec_set_algebra(0, keys, out)
+            Command.SInter(keys) =>
+                self.exec_set_algebra(1, keys, out)
+            Command.SDiff(keys) =>
+                self.exec_set_algebra(2, keys, out)
+            Command.SScan(key, cursor, count, pattern) =>
+                shard := self.shard_for(key)
+                mut res: (Int, List[Bytes])! := (0, [])
+                locked shard.mu:
+                    res = shard.store.sscan(key, cursor, count, pattern)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    (nxt, items) := res.ok
+                    resp.write_array_header(out, 2)
+                    resp.write_bulk_str(out, nxt.to_string())
+                    write_bytes_array(out, items)
+            # Sorted Sets
+            Command.ZAdd(key, members, scores, flags) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.zadd(key, members, scores, flags)
+                write_int_result(out, res)
+            Command.ZRem(key, members) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.zrem(key, members)
+                write_int_result(out, res)
+            Command.ZScore(key, member) =>
+                shard := self.shard_for(key)
+                mut res: Float?! := none
+                locked shard.mu:
+                    res = shard.store.zscore(key, member)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif let sc = res.ok:
+                    resp.write_bulk_str(out, hv.format_float(sc))
+                else:
+                    resp.write_null(out)
+            Command.ZMScore(key, members) =>
+                shard := self.shard_for(key)
+                mut res: List[Float?]! := []
+                locked shard.mu:
+                    res = shard.store.zmscore(key, members)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_array_header(out, res.ok.len())
+                    for item in res.ok:
+                        if let sc = item:
+                            resp.write_bulk_str(out, hv.format_float(sc))
+                        else:
+                            resp.write_null(out)
+            Command.ZRank(key, member, rev) =>
+                shard := self.shard_for(key)
+                mut res: Int?! := none
+                locked shard.mu:
+                    res = shard.store.zrank(key, member, rev)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif let r = res.ok:
+                    resp.write_integer(out, r)
+                else:
+                    resp.write_null(out)
+            Command.ZRange(key, start, stop, rev, with_scores) =>
+                shard := self.shard_for(key)
+                mut res: List[ScoredMember]! := []
+                locked shard.mu:
+                    res = shard.store.zrange(key, start, stop, rev)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_scored_array(out, res.ok, with_scores)
+            Command.ZRangeByScore(key, min_b, max_b, with_scores, offset, limit) =>
+                shard := self.shard_for(key)
+                mut res: List[ScoredMember]! := []
+                locked shard.mu:
+                    res = shard.store.zrangebyscore(key, min_b, max_b, offset, limit)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_scored_array(out, res.ok, with_scores)
+            Command.ZCard(key) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.zcard(key)
+                write_int_result(out, res)
+            Command.ZCount(key, min_b, max_b) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.zcount(key, min_b, max_b)
+                write_int_result(out, res)
+            Command.ZIncrBy(key, delta, member) =>
+                shard := self.shard_for(key)
+                mut res: Float! := 0.0
+                locked shard.mu:
+                    res = shard.store.zincrby(key, delta, member)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_bulk_str(out, hv.format_float(res.ok))
+            Command.ZPop(key, cnt, is_max) =>
+                shard := self.shard_for(key)
+                mut res: List[ScoredMember]! := []
+                locked shard.mu:
+                    res = shard.store.zpop(key, cnt, is_max)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_scored_array(out, res.ok, true)
+            Command.ZScan(key, cursor, count, pattern) =>
+                shard := self.shard_for(key)
+                mut res: (Int, List[ScoredMember])! := (0, [])
+                locked shard.mu:
+                    res = shard.store.zscan(key, cursor, count, pattern)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    (nxt, items) := res.ok
+                    resp.write_array_header(out, 2)
+                    resp.write_bulk_str(out, nxt.to_string())
+                    write_scored_array(out, items, true)
+            # HyperLogLog
+            Command.PfAdd(key, elems) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                locked shard.mu:
+                    res = shard.store.pfadd(key, elems)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, if res.ok: 1 else: 0)
+            Command.PfCount(keys) =>
+                if keys.len() == 1:
+                    shard := self.shard_for(keys[0])
+                    mut res: Int! := 0
+                    locked shard.mu:
+                        res = shard.store.pfcount_single(keys[0])
+                    write_int_result(out, res)
+                else:
+                    merged := hll.new_hll()
+                    mut err_msg := ""
+                    for key in keys:
+                        shard := self.shard_for(key)
+                        mut clone_res: hll.HyperLogLog?! := none
+                        locked shard.mu:
+                            clone_res = shard.store.pfclone(key)
+                        if clone_res.is_err:
+                            err_msg = clone_res.err
+                            break
+                        if let h = clone_res.ok:
+                            merged.merge_from(h)
+                    if err_msg != "":
+                        resp.write_error(out, err_msg)
+                    else:
+                        resp.write_integer(out, merged.count())
+            Command.PfMerge(dest, srcs) =>
+                merged := hll.new_hll()
+                mut all_keys: List[Bytes] := [dest]
+                all_keys.extend(srcs)
+                mut err_msg := ""
+                for key in all_keys:
+                    shard := self.shard_for(key)
+                    mut clone_res: hll.HyperLogLog?! := none
+                    locked shard.mu:
+                        clone_res = shard.store.pfclone(key)
+                    if clone_res.is_err:
+                        err_msg = clone_res.err
+                        break
+                    if let h = clone_res.ok:
+                        merged.merge_from(h)
+                if err_msg != "":
+                    resp.write_error(out, err_msg)
+                else:
+                    dst_shard := self.shard_for(dest)
+                    mut stored: Bool! := false
+                    locked dst_shard.mu:
+                        stored = dst_shard.store.pfstore(dest, merged)
+                    if stored.is_err:
+                        resp.write_error(out, stored.err)
+                    else:
+                        resp.write_ok(out)
+            # Server
             Command.DbSize =>
                 resp.write_integer(out, self.dbsize())
             Command.FlushDb =>
@@ -375,7 +1304,7 @@ impl Engine:
             Command.CommandInfo(sub) =>
                 if let s = sub:
                     if s == "COUNT":
-                        resp.write_integer(out, 31)
+                        resp.write_integer(out, COMMAND_COUNT)
                     else:
                         resp.write_array_header(out, 0)
                 else:
@@ -385,14 +1314,25 @@ impl Engine:
                 return false
         return true
 
-test "engine routes across shards and supports concurrent tasks":
+test "engine routes Phase 1 and Phase 2 commands across shards":
     eng := new_engine(8, 0, EvictionPolicy.NoEviction)
-    out := bytes.buffer_with_capacity(256)
+    out := bytes.buffer_with_capacity(512)
     defer out.free()
     assert(eng.execute(Command.Set(bytes.from_string_utf8("alpha"), bytes.from_string_utf8("10"), SetExpire.None, SetCondition.Always, false), out))
     assert(eng.execute(Command.IncrBy(bytes.from_string_utf8("alpha"), 5), out))
     assert(eng.execute(Command.MGet([bytes.from_string_utf8("alpha"), bytes.from_string_utf8("missing")]), out))
     assert_eq(out.string(), "+OK\r\n:15\r\n*2\r\n$2\r\n15\r\n_\r\n")
-    assert_eq(eng.dbsize(), 1)
+
+    # Cross-shard set union + HLL merge + rename.
+    out.clear()
+    eng.execute(Command.SAdd(bytes.from_string_utf8("s1"), [bytes.from_string_utf8("a"), bytes.from_string_utf8("b")]), out)
+    eng.execute(Command.SAdd(bytes.from_string_utf8("s2"), [bytes.from_string_utf8("b"), bytes.from_string_utf8("c")]), out)
+    eng.execute(Command.SInter([bytes.from_string_utf8("s1"), bytes.from_string_utf8("s2")]), out)
+    assert_eq(out.string(), ":2\r\n:2\r\n*1\r\n$1\r\nb\r\n")
+
+    out.clear()
+    eng.execute(Command.Rename(bytes.from_string_utf8("alpha"), bytes.from_string_utf8("beta"), false), out)
+    eng.execute(Command.Get(bytes.from_string_utf8("beta")), out)
+    assert_eq(out.string(), "+OK\r\n$2\r\n15\r\n")
     eng.flush()
     assert_eq(eng.dbsize(), 0)

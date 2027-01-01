@@ -173,8 +173,11 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                 if fast_ok:
                     kind := classify_fast_cmd(buf, spans[0], spans[1])
                     if kind == 1 and argc == 2:
-                        if not engine.get_into(buf, spans[2], spans[3], out):
+                        rc := engine.get_into(buf, spans[2], spans[3], out)
+                        if rc == 0:
                             resp.write_null(out)
+                        elif rc < 0:
+                            resp.write_error(out, ks.WRONGTYPE_ERR)
                         pos = cur
                         continue
                     if kind == 2 and argc == 3:

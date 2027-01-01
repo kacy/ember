@@ -1,0 +1,116 @@
+# Non-recursive byte-level Redis glob matcher.
+#
+# Supports `*`, `?`, `[abc]`, `[a-z]`, `[^abc]`, and `\x` escapes. Remembers
+# only the most recent `*` so worst-case runtime is O(pattern * text) with zero
+# recursion and no ReDoS risk.
+
+import std.bytes as bytes
+
+fn to_lower_ascii(b: Int) -> Int:
+    return if b >= 65 and b <= 90: b + 32 else: b
+
+fn byte_eq(a: Int, b: Int, nocase: Bool) -> Bool:
+    if nocase:
+        return to_lower_ascii(a) == to_lower_ascii(b)
+    return a == b
+
+# Match one byte `ch` against a bracket class starting right after `[`.
+# Returns the number of pattern bytes consumed (including closing `]`), or -1 on miss.
+fn match_class(pat: Bytes, start: Int, ch: Int, nocase: Bool) -> Int:
+    plen := pat.len()
+    mut i := start
+    mut negate := false
+    if i < plen and bytes.get(pat, i) == 94:
+        negate = true
+        i += 1
+    mut found := false
+    while i < plen and bytes.get(pat, i) != 93:
+        b := bytes.get(pat, i)
+        if b == 92 and i + 1 < plen:
+            if byte_eq(bytes.get(pat, i + 1), ch, nocase):
+                found = true
+            i += 2
+        elif i + 2 < plen and bytes.get(pat, i + 1) == 45 and bytes.get(pat, i + 2) != 93:
+            c1 := b
+            c2 := bytes.get(pat, i + 2)
+            lo := min(c1, c2)
+            hi := max(c1, c2)
+            if ch >= lo and ch <= hi:
+                found = true
+            elif nocase:
+                lc := to_lower_ascii(ch)
+                uc := if ch >= 97 and ch <= 122: ch - 32 else: ch
+                if (lc >= lo and lc <= hi) or (uc >= lo and uc <= hi):
+                    found = true
+            i += 3
+        else:
+            if byte_eq(b, ch, nocase):
+                found = true
+            i += 1
+    mut end := i
+    if end < plen and bytes.get(pat, end) == 93:
+        end += 1
+    if found != negate:
+        return end - start
+    return -1
+
+fn glob_match_impl(pat: Bytes, txt: Bytes, nocase: Bool) -> Bool:
+    plen := pat.len()
+    tlen := txt.len()
+    mut pi := 0
+    mut ti := 0
+    mut star_pi := -1
+    mut star_ti := 0
+    while ti < tlen:
+        if pi < plen and bytes.get(pat, pi) == 42:
+            pi += 1
+            star_pi = pi
+            star_ti = ti
+            continue
+        mut step := -1
+        if pi < plen:
+            pb := bytes.get(pat, pi)
+            tb := bytes.get(txt, ti)
+            if pb == 63:
+                step = 1
+            elif pb == 91:
+                clen := match_class(pat, pi + 1, tb, nocase)
+                if clen >= 0:
+                    step = clen + 1
+            elif pb == 92 and pi + 1 < plen:
+                if byte_eq(bytes.get(pat, pi + 1), tb, nocase):
+                    step = 2
+            elif byte_eq(pb, tb, nocase):
+                step = 1
+        if step >= 0:
+            pi += step
+            ti += 1
+        elif star_pi >= 0:
+            pi = star_pi
+            star_ti += 1
+            ti = star_ti
+        else:
+            return false
+    while pi < plen and bytes.get(pat, pi) == 42:
+        pi += 1
+    return pi == plen
+
+# Return true if `text` matches Redis glob `pattern` (case-sensitive, byte-wise).
+pub fn glob_match(pattern: Bytes, text: Bytes) -> Bool:
+    return glob_match_impl(pattern, text, false)
+
+# Return true if `text` matches Redis glob `pattern` (ASCII case-insensitive).
+pub fn glob_match_nocase(pattern: Bytes, text: Bytes) -> Bool:
+    return glob_match_impl(pattern, text, true)
+
+test "glob_match covers wildcards, classes, escapes, and pathological stars":
+    assert(glob_match(bytes.from_string_utf8("user:*"), bytes.from_string_utf8("user:123")))
+    assert(not glob_match(bytes.from_string_utf8("user:*"), bytes.from_string_utf8("item:123")))
+    assert(glob_match(bytes.from_string_utf8("h[ae]llo"), bytes.from_string_utf8("hello")))
+    assert(glob_match(bytes.from_string_utf8("h[^ae]llo"), bytes.from_string_utf8("hillo")))
+    assert(not glob_match(bytes.from_string_utf8("h[^ae]llo"), bytes.from_string_utf8("hallo")))
+    assert(glob_match(bytes.from_string_utf8("user:[0-9]*"), bytes.from_string_utf8("user:42")))
+    assert(glob_match(bytes.from_string_utf8("a\\*b"), bytes.from_string_utf8("a*b")))
+    assert(not glob_match(bytes.from_string_utf8("a\\*b"), bytes.from_string_utf8("axb")))
+    assert(glob_match_nocase(bytes.from_string_utf8("SLOW*"), bytes.from_string_utf8("slowlog-len")))
+    assert(not glob_match(bytes.from_string_utf8("*a*a*a*a*a*a*a*a*a*a*b"), bytes.from_string_utf8("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))

@@ -1,0 +1,257 @@
+# HyperLogLog probabilistic cardinality estimator (p = 14, m = 16,384 registers).
+#
+# Bit-compatible with Redis and Rust Ember: uses MurmurHash64A (seed 0xadc83b19),
+# sparse sorted packed entries up to 1,024 non-zero registers, and 6-bit packed
+# dense storage (12,288 bytes = 12 KiB) via `ByteArray` thereafter.
+
+import std.bytes as bytes
+import std.math as math
+from std.bytes import ByteArray
+
+# Precision bits (p = 14 -> 16,384 registers, ~0.81% standard error).
+pub HLL_P := 14
+
+# Total registers (2^14 = 16,384).
+pub HLL_REGISTERS := 16384
+
+# Dense 6-bit packed storage size in bytes (16,384 * 6 / 8 = 12,288 bytes).
+pub HLL_DENSE_SIZE := 12288
+
+HLL_P_MASK := 16383
+HLL_Q := 50
+SPARSE_MAX_ENTRIES := 1024
+HLL_HASH_SEED := 0xadc83b19
+MURMUR_M := bit_or(bit_shl(0xc6a4a793, 32), 0x5bd1e995)
+
+# Standard HLL constants for m = 16,384.
+ALPHA_M_SQ := (0.7213 / (1.0 + 1.079 / 16384.0)) * 16384.0 * 16384.0
+LINEAR_THRESHOLD := 2.5 * 16384.0
+TWO_POW_64 := 18446744073709551616.0
+LARGE_THRESHOLD := TWO_POW_64 / 30.0
+
+# Precomputed 2^(-r) table for 6-bit register values r in 0..64.
+fn build_inv_pow2() -> List[Float]:
+    mut tbl: List[Float] := []
+    mut v := 1.0
+    for _ in 0..64:
+        tbl.push(v)
+        v = v * 0.5
+    return tbl
+
+INV_POW2 := build_inv_pow2()
+
+# Unsigned logical right shift of a 64-bit value stored in `Int` by `shift` bits (1..=63).
+fn ushr64(x: Int, shift: Int) -> Int:
+    mask := bit_shr(9223372036854775807, shift - 1)
+    return bit_and(bit_shr(x, shift), mask)
+
+# Deterministic MurmurHash64A matching Redis & Rust Ember bit-for-bit.
+pub fn murmurhash64a(data: Bytes, seed: Int) -> Int:
+    n := data.len()
+    mut h := bit_xor(seed, n.wrapping_mul(MURMUR_M))
+    full := (n / 8) * 8
+    mut i := 0
+    while i < full:
+        mut k := bytes.read_word(data, i, 8)
+        k = k.wrapping_mul(MURMUR_M)
+        k = bit_xor(k, ushr64(k, 47))
+        k = k.wrapping_mul(MURMUR_M)
+        h = bit_xor(h, k)
+        h = h.wrapping_mul(MURMUR_M)
+        i += 8
+    rem := n - full
+    if rem > 0:
+        tail := bytes.read_word(data, full, rem)
+        h = bit_xor(h, tail)
+        h = h.wrapping_mul(MURMUR_M)
+    h = bit_xor(h, ushr64(h, 47))
+    h = h.wrapping_mul(MURMUR_M)
+    h = bit_xor(h, ushr64(h, 47))
+    return h
+
+fn hash_to_index_and_rho(elem: Bytes) -> (Int, Int):
+    h := murmurhash64a(elem, HLL_HASH_SEED)
+    idx := bit_and(h, HLL_P_MASK)
+    rest := bit_or(ushr64(h, HLL_P), bit_shl(1, HLL_Q))
+    rho := rest.trailing_zeros() + 1
+    return (idx, rho)
+
+fn pack_sparse(idx: Int, val: Int) -> Int:
+    return bit_or(bit_shl(idx, 6), bit_and(val, 63))
+
+fn dense_get(regs: ByteArray, idx: Int) -> Int:
+    base := bit_shr(idx, 2) * 3
+    lane := bit_and(idx, 3)
+    if lane == 0:
+        return bit_and(regs.get(base), 63)
+    if lane == 1:
+        return bit_or(bit_shr(regs.get(base), 6), bit_shl(bit_and(regs.get(base + 1), 15), 2))
+    if lane == 2:
+        return bit_or(bit_shr(regs.get(base + 1), 4), bit_shl(bit_and(regs.get(base + 2), 3), 4))
+    return bit_shr(regs.get(base + 2), 2)
+
+fn dense_set(regs: ByteArray, idx: Int, val: Int):
+    v := bit_and(val, 63)
+    base := bit_shr(idx, 2) * 3
+    lane := bit_and(idx, 3)
+    if lane == 0:
+        b0 := bit_or(bit_and(regs.get(base), 192), v)
+        regs.set(base, b0)
+    elif lane == 1:
+        b0 := bit_or(bit_and(regs.get(base), 63), bit_and(bit_shl(v, 6), 255))
+        b1 := bit_or(bit_and(regs.get(base + 1), 240), bit_shr(v, 2))
+        regs.set(base, b0)
+        regs.set(base + 1, b1)
+    elif lane == 2:
+        b1 := bit_or(bit_and(regs.get(base + 1), 15), bit_and(bit_shl(v, 4), 255))
+        b2 := bit_or(bit_and(regs.get(base + 2), 252), bit_shr(v, 4))
+        regs.set(base + 1, b1)
+        regs.set(base + 2, b2)
+    else:
+        b2 := bit_or(bit_and(regs.get(base + 2), 3), bit_and(bit_shl(v, 2), 255))
+        regs.set(base + 2, b2)
+
+# A 14-bit precision HyperLogLog cardinality estimator.
+pub struct HyperLogLog:
+    mut is_dense: Bool
+    mut sparse: List[Int]
+    mut dense: ByteArray?
+    mut cached_count: Int
+
+# Create a new empty sparse `HyperLogLog`.
+pub fn new_hll() -> HyperLogLog:
+    return HyperLogLog(is_dense: false, sparse: [], dense: none, cached_count: 0)
+
+impl HyperLogLog:
+    # Encoding name for `OBJECT ENCODING` (`"sparse"` or `"dense"`).
+    pub fn encoding() -> String:
+        return if self.is_dense: "dense" else: "sparse"
+
+    # Estimated memory usage in bytes.
+    pub fn memory_usage() -> Int:
+        if self.is_dense:
+            return 64 + HLL_DENSE_SIZE
+        return 64 + self.sparse.len() * 8
+
+    fn promote_to_dense():
+        if self.is_dense:
+            return
+        regs := bytes.array_filled(HLL_DENSE_SIZE, 0) catch bytes.array()
+        for entry in self.sparse:
+            idx := bit_shr(entry, 6)
+            val := bit_and(entry, 63)
+            dense_set(regs, idx, val)
+        self.dense = regs
+        self.sparse = []
+        self.is_dense = true
+
+    fn set_register(idx: Int, rho: Int) -> Bool:
+        if self.is_dense:
+            if let regs = self.dense:
+                cur := dense_get(regs, idx)
+                if rho > cur:
+                    dense_set(regs, idx, rho)
+                    self.cached_count = -1
+                    return true
+            return false
+        # Binary search sorted sparse entries by register index.
+        mut lo := 0
+        mut hi := self.sparse.len()
+        while lo < hi:
+            mid := (lo + hi) / 2
+            mid_idx := bit_shr(self.sparse[mid], 6)
+            if mid_idx < idx:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo < self.sparse.len() and bit_shr(self.sparse[lo], 6) == idx:
+            cur := bit_and(self.sparse[lo], 63)
+            if rho > cur:
+                self.sparse[lo] = pack_sparse(idx, rho)
+                self.cached_count = -1
+                return true
+            return false
+        if self.sparse.len() >= SPARSE_MAX_ENTRIES:
+            self.promote_to_dense()
+            return self.set_register(idx, rho)
+        self.sparse.insert(lo, pack_sparse(idx, rho))
+        self.cached_count = -1
+        return true
+
+    # Add one element. Returns true if any register increased.
+    pub fn add(elem: Bytes) -> Bool:
+        (idx, rho) := hash_to_index_and_rho(elem)
+        return self.set_register(idx, rho)
+
+    # Merge `other` into `self` (component-wise register max).
+    pub fn merge_from(other: HyperLogLog):
+        if other.is_dense:
+            self.promote_to_dense()
+            if let dst = self.dense:
+                if let src = other.dense:
+                    mut changed := false
+                    for i in 0..HLL_REGISTERS:
+                        sv := dense_get(src, i)
+                        if sv > dense_get(dst, i):
+                            dense_set(dst, i, sv)
+                            changed = true
+                    if changed:
+                        self.cached_count = -1
+            return
+        for entry in other.sparse:
+            idx := bit_shr(entry, 6)
+            val := bit_and(entry, 63)
+            self.set_register(idx, val)
+
+    # Return the estimated cardinality (cached when clean).
+    pub fn count() -> Int:
+        if self.cached_count >= 0:
+            return self.cached_count
+        mut sum := 0.0
+        mut zeros := 0
+        if not self.is_dense:
+            zeros = HLL_REGISTERS - self.sparse.len()
+            sum = zeros.to_float()
+            for entry in self.sparse:
+                sum += INV_POW2[bit_and(entry, 63)]
+        elif let regs = self.dense:
+            for i in 0..HLL_REGISTERS:
+                r := dense_get(regs, i)
+                sum += INV_POW2[r]
+                if r == 0:
+                    zeros += 1
+        mut est := ALPHA_M_SQ / sum
+        if est <= LINEAR_THRESHOLD and zeros > 0:
+            est = 16384.0 * math.log(16384.0 / zeros.to_float())
+        elif est > LARGE_THRESHOLD and est < TWO_POW_64:
+            est = (0.0 - TWO_POW_64) * math.log(1.0 - est / TWO_POW_64)
+        res := if est <= 0.0: 0 else: round(est).to_int()
+        self.cached_count = res
+        return res
+
+    # Deep-copy this HyperLogLog (for COPY / multi-key PFCOUNT).
+    pub fn clone() -> HyperLogLog:
+        copy := new_hll()
+        copy.merge_from(self)
+        return copy
+
+test "hll estimates cardinality accurately across sparse and dense modes and merges":
+    h1 := new_hll()
+    assert_eq(h1.count(), 0)
+    assert_eq(h1.encoding(), "sparse")
+    for i in 0..500:
+        h1.add(bytes.from_string_utf8("item:{i}"))
+    c1 := h1.count()
+    assert(c1 >= 470 and c1 <= 530)
+    for i in 500..2500:
+        h1.add(bytes.from_string_utf8("item:{i}"))
+    assert_eq(h1.encoding(), "dense")
+    c2 := h1.count()
+    assert(c2 >= 2350 and c2 <= 2650)
+
+    h2 := new_hll()
+    for i in 2000..3500:
+        h2.add(bytes.from_string_utf8("item:{i}"))
+    h1.merge_from(h2)
+    c3 := h1.count()
+    assert(c3 >= 3300 and c3 <= 3700)

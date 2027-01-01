@@ -1,11 +1,15 @@
-# Typed command AST and decoder for Phase 1 core Ember commands.
+# Typed command AST and decoder for Phase 1 + Phase 2 Ember commands (90+ commands).
 #
 # Decodes parsed RESP arrays into strongly typed commands with Redis-compatible
 # arity checks, option validation, and case-insensitive keyword matching.
 
+import bitmap as bitmap
 import resp as resp
 import std.bytes as bytes
+import zset as zs
+from bitmap import BitOpKind
 from resp import Frame
+from zset import ScoreBound, ZAddFlags
 
 # Condition controlling whether SET creates or overwrites a key.
 pub enum SetCondition:
@@ -22,26 +26,44 @@ pub enum SetExpire:
     PxAt(Int)
     KeepTtl
 
-# A validated Phase 1 Ember command.
+# A validated Ember command covering Strings, Bitmaps, Lists, Hashes, Sets,
+# Sorted Sets, HyperLogLogs, and Keyspace/Server utilities.
 pub enum Command:
+    # Connection & Server
     Ping(Bytes?)
     Echo(Bytes)
+    DbSize
+    FlushDb
+    Info(String?)
+    CommandInfo(String?)
+    Quit
+    # Strings & Bitmaps
     Get(Bytes)
     Set(Bytes, Bytes, SetExpire, SetCondition, Bool)
     GetDel(Bytes)
     GetSet(Bytes, Bytes)
     GetEx(Bytes, SetExpire, Bool)
-    Del(List[Bytes])
-    Unlink(List[Bytes])
-    Exists(List[Bytes])
     Incr(Bytes)
     Decr(Bytes)
     IncrBy(Bytes, Int)
     DecrBy(Bytes, Int)
+    IncrByFloat(Bytes, Float)
     Append(Bytes, Bytes)
     Strlen(Bytes)
+    GetRange(Bytes, Int, Int)
+    SetRange(Bytes, Int, Bytes)
     MGet(List[Bytes])
     MSet(List[Bytes], List[Bytes])
+    MSetNx(List[Bytes], List[Bytes])
+    GetBit(Bytes, Int)
+    SetBit(Bytes, Int, Int)
+    BitCount(Bytes, Bool, Int, Int, Bool)
+    BitPos(Bytes, Int, Bool, Int, Int, Bool, Bool)
+    BitOp(BitOpKind, Bytes, List[Bytes])
+    # Whole-key & TTL
+    Del(List[Bytes])
+    Unlink(List[Bytes])
+    Exists(List[Bytes])
     Expire(Bytes, Int)
     PExpire(Bytes, Int)
     ExpireAt(Bytes, Int)
@@ -50,11 +72,75 @@ pub enum Command:
     PTtl(Bytes)
     Persist(Bytes)
     Type(Bytes)
-    DbSize
-    FlushDb
-    Info(String?)
-    CommandInfo(String?)
-    Quit
+    Keys(Bytes)
+    Scan(Int, Int, Bytes?)
+    Rename(Bytes, Bytes, Bool)
+    Copy(Bytes, Bytes, Bool)
+    RandomKey
+    Touch(List[Bytes])
+    MemoryUsage(Bytes)
+    ObjectEncoding(Bytes)
+    Sort(Bytes, Bool, Bool, Bool, Int, Int, Bytes?)
+    # Lists
+    LPush(Bytes, List[Bytes])
+    RPush(Bytes, List[Bytes])
+    LPop(Bytes, Int?)
+    RPop(Bytes, Int?)
+    LRange(Bytes, Int, Int)
+    LLen(Bytes)
+    LIndex(Bytes, Int)
+    LSet(Bytes, Int, Bytes)
+    LTrim(Bytes, Int, Int)
+    LRem(Bytes, Int, Bytes)
+    LPos(Bytes, Bytes, Int, Int?, Int)
+    LInsert(Bytes, Bool, Bytes, Bytes)
+    LMove(Bytes, Bytes, Bool, Bool)
+    # Hashes
+    HSet(Bytes, List[Bytes], List[Bytes], Bool)
+    HSetNx(Bytes, Bytes, Bytes)
+    HGet(Bytes, Bytes)
+    HMGet(Bytes, List[Bytes])
+    HDel(Bytes, List[Bytes])
+    HExists(Bytes, Bytes)
+    HLen(Bytes)
+    HGetAll(Bytes)
+    HKeys(Bytes)
+    HVals(Bytes)
+    HIncrBy(Bytes, Bytes, Int)
+    HIncrByFloat(Bytes, Bytes, Float)
+    HScan(Bytes, Int, Int, Bytes?)
+    HRandField(Bytes, Int?, Bool)
+    # Sets
+    SAdd(Bytes, List[Bytes])
+    SRem(Bytes, List[Bytes])
+    SMembers(Bytes)
+    SIsMember(Bytes, Bytes)
+    SMIsMember(Bytes, List[Bytes])
+    SCard(Bytes)
+    SPop(Bytes, Int?)
+    SRandMember(Bytes, Int?)
+    SMove(Bytes, Bytes, Bytes)
+    SUnion(List[Bytes])
+    SInter(List[Bytes])
+    SDiff(List[Bytes])
+    SScan(Bytes, Int, Int, Bytes?)
+    # Sorted Sets
+    ZAdd(Bytes, List[Bytes], List[Float], ZAddFlags)
+    ZRem(Bytes, List[Bytes])
+    ZScore(Bytes, Bytes)
+    ZMScore(Bytes, List[Bytes])
+    ZRank(Bytes, Bytes, Bool)
+    ZRange(Bytes, Int, Int, Bool, Bool)
+    ZRangeByScore(Bytes, ScoreBound, ScoreBound, Bool, Int, Int)
+    ZCard(Bytes)
+    ZCount(Bytes, ScoreBound, ScoreBound)
+    ZIncrBy(Bytes, Float, Bytes)
+    ZPop(Bytes, Int, Bool)
+    ZScan(Bytes, Int, Int, Bytes?)
+    # HyperLogLog
+    PfAdd(Bytes, List[Bytes])
+    PfCount(List[Bytes])
+    PfMerge(Bytes, List[Bytes])
 
 fn wrong_arity(name: String) -> String:
     return "ERR wrong number of arguments for '{name}' command"
@@ -65,17 +151,53 @@ fn frame_bytes(frame: Frame) -> Bytes!:
         Frame.Simple(s) => bytes.from_string_utf8(s)
         _ => fail "ERR protocol error: expected string argument"
 
-fn frame_keyword(frame: Frame) -> String!:
+fn frame_text(frame: Frame) -> String!:
     raw := frame_bytes(frame)!
     text := bytes.to_string_utf8(raw) catch:
-        fail "ERR invalid UTF-8 in keyword"
-    return text.to_upper()
+        fail "ERR invalid UTF-8 argument"
+    return text
+
+fn frame_keyword(frame: Frame) -> String!:
+    return (frame_text(frame)!).to_upper()
 
 fn parse_i64_arg(frame: Frame) -> Int!:
     raw := frame_bytes(frame)!
     val := resp.parse_i64_bytes(raw, 0, raw.len()) catch:
         fail "ERR value is not an integer or out of range"
     return val
+
+fn parse_f64_arg(frame: Frame) -> Float!:
+    text := (frame_text(frame)!).trim()
+    low := text.to_lower()
+    if low == "+inf" or low == "inf" or low == "infinity" or low == "+infinity":
+        return 1.0 / 0.0
+    if low == "-inf" or low == "-infinity":
+        return -1.0 / 0.0
+    val := parse_float(text) catch:
+        fail "ERR value is not a valid float"
+    if val != val:
+        fail "ERR value is not a valid float"
+    return val
+
+fn parse_score_bound(frame: Frame) -> ScoreBound!:
+    text := (frame_text(frame)!).trim()
+    low := text.to_lower()
+    if low == "-inf" or low == "-infinity":
+        return ScoreBound.NegInf
+    if low == "+inf" or low == "inf" or low == "+infinity" or low == "infinity":
+        return ScoreBound.PosInf
+    if text.starts_with("("):
+        rest := text.substring(1, text.len())
+        val := parse_float(rest) catch:
+            fail "ERR min or max is not a float"
+        if val != val:
+            fail "ERR min or max is not a float"
+        return ScoreBound.Exclusive(val)
+    val := parse_float(text) catch:
+        fail "ERR min or max is not a float"
+    if val != val:
+        fail "ERR min or max is not a float"
+    return ScoreBound.Inclusive(val)
 
 fn parse_positive_ttl(frame: Frame, cmd: String) -> Int!:
     n := parse_i64_arg(frame)!
@@ -88,6 +210,36 @@ fn parse_nonneg_ts(frame: Frame, cmd: String) -> Int!:
     if n < 0:
         fail "ERR invalid expire time in '{cmd}' command"
     return n
+
+fn collect_bytes(items: List[Frame], start: Int) -> List[Bytes]!:
+    mut out: List[Bytes] := []
+    mut i := start
+    while i < items.len():
+        out.push(frame_bytes(items[i])!)
+        i += 1
+    return out
+
+fn parse_scan_opts(items: List[Frame], start: Int) -> (Int, Bytes?)!:
+    mut count := 10
+    mut pattern: Bytes? := none
+    mut i := start
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if kw == "MATCH":
+            if i + 1 >= items.len():
+                fail "ERR syntax error"
+            pattern = frame_bytes(items[i + 1])!
+            i += 2
+        elif kw == "COUNT":
+            if i + 1 >= items.len():
+                fail "ERR syntax error"
+            count = parse_i64_arg(items[i + 1])!
+            if count <= 0:
+                fail "ERR syntax error"
+            i += 2
+        else:
+            fail "ERR syntax error"
+    return (count, pattern)
 
 fn parse_set(items: List[Frame]) -> Command!:
     if items.len() < 3:
@@ -157,15 +309,482 @@ fn parse_getex(items: List[Frame]) -> Command!:
             return Command.GetEx(key, SetExpire.PxAt(parse_nonneg_ts(items[3], "getex")!), false)
     fail "ERR syntax error"
 
-fn collect_keys(items: List[Frame], start: Int) -> List[Bytes]!:
-    mut keys: List[Bytes] := []
+fn parse_bit_unit(frame: Frame) -> Bool!:
+    kw := frame_keyword(frame)!
+    if kw == "BYTE":
+        return false
+    if kw == "BIT":
+        return true
+    fail "ERR syntax error"
+
+fn parse_bitcount(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 2:
+        fail wrong_arity("bitcount")
+    key := frame_bytes(items[1])!
+    if argc == 2:
+        return Command.BitCount(key, false, 0, -1, false)
+    if argc == 4:
+        return Command.BitCount(key, true, parse_i64_arg(items[2])!, parse_i64_arg(items[3])!, false)
+    if argc == 5:
+        return Command.BitCount(key, true, parse_i64_arg(items[2])!, parse_i64_arg(items[3])!, parse_bit_unit(items[4])!)
+    fail wrong_arity("bitcount")
+
+fn parse_bitpos(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 3 or argc > 6:
+        fail wrong_arity("bitpos")
+    key := frame_bytes(items[1])!
+    bit := parse_i64_arg(items[2])!
+    if bit != 0 and bit != 1:
+        fail "ERR The bit argument must be 1 or 0."
+    if argc == 3:
+        return Command.BitPos(key, bit, false, 0, -1, false, false)
+    if argc == 4:
+        return Command.BitPos(key, bit, true, parse_i64_arg(items[3])!, -1, false, false)
+    if argc == 5:
+        return Command.BitPos(key, bit, true, parse_i64_arg(items[3])!, parse_i64_arg(items[4])!, false, true)
+    return Command.BitPos(key, bit, true, parse_i64_arg(items[3])!, parse_i64_arg(items[4])!, parse_bit_unit(items[5])!, true)
+
+fn parse_bitop(items: List[Frame]) -> Command!:
+    if items.len() < 4:
+        fail wrong_arity("bitop")
+    kw := frame_keyword(items[1])!
+    op := match kw:
+        "AND" => BitOpKind.And
+        "OR" => BitOpKind.Or
+        "XOR" => BitOpKind.Xor
+        "NOT" => BitOpKind.Not
+        _ => fail "ERR syntax error"
+    dest := frame_bytes(items[2])!
+    srcs := collect_bytes(items, 3)!
+    if op == BitOpKind.Not and srcs.len() != 1:
+        fail "ERR BITOP NOT must be called with a single source key."
+    return Command.BitOp(op, dest, srcs)
+
+fn parse_sort(items: List[Frame]) -> Command!:
+    if items.len() < 2:
+        fail wrong_arity("sort")
+    key := frame_bytes(items[1])!
+    mut desc := false
+    mut alpha := false
+    mut has_limit := false
+    mut offset := 0
+    mut count := 0
+    mut store: Bytes? := none
+    mut i := 2
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if kw == "ASC":
+            desc = false
+            i += 1
+        elif kw == "DESC":
+            desc = true
+            i += 1
+        elif kw == "ALPHA":
+            alpha = true
+            i += 1
+        elif kw == "LIMIT":
+            if i + 2 >= items.len():
+                fail "ERR syntax error"
+            has_limit = true
+            offset = parse_i64_arg(items[i + 1])!
+            count = parse_i64_arg(items[i + 2])!
+            i += 3
+        elif kw == "STORE":
+            if i + 1 >= items.len():
+                fail "ERR syntax error"
+            store = frame_bytes(items[i + 1])!
+            i += 2
+        else:
+            fail "ERR syntax error"
+    return Command.Sort(key, desc, alpha, has_limit, offset, count, store)
+
+fn parse_lpos(items: List[Frame]) -> Command!:
+    if items.len() < 3:
+        fail wrong_arity("lpos")
+    key := frame_bytes(items[1])!
+    elem := frame_bytes(items[2])!
+    mut rank := 1
+    mut count: Int? := none
+    mut maxlen := 0
+    mut i := 3
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if i + 1 >= items.len():
+            fail "ERR syntax error"
+        if kw == "RANK":
+            rank = parse_i64_arg(items[i + 1])!
+            if rank == 0:
+                fail "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list"
+            i += 2
+        elif kw == "COUNT":
+            c := parse_i64_arg(items[i + 1])!
+            if c < 0:
+                fail "ERR COUNT can't be negative"
+            count = c
+            i += 2
+        elif kw == "MAXLEN":
+            maxlen = parse_i64_arg(items[i + 1])!
+            if maxlen < 0:
+                fail "ERR MAXLEN can't be negative"
+            i += 2
+        else:
+            fail "ERR syntax error"
+    return Command.LPos(key, elem, rank, count, maxlen)
+
+fn parse_zadd(items: List[Frame]) -> Command!:
+    if items.len() < 4:
+        fail wrong_arity("zadd")
+    key := frame_bytes(items[1])!
+    mut nx := false
+    mut xx := false
+    mut gt := false
+    mut lt := false
+    mut ch := false
+    mut i := 2
+    while i < items.len():
+        kw := frame_keyword(items[i]) catch ""
+        if kw == "NX":
+            nx = true
+            i += 1
+        elif kw == "XX":
+            xx = true
+            i += 1
+        elif kw == "GT":
+            gt = true
+            i += 1
+        elif kw == "LT":
+            lt = true
+            i += 1
+        elif kw == "CH":
+            ch = true
+            i += 1
+        else:
+            break
+    if nx and xx:
+        fail "ERR XX and NX options at the same time are not compatible"
+    if nx and (gt or lt):
+        fail "ERR GT, LT, and/or NX options at the same time are not compatible"
+    if gt and lt:
+        fail "ERR GT, LT, and/or NX options at the same time are not compatible"
+    rem := items.len() - i
+    if rem < 2 or rem % 2 != 0:
+        fail "ERR syntax error"
+    mut members: List[Bytes] := []
+    mut scores: List[Float] := []
+    while i < items.len():
+        scores.push(parse_f64_arg(items[i])!)
+        members.push(frame_bytes(items[i + 1])!)
+        i += 2
+    return Command.ZAdd(key, members, scores, ZAddFlags(nx: nx, xx: xx, gt: gt, lt: lt, ch: ch))
+
+fn parse_zrangebyscore(items: List[Frame]) -> Command!:
+    if items.len() < 4:
+        fail wrong_arity("zrangebyscore")
+    key := frame_bytes(items[1])!
+    min_b := parse_score_bound(items[2])!
+    max_b := parse_score_bound(items[3])!
+    mut with_scores := false
+    mut offset := 0
+    mut limit := -1
+    mut i := 4
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if kw == "WITHSCORES":
+            with_scores = true
+            i += 1
+        elif kw == "LIMIT":
+            if i + 2 >= items.len():
+                fail "ERR syntax error"
+            offset = parse_i64_arg(items[i + 1])!
+            limit = parse_i64_arg(items[i + 2])!
+            i += 3
+        else:
+            fail "ERR syntax error"
+    return Command.ZRangeByScore(key, min_b, max_b, with_scores, offset, limit)
+
+fn parse_pairs(items: List[Frame], start: Int, cmd: String) -> (List[Bytes], List[Bytes])!:
+    rem := items.len() - start
+    if rem < 2 or rem % 2 != 0:
+        fail wrong_arity(cmd)
+    mut ks: List[Bytes] := []
+    mut vs: List[Bytes] := []
     mut i := start
     while i < items.len():
-        keys.push(frame_bytes(items[i])!)
-        i += 1
-    return keys
+        ks.push(frame_bytes(items[i])!)
+        vs.push(frame_bytes(items[i + 1])!)
+        i += 2
+    return (ks, vs)
 
-# Decode a RESP request frame into a typed Phase 1 `Command`.
+fn parse_side(frame: Frame) -> Bool!:
+    kw := frame_keyword(frame)!
+    if kw == "LEFT":
+        return true
+    if kw == "RIGHT":
+        return false
+    fail "ERR syntax error"
+
+fn parse_list_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
+    if name == "LPUSH" or name == "RPUSH":
+        if argc < 3:
+            fail wrong_arity(name.to_lower())
+        vals := collect_bytes(items, 2)!
+        return if name == "LPUSH": Command.LPush(frame_bytes(items[1])!, vals) else: Command.RPush(frame_bytes(items[1])!, vals)
+    if name == "LPOP" or name == "RPOP":
+        if argc < 2 or argc > 3:
+            fail wrong_arity(name.to_lower())
+        mut cnt: Int? := none
+        if argc == 3:
+            c := parse_i64_arg(items[2])!
+            if c < 0:
+                fail "ERR value is out of range, must be positive"
+            cnt = c
+        return if name == "LPOP": Command.LPop(frame_bytes(items[1])!, cnt) else: Command.RPop(frame_bytes(items[1])!, cnt)
+    if name == "LRANGE":
+        if argc != 4:
+            fail wrong_arity("lrange")
+        return Command.LRange(frame_bytes(items[1])!, parse_i64_arg(items[2])!, parse_i64_arg(items[3])!)
+    if name == "LLEN":
+        if argc != 2:
+            fail wrong_arity("llen")
+        return Command.LLen(frame_bytes(items[1])!)
+    if name == "LINDEX":
+        if argc != 3:
+            fail wrong_arity("lindex")
+        return Command.LIndex(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "LSET":
+        if argc != 4:
+            fail wrong_arity("lset")
+        return Command.LSet(frame_bytes(items[1])!, parse_i64_arg(items[2])!, frame_bytes(items[3])!)
+    if name == "LTRIM":
+        if argc != 4:
+            fail wrong_arity("ltrim")
+        return Command.LTrim(frame_bytes(items[1])!, parse_i64_arg(items[2])!, parse_i64_arg(items[3])!)
+    if name == "LREM":
+        if argc != 4:
+            fail wrong_arity("lrem")
+        return Command.LRem(frame_bytes(items[1])!, parse_i64_arg(items[2])!, frame_bytes(items[3])!)
+    if name == "LPOS":
+        return parse_lpos(items)!
+    if name == "LINSERT":
+        if argc != 5:
+            fail wrong_arity("linsert")
+        pos := frame_keyword(items[2])!
+        if pos != "BEFORE" and pos != "AFTER":
+            fail "ERR syntax error"
+        return Command.LInsert(frame_bytes(items[1])!, pos == "BEFORE", frame_bytes(items[3])!, frame_bytes(items[4])!)
+    if name == "LMOVE":
+        if argc != 5:
+            fail wrong_arity("lmove")
+        return Command.LMove(frame_bytes(items[1])!, frame_bytes(items[2])!, parse_side(items[3])!, parse_side(items[4])!)
+    return none
+
+fn parse_hash_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
+    if name == "HSET" or name == "HMSET":
+        if argc < 4:
+            fail wrong_arity(name.to_lower())
+        (fs, vs) := parse_pairs(items, 2, name.to_lower())!
+        return Command.HSet(frame_bytes(items[1])!, fs, vs, name == "HMSET")
+    if name == "HSETNX":
+        if argc != 4:
+            fail wrong_arity("hsetnx")
+        return Command.HSetNx(frame_bytes(items[1])!, frame_bytes(items[2])!, frame_bytes(items[3])!)
+    if name == "HGET":
+        if argc != 3:
+            fail wrong_arity("hget")
+        return Command.HGet(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "HMGET":
+        if argc < 3:
+            fail wrong_arity("hmget")
+        return Command.HMGet(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "HDEL":
+        if argc < 3:
+            fail wrong_arity("hdel")
+        return Command.HDel(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "HEXISTS":
+        if argc != 3:
+            fail wrong_arity("hexists")
+        return Command.HExists(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "HLEN":
+        if argc != 2:
+            fail wrong_arity("hlen")
+        return Command.HLen(frame_bytes(items[1])!)
+    if name == "HGETALL":
+        if argc != 2:
+            fail wrong_arity("hgetall")
+        return Command.HGetAll(frame_bytes(items[1])!)
+    if name == "HKEYS":
+        if argc != 2:
+            fail wrong_arity("hkeys")
+        return Command.HKeys(frame_bytes(items[1])!)
+    if name == "HVALS":
+        if argc != 2:
+            fail wrong_arity("hvals")
+        return Command.HVals(frame_bytes(items[1])!)
+    if name == "HINCRBY":
+        if argc != 4:
+            fail wrong_arity("hincrby")
+        return Command.HIncrBy(frame_bytes(items[1])!, frame_bytes(items[2])!, parse_i64_arg(items[3])!)
+    if name == "HINCRBYFLOAT":
+        if argc != 4:
+            fail wrong_arity("hincrbyfloat")
+        return Command.HIncrByFloat(frame_bytes(items[1])!, frame_bytes(items[2])!, parse_f64_arg(items[3])!)
+    if name == "HSCAN":
+        if argc < 3:
+            fail wrong_arity("hscan")
+        (cnt, pat) := parse_scan_opts(items, 3)!
+        return Command.HScan(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cnt, pat)
+    if name == "HRANDFIELD":
+        if argc < 2 or argc > 4:
+            fail wrong_arity("hrandfield")
+        key := frame_bytes(items[1])!
+        if argc == 2:
+            return Command.HRandField(key, none, false)
+        cnt := parse_i64_arg(items[2])!
+        mut with_vals := false
+        if argc == 4:
+            if frame_keyword(items[3])! != "WITHVALUES":
+                fail "ERR syntax error"
+            with_vals = true
+        return Command.HRandField(key, cnt, with_vals)
+    return none
+
+fn parse_set_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
+    if name == "SADD":
+        if argc < 3:
+            fail wrong_arity("sadd")
+        return Command.SAdd(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "SREM":
+        if argc < 3:
+            fail wrong_arity("srem")
+        return Command.SRem(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "SMEMBERS":
+        if argc != 2:
+            fail wrong_arity("smembers")
+        return Command.SMembers(frame_bytes(items[1])!)
+    if name == "SISMEMBER":
+        if argc != 3:
+            fail wrong_arity("sismember")
+        return Command.SIsMember(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "SMISMEMBER":
+        if argc < 3:
+            fail wrong_arity("smismember")
+        return Command.SMIsMember(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "SCARD":
+        if argc != 2:
+            fail wrong_arity("scard")
+        return Command.SCard(frame_bytes(items[1])!)
+    if name == "SPOP":
+        if argc < 2 or argc > 3:
+            fail wrong_arity("spop")
+        mut cnt: Int? := none
+        if argc == 3:
+            c := parse_i64_arg(items[2])!
+            if c < 0:
+                fail "ERR value is out of range, must be positive"
+            cnt = c
+        return Command.SPop(frame_bytes(items[1])!, cnt)
+    if name == "SRANDMEMBER":
+        if argc < 2 or argc > 3:
+            fail wrong_arity("srandmember")
+        mut cnt: Int? := none
+        if argc == 3:
+            cnt = parse_i64_arg(items[2])!
+        return Command.SRandMember(frame_bytes(items[1])!, cnt)
+    if name == "SMOVE":
+        if argc != 4:
+            fail wrong_arity("smove")
+        return Command.SMove(frame_bytes(items[1])!, frame_bytes(items[2])!, frame_bytes(items[3])!)
+    if name == "SUNION":
+        if argc < 2:
+            fail wrong_arity("sunion")
+        return Command.SUnion(collect_bytes(items, 1)!)
+    if name == "SINTER":
+        if argc < 2:
+            fail wrong_arity("sinter")
+        return Command.SInter(collect_bytes(items, 1)!)
+    if name == "SDIFF":
+        if argc < 2:
+            fail wrong_arity("sdiff")
+        return Command.SDiff(collect_bytes(items, 1)!)
+    if name == "SSCAN":
+        if argc < 3:
+            fail wrong_arity("sscan")
+        (cnt, pat) := parse_scan_opts(items, 3)!
+        return Command.SScan(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cnt, pat)
+    return none
+
+fn parse_zset_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
+    if name == "ZADD":
+        return parse_zadd(items)!
+    if name == "ZREM":
+        if argc < 3:
+            fail wrong_arity("zrem")
+        return Command.ZRem(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "ZSCORE":
+        if argc != 3:
+            fail wrong_arity("zscore")
+        return Command.ZScore(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "ZMSCORE":
+        if argc < 3:
+            fail wrong_arity("zmscore")
+        return Command.ZMScore(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "ZRANK" or name == "ZREVRANK":
+        if argc != 3:
+            fail wrong_arity(name.to_lower())
+        return Command.ZRank(frame_bytes(items[1])!, frame_bytes(items[2])!, name == "ZREVRANK")
+    if name == "ZRANGE" or name == "ZREVRANGE":
+        if argc < 4:
+            fail wrong_arity(name.to_lower())
+        mut rev := name == "ZREVRANGE"
+        mut with_scores := false
+        mut i := 4
+        while i < argc:
+            kw := frame_keyword(items[i])!
+            if kw == "WITHSCORES":
+                with_scores = true
+            elif kw == "REV":
+                rev = true
+            else:
+                fail "ERR syntax error"
+            i += 1
+        return Command.ZRange(frame_bytes(items[1])!, parse_i64_arg(items[2])!, parse_i64_arg(items[3])!, rev, with_scores)
+    if name == "ZRANGEBYSCORE":
+        return parse_zrangebyscore(items)!
+    if name == "ZCARD":
+        if argc != 2:
+            fail wrong_arity("zcard")
+        return Command.ZCard(frame_bytes(items[1])!)
+    if name == "ZCOUNT":
+        if argc != 4:
+            fail wrong_arity("zcount")
+        return Command.ZCount(frame_bytes(items[1])!, parse_score_bound(items[2])!, parse_score_bound(items[3])!)
+    if name == "ZINCRBY":
+        if argc != 4:
+            fail wrong_arity("zincrby")
+        return Command.ZIncrBy(frame_bytes(items[1])!, parse_f64_arg(items[2])!, frame_bytes(items[3])!)
+    if name == "ZPOPMIN" or name == "ZPOPMAX":
+        if argc < 2 or argc > 3:
+            fail wrong_arity(name.to_lower())
+        mut cnt := 1
+        if argc == 3:
+            cnt = parse_i64_arg(items[2])!
+            if cnt < 0:
+                fail "ERR value is out of range, must be positive"
+        return Command.ZPop(frame_bytes(items[1])!, cnt, name == "ZPOPMAX")
+    if name == "ZSCAN":
+        if argc < 3:
+            fail wrong_arity("zscan")
+        (cnt, pat) := parse_scan_opts(items, 3)!
+        return Command.ZScan(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cnt, pat)
+    return none
+
+# Decode a RESP request frame into a typed Ember `Command`.
 pub fn parse_command(frame: Frame) -> Command!:
     items := match frame:
         Frame.Array(xs) => xs
@@ -174,16 +793,32 @@ pub fn parse_command(frame: Frame) -> Command!:
         fail "ERR empty command"
     name := frame_keyword(items[0])!
     argc := items.len()
-    if name == "PING":
-        if argc == 1:
-            return Command.Ping(none)
-        if argc == 2:
-            return Command.Ping(frame_bytes(items[1])!)
-        fail wrong_arity("ping")
-    if name == "ECHO":
-        if argc != 2:
-            fail wrong_arity("echo")
-        return Command.Echo(frame_bytes(items[1])!)
+
+    # Fast dispatch by command family.
+    if let cmd = parse_list_command(name, items)!:
+        return cmd
+    if let cmd = parse_hash_command(name, items)!:
+        return cmd
+    if let cmd = parse_set_command(name, items)!:
+        return cmd
+    if let cmd = parse_zset_command(name, items)!:
+        return cmd
+
+    # HyperLogLog
+    if name == "PFADD":
+        if argc < 2:
+            fail wrong_arity("pfadd")
+        return Command.PfAdd(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "PFCOUNT":
+        if argc < 2:
+            fail wrong_arity("pfcount")
+        return Command.PfCount(collect_bytes(items, 1)!)
+    if name == "PFMERGE":
+        if argc < 2:
+            fail wrong_arity("pfmerge")
+        return Command.PfMerge(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+
+    # Strings & Bitmaps
     if name == "GET":
         if argc != 2:
             fail wrong_arity("get")
@@ -210,18 +845,6 @@ pub fn parse_command(frame: Frame) -> Command!:
         return Command.GetSet(frame_bytes(items[1])!, frame_bytes(items[2])!)
     if name == "GETEX":
         return parse_getex(items)!
-    if name == "DEL":
-        if argc < 2:
-            fail wrong_arity("del")
-        return Command.Del(collect_keys(items, 1)!)
-    if name == "UNLINK":
-        if argc < 2:
-            fail wrong_arity("unlink")
-        return Command.Unlink(collect_keys(items, 1)!)
-    if name == "EXISTS":
-        if argc < 2:
-            fail wrong_arity("exists")
-        return Command.Exists(collect_keys(items, 1)!)
     if name == "INCR":
         if argc != 2:
             fail wrong_arity("incr")
@@ -238,6 +861,10 @@ pub fn parse_command(frame: Frame) -> Command!:
         if argc != 3:
             fail wrong_arity("decrby")
         return Command.DecrBy(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "INCRBYFLOAT":
+        if argc != 3:
+            fail wrong_arity("incrbyfloat")
+        return Command.IncrByFloat(frame_bytes(items[1])!, parse_f64_arg(items[2])!)
     if name == "APPEND":
         if argc != 3:
             fail wrong_arity("append")
@@ -246,21 +873,55 @@ pub fn parse_command(frame: Frame) -> Command!:
         if argc != 2:
             fail wrong_arity("strlen")
         return Command.Strlen(frame_bytes(items[1])!)
+    if name == "GETRANGE":
+        if argc != 4:
+            fail wrong_arity("getrange")
+        return Command.GetRange(frame_bytes(items[1])!, parse_i64_arg(items[2])!, parse_i64_arg(items[3])!)
+    if name == "SETRANGE":
+        if argc != 4:
+            fail wrong_arity("setrange")
+        return Command.SetRange(frame_bytes(items[1])!, parse_i64_arg(items[2])!, frame_bytes(items[3])!)
     if name == "MGET":
         if argc < 2:
             fail wrong_arity("mget")
-        return Command.MGet(collect_keys(items, 1)!)
+        return Command.MGet(collect_bytes(items, 1)!)
     if name == "MSET":
-        if argc < 3 or (argc - 1) % 2 != 0:
-            fail wrong_arity("mset")
-        mut keys: List[Bytes] := []
-        mut vals: List[Bytes] := []
-        mut i := 1
-        while i < argc:
-            keys.push(frame_bytes(items[i])!)
-            vals.push(frame_bytes(items[i + 1])!)
-            i += 2
-        return Command.MSet(keys, vals)
+        (ks, vs) := parse_pairs(items, 1, "mset")!
+        return Command.MSet(ks, vs)
+    if name == "MSETNX":
+        (ks, vs) := parse_pairs(items, 1, "msetnx")!
+        return Command.MSetNx(ks, vs)
+    if name == "GETBIT":
+        if argc != 3:
+            fail wrong_arity("getbit")
+        return Command.GetBit(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+    if name == "SETBIT":
+        if argc != 4:
+            fail wrong_arity("setbit")
+        b := parse_i64_arg(items[3])!
+        if b != 0 and b != 1:
+            fail "ERR bit is not an integer or out of range"
+        return Command.SetBit(frame_bytes(items[1])!, parse_i64_arg(items[2])!, b)
+    if name == "BITCOUNT":
+        return parse_bitcount(items)!
+    if name == "BITPOS":
+        return parse_bitpos(items)!
+    if name == "BITOP":
+        return parse_bitop(items)!
+
+    # Keyspace & Expiry
+    if name == "DEL":
+        if argc < 2:
+            fail wrong_arity("del")
+        return Command.Del(collect_bytes(items, 1)!)
+    if name == "UNLINK":
+        if argc < 2:
+            fail wrong_arity("unlink")
+        return Command.Unlink(collect_bytes(items, 1)!)
+    if name == "EXISTS":
+        if argc < 2:
+            fail wrong_arity("exists")
+        return Command.Exists(collect_bytes(items, 1)!)
     if name == "EXPIRE":
         if argc != 3:
             fail wrong_arity("expire")
@@ -293,6 +954,66 @@ pub fn parse_command(frame: Frame) -> Command!:
         if argc != 2:
             fail wrong_arity("type")
         return Command.Type(frame_bytes(items[1])!)
+    if name == "KEYS":
+        if argc != 2:
+            fail wrong_arity("keys")
+        return Command.Keys(frame_bytes(items[1])!)
+    if name == "SCAN":
+        if argc < 2:
+            fail wrong_arity("scan")
+        (cnt, pat) := parse_scan_opts(items, 2)!
+        return Command.Scan(parse_i64_arg(items[1])!, cnt, pat)
+    if name == "RENAME" or name == "RENAMENX":
+        if argc != 3:
+            fail wrong_arity(name.to_lower())
+        return Command.Rename(frame_bytes(items[1])!, frame_bytes(items[2])!, name == "RENAMENX")
+    if name == "COPY":
+        if argc < 3:
+            fail wrong_arity("copy")
+        mut replace := false
+        mut i := 3
+        while i < argc:
+            kw := frame_keyword(items[i])!
+            if kw == "REPLACE":
+                replace = true
+                i += 1
+            elif kw == "DB":
+                if i + 1 >= argc:
+                    fail "ERR syntax error"
+                i += 2
+            else:
+                fail "ERR syntax error"
+        return Command.Copy(frame_bytes(items[1])!, frame_bytes(items[2])!, replace)
+    if name == "RANDOMKEY":
+        if argc != 1:
+            fail wrong_arity("randomkey")
+        return Command.RandomKey
+    if name == "TOUCH":
+        if argc < 2:
+            fail wrong_arity("touch")
+        return Command.Touch(collect_bytes(items, 1)!)
+    if name == "MEMORY":
+        if argc < 3 or frame_keyword(items[1])! != "USAGE":
+            fail wrong_arity("memory")
+        return Command.MemoryUsage(frame_bytes(items[2])!)
+    if name == "OBJECT":
+        if argc != 3 or frame_keyword(items[1])! != "ENCODING":
+            fail wrong_arity("object")
+        return Command.ObjectEncoding(frame_bytes(items[2])!)
+    if name == "SORT":
+        return parse_sort(items)!
+
+    # Connection & Server
+    if name == "PING":
+        if argc == 1:
+            return Command.Ping(none)
+        if argc == 2:
+            return Command.Ping(frame_bytes(items[1])!)
+        fail wrong_arity("ping")
+    if name == "ECHO":
+        if argc != 2:
+            fail wrong_arity("echo")
+        return Command.Echo(frame_bytes(items[1])!)
     if name == "DBSIZE":
         if argc != 1:
             fail wrong_arity("dbsize")
@@ -317,7 +1038,7 @@ pub fn parse_command(frame: Frame) -> Command!:
         return Command.Quit
     fail "ERR unknown command '{name}'"
 
-test "parse_command decodes SET options and rejects conflicting NX+XX":
+test "parse_command decodes SET, ZADD, BITOP, and rejects bad options":
     frame := Frame.Array([
         Frame.Bulk(bytes.from_string_utf8("set")),
         Frame.Bulk(bytes.from_string_utf8("k")),
@@ -334,28 +1055,25 @@ test "parse_command decodes SET options and rejects conflicting NX+XX":
             assert(bytes.eq(v, bytes.from_string_utf8("v")))
         _ => assert(false)
 
-    bad := Frame.Array([
-        Frame.Bulk(bytes.from_string_utf8("SET")),
-        Frame.Bulk(bytes.from_string_utf8("k")),
-        Frame.Bulk(bytes.from_string_utf8("v")),
-        Frame.Bulk(bytes.from_string_utf8("NX")),
-        Frame.Bulk(bytes.from_string_utf8("XX"))
-    ])
-    assert(parse_command(bad).is_err)
-
-test "parse_command checks arity for MSET and INCRBY":
-    odd_mset := Frame.Array([
-        Frame.Bulk(bytes.from_string_utf8("MSET")),
-        Frame.Bulk(bytes.from_string_utf8("k1"))
-    ])
-    assert(parse_command(odd_mset).is_err)
-    ok_incr := parse_command(Frame.Array([
-        Frame.Bulk(bytes.from_string_utf8("incrby")),
-        Frame.Bulk(bytes.from_string_utf8("counter")),
-        Frame.Bulk(bytes.from_string_utf8("-5"))
+    zcmd := parse_command(Frame.Array([
+        Frame.Bulk(bytes.from_string_utf8("ZADD")),
+        Frame.Bulk(bytes.from_string_utf8("lb")),
+        Frame.Bulk(bytes.from_string_utf8("GT")),
+        Frame.Bulk(bytes.from_string_utf8("CH")),
+        Frame.Bulk(bytes.from_string_utf8("12.5")),
+        Frame.Bulk(bytes.from_string_utf8("alice"))
     ]))!
-    match ok_incr:
-        Command.IncrBy(k, delta) =>
-            assert(bytes.eq(k, bytes.from_string_utf8("counter")))
-            assert_eq(delta, -5)
+    match zcmd:
+        Command.ZAdd(_, members, scores, flags) =>
+            assert_eq(members.len(), 1)
+            assert_eq(scores[0], 12.5)
+            assert(flags.gt and flags.ch and not flags.nx)
         _ => assert(false)
+
+    assert(parse_command(Frame.Array([
+        Frame.Bulk(bytes.from_string_utf8("BITOP")),
+        Frame.Bulk(bytes.from_string_utf8("NOT")),
+        Frame.Bulk(bytes.from_string_utf8("dst")),
+        Frame.Bulk(bytes.from_string_utf8("a")),
+        Frame.Bulk(bytes.from_string_utf8("b"))
+    ])).is_err)

@@ -71,11 +71,13 @@ fn bench_keyspace_get(val: Bytes, iters: Int):
         store.set_raw(k, 0, k.len(), val)
     mut sink := 0
     for _ in 0..10000:
-        if let v = store.get(key):
+        got := store.get(key) catch none
+        if let v = got:
             sink += v.len()
     t0 := time.mono_nanos()
     for _ in 0..iters:
-        if let v = store.get(key):
+        got := store.get(key) catch none
+        if let v = got:
             sink += v.len()
     t1 := time.mono_nanos()
     report("keyspace_get/64B", iters, t1 - t0, sink)
@@ -84,12 +86,12 @@ fn bench_keyspace_get(val: Bytes, iters: Int):
     defer out.free()
     for _ in 0..10000:
         out.clear()
-        if store.get_into(key, 0, key.len(), out):
+        if store.get_into(key, 0, key.len(), out) == 1:
             sink += out.len()
     t2 := time.mono_nanos()
     for _ in 0..iters:
         out.clear()
-        if store.get_into(key, 0, key.len(), out):
+        if store.get_into(key, 0, key.len(), out) == 1:
             sink += out.len()
     t3 := time.mono_nanos()
     report("keyspace_get_into_resp/64B", iters, t3 - t2, sink)

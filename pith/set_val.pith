@@ -1,0 +1,141 @@
+# Unordered set collection backing Redis Set keys (`SADD`, `SREM`, `SPOP`, etc.).
+#
+# Pairs a dense swap-remove member list with an O(1) index map so membership,
+# insertion, removal, `SPOP`, `SRANDMEMBER`, and `SSCAN` are all O(1) per item.
+
+import glob as glob
+import std.bytes as bytes
+import std.rand as rand
+
+# Per-member overhead estimate for a Set entry.
+pub SET_MEMBER_OVERHEAD := 48
+
+# Base memory overhead for a SetValue.
+pub SET_BASE_OVERHEAD := 64
+
+# Redis Set data structure.
+pub struct SetValue:
+    members: List[Bytes]
+    pos: Map[Bytes, Int]
+    mut payload_bytes: Int
+
+# Create a new empty `SetValue`.
+pub fn new_set() -> SetValue:
+    return SetValue(members: [], pos: {}, payload_bytes: 0)
+
+impl SetValue:
+    # Number of members in the set.
+    pub fn len() -> Int:
+        return self.members.len()
+
+    # True when the set is empty.
+    pub fn is_empty() -> Bool:
+        return self.members.is_empty()
+
+    # Estimated total memory usage in bytes.
+    pub fn memory_usage() -> Int:
+        return SET_BASE_OVERHEAD + self.payload_bytes + self.members.len() * SET_MEMBER_OVERHEAD
+
+    # Add `member`. Returns true if it was newly inserted.
+    pub fn add(member: Bytes) -> Bool:
+        if self.pos.contains_key(member):
+            return false
+        idx := self.members.len()
+        self.members.push(member)
+        self.pos[member] = idx
+        self.payload_bytes += member.len()
+        return true
+
+    # Remove `member`. Returns true if it existed.
+    pub fn remove(member: Bytes) -> Bool:
+        if let idx = self.pos.pop(member):
+            last := self.members.len() - 1
+            if idx < last:
+                moved := self.members[last]
+                self.members[idx] = moved
+                self.pos[moved] = idx
+            self.members.pop()
+            self.payload_bytes -= member.len()
+            return true
+        return false
+
+    # Return true if `member` is present in the set.
+    pub fn contains(member: Bytes) -> Bool:
+        return self.pos.contains_key(member)
+
+    # Return a copy of all members.
+    pub fn all_members() -> List[Bytes]:
+        return self.members.copy()
+
+    # Pop up to `count` random members from the set.
+    pub fn pop_random(count: Int) -> List[Bytes]:
+        mut out: List[Bytes] := []
+        if count <= 0 or self.members.is_empty():
+            return out
+        want := min(count, self.members.len())
+        for _ in 0..want:
+            idx := rand.int(0, self.members.len() - 1)
+            m := self.members[idx]
+            self.remove(m)
+            out.push(m)
+        return out
+
+    # Sample random members (`count > 0` distinct, `count < 0` with replacement).
+    pub fn rand_members(count: Int) -> List[Bytes]:
+        n := self.members.len()
+        if n == 0 or count == 0:
+            return []
+        mut out: List[Bytes] := []
+        if count < 0:
+            reps := 0 - count
+            for _ in 0..reps:
+                out.push(self.members[rand.int(0, n - 1)])
+            return out
+        want := min(count, n)
+        if want == n:
+            return self.members.copy()
+        mut picked: Set[Int] := {}
+        while out.len() < want:
+            idx := rand.int(0, n - 1)
+            if not picked.contains(idx):
+                picked.add(idx)
+                out.push(self.members[idx])
+        return out
+
+    # Cursor-based SSCAN returning `(next_cursor, members)`.
+    pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+        target := if count <= 0: 10 else: count
+        n := self.members.len()
+        mut pos := if cursor <= 0 or cursor > n: n else: cursor
+        mut out: List[Bytes] := []
+        while pos > 0 and out.len() < target:
+            pos -= 1
+            m := self.members[pos]
+            mut ok := true
+            if let pat = pattern:
+                ok = glob.glob_match(pat, m)
+            if ok:
+                out.push(m)
+        return (pos, out)
+
+    # Deep-copy this set (for COPY command).
+    pub fn clone() -> SetValue:
+        copy := new_set()
+        for m in self.members:
+            copy.add(m)
+        return copy
+
+test "set supports add, rem, membership, pop_random, rand_members, and scan":
+    s := new_set()
+    assert(s.add(bytes.from_string_utf8("a")))
+    assert(not s.add(bytes.from_string_utf8("a")))
+    assert(s.add(bytes.from_string_utf8("b")))
+    assert(s.add(bytes.from_string_utf8("c")))
+    assert_eq(s.len(), 3)
+    assert(s.contains(bytes.from_string_utf8("b")))
+    (cur, batch) := s.scan(0, 10, bytes.from_string_utf8("[ab]"))
+    assert_eq(cur, 0)
+    assert_eq(batch.len(), 2)
+    popped := s.pop_random(2)
+    assert_eq(popped.len(), 2)
+    assert_eq(s.len(), 1)
