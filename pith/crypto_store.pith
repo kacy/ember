@@ -1,0 +1,219 @@
+# AES-256-GCM encryption at rest with per-file HKDF-SHA256 subkeys.
+#
+# Wire-compatible with Rust Ember (`crates/ember-persistence/src/encryption.rs`):
+# - Master keys accept 32 raw bytes or 64 hex chars (rejecting files > 4096 bytes
+#   or readable/writable by group/others via `mode & 0o077 != 0`).
+# - Each file gets a random 16-byte salt; its subkey is derived via HKDF-SHA256
+#   with info `b"ember file key" || bound_header`, binding magic, version, flags,
+#   and (for v7 AOFs) shard_id into the key.
+# - Each record frame is encrypted with a fresh random 12-byte nonce and 8-byte
+#   little-endian frame position AAD, producing `[nonce: 12B][ciphertext][tag: 16B]`.
+
+import std.bytes as bytes
+import std.c as c
+import std.crypto.aead as aead
+import std.crypto.kdf as kdf
+import std.crypto.random as random
+import std.crypto.subtle as subtle
+import std.fs as fs
+import std.os.path as path
+import sys as sys
+
+# AES-256-GCM nonce length in bytes.
+pub NONCE_SIZE := 12
+
+# AES-256-GCM authentication tag length in bytes.
+pub TAG_SIZE := 16
+
+# Random per-file HKDF salt length in bytes.
+pub SALT_SIZE := 16
+
+# Master and derived key length in bytes (256 bits).
+pub KEY_SIZE := 32
+
+# Maximum permitted encryption key file size in bytes.
+MAX_KEY_FILE_LEN := 4096
+
+# Hard cap on encrypted frames under one file subkey (2^30, keeping NIST SP 800-38D
+# random-nonce collision probability below 2^-37).
+pub MAX_ENCRYPTED_FRAMES := 1073741824
+
+# Soft threshold at which callers should trigger a rewrite/rekey with a fresh salt (2^29).
+pub REKEY_THRESHOLD_FRAMES := 536870912
+
+# Random OS CSPRNG batch size for AES-GCM nonces (341 x 12 bytes = 4092 bytes).
+NONCE_POOL_BYTES := 4092
+
+# HKDF domain separation prefix matching Rust Ember byte-for-byte.
+FILE_KEY_DOMAIN := "ember file key"
+
+fn hex_nibble(b: Int) -> Int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 97 and b <= 102:
+        return b - 87
+    if b >= 65 and b <= 70:
+        return b - 55
+    return -1
+
+fn decode_hex_key(trimmed: String) -> Bytes!:
+    if trimmed.len() != 64:
+        fail "encryption key file must be 32 raw bytes or 64 hex characters"
+    raw := bytes.from_string_utf8(trimmed)
+    out := bytes.buffer_with_capacity(KEY_SIZE)
+    mut i := 0
+    while i < 64:
+        hi := hex_nibble(bytes.get(raw, i))
+        lo := hex_nibble(bytes.get(raw, i + 1))
+        if hi < 0 or lo < 0:
+            fail "encryption key file contains invalid hex characters"
+        out.write_byte(hi * 16 + lo) catch 0
+        i += 2
+    return out.take_bytes()
+
+# 256-bit master encryption key with automatic zeroization on drop.
+pub struct EncryptionKey:
+    buf: c.Buffer
+
+impl Drop for EncryptionKey:
+    fn drop():
+        self.buf.wipe()
+
+# Construct an `EncryptionKey` from exactly 32 raw bytes.
+pub fn key_from_bytes(raw: Bytes) -> EncryptionKey!:
+    if raw.len() != KEY_SIZE:
+        fail "encryption key must be exactly 32 bytes (got {raw.len()})"
+    buf := sys.buffer_from_bytes(raw)!
+    return EncryptionKey(buf: buf)
+
+# Load an `EncryptionKey` from `file_path` (32 raw bytes or 64 hex characters).
+# Rejects files larger than 4096 bytes or accessible by group/others (`mode & 0o077 != 0`).
+pub fn key_from_file(file_path: String) -> EncryptionKey!:
+    info := fs.info(file_path) catch err:
+        fail "failed to read encryption key file '{file_path}': {err}"
+    if not info.exists or info.is_dir:
+        fail "encryption key file '{file_path}' does not exist or is a directory"
+    perm := bit_and(info.mode, 511)
+    if bit_and(perm, 63) != 0:
+        fail "encryption key file '{file_path}' has overly permissive mode; must not be accessible by group or others (use chmod 0600)"
+    if info.size > MAX_KEY_FILE_LEN:
+        fail "encryption key file '{file_path}' is too large ({info.size} bytes, max {MAX_KEY_FILE_LEN})"
+    data := fs.read_bytes(file_path) catch err:
+        fail "failed to read encryption key file '{file_path}': {err}"
+    if data.len() > MAX_KEY_FILE_LEN:
+        fail "encryption key file '{file_path}' exceeds maximum size of {MAX_KEY_FILE_LEN} bytes"
+    if data.len() == KEY_SIZE:
+        return key_from_bytes(data)!
+    text := bytes.to_string_utf8(data) catch:
+        fail "encryption key file is not valid UTF-8 or raw 32 bytes"
+    decoded := decode_hex_key(text.trim())!
+    return key_from_bytes(decoded)!
+
+impl EncryptionKey:
+    # Derive a per-file AES-256-GCM cipher from this master key, 16-byte `salt`,
+    # and the file's `bound_header` (`[magic][version][flags]` or `[magic][7][1][shard_id]`).
+    pub fn file_cipher(salt: Bytes, bound_header: Bytes) -> FileCipher!:
+        if salt.len() != SALT_SIZE:
+            fail "invalid encryption salt length: {salt.len()}"
+        info_buf := bytes.buffer_with_capacity(FILE_KEY_DOMAIN.len() + bound_header.len())
+        info_buf.write_string_utf8(FILE_KEY_DOMAIN) catch 0
+        info_buf.write(bound_header) catch 0
+        subkey := kdf.hkdf_sha256(self.buf.bytes(KEY_SIZE), salt, info_buf.take_bytes(), KEY_SIZE)!
+        return FileCipher(subkey: subkey, nonce_pool: bytes.empty(), nonce_off: 0)
+
+    # Generate a fresh 16-byte OS random salt and derive a `FileCipher` for a new file.
+    pub fn new_file_cipher(bound_header: Bytes) -> (Bytes, FileCipher)!:
+        salt := random.bytes(SALT_SIZE)!
+        cipher := self.file_cipher(salt, bound_header)!
+        return (salt, cipher)
+
+    # Constant-time equality comparison against `other`.
+    pub fn ct_eq(other: EncryptionKey) -> Bool:
+        return subtle.equal(self.buf.bytes(KEY_SIZE), other.buf.bytes(KEY_SIZE))
+
+    # Clone this key into a fresh zeroize-on-drop buffer (for sharing across shards/tasks).
+    pub fn clone_key() -> EncryptionKey!:
+        return key_from_bytes(self.buf.bytes(KEY_SIZE))!
+
+# Per-file AES-256-GCM cipher keyed by a unique HKDF-SHA256 derived subkey.
+pub struct FileCipher:
+    subkey: Bytes
+    mut nonce_pool: Bytes
+    mut nonce_off: Int
+
+fn position_aad(position: Int) -> Bytes:
+    buf := bytes.buffer_with_capacity(8)
+    buf.write_word(position, 8)
+    return buf.take_bytes()
+
+impl FileCipher:
+    # Return an independent `FileCipher` sharing the same derived subkey with a fresh nonce pool.
+    pub fn clone() -> FileCipher:
+        return FileCipher(subkey: self.subkey, nonce_pool: bytes.empty(), nonce_off: 0)
+
+    fn next_nonce() -> Bytes!:
+        if self.nonce_off + NONCE_SIZE > self.nonce_pool.len():
+            self.nonce_pool = random.bytes(NONCE_POOL_BYTES)!
+            self.nonce_off = 0
+        nonce := self.nonce_pool.slice(self.nonce_off, self.nonce_off + NONCE_SIZE)
+        self.nonce_off += NONCE_SIZE
+        return nonce
+
+    # Encrypt `plaintext` at 0-based frame `position`, returning `[nonce: 12B][ciphertext][tag: 16B]`.
+    pub fn encrypt_frame(position: Int, plaintext: Bytes) -> Bytes!:
+        nonce := self.next_nonce()!
+        aad := position_aad(position)
+        ct_tag := aead.aes_256_gcm_seal(self.subkey, nonce, aad, plaintext) catch err:
+            fail "encryption failed: {err}"
+        out := bytes.buffer_with_capacity(NONCE_SIZE + ct_tag.len())
+        out.write(nonce) catch 0
+        out.write(ct_tag) catch 0
+        return out.take_bytes()
+
+    # Decrypt `[nonce: 12B][ciphertext][tag: 16B]` at 0-based frame `position`.
+    # Rejects wrong key, tampered ciphertext/tag, or reordered frame positions.
+    pub fn decrypt_frame(position: Int, body: Bytes) -> Bytes!:
+        if body.len() < NONCE_SIZE + TAG_SIZE:
+            fail "decryption failed (wrong key or tampered data)"
+        nonce := body.slice(0, NONCE_SIZE)
+        ct_tag := body.slice(NONCE_SIZE, body.len())
+        aad := position_aad(position)
+        plain := aead.aes_256_gcm_open(self.subkey, nonce, aad, ct_tag) catch:
+            fail "decryption failed (wrong key or tampered data)"
+        return plain
+
+test "encryption key enforces permissions, hex/raw formats, and AES-GCM position auth":
+    dir := fs.make_temp_dir("ember-crypto-test-")!
+    defer fs.remove_tree(dir)
+
+    hex_path := path.join(dir, "hex.key")
+    hex_str := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+    sys.write_atomic_private(hex_path, bytes.from_string_utf8(hex_str))!
+    k1 := key_from_file(hex_path)!
+
+    # Overly permissive mode must be rejected.
+    sys.set_mode(hex_path, 420)!
+    assert(key_from_file(hex_path).is_err)
+    sys.set_mode(hex_path, 384)!
+
+    raw_path := path.join(dir, "raw.key")
+    raw_bytes := random.bytes(32)!
+    sys.write_atomic_private(raw_path, raw_bytes)!
+    k2 := key_from_file(raw_path)!
+    assert(not k1.ct_eq(k2))
+    assert(k1.ct_eq(k1.clone_key()!))
+
+    hdr := bytes.from_string_utf8("EAOF\0\0")
+    (salt, fc) := k1.new_file_cipher(hdr)!
+    pt := bytes.from_string_utf8("secret ember record")
+    sealed := fc.encrypt_frame(0, pt)!
+    assert_eq(sealed.len(), NONCE_SIZE + pt.len() + TAG_SIZE)
+    assert(bytes.eq(fc.decrypt_frame(0, sealed)!, pt))
+    # Wrong frame position (reordering attack) fails authentication.
+    assert(fc.decrypt_frame(1, sealed).is_err)
+    # Wrong master key fails authentication.
+    other_fc := k2.file_cipher(salt, hdr)!
+    assert(other_fc.decrypt_frame(0, sealed).is_err)
+    # Wrong bound header fails authentication.
+    bad_hdr_fc := k1.file_cipher(salt, bytes.from_string_utf8("ESNP\0\0"))!
+    assert(bad_hdr_fc.decrypt_frame(0, sealed).is_err)

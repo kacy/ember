@@ -24,31 +24,31 @@ Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ 
 | `tests/integration` | 15,366 | End-to-end integration test suite |
 | **Total Rust** | **128,146** | (`crates/*/src/**/*.rs` + `tests/integration/**/*.rs`) |
 
-### Phase 1 + Phase 2 Cumulative Comparison (94 Commands, All 6 Core Data Types + Compact Listpack/BlockList Encodings)
+### Phase 1 + Phase 2 + Phase 3 Cumulative Comparison (98 Commands, All 6 Core Data Types, Binary Persistence & AES-256-GCM Encryption at Rest)
 
 | Subsystem | Rust Equivalent Files | Rust LOC | Pith File(s) | Pith LOC | Reduction |
 |---|---|---:|---|---:|---:|
 | Hash slots & shard hash | `slots.rs` + `engine.rs::shard_index` | 148 | `pith/slots.pith` | 129 | 1.15× |
 | Glob matcher | `glob.rs` | 201 | `pith/glob.pith` | 116 | 1.73× |
 | RESP3 parse + serialize + types | `parse.rs` + `serialize.rs` + `types.rs` + `error.rs` | 1,547 | `pith/resp.pith` | 479 | 3.23× |
-| Data structures (`List`/`Hash`/`Set`/`ZSet`/`HLL`/`Bitmap`) | `types/{block_list,list,hash,set,sorted_set,hyperloglog}.rs` + `keyspace/bitmap.rs` | 4,995 | `pith/{list_val,hash_val,set_val,zset,hll,bitmap}.pith` | 2,550 | 1.96× |
-| Command AST + parsers (94 cmds) | `command/{mod,parse/{mod,strings,keys,server,lists,hashes,sets,sorted_sets,hyperloglog}}.rs` | 3,320 | `pith/command.pith` | 1,079 | 3.08× |
-| Keyspace (all 6 types + listpacks + TTL + memory + LRU + scan) | `time.rs` + `memory.rs` + `expiry.rs` + `keyspace/{mod,string,ttl,keys,list,hash,set,zset,hyperloglog,scan}.rs` | 9,967 | `pith/keyspace.pith` | 2,837 | 3.51× |
-| Sharded engine & cross-shard exec | `engine.rs` + `shard/mod.rs` + `connection/{route,dispatch,response}.rs` + `connection/exec/{mod,strings,lists,sets,sorted_sets,hyperloglog,keyspace,server}.rs` | 6,945 | `pith/engine.pith` | 1,374 | 5.05× |
-| TCP server + connection loop + wire fast paths + CLI | `server.rs` + `connection/{mod,execute}.rs` + `main.rs` | 4,941 | `pith/server.pith` + `pith/main.pith` | 643 | 7.68× |
-| **Phase 1 + 2 Total (src)** | **53 Rust files** | **32,064** | **14 Pith files (incl. inline tests & docs)** | **9,207** | **3.48×** |
-| **With Rust unit test files** | + `keyspace/tests.rs` + `command/tests.rs` | **38,551** | **14 Pith files (tests inline)** | **9,207** | **4.19×** |
+| Data structures (`List`/`Hash`/`Set`/`ZSet`/`HLL`/`Bitmap`) | `types/{block_list,list,hash,set,sorted_set,hyperloglog}.rs` + `keyspace/bitmap.rs` | 4,995 | `pith/{list_val,hash_val,set_val,zset,hll,bitmap}.pith` | 2,569 | 1.94× |
+| Command AST + parsers (98 cmds) | `command/{mod,parse/{mod,strings,keys,server,lists,hashes,sets,sorted_sets,hyperloglog}}.rs` | 3,320 | `pith/command.pith` | 1,099 | 3.02× |
+| Keyspace (all 6 types + listpacks + TTL + memory + LRU + snapshot/AOF replay) | `time.rs` + `memory.rs` + `expiry.rs` + `keyspace/{mod,string,ttl,keys,list,hash,set,zset,hyperloglog,scan}.rs` | 9,967 | `pith/keyspace.pith` | 3,065 | 3.25× |
+| **Persistence, framing, recovery & AES-256-GCM** | `crates/ember-persistence/src/**/*.rs` *(excl. offline `rotate.rs`: 8,677; full crate: 10,948)* + `shard/persistence.rs` *(5,007)* | **13,684** *(full: 15,955)* | `pith/{sys,crypto_store,persist_format,persistence}.pith` | **2,290** | **5.98×** *(full: 6.97×)* |
+| Sharded engine, AOF writers & cross-shard exec | `engine.rs` + `shard/{mod,aof}.rs` + `connection/{route,dispatch,response}.rs` + `connection/exec/*.rs` | 8,100+ | `pith/engine.pith` | 2,439 | 3.32× |
+| TCP server + connection loop + wire fast paths + CLI | `server.rs` + `connection/{mod,execute}.rs` + `main.rs` | 4,941 | `pith/server.pith` + `pith/main.pith` | 699 | 7.07× |
+| **Phase 1 + 2 + 3 Total (excl. `rotate.rs`)** | **64+ Rust files** | **46,903** *(+ unit tests: 53,390)* | **18 Pith files (incl. inline tests & docs)** | **12,885** | **3.64×** *(incl. tests: **4.14×**)* |
 
-*(Additional file: `pith/bench_micro.pith` = 123 lines. Phase 1 alone was 2,608 LOC vs 18,500 Rust LOC = 7.09× smaller; initial Phase 2 before compact listpack/BlockList optimization was 7,222 LOC.)*
+*(Additional file: `pith/bench_micro.pith` = 123 lines. Phase 1 = 2,608 LOC; Phase 2 = 9,207 LOC; Phase 3 added 4 persistence modules = 2,290 LOC + 1,388 LOC of integration across `hll`, `keyspace`, `command`, `engine`, `server`, `main` -> 12,885 total LOC. Note: Rust's offline `rotate.rs` key-rotation tool [2,271 LOC] is excluded from the apples-to-apples row above; Pith enforces `.rotate-commit.journal` refusal on startup.)*
 
 ---
 
 ## 2. Build & Binary Metrics
 
-| Metric | Rust `ember-server` (`--release`) | Pith Phase 1 (`--release`) | Pith Phase 2 (`--release`, 94 cmds + listpacks) | Delta (P2 vs Rust) |
-|---|---:|---:|---:|---:|
-| Release build time | 41.38 s | 0.74 s | **1.21 s** | **34.2× faster** |
-| Release binary size | 8.7 MB | 1.2 MB | **2.4 MB** | **3.63× smaller** |
+| Metric | Rust `ember-server` (`--release --features encryption`) | Pith Phase 1 (`--release`) | Pith Phase 2 (`--release`) | **Pith Phase 3 (`--release`, incl. AES-256-GCM)** | Delta (P3 vs Rust) |
+|---|---:|---:|---:|---:|---:|
+| Release build time | 72.0 s *(no-enc: 41.4 s)* | 0.74 s | 1.21 s | **2.99 s** *(cold: 5.58 s)* | **12.9×–24.1× faster** |
+| Release binary size | 8.7 MB | 1.2 MB | 2.4 MB | **3.3 MB** | **2.64× smaller** |
 
 ---
 
@@ -137,24 +137,53 @@ Measured identically on `--shards 16` after pre-populating **100,000 items** per
 
 ---
 
+## 6b. Phase 3 Persistence & AES-256-GCM Encryption Benchmarks (Real NVMe `btrfs` Disk)
+
+Head-to-head on identical hardware (Ryzen 9 9950X, 16 shards, real `/dev/mapper/root` `btrfs` NVMe storage — NOT `tmpfs`), `ember-cli benchmark -c 50 -d 64`, comparing **Pith Phase 3** against **Rust Ember v0.4.10** built with `--release --features encryption`:
+
+| Workload (Real `btrfs` NVMe Disk) | Pipeline | Rust Ember v0.4.10 (`SET` / `GET` · p50 · RSS) | **Pith Phase 3 (`SET` / `GET` · p50 · RSS)** | Pith vs Rust |
+|---|---:|---:|---:|---:|
+| **In-memory** *(regression check)* | `P=16` (1M) | 4.74M / 4.37M · 6µs / 5µs · 47.1 MiB | **6.76M / 7.89M** · 4µs / 4µs · **37.7 MiB** | **+42.7% / +80.5%** |
+| **In-memory** *(regression check)* | `P=1` (300k) | 707k / 796k · 51µs / 50µs · 42.0 MiB | **962k / 908k** · 42µs / 42µs · **36.5 MiB** | **+36.1% / +14.1%** |
+| **Plain AOF (`everysec`)** | `P=16` (1M) | 3.76M / 5.59M · 9µs / 5µs · 46.2 MiB | **5.94M / 8.21M** · 5µs / 3µs · 58.1 MiB | **+58.1% / +47.0%** |
+| **Plain AOF (`everysec`)** | `P=1` (300k) | 776k / 768k · 52µs / 48µs · 43.3 MiB | **1.05M / 1.01M** · 43µs / 38µs · 45.3 MiB | **+35.3% / +31.8%** |
+| **AES-256-GCM AOF (`everysec`)** | `P=16` (1M) | 3.42M / 5.68M · 9µs / 6µs · 47.1 MiB | **4.87M / 7.12M** · 5µs / 2µs · 66.1 MiB | **+42.3% / +25.4%** |
+| **AES-256-GCM AOF (`everysec`)** | `P=1` (300k) | 738k / 691k · 52µs / 51µs · 42.5 MiB | **973k / 949k** · 44µs / 42µs · 44.5 MiB | **+31.9% / +37.3%** |
+| **AES-256-GCM AOF (`always`)** *(real NVMe `fdatasync`)* | `P=16` (50k SET) | 2,942 SET/s · p50 8.97ms · p99 112ms · 29.9 MiB | **76,418 SET/s** · **p50 626µs · p99 1.34ms** · **26.0 MiB** | **26.0× faster** *(84× lower p99)* |
+
+*(Note: On `/tmp` `tmpfs` where `fdatasync` is a ~100ns RAM no-op, Rust's inline `always` loop reaches `3.95M SET/s` vs Pith's channel-fanned `631k SET/s`; on real NVMe storage where `fdatasync` hits flash, Pith's per-pipeline multi-client group-commit flips that to a **26.0× win**. Also note that during 1M-op `P=16` async `everysec` bursts, Pith's temporary peak `VmRSS` reaches `58–66 MiB` vs Rust's `46–47 MiB` due to per-shard 4 MiB async staging buffers.)*
+
+### 100,000-Key Snapshot (`BGSAVE`) & Cold Startup Recovery (Real `btrfs` NVMe, 16 Shards)
+
+| Mode (100k × 64B strings) | Metric | Rust Ember v0.4.10 | **Pith Phase 3** | Notes |
+|---|---|---:|---:|---|
+| **Plaintext `ESNP` v6** | `BGSAVE` wall time | **16.7 ms** | 25.2 ms | Identical **`10.30 MiB`** on disk |
+| **Plaintext `ESNP` v6** | Cold recovery to `PING` | **12.2 ms** | 41.9 ms | Pure-Pith `Crc32Stream` (`#27`) |
+| **AES-256-GCM `ESNP` v6** | `BGSAVE` wall time | 36.2 ms | **28.0 ms** | **22.7% faster**; identical **`12.97 MiB`** on disk |
+| **AES-256-GCM `ESNP` v6** | Cold recovery to `PING` | **19.3 ms** | 63.6 ms | Per-frame `aead` allocs + software `Crc32Stream` (`#27`, `#28`) |
+
+---
+
 ## 7. Honest Apples-to-Apples Caveats
 
-- **Feature asymmetry:** Pith Phase 2 (94 commands) does not yet carry per-request overhead for ACLs, `MULTI`/`EXEC`, AOF persistence append hooks, replication streaming, cluster slot ownership checks, `SLOWLOG`/`MONITOR`/keyspace notifications, or Prometheus metrics (Phases 3–6). Expect ~5–15% hot-path narrowing as those subsystems land.
-- **Unbuilt subsystems:** Persistence + AES-256-GCM AOF (Phase 3), Transactions/PubSub/TLS/ACLs (Phase 4), Replication/Cluster Raft/SWIM (Phase 5), Vector HNSW vs ChromaDB/pgvector/Qdrant + gRPC/Protobuf (Phase 6).
+- **Feature asymmetry:** Pith Phase 3 (98 commands + full binary persistence & AES-256-GCM encryption at rest) does not yet carry per-request overhead for ACLs, `MULTI`/`EXEC`, replication streaming, cluster slot ownership checks, `SLOWLOG`/`MONITOR`/keyspace notifications, or Prometheus metrics (Phases 4–6). Offline key rotation (`ember-server rotate-key`, Rust `rotate.rs`) is not yet ported (Pith refuses startup if `.rotate-commit.journal` is present).
+- **Unbuilt subsystems:** Transactions/PubSub/TLS/ACLs/Observability (Phase 4), Replication/Cluster Raft/SWIM (Phase 5), Vector HNSW + gRPC/Protobuf + Client/CLI (Phase 6).
 - **Remaining Pith language/runtime gaps** (logged in `pith/personal/language-limitations.md`):
   - `16KB`–`64KB` payloads trail Rust due to copy-on-slice `Bytes` and allocating `tcp_read_bytes` (`#9`, `#21`).
-  - Heavy `allkeys-lru` write eviction (`4.02M` vs `4.65M`) and promoted large-collection `HSCAN`/`HRANDFIELD`/`SSCAN`/`SRANDMEMBER` lack O(1) random-slot/cursor APIs on Pith's `Map` (`#7`, `#25`).
-  - `glibc malloc` vs `jemalloc` (`#18`) and inline-map compiler disqualifiers (`#12a`/`#12b`).
+  - Heavy `allkeys-lru` write eviction (`4.02M` vs `4.65M`) and promoted large-collection scans lack O(1) random-slot/cursor APIs on Pith's `Map` (`#7`, `#25`).
+  - Cold snapshot recovery (`41.9ms` / `63.6ms` vs Rust `12.2ms` / `19.3ms`) trails due to lack of incremental hardware `crc32_update` (`#27`) and in-place stateful `Aes256Gcm` (`#28`).
+  - POSIX durability syscalls (`fsync`, `fdatasync`, `ftruncate`, `flock`, `chmod`, parent-dir sync) required `pith/sys.pith` (224 LOC, sole `unsafe` module; `#26`).
   - `PITH_CHECK_COUNTS=1` emits 1 benign borrow-verifier false positive on `zset$SortedSet.score` (`#23`, confirmed 0 UAF under `PITH_QUARANTINE=1`).
 
 ---
 
 ## 8. Safety & Verification Checklist
 
-- [x] `pith fmt --check pith/*.pith` — clean (all 15 files)
+- [x] `pith fmt --check pith/*.pith` — clean (all 19 files)
 - [x] `pith check --json pith/main.pith` — 0 errors
-- [x] `pith lint --json pith/*.pith` — 0 warnings (`E300`–`E312` concurrency, lock-order, and cycle checks clean)
-- [x] `pith doc --check` (all 14 package files) — all `pub` items documented
-- [x] `pith test --json` across all 14 modules — all unit & TCP integration tests pass (incl. `PITH_QUARANTINE=1`, 0 UAFs)
-- [x] `PITH_CHECK_COUNTS=1 pith build` — `947 balanced, 0 unbalanced, 0 undecided` *(1 benign borrow-verifier false positive on `zset$SortedSet.score`, logged as `#23`)*
-- [x] Live `ember-cli` RESP3 interop verified across compact `listpack` encodings, promotion to `hashtable`/`skiplist` past 32 items, wire fast paths (`LPUSH`/`RPUSH`/`HSET`/`HGET`/`SADD`/`ZADD`), and `WRONGTYPE` enforcement
+- [x] `pith lint --json pith/*.pith` — 0 warnings (`E300`–`E312` concurrency, lock-order, blocking-under-lock, and cycle checks clean)
+- [x] `pith doc --check` (all 18 package files) — all `pub` items documented
+- [x] `pith test --json` across all 18 modules — 30/30 unit & integration tests pass under `PITH_QUARANTINE=1` (0 UAFs)
+- [x] `PITH_CHECK_COUNTS=1 pith build` — `1358 balanced, 0 unbalanced, 0 undecided` *(1 benign borrow-verifier false positive on `zset$SortedSet.score`, logged as `#23`)*
+- [x] Zero `unsafe` outside `pith/sys.pith` (224 LOC); `EncryptionKey` wiped on `Drop` via `std.c.Buffer.wipe()`
+- [x] Live end-to-end crash-recovery (`SIGKILL` + torn-tail truncation), security refusals (`0644` key mode, wrong key, plaintext-vs-encrypted, shard manifest mismatch), `SAVE`/`BGSAVE`/`BGREWRITEAOF`/`LASTSAVE`/`INFO persistence`, and **100% bidirectional byte-for-byte Rust Ember v0.4.10 ↔ Pith Ember interop** verified for BOTH plaintext and AES-256-GCM encrypted `.snap` + `.aof` files!

@@ -10,6 +10,7 @@ import glob as glob
 import hash_val as hv
 import hll as hll
 import list_val as lv
+import persist_format as pf
 import resp as resp
 import set_val as sv
 import std.bytes as bytes
@@ -21,6 +22,7 @@ from command import SetCondition, SetExpire
 from hash_val import HashValue
 from hll import HyperLogLog
 from list_val import ListValue
+from persist_format import AofRecord, SnapEntry, SnapValue
 from set_val import SetValue
 from std.bytes import ByteBuffer
 from zset import ScoreBound, ScoredMember, SortedSet, ZAddFlags
@@ -2742,6 +2744,232 @@ impl Keyspace:
         self.lru_keys.clear()
         self.lru_entries.clear()
         self.used_bytes = 0
+
+    fn entry_to_snap_value(entry: KvEntry) -> SnapValue?:
+        match entry.kind:
+            ValueKind.String =>
+                return SnapValue.String(entry.data)
+            ValueKind.CompactHash =>
+                return SnapValue.Hash(hv.packed_keys(entry.data), hv.packed_vals(entry.data))
+            ValueKind.CompactSet =>
+                return SnapValue.Set(sv.packed_members(entry.data))
+            ValueKind.CompactZSet =>
+                return SnapValue.SortedSet(zs.packed_all(entry.data))
+            ValueKind.List =>
+                if let col = entry.collection:
+                    match col:
+                        Collection.List(l) =>
+                            return SnapValue.List(l.range(0, l.len() - 1))
+                        _ => return none
+            ValueKind.Hash =>
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            keys := h.all_keys()
+                            mut vals: List[Bytes] := []
+                            for fk in keys:
+                                vals.push(h.get(fk).unwrap_or(bytes.empty()))
+                            return SnapValue.Hash(keys, vals)
+                        _ => return none
+            ValueKind.Set =>
+                if let col = entry.collection:
+                    match col:
+                        Collection.Set(s) =>
+                            return SnapValue.Set(s.all_members())
+                        _ => return none
+            ValueKind.SortedSet =>
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) =>
+                            return SnapValue.SortedSet(z.range_by_rank(0, z.len() - 1))
+                        _ => return none
+            ValueKind.HyperLogLog =>
+                if let col = entry.collection:
+                    match col:
+                        Collection.HyperLogLog(h) =>
+                            return SnapValue.HyperLogLog(h.to_dense_bytes())
+                        _ => return none
+        return none
+
+    # Export a single live key as a `SnapEntry` (with Unix ms expiry or 0), or `none` if absent.
+    pub fn export_key_snap(key: Bytes) -> SnapEntry?:
+        if let entry = self.live_entry(key):
+            mut unix_exp := 0
+            if entry.expires_at_ms != NO_EXPIRY:
+                rem := entry.expires_at_ms - now_ms()
+                if rem <= 0:
+                    return none
+                unix_exp = time.now() + rem
+            if let sv_val = self.entry_to_snap_value(entry):
+                return SnapEntry(key: key, value: sv_val, expires_at_ms: unix_exp)
+        return none
+
+    # Export all live, non-expired entries as binary snapshot entries with Unix ms expiry.
+    pub fn export_snap_entries() -> List[SnapEntry]:
+        mono := now_ms()
+        wall := time.now()
+        mut out: List[SnapEntry] := []
+        for k, entry in self.entries:
+            mut unix_exp := 0
+            if entry.expires_at_ms != NO_EXPIRY:
+                rem := entry.expires_at_ms - mono
+                if rem <= 0:
+                    continue
+                unix_exp = wall + rem
+            if let sv_val = self.entry_to_snap_value(entry):
+                out.push(SnapEntry(key: k, value: sv_val, expires_at_ms: unix_exp))
+        return out
+
+    # Restore a decoded `SnapEntry` into this keyspace during startup recovery.
+    pub fn restore_snap_entry(entry: SnapEntry, keep_expired: Bool):
+        mut deadline := NO_EXPIRY
+        if entry.expires_at_ms > 0:
+            wall := time.now()
+            rem := entry.expires_at_ms - wall
+            if rem <= 0:
+                if not keep_expired:
+                    return
+                deadline = now_ms()
+            else:
+                deadline = deadline_from_rel_ms(rem)
+        match entry.value:
+            SnapValue.String(data) =>
+                self.set(entry.key, data, SetExpire.None, SetCondition.Always, false) catch SetOutcome.OutOfMemory
+            SnapValue.List(items) =>
+                if not items.is_empty():
+                    self.list_push(entry.key, items, false) catch 0
+            SnapValue.Hash(fields, vals) =>
+                if not fields.is_empty():
+                    self.hset(entry.key, fields, vals) catch 0
+            SnapValue.Set(members) =>
+                if not members.is_empty():
+                    self.sadd(entry.key, members) catch 0
+            SnapValue.SortedSet(scored) =>
+                if not scored.is_empty():
+                    mut members: List[Bytes] := []
+                    mut scores: List[Float] := []
+                    for sm in scored:
+                        members.push(sm.member)
+                        scores.push(sm.score)
+                    self.zadd(entry.key, members, scores, zs.default_zadd_flags()) catch 0
+            SnapValue.HyperLogLog(regs) =>
+                h := hll.from_dense_bytes(regs) catch:
+                    return
+                self.pfstore(entry.key, h) catch false
+        if deadline != NO_EXPIRY:
+            if let e = self.entries.get(entry.key):
+                had := e.expires_at_ms != NO_EXPIRY
+                e.expires_at_ms = deadline
+                self.sync_expiring(entry.key, had, true)
+
+    # Replay one single-shard AOF mutation record into this keyspace.
+    pub fn apply_aof_record(rec: AofRecord):
+        match rec:
+            AofRecord.Set(key, val, exp_ms) =>
+                exp := if exp_ms > 0: SetExpire.Px(exp_ms) else: SetExpire.None
+                self.set(key, val, exp, SetCondition.Always, false) catch SetOutcome.OutOfMemory
+            AofRecord.SetExpireAt(key, val, ts_ms) =>
+                self.set(key, val, SetExpire.PxAt(ts_ms), SetCondition.Always, false) catch SetOutcome.OutOfMemory
+            AofRecord.Del(key) =>
+                self.del(key)
+            AofRecord.Expire(key, secs) =>
+                self.set_expiry_deadline(key, deadline_from_rel_ms(secs * 1000), secs <= 0)
+            AofRecord.Pexpire(key, ms) =>
+                self.set_expiry_deadline(key, deadline_from_rel_ms(ms), ms <= 0)
+            AofRecord.PexpireAt(key, ts_ms) =>
+                self.set_expiry_deadline(key, deadline_from_unix_ms(ts_ms), ts_ms <= time.now())
+            AofRecord.Persist(key) =>
+                self.persist(key)
+            AofRecord.Incr(key) =>
+                self.incr_by(key, 1) catch 0
+            AofRecord.Decr(key) =>
+                self.incr_by(key, -1) catch 0
+            AofRecord.IncrBy(key, delta) =>
+                self.incr_by(key, delta) catch 0
+            AofRecord.DecrBy(key, delta) =>
+                self.incr_by(key, 0 - delta) catch 0
+            AofRecord.Append(key, val) =>
+                self.append(key, val) catch 0
+            AofRecord.SetRange(key, offset, val) =>
+                self.setrange(key, offset, val) catch 0
+            AofRecord.SetBit(key, offset, bit) =>
+                self.setbit(key, offset, bit) catch 0
+            AofRecord.BitOp(op_code, dest, keys) =>
+                mut payloads: List[Bytes] := []
+                for src in keys:
+                    v := self.get(src) catch none
+                    payloads.push(v.unwrap_or(bytes.empty()))
+                op := if op_code == 0: BitOpKind.And elif op_code == 1: BitOpKind.Or elif op_code == 2: BitOpKind.Xor else: BitOpKind.Not
+                computed := bitmap.bit_op(op, payloads) catch bytes.empty()
+                if computed.is_empty():
+                    self.del(dest)
+                else:
+                    self.set_raw(dest, 0, dest.len(), computed)
+            AofRecord.LPush(key, vals) =>
+                self.list_push(key, vals, true) catch 0
+            AofRecord.RPush(key, vals) =>
+                self.list_push(key, vals, false) catch 0
+            AofRecord.LPop(key) =>
+                self.list_pop(key, 1, true) catch []
+            AofRecord.RPop(key) =>
+                self.list_pop(key, 1, false) catch []
+            AofRecord.LSet(key, idx, val) =>
+                self.lset(key, idx, val) catch false
+            AofRecord.LTrim(key, start, stop) =>
+                self.ltrim(key, start, stop) catch false
+            AofRecord.LInsert(key, before, pivot, val) =>
+                self.linsert(key, before, pivot, val) catch 0
+            AofRecord.LRem(key, count, val) =>
+                self.lrem(key, count, val) catch 0
+            AofRecord.HSet(key, fields, vals) =>
+                self.hset(key, fields, vals) catch 0
+            AofRecord.HDel(key, fields) =>
+                self.hdel(key, fields) catch 0
+            AofRecord.HIncrBy(key, field, delta) =>
+                self.hincrby(key, field, delta) catch 0
+            AofRecord.SAdd(key, members) =>
+                self.sadd(key, members) catch 0
+            AofRecord.SRem(key, members) =>
+                self.srem(key, members) catch 0
+            AofRecord.ZAdd(key, scores, members) =>
+                self.zadd(key, members, scores, zs.default_zadd_flags()) catch 0
+            AofRecord.ZRem(key, members) =>
+                self.zrem(key, members) catch 0
+            AofRecord.Rename(src, dst) =>
+                if let snap = self.snapshot(src):
+                    self.del(src)
+                    self.restore_snapshot(dst, snap, true) catch false
+            AofRecord.Copy(src, dst, replace) =>
+                if let snap = self.snapshot(src):
+                    self.restore_snapshot(dst, snap, replace) catch false
+            AofRecord.FlushAll =>
+                self.flush()
+            AofRecord.Checkpoint(_) =>
+                self.len()
+            AofRecord.Restore(key, ttl_ms, payload) =>
+                cur := pf.bin_cursor(payload)
+                val := pf.decode_snap_value(cur) catch:
+                    return
+                exp := if ttl_ms > 0: time.now() + ttl_ms else: 0
+                self.restore_snap_entry(SnapEntry(key: key, value: val, expires_at_ms: exp), false)
+            AofRecord.PfAdd(key, elems) =>
+                self.pfadd(key, elems) catch false
+            AofRecord.PfSetRegisters(key, regs) =>
+                h := hll.from_dense_bytes(regs) catch:
+                    return
+                self.pfstore(key, h) catch false
+
+    # Purge any entries whose expiry deadline has already passed (used after AOF replay).
+    pub fn purge_expired():
+        now := now_ms()
+        mut dead: List[Bytes] := []
+        for k in self.expiring:
+            if let entry = self.entries.get(k):
+                if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
+                    dead.push(k)
+        for k in dead:
+            if let entry = self.entries.get(k):
+                self.remove_expired(k, entry, entry_payload_bytes(entry), true)
 
 test "keyspace get, set, del, append, incr, incrbyfloat, range, and ttl semantics":
     ks := default_keyspace()

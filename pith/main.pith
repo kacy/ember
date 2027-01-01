@@ -1,13 +1,19 @@
-# Ember server entrypoint (Pith Phase 1 rewrite).
+# Ember server entrypoint (Pith Phase 1 + Phase 2 + Phase 3).
 #
 # Supports `--host`, `--port`, `--shards`, `--maxmemory` (with K/M/G suffixes),
-# `--eviction` (`noeviction` | `allkeys-lru`), and `--max-clients`.
+# `--eviction` (`noeviction` | `allkeys-lru`), `--max-clients`, `--data-dir`,
+# `--appendonly`, `--appendfsync` (`always` | `everysec` | `no`),
+# `--encryption-key-file`, and `--save-interval`.
 
+import crypto_store as crypto
 import keyspace as ks
+import persistence as persist
 import server as server
 import std.cli as cli
 import std.shutdown as shutdown
+from crypto_store import EncryptionKey
 from keyspace import EvictionPolicy
+from persistence import PersistenceConfig
 from server import ServerConfig
 
 # Parse a human-friendly byte size (`256M`, `1G`, `64K`, or raw bytes).
@@ -59,7 +65,12 @@ fn build_cli() -> cli.Cli:
             cli.option("shards", "s", "Number of independent shards", "16"),
             cli.option("maxmemory", "m", "Memory limit (e.g. 256M, 1G; 0 = unlimited)", "0"),
             cli.option("eviction", "e", "Eviction policy: noeviction | allkeys-lru", "noeviction"),
-            cli.option("max-clients", "c", "Maximum concurrent clients", "10000")
+            cli.option("max-clients", "c", "Maximum concurrent clients", "10000"),
+            cli.option("data-dir", "", "Directory for AOF and snapshot files", ""),
+            cli.flag("appendonly", "", "Enable append-only file logging for durability"),
+            cli.option("appendfsync", "", "AOF fsync policy: always | everysec | no", "everysec"),
+            cli.option("encryption-key-file", "", "Path to 32-byte (or 64-hex) AES-256-GCM key file", ""),
+            cli.option("save-interval", "", "Automatic background snapshot interval in seconds (0 = off)", "0")
         ],
         [],
         []
@@ -78,10 +89,32 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
     eviction := parse_eviction(parsed.values.get("eviction").unwrap_or("noeviction"))!
     max_clients := parse_int(parsed.values.get("max-clients").unwrap_or("10000")) catch:
         fail "invalid --max-clients value"
+    data_dir := parsed.values.get("data-dir").unwrap_or("").trim()
+    append_only := parsed.flags.contains("appendonly")
+    fsync_policy := persist.parse_fsync_policy(parsed.values.get("appendfsync").unwrap_or("everysec"))!
+    key_file := parsed.values.get("encryption-key-file").unwrap_or("").trim()
+    save_interval := parse_int(parsed.values.get("save-interval").unwrap_or("0")) catch:
+        fail "invalid --save-interval value"
     if port < 0 or port > 65535:
         fail "port out of range: {port}"
     if shards < 1:
         fail "shards must be at least 1"
+    if save_interval < 0:
+        fail "--save-interval cannot be negative"
+    if append_only and data_dir.is_empty():
+        fail "--data-dir is required when --appendonly is set"
+    if not key_file.is_empty() and data_dir.is_empty():
+        fail "--data-dir is required when --encryption-key-file is set"
+    mut enc_key: EncryptionKey? := none
+    if not key_file.is_empty():
+        enc_key = crypto.key_from_file(key_file)!
+    pcfg := PersistenceConfig(
+        data_dir: data_dir,
+        append_only: append_only,
+        fsync_policy: fsync_policy,
+        encryption_key: enc_key,
+        save_interval_secs: save_interval
+    )
     return ServerConfig(
         host: host,
         port: port,
@@ -90,7 +123,8 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
         eviction: eviction,
         max_clients: max_clients,
         read_timeout_ms: 0,
-        write_timeout_ms: 300000
+        write_timeout_ms: 300000,
+        persistence: pcfg
     )
 
 fn main() -> Int!:

@@ -8,28 +8,64 @@
 
 import bitmap as bitmap
 import command as command
+import crypto_store as crypto
 import hash_val as hv
 import hll as hll
 import keyspace as ks
+import persist_format as pf
+import persistence as persist
 import resp as resp
 import slots as slots
 import std.bytes as bytes
+import std.fs as fs
 import std.rand as rand
 import std.time as time
+import sys as sys
 import zset as zs
 from bitmap import BitOpKind
 from command import Command, SetCondition, SetExpire
+from crypto_store import EncryptionKey
 from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, SetOutcome
+from persist_format import AofRecord, FrameCodec, SnapEntry
+from persistence import FsyncPolicy, PersistenceConfig
 from std.bytes import ByteBuffer
 from zset import ScoredMember
 
-# Total number of commands implemented in Phase 1 + Phase 2.
-pub COMMAND_COUNT := 94
+# Total number of commands implemented in Phase 1 + Phase 2 + Phase 3.
+pub COMMAND_COUNT := 98
 
-# One shard of the engine, wrapping a lock-free `Keyspace` behind its own guard mutex.
+# Flush threshold for waking the per-shard background AOF writer (64 KiB).
+AOF_WAKE_BYTES := 65536
+
+# Per-shard staging high-water mark before applying write backpressure (4 MiB).
+AOF_MAX_PENDING_BYTES := 4194304
+
+# Target `(fd, optional new codec)` handed to a paused AOF writer on swap.
+struct SwapTarget:
+    fd: Int
+    codec: FrameCodec?
+
+# Control messages delivered to each shard's dedicated AOF writer task.
+enum AofMsg:
+    Flush
+    FlushDrain(Channel[Bool])
+    FlushSync(Channel[Bool])
+    PauseForSwap(Channel[Bool], Channel[SwapTarget])
+    Shutdown(Channel[Bool])
+
+# One shard of the engine, wrapping a lock-free `Keyspace` and AOF staging buffer
+# behind its own compile-time `guard` mutex.
 pub struct Shard:
+    frozen id: Int
+    frozen aof_ch: Channel[AofMsg]
+    frozen latest_seq: AtomicInt
+    frozen synced_seq: AtomicInt
     guard mu:
         store: Keyspace
+        mut aof_enabled: Bool
+        aof_pending: ByteBuffer
+        mut capture_tail: Bool
+        tail_staged: ByteBuffer
 
 # Striped sharded engine safe to share across any number of client green tasks.
 pub struct Engine:
@@ -37,20 +73,406 @@ pub struct Engine:
     frozen shard_count: Int
     frozen max_memory: Int
     frozen started_at_ms: Int
+    frozen data_dir: String
+    frozen aof_enabled: Bool
+    # True when `--appendonly` is enabled with `--appendfsync always`.
+    pub frozen aof_always: Bool
+    frozen fsync_policy: FsyncPolicy
+    frozen encrypted: Bool
+    frozen save_interval_secs: Int
+    guard persist_mu:
+        mut lock_fd: Int
+        mut master_key: EncryptionKey?
+        mut last_save_unix: Int
+        mut bgsave_in_progress: Bool
+        mut rewrite_in_progress: Bool
+        mut last_bgsave_ok: Bool
+        mut last_rewrite_ok: Bool
 
-# Create a new engine with `shard_count` independent shards (at least 1).
-pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -> Engine:
+fn drain_shard_pending(shard: Shard) -> (Bytes, Int):
+    locked shard.mu:
+        seq := shard.latest_seq.load()
+        if shard.aof_pending.len() == 0:
+            return (bytes.empty(), seq)
+        return (shard.aof_pending.take_bytes(), seq)
+
+fn write_staged_to_fd(fd: Int, codec: FrameCodec, out_buf: ByteBuffer, staged: Bytes) -> Bool:
+    if staged.is_empty() or fd < 0:
+        return false
+    out_buf.clear()
+    ok := pf.seal_staged_batch(out_buf, codec, staged) catch false
+    if not ok or out_buf.len() == 0:
+        return false
+    sys.write_all_fd(fd, out_buf.take_bytes()) catch 0
+    return true
+
+fn run_shard_aof_writer(shard: Shard, init_fd: Int, init_codec: FrameCodec, policy: FsyncPolicy) -> Int:
+    mut fd := init_fd
+    mut codec := init_codec
+    mut dirty := false
+    mut written_seq := 0
+    mut last_fsync_ms := time.mono_millis()
+    mut deferred: AofMsg? := none
+    out_buf := bytes.buffer_with_capacity(65536)
+    defer out_buf.free()
+    while true:
+        mut got_msg: AofMsg? := none
+        if let dm = deferred:
+            got_msg = dm
+            deferred = none
+        else:
+            select:
+                m := shard.aof_ch.recv() =>
+                    got_msg = m
+                timeout 100 =>
+                    got_msg = none
+
+        mut drain_acks: List[Channel[Bool]] := []
+        mut sync_acks: List[Channel[Bool]] := []
+        mut special: AofMsg? := none
+
+        if let msg = got_msg:
+            match msg:
+                AofMsg.Flush =>
+                    dirty = dirty
+                AofMsg.FlushDrain(ack) =>
+                    drain_acks.push(ack)
+                AofMsg.FlushSync(ack) =>
+                    sync_acks.push(ack)
+                _ =>
+                    special = msg
+
+        if special == none:
+            while let next_m = shard.aof_ch.try_recv():
+                match next_m:
+                    AofMsg.Flush =>
+                        dirty = dirty
+                    AofMsg.FlushDrain(ack) =>
+                        drain_acks.push(ack)
+                    AofMsg.FlushSync(ack) =>
+                        sync_acks.push(ack)
+                    _ =>
+                        deferred = next_m
+                        break
+
+        (batch, seq) := drain_shard_pending(shard)
+        if write_staged_to_fd(fd, codec, out_buf, batch):
+            dirty = true
+        if seq > written_seq:
+            written_seq = seq
+
+        for ack in drain_acks:
+            ack.send(true)
+
+        if not sync_acks.is_empty():
+            if dirty and fd >= 0:
+                sys.fdatasync_fd(fd) catch false
+                dirty = false
+                last_fsync_ms = time.mono_millis()
+            shard.synced_seq.store(written_seq)
+            for ack in sync_acks:
+                ack.send(true)
+
+        if let sp = special:
+            match sp:
+                AofMsg.PauseForSwap(paused_ack, resume_ch) =>
+                    if dirty and fd >= 0:
+                        sys.fdatasync_fd(fd) catch false
+                        dirty = false
+                    shard.synced_seq.store(written_seq)
+                    sys.close_fd(fd)
+                    fd = -1
+                    paused_ack.send(true)
+                    if let target = resume_ch.recv():
+                        fd = target.fd
+                        if let nc = target.codec:
+                            codec = nc
+                        dirty = false
+                        last_fsync_ms = time.mono_millis()
+                        (after_swap, swap_seq) := drain_shard_pending(shard)
+                        if write_staged_to_fd(fd, codec, out_buf, after_swap):
+                            sys.fdatasync_fd(fd) catch false
+                        if swap_seq > written_seq:
+                            written_seq = swap_seq
+                        shard.synced_seq.store(written_seq)
+                AofMsg.Shutdown(ack) =>
+                    (tail, tail_seq) := drain_shard_pending(shard)
+                    if write_staged_to_fd(fd, codec, out_buf, tail):
+                        dirty = true
+                    if tail_seq > written_seq:
+                        written_seq = tail_seq
+                    if dirty and fd >= 0:
+                        sys.fsync_fd(fd) catch false
+                    shard.synced_seq.store(written_seq)
+                    sys.close_fd(fd)
+                    fd = -1
+                    ack.send(true)
+                    return 0
+                _ =>
+                    dirty = dirty
+        elif got_msg == none and policy == FsyncPolicy.EverySec and dirty and fd >= 0:
+            now := time.mono_millis()
+            if now - last_fsync_ms >= 1000:
+                sys.fdatasync_fd(fd) catch false
+                dirty = false
+                last_fsync_ms = now
+                shard.synced_seq.store(written_seq)
+    return 0
+
+fn aof_encode_and_append(
+    pending: ByteBuffer,
+    latest_seq: AtomicInt,
+    capture_tail: Bool,
+    tail_staged: ByteBuffer,
+    rec: AofRecord
+) -> Int:
+    raw := pf.encode_aof_record(rec) catch:
+        return pending.len()
+    pf.stage_raw_record(pending, raw)
+    if capture_tail:
+        pf.stage_raw_record(tail_staged, raw)
+    latest_seq.fetch_add(1)
+    return pending.len()
+
+fn notify_aof(shard: Shard, sync_always: Bool, pending_len: Int):
+    if pending_len >= AOF_MAX_PENDING_BYTES:
+        ack := Channel[Bool](1)
+        shard.aof_ch.send(AofMsg.FlushDrain(ack))
+        ack.recv()
+    elif pending_len >= AOF_WAKE_BYTES and not sync_always:
+        shard.aof_ch.try_send(AofMsg.Flush)
+
+fn make_restore_record(dst: Bytes, snap_entry: SnapEntry) -> AofRecord?:
+    buf := bytes.buffer_with_capacity(64)
+    ok := pf.encode_snap_value(buf, snap_entry.value) catch false
+    if not ok:
+        return none
+    mut ttl_ms := 0
+    if snap_entry.expires_at_ms > 0:
+        rem := snap_entry.expires_at_ms - time.now()
+        ttl_ms = if rem > 0: rem else: 1
+    return AofRecord.Restore(dst, ttl_ms, buf.take_bytes())
+
+fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKey?) -> Bool!:
+    snap_id := pf.generate_snapshot_id()!
+    mut entries: List[SnapEntry] := []
+    mut do_aof := false
+    locked shard.mu:
+        entries = shard.store.export_snap_entries()
+        do_aof = shard.aof_enabled
+        if do_aof:
+            shard.capture_tail = true
+            shard.tail_staged.clear()
+            raw_cp := pf.encode_aof_record(AofRecord.Checkpoint(snap_id)) catch bytes.empty()
+            if not raw_cp.is_empty():
+                pf.stage_raw_record(shard.aof_pending, raw_cp)
+                shard.latest_seq.fetch_add(1)
+
+    if do_aof:
+        # Flush the T0 checkpoint into the live AOF before replacing the snapshot on disk.
+        cp_ack := Channel[Bool](1)
+        shard.aof_ch.send(AofMsg.FlushSync(cp_ack))
+        cp_ack.recv()
+
+    snap_res := persist.save_shard_snapshot_with_id(engine.data_dir, shard.id, snap_id, entries, key)
+    if snap_res.is_err:
+        if do_aof:
+            locked shard.mu:
+                shard.capture_tail = false
+                shard.tail_staged.clear()
+        fail snap_res.err
+
+    if not do_aof:
+        return true
+
+    paused := Channel[Bool](1)
+    resume := Channel[SwapTarget](1)
+    shard.aof_ch.send(AofMsg.PauseForSwap(paused, resume))
+    paused.recv()
+
+    fresh_res := persist.write_fresh_aof(engine.data_dir, shard.id, snap_id, [], key)
+    if fresh_res.is_err:
+        reopened := sys.open_append(persist.aof_path(engine.data_dir, shard.id)) catch -1
+        locked shard.mu:
+            shard.capture_tail = false
+            shard.tail_staged.clear()
+        resume.send(SwapTarget(fd: reopened, codec: none))
+        fail fresh_res.err
+
+    (new_fd, new_codec) := fresh_res.ok
+    locked shard.mu:
+        captured := shard.tail_staged.take_bytes()
+        shard.capture_tail = false
+        shard.aof_pending.clear()
+        if not captured.is_empty():
+            shard.aof_pending.write(captured) catch 0
+            shard.latest_seq.fetch_add(1)
+    resume.send(SwapTarget(fd: new_fd, codec: new_codec))
+    return true
+
+fn run_bg_persistence(engine: Engine, is_rewrite: Bool) -> Int:
+    res := engine.snapshot_all_shards()
+    now_unix := time.unix()
+    locked engine.persist_mu:
+        if res.is_ok:
+            engine.last_save_unix = now_unix
+        if is_rewrite:
+            engine.last_rewrite_ok = res.is_ok
+            engine.rewrite_in_progress = false
+        else:
+            engine.last_bgsave_ok = res.is_ok
+            engine.bgsave_in_progress = false
+    return 0
+
+struct RecoveredShard:
+    fd: Int
+    codec: FrameCodec
+    err: String
+
+fn clone_opt_key(key: EncryptionKey?) -> EncryptionKey?!:
+    if let k = key:
+        return k.clone_key()!
+    return none
+
+fn recover_shard_task(
+    data_dir: String,
+    shard: Shard,
+    append_only: Bool,
+    key: EncryptionKey?
+) -> RecoveredShard:
+    prep_res := persist.prepare_shard_recovery(data_dir, shard.id, key)
+    if prep_res.is_err:
+        return RecoveredShard(fd: -1, codec: pf.plain_codec(), err: "shard {shard.id} recovery failed: {prep_res.err}")
+    prep := prep_res.ok
+    locked shard.mu:
+        persist.apply_prepared_recovery(prep, shard.store)
+    if append_only:
+        opened := persist.open_aof_after_recovery(data_dir, shard.id, key, prep.result)
+        if opened.is_err:
+            return RecoveredShard(fd: -1, codec: pf.plain_codec(), err: "shard {shard.id} AOF open failed: {opened.err}")
+        (fd, codec) := opened.ok
+        return RecoveredShard(fd: fd, codec: codec, err: "")
+    return RecoveredShard(fd: -1, codec: pf.plain_codec(), err: "")
+
+fn snapshot_shard_task(engine: Engine, sid: Int, key: EncryptionKey?) -> String:
+    res := snapshot_and_checkpoint_shard(engine, engine.shards[sid], key)
+    if res.is_err:
+        return res.err
+    return ""
+
+# Create a new engine with optional disk persistence, recovery, and encryption at rest.
+pub fn new_engine_with_persistence(
+    shard_count: Int,
+    max_memory: Int,
+    eviction: EvictionPolicy,
+    pcfg: PersistenceConfig
+) -> Engine!:
     count := if shard_count < 1: 1 else: shard_count
     per_shard_mem := if max_memory > 0: max(1, max_memory / count) else: 0
+    has_dir := not pcfg.data_dir.is_empty()
+    if pcfg.append_only and not has_dir:
+        fail "--data-dir is required when --appendonly is set"
+    mut lock_fd := -1
+    if has_dir:
+        pf.check_shard_manifest(pcfg.data_dir, count)!
+        lock_fd = sys.flock_exclusive(persist.lock_path(pcfg.data_dir))!
+
     mut list: List[Shard] := []
-    for _ in 0..count:
+    mut aof_fds: List[Int] := []
+    mut aof_codecs: List[FrameCodec] := []
+    mut any_err := ""
+    append_only := has_dir and pcfg.append_only
+    for sid in 0..count:
         cfg := KeyspaceConfig(max_memory: per_shard_mem, eviction: eviction)
-        list.push(Shard(store: ks.new_keyspace(cfg)))
+        store := ks.new_keyspace(cfg)
+        shard := Shard(
+            id: sid,
+            aof_ch: Channel[AofMsg](128),
+            latest_seq: AtomicInt(0),
+            synced_seq: AtomicInt(0),
+            store: store,
+            aof_enabled: append_only,
+            aof_pending: bytes.buffer_with_capacity(if append_only: 16384 else: 0),
+            capture_tail: false,
+            tail_staged: bytes.buffer_with_capacity(0)
+        )
+        list.push(shard)
+
+    if has_dir:
+        data_dir := pcfg.data_dir
+        mut rec_tasks: List[Task[RecoveredShard]] := []
+        for shard in list:
+            k_copy := clone_opt_key(pcfg.encryption_key)!
+            t := spawn recover_shard_task(data_dir, shard, append_only, k_copy)
+            rec_tasks.push(t)
+        for t in rec_tasks:
+            rec := await t
+            if any_err.is_empty() and not rec.err.is_empty():
+                any_err = rec.err
+            aof_fds.push(rec.fd)
+            aof_codecs.push(rec.codec)
+    else:
+        for _ in 0..count:
+            aof_fds.push(-1)
+            aof_codecs.push(pf.plain_codec())
+
+    if not any_err.is_empty():
+        for fd in aof_fds:
+            sys.close_fd(fd)
+        sys.close_fd(lock_fd)
+        fail any_err
+
+    policy := pcfg.fsync_policy
+    if has_dir and pcfg.append_only:
+        for shard, i in list:
+            sfd := aof_fds[i]
+            scodec := aof_codecs[i].clone()
+            spawn run_shard_aof_writer(shard, sfd, scodec, policy)
+
+    mut owned_key: EncryptionKey? := none
+    if let k = pcfg.encryption_key:
+        owned_key = k.clone_key()!
+
     return Engine(
         shards: list,
         shard_count: count,
         max_memory: max_memory,
-        started_at_ms: time.mono_millis()
+        started_at_ms: time.mono_millis(),
+        data_dir: pcfg.data_dir,
+        aof_enabled: has_dir and pcfg.append_only,
+        aof_always: has_dir and pcfg.append_only and pcfg.fsync_policy == FsyncPolicy.Always,
+        fsync_policy: pcfg.fsync_policy,
+        encrypted: pcfg.encryption_key != none,
+        save_interval_secs: pcfg.save_interval_secs,
+        lock_fd: lock_fd,
+        master_key: owned_key,
+        last_save_unix: 0,
+        bgsave_in_progress: false,
+        rewrite_in_progress: false,
+        last_bgsave_ok: true,
+        last_rewrite_ok: true
+    )
+
+# Create a new pure in-memory engine with `shard_count` independent shards (at least 1).
+pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -> Engine:
+    return new_engine_with_persistence(shard_count, max_memory, eviction, persist.disabled_config()) catch Engine(
+        shards: [],
+        shard_count: 0,
+        max_memory: 0,
+        started_at_ms: 0,
+        data_dir: "",
+        aof_enabled: false,
+        aof_always: false,
+        fsync_policy: FsyncPolicy.EverySec,
+        encrypted: false,
+        save_interval_secs: 0,
+        lock_fd: -1,
+        master_key: none,
+        last_save_unix: 0,
+        bgsave_in_progress: false,
+        rewrite_in_progress: false,
+        last_bgsave_ok: true,
+        last_rewrite_ok: true
     )
 
 fn write_bytes_array(out: ByteBuffer, items: List[Bytes]):
@@ -87,6 +509,18 @@ impl Engine:
     fn shard_for(key: Bytes) -> Shard:
         return self.shards[slots.shard_for_key(key, self.shard_count)]
 
+    # Flush and fdatasync every shard with unsynced staged writes (group-committed per pipeline).
+    pub fn sync_dirty_aof():
+        mut acks: List[Channel[Bool]] := []
+        for shard in self.shards:
+            target := shard.latest_seq.load()
+            if shard.synced_seq.load() < target:
+                ack := Channel[Bool](1)
+                shard.aof_ch.send(AofMsg.FlushSync(ack))
+                acks.push(ack)
+        for ack in acks:
+            ack.recv()
+
     # Hot-path zero-alloc GET for `buf[ks..ke]`.
     # Returns `1` on hit (written to `out`), `0` on miss, `-1` on WRONGTYPE.
     pub fn get_into(buf: Bytes, ks_start: Int, ks_end: Int, out: ByteBuffer) -> Int:
@@ -99,29 +533,73 @@ impl Engine:
     pub fn set_raw(buf: Bytes, ks_start: Int, ks_end: Int, val: Bytes) -> Int:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
+        mut rc := 0
+        mut pending_len := 0
         locked shard.mu:
-            return shard.store.set_raw(buf, ks_start, ks_end, val)
+            rc = shard.store.set_raw(buf, ks_start, ks_end, val)
+            if rc == 0 and shard.aof_enabled:
+                pf.stage_set_record(shard.aof_pending, buf, ks_start, ks_end, val, -1)
+                if shard.capture_tail:
+                    pf.stage_set_record(shard.tail_staged, buf, ks_start, ks_end, val, -1)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.aof_pending.len()
+        if rc == 0 and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        return rc
 
     # Hot-path single-key DEL for `buf[ks..ke]`.
     pub fn del_range(buf: Bytes, ks_start: Int, ks_end: Int) -> Int:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
+        mut removed := 0
+        mut pending_len := 0
         locked shard.mu:
-            return shard.store.del_range(buf, ks_start, ks_end)
+            removed = shard.store.del_range(buf, ks_start, ks_end)
+            if removed > 0 and shard.aof_enabled:
+                pf.stage_del_record(shard.aof_pending, buf, ks_start, ks_end)
+                if shard.capture_tail:
+                    pf.stage_del_record(shard.tail_staged, buf, ks_start, ks_end)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.aof_pending.len()
+        if removed > 0 and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        return removed
 
     # Hot-path single-key INCR/DECR for `buf[ks..ke]`.
     pub fn incr_range(buf: Bytes, ks_start: Int, ks_end: Int, delta: Int) -> Int!:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
+        mut res: Int! := 0
+        mut pending_len := 0
         locked shard.mu:
-            return shard.store.incr_range(buf, ks_start, ks_end, delta)!
+            res = shard.store.incr_range(buf, ks_start, ks_end, delta)
+            if res.is_ok and shard.aof_enabled:
+                pf.stage_incr_record(shard.aof_pending, buf, ks_start, ks_end, delta)
+                if shard.capture_tail:
+                    pf.stage_incr_record(shard.tail_staged, buf, ks_start, ks_end, delta)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.aof_pending.len()
+        if res.is_ok and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        return res!
 
     # Hot-path single-element LPUSH/RPUSH for `buf[ks..ke]`.
     pub fn lpush_one_range(buf: Bytes, ks_start: Int, ks_end: Int, val: Bytes, left: Bool) -> Int!:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
+        mut res: Int! := 0
+        mut pending_len := 0
         locked shard.mu:
-            return shard.store.list_push_one_range(buf, ks_start, ks_end, val, left)!
+            res = shard.store.list_push_one_range(buf, ks_start, ks_end, val, left)
+            if res.is_ok and shard.aof_enabled:
+                pf.stage_lpush_one_record(shard.aof_pending, buf, ks_start, ks_end, val, left)
+                if shard.capture_tail:
+                    pf.stage_lpush_one_record(shard.tail_staged, buf, ks_start, ks_end, val, left)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.aof_pending.len()
+        if res.is_ok and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        return res!
 
     # Hot-path zero-alloc HGET for `buf[ks..ke]` / `buf[fs..fe]`.
     # Returns `1` on hit (written to `out`), `0` on miss, `-1` on WRONGTYPE.
@@ -135,22 +613,55 @@ impl Engine:
     pub fn hset_one_range(buf: Bytes, ks_start: Int, ks_end: Int, fs: Int, fe: Int, vs: Int, ve: Int) -> Int!:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
+        mut res: Int! := 0
+        mut pending_len := 0
         locked shard.mu:
-            return shard.store.hset_one_range(buf, ks_start, ks_end, fs, fe, vs, ve)!
+            res = shard.store.hset_one_range(buf, ks_start, ks_end, fs, fe, vs, ve)
+            if res.is_ok and shard.aof_enabled:
+                pf.stage_hset_one_record(shard.aof_pending, buf, ks_start, ks_end, fs, fe, vs, ve)
+                if shard.capture_tail:
+                    pf.stage_hset_one_record(shard.tail_staged, buf, ks_start, ks_end, fs, fe, vs, ve)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.aof_pending.len()
+        if res.is_ok and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        return res!
 
     # Hot-path single-member SADD for `buf[ks..ke]`, `buf[ms..me]`.
     pub fn sadd_one_range(buf: Bytes, ks_start: Int, ks_end: Int, ms: Int, me: Int) -> Int!:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
+        mut res: Int! := 0
+        mut pending_len := 0
         locked shard.mu:
-            return shard.store.sadd_one_range(buf, ks_start, ks_end, ms, me)!
+            res = shard.store.sadd_one_range(buf, ks_start, ks_end, ms, me)
+            if res.is_ok and res.ok > 0 and shard.aof_enabled:
+                pf.stage_sadd_one_record(shard.aof_pending, buf, ks_start, ks_end, ms, me)
+                if shard.capture_tail:
+                    pf.stage_sadd_one_record(shard.tail_staged, buf, ks_start, ks_end, ms, me)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.aof_pending.len()
+        if res.is_ok and res.ok > 0 and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        return res!
 
     # Hot-path single-member ZADD for `buf[ks..ke]`, `score`, `buf[ms..me]`.
     pub fn zadd_one_range(buf: Bytes, ks_start: Int, ks_end: Int, score: Float, ms: Int, me: Int) -> Int!:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
         shard := self.shards[sh]
+        mut res: Int! := 0
+        mut pending_len := 0
         locked shard.mu:
-            return shard.store.zadd_one_range(buf, ks_start, ks_end, score, ms, me)!
+            res = shard.store.zadd_one_range(buf, ks_start, ks_end, score, ms, me)
+            if res.is_ok and shard.aof_enabled:
+                pf.stage_zadd_one_record(shard.aof_pending, buf, ks_start, ks_end, score, ms, me)
+                if shard.capture_tail:
+                    pf.stage_zadd_one_record(shard.tail_staged, buf, ks_start, ks_end, score, ms, me)
+                shard.latest_seq.fetch_add(1)
+                pending_len = shard.aof_pending.len()
+        if res.is_ok and self.aof_enabled:
+            notify_aof(shard, self.aof_always, pending_len)
+        return res!
 
     # Total key count across all shards.
     pub fn dbsize() -> Int:
@@ -163,8 +674,133 @@ impl Engine:
     # Remove all keys from every shard.
     pub fn flush():
         for shard in self.shards:
+            mut pending_len := 0
             locked shard.mu:
                 shard.store.flush()
+                if shard.aof_enabled:
+                    pending_len = aof_encode_and_append(
+                        shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.FlushAll
+                    )
+            if self.aof_enabled:
+                notify_aof(shard, self.aof_always, pending_len)
+
+    fn clone_master_key() -> EncryptionKey?!:
+        mut out: EncryptionKey? := none
+        mut err_msg := ""
+        locked self.persist_mu:
+            if let k = self.master_key:
+                cl := k.clone_key()
+                if cl.is_err:
+                    err_msg = cl.err
+                else:
+                    out = cl.ok
+        if not err_msg.is_empty():
+            fail err_msg
+        return out
+
+    fn snapshot_all_shards() -> Bool!:
+        mut tasks: List[Task[String]] := []
+        for sid in 0..self.shard_count:
+            k_copy := self.clone_master_key()!
+            t := spawn snapshot_shard_task(self, sid, k_copy)
+            tasks.push(t)
+        mut first_err := ""
+        for t in tasks:
+            err := await t
+            if first_err.is_empty() and not err.is_empty():
+                first_err = err
+        if not first_err.is_empty():
+            fail first_err
+        return true
+
+    # Synchronously snapshot every shard (and checkpoint/compact AOF if enabled).
+    pub fn save_sync() -> Bool!:
+        if self.data_dir.is_empty():
+            fail "ERR persistence not configured"
+        mut busy_msg := ""
+        locked self.persist_mu:
+            if self.bgsave_in_progress:
+                busy_msg = "ERR Background save already in progress"
+            elif self.rewrite_in_progress:
+                busy_msg = "ERR Background append only file rewriting already in progress"
+            else:
+                self.bgsave_in_progress = true
+        if not busy_msg.is_empty():
+            fail busy_msg
+        res := self.snapshot_all_shards()
+        now_unix := time.unix()
+        locked self.persist_mu:
+            if res.is_ok:
+                self.last_save_unix = now_unix
+            self.last_bgsave_ok = res.is_ok
+            self.bgsave_in_progress = false
+        if res.is_err:
+            fail "ERR {res.err}"
+        return true
+
+    # Start a non-blocking background snapshot across all shards (`BGSAVE`).
+    pub fn start_bgsave() -> String!:
+        if self.data_dir.is_empty():
+            fail "ERR persistence not configured"
+        mut busy_msg := ""
+        locked self.persist_mu:
+            if self.bgsave_in_progress:
+                busy_msg = "ERR Background save already in progress"
+            elif self.rewrite_in_progress:
+                busy_msg = "ERR Background append only file rewriting already in progress"
+            else:
+                self.bgsave_in_progress = true
+        if not busy_msg.is_empty():
+            fail busy_msg
+        spawn run_bg_persistence(self, false)
+        return "Background saving started"
+
+    # Start a non-blocking background AOF compaction/rewrite across all shards (`BGREWRITEAOF`).
+    pub fn start_bgrewriteaof() -> String!:
+        if self.data_dir.is_empty():
+            fail "ERR persistence not configured"
+        if not self.aof_enabled:
+            fail "ERR AOF persistence is not enabled"
+        mut busy_msg := ""
+        locked self.persist_mu:
+            if self.rewrite_in_progress:
+                busy_msg = "ERR Background append only file rewriting already in progress"
+            elif self.bgsave_in_progress:
+                busy_msg = "ERR Background save already in progress"
+            else:
+                self.rewrite_in_progress = true
+        if not busy_msg.is_empty():
+            fail busy_msg
+        spawn run_bg_persistence(self, true)
+        return "Background append only file rewriting started"
+
+    # Unix timestamp (seconds) of the last successful snapshot (`LASTSAVE`).
+    pub fn last_save_secs() -> Int:
+        locked self.persist_mu:
+            return self.last_save_unix
+
+    # True while any background save or AOF rewrite is currently running.
+    pub fn bg_persistence_active() -> Bool:
+        locked self.persist_mu:
+            return self.bgsave_in_progress or self.rewrite_in_progress
+
+    # Flush and fsync all shard AOF writers, wait for in-flight saves, and release `.ember.lock`.
+    pub fn shutdown_persistence():
+        mut waited := 0
+        while self.bg_persistence_active() and waited < 30000:
+            time.delay(10)
+            waited += 10
+        if self.aof_enabled:
+            for shard in self.shards:
+                ack := Channel[Bool](1)
+                shard.aof_ch.send(AofMsg.Shutdown(ack))
+                ack.recv()
+        mut fd := -1
+        locked self.persist_mu:
+            fd = self.lock_fd
+            self.lock_fd = -1
+        if fd >= 0:
+            sys.close_fd(fd)
 
     # Run one active-expiration sweep across every shard.
     pub fn expire_tick() -> Int:
@@ -231,6 +867,29 @@ impl Engine:
             lines.push("keyspace_misses:{st.misses}")
             lines.push("oom_rejections:{st.oom_rejections}")
             lines.push("")
+        if sec == "ALL" or sec == "DEFAULT" or sec == "PERSISTENCE":
+            mut last_save := 0
+            mut bg_save := false
+            mut bg_rewrite := false
+            mut save_ok := true
+            mut rewrite_ok := true
+            locked self.persist_mu:
+                last_save = self.last_save_unix
+                bg_save = self.bgsave_in_progress
+                bg_rewrite = self.rewrite_in_progress
+                save_ok = self.last_bgsave_ok
+                rewrite_ok = self.last_rewrite_ok
+            lines.push("# Persistence")
+            lines.push("persistence_enabled:{if self.data_dir.is_empty(): 0 else: 1}")
+            lines.push("aof_enabled:{if self.aof_enabled: 1 else: 0}")
+            lines.push("aof_fsync:{persist.fsync_policy_name(self.fsync_policy)}")
+            lines.push("encryption_enabled:{if self.encrypted: 1 else: 0}")
+            lines.push("aof_rewrite_in_progress:{if bg_rewrite: 1 else: 0}")
+            lines.push("aof_last_bgrewrite_status:{if rewrite_ok: \"ok\" else: \"err\"}")
+            lines.push("rdb_bgsave_in_progress:{if bg_save: 1 else: 0}")
+            lines.push("rdb_last_save_time:{last_save}")
+            lines.push("rdb_last_bgsave_status:{if save_ok: \"ok\" else: \"err\"}")
+            lines.push("")
         if sec == "ALL" or sec == "DEFAULT" or sec == "KEYSPACE":
             lines.push("# Keyspace")
             if st.key_count > 0:
@@ -256,13 +915,28 @@ impl Engine:
         result := computed.ok
         dst_shard := self.shard_for(dest)
         if result.is_empty():
+            mut pending_len := 0
+            mut removed := false
             locked dst_shard.mu:
-                dst_shard.store.del(dest)
+                removed = dst_shard.store.del(dest)
+                if removed and dst_shard.aof_enabled:
+                    pending_len = aof_encode_and_append(
+                        dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.Del(dest)
+                    )
+            if removed and self.aof_enabled:
+                notify_aof(dst_shard, self.aof_always, pending_len)
             resp.write_integer(out, 0)
             return
         mut rc := 0
+        mut pending_len := 0
         locked dst_shard.mu:
             rc = dst_shard.store.set_raw(dest, 0, dest.len(), result)
+            if rc == 0 and dst_shard.aof_enabled:
+                pending_len = aof_encode_and_append(
+                    dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.Set(dest, result, -1)
+                )
+        if rc == 0 and self.aof_enabled:
+            notify_aof(dst_shard, self.aof_always, pending_len)
         if rc != 0:
             resp.write_error(out, ks.OOM_ERR)
         else:
@@ -275,6 +949,7 @@ impl Engine:
             shard := self.shards[src_sh]
             mut err_msg := ""
             mut moved: Bytes? := none
+            mut pending_len := 0
             locked shard.mu:
                 popped := shard.store.list_pop(src, 1, from_left)
                 if popped.is_err:
@@ -288,6 +963,13 @@ impl Engine:
                         err_msg = pushed.err
                     else:
                         moved = elem
+                        if shard.aof_enabled:
+                            pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
+                            push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
+                            aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, pop_rec)
+                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, push_rec)
+            if moved != none and self.aof_enabled:
+                notify_aof(shard, self.aof_always, pending_len)
             if err_msg != "":
                 resp.write_error(out, err_msg)
             elif let v = moved:
@@ -297,24 +979,42 @@ impl Engine:
             return
         s_shard := self.shards[src_sh]
         mut popped_res: List[Bytes]! := []
+        mut s_pending := 0
         locked s_shard.mu:
             popped_res = s_shard.store.list_pop(src, 1, from_left)
+            if popped_res.is_ok and not popped_res.ok.is_empty() and s_shard.aof_enabled:
+                pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
+                s_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, pop_rec)
         if popped_res.is_err:
             resp.write_error(out, popped_res.err)
             return
         if popped_res.ok.is_empty():
             resp.write_null(out)
             return
+        if self.aof_enabled:
+            notify_aof(s_shard, self.aof_always, s_pending)
         elem := popped_res.ok[0]
         d_shard := self.shards[dst_sh]
         mut push_res: Int! := 0
+        mut d_pending := 0
         locked d_shard.mu:
             push_res = d_shard.store.list_push(dst, [elem], to_left)
+            if push_res.is_ok and d_shard.aof_enabled:
+                push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
+                d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, push_rec)
         if push_res.is_err:
+            mut rb_pending := 0
             locked s_shard.mu:
                 s_shard.store.list_push(src, [elem], from_left) catch 0
+                if s_shard.aof_enabled:
+                    rb_rec := if from_left: AofRecord.LPush(src, [elem]) else: AofRecord.RPush(src, [elem])
+                    rb_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, rb_rec)
+            if self.aof_enabled:
+                notify_aof(s_shard, self.aof_always, rb_pending)
             resp.write_error(out, push_res.err)
             return
+        if self.aof_enabled:
+            notify_aof(d_shard, self.aof_always, d_pending)
         resp.write_bulk(out, elem)
 
     fn exec_smove(src: Bytes, dst: Bytes, member: Bytes, out: ByteBuffer):
@@ -324,6 +1024,7 @@ impl Engine:
             shard := self.shards[src_sh]
             mut err_msg := ""
             mut moved := 0
+            mut pending_len := 0
             locked shard.mu:
                 rem := shard.store.srem(src, [member])
                 if rem.is_err:
@@ -335,6 +1036,11 @@ impl Engine:
                         err_msg = add.err
                     else:
                         moved = 1
+                        if shard.aof_enabled:
+                            aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SRem(src, [member]))
+                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SAdd(dst, [member]))
+            if moved == 1 and self.aof_enabled:
+                notify_aof(shard, self.aof_always, pending_len)
             if err_msg != "":
                 resp.write_error(out, err_msg)
             else:
@@ -342,23 +1048,38 @@ impl Engine:
             return
         s_shard := self.shards[src_sh]
         mut rem_res: Int! := 0
+        mut s_pending := 0
         locked s_shard.mu:
             rem_res = s_shard.store.srem(src, [member])
+            if rem_res.is_ok and rem_res.ok > 0 and s_shard.aof_enabled:
+                s_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, AofRecord.SRem(src, [member]))
         if rem_res.is_err:
             resp.write_error(out, rem_res.err)
             return
         if rem_res.ok == 0:
             resp.write_integer(out, 0)
             return
+        if self.aof_enabled:
+            notify_aof(s_shard, self.aof_always, s_pending)
         d_shard := self.shards[dst_sh]
         mut add_res: Int! := 0
+        mut d_pending := 0
         locked d_shard.mu:
             add_res = d_shard.store.sadd(dst, [member])
+            if add_res.is_ok and add_res.ok > 0 and d_shard.aof_enabled:
+                d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, AofRecord.SAdd(dst, [member]))
         if add_res.is_err:
+            mut rb_pending := 0
             locked s_shard.mu:
                 s_shard.store.sadd(src, [member]) catch 0
+                if s_shard.aof_enabled:
+                    rb_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, AofRecord.SAdd(src, [member]))
+            if self.aof_enabled:
+                notify_aof(s_shard, self.aof_always, rb_pending)
             resp.write_error(out, add_res.err)
             return
+        if add_res.ok > 0 and self.aof_enabled:
+            notify_aof(d_shard, self.aof_always, d_pending)
         resp.write_integer(out, 1)
 
     fn load_set_members(key: Bytes) -> List[Bytes]!:
@@ -442,16 +1163,28 @@ impl Engine:
             return
         d_shard := self.shard_for(dst)
         mut stored: Bool! := false
+        mut d_pending := 0
         locked d_shard.mu:
             stored = d_shard.store.restore_snapshot(dst, snap.value(), not nx)
+            if stored.is_ok and stored.ok and d_shard.aof_enabled:
+                if let se = d_shard.store.export_key_snap(dst):
+                    if let rrec = make_restore_record(dst, se):
+                        d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, rrec)
         if stored.is_err:
             resp.write_error(out, stored.err)
             return
         if not stored.ok:
             resp.write_integer(out, 0)
             return
+        if self.aof_enabled:
+            notify_aof(d_shard, self.aof_always, d_pending)
+        mut s_pending := 0
         locked s_shard.mu:
             s_shard.store.del(src)
+            if s_shard.aof_enabled:
+                s_pending = aof_encode_and_append(s_shard.aof_pending, s_shard.latest_seq, s_shard.capture_tail, s_shard.tail_staged, AofRecord.Del(src))
+        if self.aof_enabled:
+            notify_aof(s_shard, self.aof_always, s_pending)
         if nx:
             resp.write_integer(out, 1)
         else:
@@ -467,8 +1200,15 @@ impl Engine:
             return
         d_shard := self.shard_for(dst)
         mut stored: Bool! := false
+        mut d_pending := 0
         locked d_shard.mu:
             stored = d_shard.store.restore_snapshot(dst, snap.value(), replace)
+            if stored.is_ok and stored.ok and d_shard.aof_enabled:
+                if let se = d_shard.store.export_key_snap(dst):
+                    if let rrec = make_restore_record(dst, se):
+                        d_pending = aof_encode_and_append(d_shard.aof_pending, d_shard.latest_seq, d_shard.capture_tail, d_shard.tail_staged, rrec)
+        if stored.is_ok and stored.ok and self.aof_enabled:
+            notify_aof(d_shard, self.aof_always, d_pending)
         if stored.is_err:
             resp.write_error(out, stored.err)
         else:
@@ -525,8 +1265,22 @@ impl Engine:
             Command.Set(key, val, exp, cond, get_old) =>
                 shard := self.shard_for(key)
                 mut res: SetOutcome! := SetOutcome.Ok(none)
+                mut wrote := false
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.set(key, val, exp, cond, get_old)
+                    if res.is_ok:
+                        match res.ok:
+                            SetOutcome.Ok(_) =>
+                                wrote = true
+                                if shard.aof_enabled:
+                                    rem_ms := shard.store.pttl(key)
+                                    rec := if rem_ms == -2: AofRecord.Del(key) elif rem_ms >= 0: AofRecord.SetExpireAt(key, val, time.now() + rem_ms) else: AofRecord.Set(key, val, -1)
+                                    pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                            _ =>
+                                wrote = false
+                if wrote and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -552,20 +1306,43 @@ impl Engine:
             Command.GetDel(key) =>
                 shard := self.shard_for(key)
                 mut res: Bytes?! := none
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.getdel(key)
+                    if res.is_ok and res.ok != none and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Del(key))
+                if res.is_ok and res.ok != none and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_opt_bytes_result(out, res)
             Command.GetSet(key, val) =>
                 shard := self.shard_for(key)
                 mut res: Bytes?! := none
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.getset(key, val)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Set(key, val, -1))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_opt_bytes_result(out, res)
             Command.GetEx(key, exp, clear_ttl) =>
                 shard := self.shard_for(key)
                 mut res: Bytes?! := none
+                mut changed := false
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.getex(key, exp, clear_ttl)
+                    if res.is_ok and res.ok != none and shard.aof_enabled:
+                        if clear_ttl:
+                            changed = true
+                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Persist(key))
+                        elif exp != SetExpire.None:
+                            changed = true
+                            rem_ms := shard.store.pttl(key)
+                            rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
+                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                if changed and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_opt_bytes_result(out, res)
             Command.Incr(key) =>
                 write_int_result(out, self.incr_range(key, 0, key.len(), 1))
@@ -581,8 +1358,16 @@ impl Engine:
             Command.IncrByFloat(key, delta) =>
                 shard := self.shard_for(key)
                 mut res: String! := ""
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.incr_by_float(key, delta)
+                    if res.is_ok and shard.aof_enabled:
+                        val_b := bytes.from_string_utf8(res.ok)
+                        rem_ms := shard.store.pttl(key)
+                        rec := if rem_ms >= 0: AofRecord.SetExpireAt(key, val_b, time.now() + rem_ms) else: AofRecord.Set(key, val_b, -1)
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -590,8 +1375,13 @@ impl Engine:
             Command.Append(key, suffix) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.append(key, suffix)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Append(key, suffix))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.Strlen(key) =>
                 shard := self.shard_for(key)
@@ -611,8 +1401,13 @@ impl Engine:
             Command.SetRange(key, offset, val) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.setrange(key, offset, val)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SetRange(key, offset, val))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.MGet(keys) =>
                 resp.write_array_header(out, keys.len())
@@ -660,8 +1455,13 @@ impl Engine:
             Command.SetBit(key, offset, bit) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.setbit(key, offset, bit)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SetBit(key, offset, bit))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.BitCount(key, has_range, start, end, is_bit) =>
                 shard := self.shard_for(key)
@@ -695,29 +1495,57 @@ impl Engine:
                 shard := self.shard_for(key)
                 dl := if secs <= 0: 0 elif secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_rel_ms(secs * 1000)
                 mut ok := false
+                mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, secs <= 0)
+                    if ok and shard.aof_enabled:
+                        rem_ms := shard.store.pttl(key)
+                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                if ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.PExpire(key, ms) =>
                 shard := self.shard_for(key)
                 dl := if ms <= 0: 0 else: ks.deadline_from_rel_ms(ms)
                 mut ok := false
+                mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, ms <= 0)
+                    if ok and shard.aof_enabled:
+                        rem_ms := shard.store.pttl(key)
+                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                if ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.ExpireAt(key, unix_secs) =>
                 shard := self.shard_for(key)
                 dl := if unix_secs <= 0: 0 elif unix_secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_unix_ms(unix_secs * 1000)
                 mut ok := false
+                mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, unix_secs <= 0)
+                    if ok and shard.aof_enabled:
+                        rem_ms := shard.store.pttl(key)
+                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, unix_secs * 1000)
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                if ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.PExpireAt(key, unix_ms) =>
                 shard := self.shard_for(key)
                 dl := if unix_ms <= 0: 0 else: ks.deadline_from_unix_ms(unix_ms)
                 mut ok := false
+                mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.set_expiry_deadline(key, dl, unix_ms <= 0)
+                    if ok and shard.aof_enabled:
+                        rem_ms := shard.store.pttl(key)
+                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, unix_ms)
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, rec)
+                if ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.Ttl(key) =>
                 shard := self.shard_for(key)
@@ -734,8 +1562,13 @@ impl Engine:
             Command.Persist(key) =>
                 shard := self.shard_for(key)
                 mut ok := false
+                mut pending_len := 0
                 locked shard.mu:
                     ok = shard.store.persist(key)
+                    if ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.Persist(key))
+                if ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 resp.write_integer(out, if ok: 1 else: 0)
             Command.Type(key) =>
                 shard := self.shard_for(key)
@@ -807,10 +1640,17 @@ impl Engine:
                     items := res.ok
                     dst_shard := self.shard_for(dst)
                     mut stored: Int! := 0
+                    mut pending_len := 0
                     locked dst_shard.mu:
                         dst_shard.store.del(dst)
                         if not items.is_empty():
                             stored = dst_shard.store.list_push(dst, items, false)
+                        if dst_shard.aof_enabled:
+                            pending_len = aof_encode_and_append(dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.Del(dst))
+                            if not items.is_empty() and stored.is_ok:
+                                pending_len = aof_encode_and_append(dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged, AofRecord.RPush(dst, items))
+                    if self.aof_enabled:
+                        notify_aof(dst_shard, self.aof_always, pending_len)
                     write_int_result(out, stored)
                 else:
                     write_bytes_array(out, res.ok)
@@ -818,21 +1658,37 @@ impl Engine:
             Command.LPush(key, vals) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_push(key, vals, true)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LPush(key, vals))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.RPush(key, vals) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_push(key, vals, false)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.RPush(key, vals))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.LPop(key, cnt) =>
                 shard := self.shard_for(key)
                 n := cnt.unwrap_or(1)
                 mut res: List[Bytes]! := []
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_pop(key, n, true)
+                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                        for _ in 0..res.ok.len():
+                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LPop(key))
+                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif cnt == none:
@@ -848,8 +1704,14 @@ impl Engine:
                 shard := self.shard_for(key)
                 n := cnt.unwrap_or(1)
                 mut res: List[Bytes]! := []
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.list_pop(key, n, false)
+                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                        for _ in 0..res.ok.len():
+                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.RPop(key))
+                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif cnt == none:
@@ -885,8 +1747,13 @@ impl Engine:
             Command.LSet(key, idx, val) =>
                 shard := self.shard_for(key)
                 mut res: Bool! := false
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.lset(key, idx, val)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LSet(key, idx, val))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -894,8 +1761,13 @@ impl Engine:
             Command.LTrim(key, start, stop) =>
                 shard := self.shard_for(key)
                 mut res: Bool! := false
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.ltrim(key, start, stop)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LTrim(key, start, stop))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -903,8 +1775,13 @@ impl Engine:
             Command.LRem(key, count, target) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.lrem(key, count, target)
+                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LRem(key, count, target))
+                if res.is_ok and res.ok > 0 and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.LPos(key, target, rank, count, maxlen) =>
                 shard := self.shard_for(key)
@@ -926,8 +1803,13 @@ impl Engine:
             Command.LInsert(key, before, pivot, val) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.linsert(key, before, pivot, val)
+                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.LInsert(key, before, pivot, val))
+                if res.is_ok and res.ok > 0 and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.LMove(src, dst, from_left, to_left) =>
                 self.exec_lmove(src, dst, from_left, to_left, out)
@@ -935,8 +1817,13 @@ impl Engine:
             Command.HSet(key, fields, vals, as_ok) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hset(key, fields, vals)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HSet(key, fields, vals))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif as_ok:
@@ -946,8 +1833,13 @@ impl Engine:
             Command.HSetNx(key, field, val) =>
                 shard := self.shard_for(key)
                 mut res: Bool! := false
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hsetnx(key, field, val)
+                    if res.is_ok and res.ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HSet(key, [field], [val]))
+                if res.is_ok and res.ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -975,8 +1867,13 @@ impl Engine:
             Command.HDel(key, fields) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hdel(key, fields)
+                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HDel(key, fields))
+                if res.is_ok and res.ok > 0 and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.HExists(key, field) =>
                 shard := self.shard_for(key)
@@ -1023,14 +1920,27 @@ impl Engine:
             Command.HIncrBy(key, field, delta) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hincrby(key, field, delta)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.HIncrBy(key, field, delta))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.HIncrByFloat(key, field, delta) =>
                 shard := self.shard_for(key)
                 mut res: String! := ""
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.hincrbyfloat(key, field, delta)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(
+                            shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged,
+                            AofRecord.HSet(key, [field], [bytes.from_string_utf8(res.ok)])
+                        )
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1066,14 +1976,24 @@ impl Engine:
             Command.SAdd(key, members) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.sadd(key, members)
+                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SAdd(key, members))
+                if res.is_ok and res.ok > 0 and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.SRem(key, members) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.srem(key, members)
+                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SRem(key, members))
+                if res.is_ok and res.ok > 0 and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.SMembers(key) =>
                 shard := self.shard_for(key)
@@ -1114,8 +2034,13 @@ impl Engine:
                 shard := self.shard_for(key)
                 n := cnt.unwrap_or(1)
                 mut res: List[Bytes]! := []
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.spop(key, n)
+                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.SRem(key, res.ok))
+                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 elif cnt == none:
@@ -1164,14 +2089,38 @@ impl Engine:
             Command.ZAdd(key, members, scores, flags) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut logged := false
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zadd(key, members, scores, flags)
+                    if res.is_ok and shard.aof_enabled:
+                        if not flags.nx and not flags.xx and not flags.gt and not flags.lt:
+                            logged = true
+                            pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, scores, members))
+                        else:
+                            mut actual_scores: List[Float] := []
+                            mut actual_members: List[Bytes] := []
+                            for m in members:
+                                sc_res := shard.store.zscore(key, m) catch none
+                                if let sc = sc_res:
+                                    actual_scores.push(sc)
+                                    actual_members.push(m)
+                            if not actual_members.is_empty():
+                                logged = true
+                                pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, actual_scores, actual_members))
+                if logged and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.ZRem(key, members) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zrem(key, members)
+                    if res.is_ok and res.ok > 0 and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZRem(key, members))
+                if res.is_ok and res.ok > 0 and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 write_int_result(out, res)
             Command.ZScore(key, member) =>
                 shard := self.shard_for(key)
@@ -1242,8 +2191,13 @@ impl Engine:
             Command.ZIncrBy(key, delta, member) =>
                 shard := self.shard_for(key)
                 mut res: Float! := 0.0
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zincrby(key, delta, member)
+                    if res.is_ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZAdd(key, [res.ok], [member]))
+                if res.is_ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1251,8 +2205,16 @@ impl Engine:
             Command.ZPop(key, cnt, is_max) =>
                 shard := self.shard_for(key)
                 mut res: List[ScoredMember]! := []
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.zpop(key, cnt, is_max)
+                    if res.is_ok and not res.ok.is_empty() and shard.aof_enabled:
+                        mut popped_members: List[Bytes] := []
+                        for sm in res.ok:
+                            popped_members.push(sm.member)
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.ZRem(key, popped_members))
+                if res.is_ok and not res.ok.is_empty() and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1273,8 +2235,13 @@ impl Engine:
             Command.PfAdd(key, elems) =>
                 shard := self.shard_for(key)
                 mut res: Bool! := false
+                mut pending_len := 0
                 locked shard.mu:
                     res = shard.store.pfadd(key, elems)
+                    if res.is_ok and res.ok and shard.aof_enabled:
+                        pending_len = aof_encode_and_append(shard.aof_pending, shard.latest_seq, shard.capture_tail, shard.tail_staged, AofRecord.PfAdd(key, elems))
+                if res.is_ok and res.ok and self.aof_enabled:
+                    notify_aof(shard, self.aof_always, pending_len)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
@@ -1323,13 +2290,21 @@ impl Engine:
                 else:
                     dst_shard := self.shard_for(dest)
                     mut stored: Bool! := false
+                    mut pending_len := 0
                     locked dst_shard.mu:
                         stored = dst_shard.store.pfstore(dest, merged)
+                        if stored.is_ok and dst_shard.aof_enabled:
+                            pending_len = aof_encode_and_append(
+                                dst_shard.aof_pending, dst_shard.latest_seq, dst_shard.capture_tail, dst_shard.tail_staged,
+                                AofRecord.PfSetRegisters(dest, merged.to_dense_bytes())
+                            )
+                    if stored.is_ok and self.aof_enabled:
+                        notify_aof(dst_shard, self.aof_always, pending_len)
                     if stored.is_err:
                         resp.write_error(out, stored.err)
                     else:
                         resp.write_ok(out)
-            # Server
+            # Server & Persistence
             Command.DbSize =>
                 resp.write_integer(out, self.dbsize())
             Command.FlushDb =>
@@ -1345,6 +2320,26 @@ impl Engine:
                         resp.write_array_header(out, 0)
                 else:
                     resp.write_array_header(out, 0)
+            Command.Save =>
+                res := self.save_sync()
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_ok(out)
+            Command.BgSave =>
+                res := self.start_bgsave()
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_simple(out, res.ok)
+            Command.BgRewriteAof =>
+                res := self.start_bgrewriteaof()
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_simple(out, res.ok)
+            Command.LastSave =>
+                resp.write_integer(out, self.last_save_secs())
             Command.Quit =>
                 resp.write_ok(out)
                 return false
@@ -1372,3 +2367,73 @@ test "engine routes Phase 1 and Phase 2 commands across shards":
     assert_eq(out.string(), "+OK\r\n$2\r\n15\r\n")
     eng.flush()
     assert_eq(eng.dbsize(), 0)
+
+test "encrypted multi-shard persistence survives SAVE, post-save AOF, BGREWRITEAOF, and wrong-key refusal":
+    dir := fs.make_temp_dir("ember-eng-persist-")!
+    defer fs.remove_tree(dir)
+    key := crypto.key_from_bytes(bytes.from_string_utf8("0123456789abcdef0123456789abcdef"))!
+    bad_key := crypto.key_from_bytes(bytes.from_string_utf8("fedcba9876543210fedcba9876543210"))!
+
+    pcfg := PersistenceConfig(
+        data_dir: dir,
+        append_only: true,
+        fsync_policy: FsyncPolicy.EverySec,
+        encryption_key: key,
+        save_interval_secs: 0
+    )
+    e1 := new_engine_with_persistence(4, 0, EvictionPolicy.NoEviction, pcfg)!
+    out := bytes.buffer_with_capacity(512)
+    defer out.free()
+
+    # Populate all 6 data types + TTL + cross-shard RENAME.
+    e1.set_raw(bytes.from_string_utf8("k:str"), 0, 5, bytes.from_string_utf8("v1"))
+    e1.execute(Command.Set(bytes.from_string_utf8("k:ttl"), bytes.from_string_utf8("temp"), SetExpire.Ex(600), SetCondition.Always, false), out)
+    e1.execute(Command.LPush(bytes.from_string_utf8("k:list"), [bytes.from_string_utf8("a"), bytes.from_string_utf8("b")]), out)
+    e1.execute(Command.HSet(bytes.from_string_utf8("k:hash"), [bytes.from_string_utf8("f")], [bytes.from_string_utf8("hv")], false), out)
+    e1.execute(Command.SAdd(bytes.from_string_utf8("k:set"), [bytes.from_string_utf8("m1"), bytes.from_string_utf8("m2")]), out)
+    e1.execute(Command.ZAdd(bytes.from_string_utf8("k:zset"), [bytes.from_string_utf8("z1")], [9.5], zs.default_zadd_flags()), out)
+    e1.execute(Command.PfAdd(bytes.from_string_utf8("k:hll"), [bytes.from_string_utf8("u1"), bytes.from_string_utf8("u2")]), out)
+    e1.execute(Command.Rename(bytes.from_string_utf8("k:str"), bytes.from_string_utf8("k:renamed"), false), out)
+
+    # Synchronous SAVE across all 4 shards.
+    out.clear()
+    e1.execute(Command.Save, out)
+    assert_eq(out.string(), "+OK\r\n")
+    assert(e1.last_save_secs() > 0)
+
+    # Post-SAVE writes that must live in the checkpointed encrypted AOF.
+    e1.set_raw(bytes.from_string_utf8("k:post"), 0, 6, bytes.from_string_utf8("after-save"))
+    e1.incr_range(bytes.from_string_utf8("k:cnt"), 0, 5, 7)!
+    e1.shutdown_persistence()
+
+    # Wrong key must be refused at startup.
+    bad_cfg := PersistenceConfig(
+        data_dir: dir,
+        append_only: true,
+        fsync_policy: FsyncPolicy.EverySec,
+        encryption_key: bad_key,
+        save_interval_secs: 0
+    )
+    assert((new_engine_with_persistence(4, 0, EvictionPolicy.NoEviction, bad_cfg)).is_err)
+
+    # Correct key recovers everything from encrypted snapshots + checkpointed AOFs.
+    e2 := new_engine_with_persistence(4, 0, EvictionPolicy.NoEviction, pcfg)!
+    assert_eq(e2.dbsize(), 9)
+    out.clear()
+    e2.execute(Command.Get(bytes.from_string_utf8("k:renamed")), out)
+    e2.execute(Command.Get(bytes.from_string_utf8("k:post")), out)
+    e2.execute(Command.Get(bytes.from_string_utf8("k:cnt")), out)
+    assert_eq(out.string(), "$2\r\nv1\r\n$10\r\nafter-save\r\n$1\r\n7\r\n")
+
+    # Verify BGREWRITEAOF compacts and survives another restart.
+    out.clear()
+    e2.execute(Command.BgRewriteAof, out)
+    assert_eq(out.string(), "+Background append only file rewriting started\r\n")
+    e2.shutdown_persistence()
+
+    e3 := new_engine_with_persistence(4, 0, EvictionPolicy.NoEviction, pcfg)!
+    assert_eq(e3.dbsize(), 9)
+    out.clear()
+    e3.execute(Command.Get(bytes.from_string_utf8("k:post")), out)
+    assert_eq(out.string(), "$10\r\nafter-save\r\n")
+    e3.shutdown_persistence()

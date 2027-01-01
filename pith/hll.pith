@@ -229,11 +229,30 @@ impl HyperLogLog:
         self.cached_count = res
         return res
 
+    # Export exact 12,288-byte packed 6-bit dense registers (for snapshots and AOF PFMERGE).
+    pub fn to_dense_bytes() -> Bytes:
+        if self.is_dense:
+            if let regs = self.dense:
+                return regs.bytes()
+        regs := bytes.array_filled(HLL_DENSE_SIZE, 0) catch bytes.array()
+        for entry in self.sparse:
+            idx := bit_shr(entry, 6)
+            val := bit_and(entry, 63)
+            dense_set(regs, idx, val)
+        return regs.bytes()
+
     # Deep-copy this HyperLogLog (for COPY / multi-key PFCOUNT).
     pub fn clone() -> HyperLogLog:
         copy := new_hll()
         copy.merge_from(self)
         return copy
+
+# Reconstruct a dense `HyperLogLog` from exact 12,288-byte packed register bytes.
+pub fn from_dense_bytes(raw: Bytes) -> HyperLogLog!:
+    if raw.len() != HLL_DENSE_SIZE:
+        fail "hyperloglog registers length {raw.len()} != {HLL_DENSE_SIZE}"
+    arr := bytes.array_from(raw)!
+    return HyperLogLog(is_dense: true, sparse: [], dense: arr, cached_count: -1)
 
 test "hll estimates cardinality accurately across sparse and dense modes and merges":
     h1 := new_hll()

@@ -47,11 +47,10 @@ Proves the architecture, ergonomics, safety, memory footprint, and head-to-head 
 - **Bitmap & HyperLogLog (`bitmap.pith`, `hll.pith`):** `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`; Sparse/Dense 12 KiB `ByteArray` MurmurHash64A HLL (`PFADD`, `PFCOUNT`, `PFMERGE`).
 - **Keyspace utilities (`glob.pith`, `keyspace.pith`, `engine.pith`):** `SCAN`, `KEYS`, `RENAME`/`RENAMENX`, `COPY`, `RANDOMKEY`, `TOUCH`, `MEMORY USAGE`, `SORT`, `OBJECT ENCODING`, `INCRBYFLOAT`, `GETRANGE`, `SETRANGE`, `MSETNX`.
 
-### Phase 3 — Persistence & Encryption at Rest
-- Thin `pith/sys.pith` `extern "c"` `blocking fn` wrappers for `fsync`, `fdatasync`, `ftruncate`, `flock`, `fsync` on parent directories.
-- CRC32 (`std.checksum`), binary AOF v2 writer + background `everysec` fsync task + crash-safe torn-tail recovery + `BGREWRITEAOF`.
-- Binary snapshot format v3 + point-in-time `SAVE` / `BGSAVE` + atomic temp-file rename.
-- Optional AES-256-GCM encryption at rest via `std.crypto.aead` + key wipe via `std.c.Buffer.wipe()`.
+### Phase 3 — Persistence & Encryption at Rest *(Done)*
+- Thin `pith/sys.pith` `extern "c"` `blocking fn` wrappers for `open_append`, `fsync`, `fdatasync`, `ftruncate`, `flock`, `chmod(0600)`, atomic private writes, and parent-directory `fsync` (sole `unsafe` module in the codebase).
+- Byte-for-byte Rust Ember binary wire compatibility (`pith/persist_format.pith`, `pith/crypto_store.pith`, `pith/persistence.pith`): `EAOF` v6/v7 (shard-bound encrypted AOF), `ESNP` v6 snapshots, HKDF-SHA256 per-file subkeys (`info = "ember file key" || bound_header`), AES-256-GCM position-authenticated frames, CRC32 framing + crash-safe torn-tail truncation, `<data_dir>/shards` manifest, and shared `.lock` mutual exclusion.
+- Lock-free zero-alloc AOF staging (`Shard.aof_pending`), dedicated per-shard background writer green tasks (off-lock AES-256-GCM sealing + batched OS CSPRNG nonce pool + group-committed `appendfsync=always`), parallel 16-shard forkless `SAVE`/`BGSAVE`/`BGREWRITEAOF` with T0 `Checkpoint` anchoring, `LASTSAVE`, `INFO persistence`, `--save-interval`, and full bidirectional Rust ↔ Pith encrypted & plaintext binary interop.
 
 ### Phase 4 — Pub/Sub, Transactions, Blocking Ops, Security & Observability
 - **Pub/Sub & Keyspace Notifications:** Channel-based broker (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUBLISH`, `PUBSUB`).

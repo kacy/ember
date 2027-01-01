@@ -8,12 +8,14 @@
 import command as command
 import engine as eng
 import keyspace as ks
+import persistence as persist
 import resp as resp
 import std.bytes as bytes
 import std.net.tcp as tcp
 import std.shutdown as shutdown
 from engine import Engine
 from keyspace import EvictionPolicy
+from persistence import PersistenceConfig
 from resp import ParseResult
 from std.bytes import ByteBuffer
 
@@ -42,6 +44,7 @@ pub struct ServerConfig:
     pub max_clients: Int
     pub read_timeout_ms: Int
     pub write_timeout_ms: Int
+    pub persistence: PersistenceConfig
 
 # Return a sensible default server configuration.
 pub fn default_config() -> ServerConfig:
@@ -53,7 +56,8 @@ pub fn default_config() -> ServerConfig:
         eviction: EvictionPolicy.NoEviction,
         max_clients: 10000,
         read_timeout_ms: 0,
-        write_timeout_ms: 300000
+        write_timeout_ms: 300000,
+        persistence: persist.disabled_config()
     )
 
 # Uppercase a single ASCII byte.
@@ -399,6 +403,8 @@ fn serve_client_loop(fd: Int, engine: Engine, read_timeout_ms: Int, write_timeou
             wlen = work.len()
 
         consumed := process_buffer(engine, work, wlen, out_buf)
+        if engine.aof_always:
+            engine.sync_dirty_aof()
         if not flush_out(fd, out_buf, write_timeout_ms):
             return 0
         if consumed < 0:
@@ -422,15 +428,30 @@ fn run_expiry_loop(engine: Engine) -> Int:
         engine.expire_tick()
     return 0
 
+fn run_auto_save_loop(engine: Engine, interval_ms: Int) -> Int:
+    while not shutdown.wait_requested(interval_ms):
+        engine.start_bgsave() catch ""
+    return 0
+
 # Start the Ember TCP server on `cfg.host:cfg.port` and serve until graceful shutdown.
 pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
-    engine := eng.new_engine(cfg.shards, cfg.max_memory, cfg.eviction)
-    listener := tcp.listen(cfg.host, cfg.port)!
+    engine := eng.new_engine_with_persistence(cfg.shards, cfg.max_memory, cfg.eviction, cfg.persistence)!
+    listener := tcp.listen(cfg.host, cfg.port) catch err:
+        engine.shutdown_persistence()
+        fail err
     shutdown.register_listener(listener)
     defer shutdown.close_listener(listener)
     active := AtomicInt(0)
     spawn run_expiry_loop(engine)
-    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory}")
+    save_interval_ms := cfg.persistence.save_interval_secs * 1000
+    if not cfg.persistence.data_dir.is_empty() and save_interval_ms > 0:
+        spawn run_auto_save_loop(engine, save_interval_ms)
+    aof_tag := if cfg.persistence.append_only: persist.fsync_policy_name(cfg.persistence.fsync_policy) else: "off"
+    enc_tag := if cfg.persistence.encryption_key != none: "aes-256-gcm" else: "off"
+    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory} aof={aof_tag} encryption={enc_tag}")
+    read_timeout := cfg.read_timeout_ms
+    write_timeout := cfg.write_timeout_ms
+    max_clients := cfg.max_clients
     mut failures := 0
     while not shutdown.requested():
         accepted := tcp.accept(listener)
@@ -443,15 +464,16 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
         failures = 0
         client_fd := accepted.ok
         prev := active.fetch_add(1)
-        if cfg.max_clients > 0 and prev >= cfg.max_clients:
+        if max_clients > 0 and prev >= max_clients:
             active.fetch_sub(1)
             tcp.write_all(client_fd, "-ERR max number of clients reached\r\n") catch 0
             tcp.close(client_fd)
             continue
         shutdown.enter()
-        spawn serve_client(client_fd, engine, active, cfg.read_timeout_ms, cfg.write_timeout_ms)
+        spawn serve_client(client_fd, engine, active, read_timeout, write_timeout)
     shutdown.close_listener(listener)
     shutdown.drain_default()
+    engine.shutdown_persistence()
     return 0
 
 test "process_buffer handles pipelined hot path, general commands, partial frames, and QUIT":
