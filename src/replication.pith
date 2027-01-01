@@ -1,6 +1,6 @@
 # Binary Primary → Replica replication engine (Ember v5 wire protocol).
 #
-# Wire-compatible with Rust Ember's replication protocol:
+# Wire protocol overview:
 # - Handshake: `[version=5: 1B][num_shards: 2B][replica_nonce: 16B]`
 # - Mutual HMAC-SHA256 challenge-response authentication (`ClusterSecret`)
 # - Chunked `ESNP` v6 full-sync snapshots per shard (`MSG_SHARD_SYNC_START`,
@@ -27,7 +27,7 @@ from persist_format import SnapEntry
 from std.bytes import ByteBuffer
 from std.crypto.secret import SecretBytes
 
-# Replication wire protocol version (matches Rust Ember v5).
+# Replication wire protocol version.
 pub REPL_VERSION := 5
 
 # Handshake and authentication status codes.
@@ -39,7 +39,7 @@ STATUS_AUTH_FAILED := 2
 NONCE_LEN := 16
 pub TAG_LEN := 32
 
-# Replication stream message tags (matching Rust Ember).
+# Replication stream message tags.
 MSG_RECORD := 4
 MSG_RESYNC := 5
 MSG_ACK := 6
@@ -870,7 +870,7 @@ fn replica_session(
         applied.push(0)
 
     mut first_tag := reader.read_u8()!
-    # Skip any MSG_SCHEMA frames sent by a Rust Ember primary with protobuf enabled.
+    # Skip schema announcement frames when the primary has protobuf enabled.
     while first_tag == MSG_SCHEMA:
         nlen := reader.read_u32_le()!
         if nlen > MAX_REPL_BODY_BYTES:

@@ -170,15 +170,52 @@ fn release_watches(ctx: ServerContext, conn: ConnState):
 fn is_loopback_addr(addr: String) -> Bool:
     return addr.starts_with("127.") or addr.starts_with("::1") or addr.starts_with("[::1]") or addr == "localhost" or addr.is_empty()
 
+# RESP wire byte markers used by the zero-alloc pipelined fast path.
+BYTE_STAR := 42
+BYTE_DOLLAR := 36
+BYTE_CR := 13
+BYTE_LF := 10
+
+# Hot-command tags returned by `classify_fast_cmd` so `process_conn_buffer`
+# can dispatch directly into the engine without constructing a `Command` AST.
+FAST_NONE := 0
+FAST_GET := 1
+FAST_SET := 2
+FAST_DEL := 3
+FAST_INCR := 4
+FAST_DECR := 5
+FAST_PING := 6
+FAST_DBSIZE := 7
+FAST_LPUSH := 8
+FAST_RPUSH := 9
+FAST_HGET := 10
+FAST_SADD := 11
+FAST_HSET := 12
+FAST_ZADD := 13
+
 # Uppercase a single ASCII byte.
 fn to_upper(b: Int) -> Int:
     if b >= 97 and b <= 122:
         return b - 32
     return b
 
-# Fast classification of hot commands without allocating a String:
-#   1=GET, 2=SET, 3=DEL, 4=INCR, 5=DECR, 6=PING, 7=DBSIZE,
-#   8=LPUSH, 9=RPUSH, 10=HGET, 11=SADD, 12=HSET, 13=ZADD, 0=general fallback
+# Return true when this connection can take the zero-alloc pipelined fast path.
+# Any session-level feature (auth pending, restricted ACL, active MULTI, MONITOR,
+# slowlog=0, ASKING, or replica role) drops cleanly to the general parser.
+fn can_use_fast_path(ctx: ServerContext, conn: ConnState) -> Bool:
+    return (
+        conn.authenticated
+        and conn.fast_all_allowed
+        and conn.acl_epoch == ctx.acl.global_epoch.load()
+        and not conn.in_multi
+        and not ctx.monitors.has_monitors()
+        and ctx.slowlog.threshold() != 0
+        and not conn.asking
+        and ctx.repl.is_primary_fast()
+    )
+
+# Classify hot single-key commands straight from the read buffer without
+# allocating a `String`. Returns `FAST_NONE` for everything else.
 fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
     clen := e - s
     if clen == 3:
@@ -186,32 +223,32 @@ fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
         b1 := to_upper(bytes.get(buf, s + 1))
         b2 := to_upper(bytes.get(buf, s + 2))
         if b0 == 71 and b1 == 69 and b2 == 84:
-            return 1
+            return FAST_GET
         if b0 == 83 and b1 == 69 and b2 == 84:
-            return 2
+            return FAST_SET
         if b0 == 68 and b1 == 69 and b2 == 76:
-            return 3
-        return 0
+            return FAST_DEL
+        return FAST_NONE
     if clen == 4:
         b0 := to_upper(bytes.get(buf, s))
         b1 := to_upper(bytes.get(buf, s + 1))
         b2 := to_upper(bytes.get(buf, s + 2))
         b3 := to_upper(bytes.get(buf, s + 3))
         if b0 == 72 and b1 == 71 and b2 == 69 and b3 == 84:
-            return 10
+            return FAST_HGET
         if b0 == 72 and b1 == 83 and b2 == 69 and b3 == 84:
-            return 12
+            return FAST_HSET
         if b0 == 83 and b1 == 65 and b2 == 68 and b3 == 68:
-            return 11
+            return FAST_SADD
         if b0 == 90 and b1 == 65 and b2 == 68 and b3 == 68:
-            return 13
+            return FAST_ZADD
         if b0 == 73 and b1 == 78 and b2 == 67 and b3 == 82:
-            return 4
+            return FAST_INCR
         if b0 == 68 and b1 == 69 and b2 == 67 and b3 == 82:
-            return 5
+            return FAST_DECR
         if b0 == 80 and b1 == 73 and b2 == 78 and b3 == 71:
-            return 6
-        return 0
+            return FAST_PING
+        return FAST_NONE
     if clen == 5:
         b0 := to_upper(bytes.get(buf, s))
         b1 := to_upper(bytes.get(buf, s + 1))
@@ -220,10 +257,10 @@ fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
         b4 := to_upper(bytes.get(buf, s + 4))
         if b1 == 80 and b2 == 85 and b3 == 83 and b4 == 72:
             if b0 == 76:
-                return 8
+                return FAST_LPUSH
             if b0 == 82:
-                return 9
-        return 0
+                return FAST_RPUSH
+        return FAST_NONE
     if clen == 6:
         b0 := to_upper(bytes.get(buf, s))
         b1 := to_upper(bytes.get(buf, s + 1))
@@ -232,8 +269,8 @@ fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
         b4 := to_upper(bytes.get(buf, s + 4))
         b5 := to_upper(bytes.get(buf, s + 5))
         if b0 == 68 and b1 == 66 and b2 == 83 and b3 == 73 and b4 == 90 and b5 == 69:
-            return 7
-    return 0
+            return FAST_DBSIZE
+    return FAST_NONE
 
 # Fast zero-alloc decimal/integer float parse for common ZADD scores (up to 15 digits).
 fn parse_simple_float(buf: Bytes, start: Int, end: Int) -> (Bool, Float):
@@ -676,16 +713,7 @@ fn dispatch_conn_command(
 #   -2    client sent `QUIT` (an `+OK` reply has been appended to `out`)
 fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, out: ByteBuffer) -> Int:
     engine := ctx.engine
-    mut can_fast := (
-        conn.authenticated
-        and conn.fast_all_allowed
-        and conn.acl_epoch == ctx.acl.global_epoch.load()
-        and not conn.in_multi
-        and not ctx.monitors.has_monitors()
-        and ctx.slowlog.threshold() != 0
-        and not conn.asking
-        and ctx.repl.is_primary_fast()
-    )
+    mut can_fast := can_use_fast_path(ctx, conn)
     sl_thresh := ctx.slowlog.threshold()
     batch_t0 := if can_fast and sl_thresh > 0: time.mono_nanos() else: 0
     mut fast_ops := 0
@@ -694,7 +722,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
         if conn.enter_pubsub or conn.enter_monitor:
             break
         # Fast path: 1..=4 element multibulk array of bulk strings for hot commands.
-        if can_fast and bytes.get(buf, pos) == 42:
+        if can_fast and bytes.get(buf, pos) == BYTE_STAR:
             line_end := resp.find_crlf(buf, pos + 1, n)
             if line_end < 0:
                 if n - pos > resp.MAX_LENGTH_LINE + 2:
@@ -711,7 +739,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                     if cur >= n:
                         incomplete = true
                         break
-                    if bytes.get(buf, cur) != 36:
+                    if bytes.get(buf, cur) != BYTE_DOLLAR:
                         fast_ok = false
                         break
                     bl_end := resp.find_crlf(buf, cur + 1, n)
@@ -730,7 +758,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                     if p_end + 2 > n:
                         incomplete = true
                         break
-                    if bytes.get(buf, p_end) != 13 or bytes.get(buf, p_end + 1) != 10:
+                    if bytes.get(buf, p_end) != BYTE_CR or bytes.get(buf, p_end + 1) != BYTE_LF:
                         resp.write_error(out, "ERR Protocol error: missing CRLF after bulk string")
                         return -1
                     spans[ai * 2] = p_start
@@ -741,9 +769,9 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                 if fast_ok:
                     kind := classify_fast_cmd(buf, spans[0], spans[1])
                     mut slot_ok := true
-                    if ctx.cluster_enabled and kind != 0 and kind != 6 and kind != 7 and argc >= 2:
+                    if ctx.cluster_enabled and kind != FAST_NONE and kind != FAST_PING and kind != FAST_DBSIZE and argc >= 2:
                         slot_ok = ctx.cluster.is_slot_fast_local_range(buf, spans[2], spans[3])
-                    if slot_ok and kind == 1 and argc == 2:
+                    if slot_ok and kind == FAST_GET and argc == 2:
                         rc := engine.get_into(buf, spans[2], spans[3], out)
                         if rc == 0:
                             resp.write_null(out)
@@ -752,7 +780,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 2 and argc == 3:
+                    if slot_ok and kind == FAST_SET and argc == 3:
                         val := buf.slice(spans[4], spans[5])
                         if engine.set_raw(buf, spans[2], spans[3], val) == 0:
                             resp.write_ok(out)
@@ -761,12 +789,12 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 3 and argc == 2:
+                    if slot_ok and kind == FAST_DEL and argc == 2:
                         resp.write_integer(out, engine.del_range(buf, spans[2], spans[3]))
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 4 and argc == 2:
+                    if slot_ok and kind == FAST_INCR and argc == 2:
                         res := engine.incr_range(buf, spans[2], spans[3], 1)
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -775,7 +803,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 5 and argc == 2:
+                    if slot_ok and kind == FAST_DECR and argc == 2:
                         res := engine.incr_range(buf, spans[2], spans[3], -1)
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -784,7 +812,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if kind == 6:
+                    if kind == FAST_PING:
                         if argc == 1:
                             resp.write_pong(out)
                             fast_ops += 1
@@ -795,14 +823,14 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                             fast_ops += 1
                             pos = cur
                             continue
-                    if kind == 7 and argc == 1:
+                    if kind == FAST_DBSIZE and argc == 1:
                         resp.write_integer(out, engine.dbsize())
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and (kind == 8 or kind == 9) and argc == 3:
+                    if slot_ok and (kind == FAST_LPUSH or kind == FAST_RPUSH) and argc == 3:
                         val := buf.slice(spans[4], spans[5])
-                        res := engine.lpush_one_range(buf, spans[2], spans[3], val, kind == 8)
+                        res := engine.lpush_one_range(buf, spans[2], spans[3], val, kind == FAST_LPUSH)
                         if res.is_err:
                             resp.write_error(out, res.err)
                         else:
@@ -810,7 +838,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 10 and argc == 3:
+                    if slot_ok and kind == FAST_HGET and argc == 3:
                         rc := engine.hget_into(buf, spans[2], spans[3], spans[4], spans[5], out)
                         if rc == 0:
                             resp.write_null(out)
@@ -819,7 +847,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 11 and argc == 3:
+                    if slot_ok and kind == FAST_SADD and argc == 3:
                         res := engine.sadd_one_range(buf, spans[2], spans[3], spans[4], spans[5])
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -828,7 +856,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 12 and argc == 4:
+                    if slot_ok and kind == FAST_HSET and argc == 4:
                         res := engine.hset_one_range(buf, spans[2], spans[3], spans[4], spans[5], spans[6], spans[7])
                         if res.is_err:
                             resp.write_error(out, res.err)
@@ -837,7 +865,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         fast_ops += 1
                         pos = cur
                         continue
-                    if slot_ok and kind == 13 and argc == 4:
+                    if slot_ok and kind == FAST_ZADD and argc == 4:
                         (ok_f, score) := parse_simple_float(buf, spans[4], spans[5])
                         if ok_f:
                             res := engine.zadd_one_range(buf, spans[2], spans[3], score, spans[6], spans[7])
@@ -849,7 +877,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                             pos = cur
                             continue
 
-        # General path: full RESP3 multibulk, inline protocol, and all Phase 1–4 commands.
+        # General path: full RESP3 multibulk, inline commands, and full command set.
         parsed := resp.parse_request_at(buf, pos, n)
         if parsed.is_err:
             resp.write_error(out, "ERR Protocol error: {parsed.err}")
@@ -875,16 +903,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         if fast_ops > 0:
                             ctx.clients.total_commands.fetch_add(fast_ops)
                         return -2
-                    can_fast = (
-                        conn.authenticated
-                        and conn.fast_all_allowed
-                        and conn.acl_epoch == ctx.acl.global_epoch.load()
-                        and not conn.in_multi
-                        and not ctx.monitors.has_monitors()
-                        and ctx.slowlog.threshold() != 0
-                        and not conn.asking
-                        and ctx.repl.is_primary_fast()
-                    )
+                    can_fast = can_use_fast_path(ctx, conn)
     if fast_ops > 0:
         ctx.clients.total_commands.fetch_add(fast_ops)
         if batch_t0 > 0:

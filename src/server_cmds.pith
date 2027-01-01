@@ -362,7 +362,7 @@ fn exec_migrate_cmd(
             return
     resp.write_error(out, "ERR the key changed during each of 5 attempts to move it; it is still here")
 
-# Execute Phase 5 cluster, replication, migration, `DUMP`/`RESTORE`, `WAIT`, `ROLE`,
+# Execute cluster, replication, migration, `DUMP`/`RESTORE`, `WAIT`, `ROLE`,
 # and full `INFO` commands. Returns `true` if `cmd` was handled.
 pub fn exec_cluster_and_repl_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool:
     match cmd:

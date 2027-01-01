@@ -1,5 +1,4 @@
-# Integration tests mirroring Rust `tests/integration/src/grpc.rs`,
-# `tests/integration/src/client_typed_api.rs`, and `tests/integration/src/cli.rs`.
+# Integration tests for the native gRPC server, `EmberClient`, and `ember-cli`.
 
 import cli_main as cli_mod
 import server as server

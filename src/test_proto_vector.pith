@@ -1,6 +1,5 @@
-# Integration tests mirroring Rust `tests/integration/src/proto.rs`
-# and full Vector Similarity Search (`VADD`/`VADD_BATCH`/`VSIM`/`VREM`/
-# `VGET`/`VCARD`/`VDIM`/`VINFO`) including persistence & replication.
+# Integration tests for Protobuf values and HNSW vector similarity search,
+# including persistence and replication round-trips.
 
 import server as server
 import std.bytes as bytes

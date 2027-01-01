@@ -1,12 +1,12 @@
 # Hash collection backing Redis Hash keys (`HSET`, `HGET`, `HDEL`, `HSCAN`, etc.).
 #
-# Dual representation matching Redis listpack / Rust Ember CompactHash:
-# - Small hashes (<= 32 fields) are stored as a single flat packed `Bytes` buffer
-#   directly on `KvEntry.data` (`ValueKind.CompactHash`):
+# Dual representation for Redis hash keys:
+# - Small hashes (<= 32 fields) stay packed in a single flat `Bytes` buffer on
+#   `KvEntry.data` (`ValueKind.CompactHash`):
 #     [count: u16 LE]([field_len: u16 LE][field bytes][val_len: u32 LE][val bytes])*
-#   This eliminates per-hash struct, Map, List, and per-field Bytes heap allocations,
-#   cutting 5-field hash OS VmRSS by >7x and enabling zero-alloc HGET fast paths.
-# - Larger hashes auto-promote to `HashValue` backed by a single `Map[Bytes, Bytes]`.
+#   This avoids per-hash struct, Map, and per-field allocations on the common
+#   small-object case and lets `HGET` scan without allocating.
+# - Larger hashes promote to `HashValue` backed by a Swiss-table `Map[Bytes, Bytes]`.
 
 import glob as glob
 import resp as resp

@@ -79,8 +79,10 @@ pub fn key_slot_range(buf: Bytes, start: Int, end: Int) -> Int:
 pub fn key_slot(key: Bytes) -> Int:
     return key_slot_range(key, 0, key.len())
 
-# Map `buf[start..end]` deterministically to a shard in `0..shard_count` using
-# 64-bit FNV-1a over the key's hash tag (bit-identical to Rust Ember).
+# Map `buf[start..end]` deterministically to a local shard in `0..shard_count`
+# using 64-bit FNV-1a over the key's `{tag}`. Hashing the tag guarantees keys
+# sharing a tag land on the same shard for `RENAME`, `COPY`, and single-shard
+# `MULTI`/`EXEC`, and keeps shard placement deterministic across restarts.
 pub fn shard_for_range(buf: Bytes, start: Int, end: Int, shard_count: Int) -> Int:
     if shard_count <= 1:
         return 0

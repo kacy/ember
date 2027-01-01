@@ -1,4 +1,4 @@
-# Integration tests mirroring Rust `tests/integration/src/data_types.rs`.
+# Integration tests for lists, hashes, sets, sorted sets, SORT, and blocking pops.
 #
 # Covers Lists, Hashes, Sets, Sorted Sets, SORT, cross-shard set algebra & moves,
 # listpack-to-hashtable/skiplist promotions, and live blocking pops (BLPOP/BRPOP/

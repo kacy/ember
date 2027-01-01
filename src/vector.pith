@@ -16,12 +16,12 @@ import std.rand as rand
 from std.bytes import ByteBuffer
 from std.math.simd import Float32Buffer
 
-# Distance metric codes (matching Rust Ember & `proto/ember/v1/ember.proto`).
+# Distance metric codes (kept aligned with `proto/ember/v1/ember.proto`).
 pub METRIC_COSINE := 0
 pub METRIC_L2 := 1
 pub METRIC_IP := 2
 
-# Quantization codes (matching Rust Ember & `proto/ember/v1/ember.proto`).
+# Quantization codes (kept aligned with `proto/ember/v1/ember.proto`).
 pub QUANT_F32 := 0
 pub QUANT_F16 := 1
 pub QUANT_I8 := 2
@@ -108,7 +108,9 @@ pub struct VectorInfo:
     pub connectivity: Int
     pub expansion_add: Int
 
-# One node inside the index-based HNSW graph (avoids reference cycles).
+# One node in the index-based HNSW graph.
+# Storing layer-0 neighbors directly avoids a second heap indirection on ~94% of
+# nodes (which have level 0) where nearly all search hops happen.
 struct HnswNode:
     mut alive: Bool
     mut element: Bytes
@@ -118,6 +120,9 @@ struct HnswNode:
     mut upper: List[List[Int]]
 
 # Vector set storing named embeddings with HNSW graph search.
+# `visit_marks` + `visit_gen` replace per-query `Set[Int]` allocations with an
+# O(1) generation check, and parallel heap lists (`cand_*`, `res_*`) avoid
+# heap-boxing `(Float, Int)` candidate tuples during graph traversal.
 pub struct VectorSet:
     pub dim: Int
     pub metric: Int
@@ -410,7 +415,8 @@ impl VectorSet:
         metric := self.metric
         nvec := node.vec
         if n == max_deg + 1:
-            # Fast path: single excess neighbor — drop the farthest in O(max_deg) with zero allocations.
+            # Incremental inserts add one edge at a time, so drop the single
+            # farthest neighbor in O(max_deg) without sorting or allocating.
             mut w_idx := 0
             mut w_d := -1.0
             for nb, i in nbs:

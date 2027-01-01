@@ -38,9 +38,9 @@ Ember is a single Pith package (`pith.toml`, `root = "src/main.pith"`) organized
 
 Ember relies on Pith's compiler-checked memory and concurrency model:
 
-- **Zero `unsafe`:** Every module under `src/` compiles with zero `unsafe` blocks and zero hand-written C bindings. File sync/locking, SIMD vector distance, hardware CRC32, AES-256-GCM, TLS 1.3, and HTTP/2 come from Pith's audited standard library.
-- **Deterministic ARC:** Reference counts are inserted statically by the compiler, avoiding GC pause spikes. CI verifies zero refcount leaks (`PITH_CHECK_COUNTS=1`) and runs the entire test suite under `PITH_QUARANTINE=1` (poison-on-free use-after-free detector).
-- **M:N green tasks + guarded locks:** Every client connection, gossip loop, replication stream, and background sweeper runs on lightweight M:N green tasks. Shared mutable state lives behind `guard` mutexes (`locked` / `holding`), and `pith lint` statically rejects unguarded shared globals (`E309`), blocking calls under locks (`E310`), lock-order inversions (`E311`), and reentrant locks (`E312`).
+- **Zero `unsafe`:** Every module under `src/` compiles with zero `unsafe` blocks and zero hand-written C bindings. File sync and locking, SIMD vector distance, hardware CRC32, AES-256-GCM, TLS 1.3, and HTTP/2 come from Pith's standard library.
+- **Deterministic ARC:** The compiler inserts reference counts statically, so there are no GC pause spikes. CI checks for refcount imbalances (`PITH_CHECK_COUNTS=1`) and runs the full test suite under `PITH_QUARANTINE=1` (poison-on-free use-after-free detection).
+- **M:N green tasks and guarded locks:** Client connections, gossip loops, replication streams, and background sweepers run on M:N green tasks. Shared mutable state lives behind `guard` mutexes (`locked` / `holding`), and `pith lint` rejects unguarded shared globals (`E309`), blocking calls under locks (`E310`), lock-order inversions (`E311`), and reentrant locks (`E312`).
 
 ## Request flow
 
@@ -59,8 +59,8 @@ Source file: [src/engine.pith](src/engine.pith).
 Ember partitions the keyspace across `N` independent shards (default: `std.os.cpu_count()`):
 
 - Each shard owns its own `Keyspace`, `AofWriter`, expiry state, and memory accounting behind its own shard lock.
-- Single-key operations acquire only the owning shard's lock — there is no global keyspace lock on the hot path.
-- Routing extracts any `{tag}` cluster hash tag (`src/slots.pith`) and hashes it with 64-bit FNV-1a (`bit_and` mask for powers of two, modulo otherwise). Co-locating `{tag}` keys on the same shard makes `RENAME`, `RENAMENX`, `COPY`, and single-shard `MULTI`/`EXEC` transactions atomic without cross-shard locking, and ensures restart recovery maps every key back to the same shard.
+- Single-key operations acquire only the owning shard's lock, with no global keyspace lock on the hot path.
+- Routing extracts any `{tag}` cluster hash tag (`src/slots.pith`) and hashes it with 64-bit FNV-1a (`bit_and` mask for powers of two, modulo otherwise). Co-locating `{tag}` keys on one shard makes `RENAME`, `RENAMENX`, `COPY`, and single-shard `MULTI`/`EXEC` transactions atomic without cross-shard locking, and maps every key back to the same shard on restart.
 - Cluster slot routing sits above the local engine and computes CRC16 over the same `{tag}` slice.
 
 Pipelined commands on a connection are grouped into shard batches where possible (`exec_pipeline`), amortizing shard lock acquisition across consecutive commands targeting the same shard while preserving strict reply order.
@@ -119,11 +119,11 @@ Source files: [src/cluster.pith](src/cluster.pith), [src/replication.pith](src/r
 
 ## Built-in extensions (vector, protobuf, gRPC)
 
-Unlike earlier Rust builds that gated these behind Cargo feature flags, all three are compiled into every `ember-server` binary:
+All three extensions compile into every `ember-server` binary with no compile-time feature flags:
 
-- **Vector similarity (`src/vector.pith`):** Exact scan up to 128 vectors, transitioning to a multi-layer HNSW graph (`M`, `ef_construction`, `COSINE` / `L2` / `IP`). Embeddings live in packed 32-bit `Float32Buffer`s scored with runtime-dispatched AVX-512F / AVX2+FMA / SSE2 / NEON kernels. Search uses generation-stamped visit marks, parallel min/max binary heaps, and direct layer-0 neighbor arrays with zero heap tuple boxing.
-- **Protobuf storage (`src/proto_store.pith`):** Enabled at runtime with `--protobuf`. Parses `FileDescriptorSet` binaries (`PROTO.REGISTER`), validates incoming wire payloads against registered schemas, and executes `PROTO.GETFIELD` / `PROTO.SETFIELD` / `PROTO.DELFIELD` / `PROTO.FIND` directly on the server.
-- **Native HTTP/2 gRPC (`src/grpc_server.pith`):** Enabled at runtime with `--grpc-port 6380`. Built on `std.net.http2` and `std.protobuf`, implementing all 130 `ember.v1.EmberCache` RPCs, bidirectional streaming `Pipeline`, `Subscribe` server streaming, and sharing the exact same engine, ACLs, protected mode, and TLS certificates as the RESP listener.
+- **Vector similarity (`src/vector.pith`):** Runs an exact scan up to 128 vectors, then switches to a multi-layer HNSW graph (`M`, `ef_construction`, `COSINE` / `L2` / `IP`). Embeddings live in packed 32-bit `Float32Buffer`s scored with runtime-dispatched AVX-512F / AVX2+FMA / SSE2 / NEON kernels, and search uses generation-stamped visit marks, parallel min/max binary heaps, and direct layer-0 neighbor arrays.
+- **Protobuf storage (`src/proto_store.pith`):** Enabled at runtime with `--protobuf`. It parses `FileDescriptorSet` binaries (`PROTO.REGISTER`), validates wire payloads against registered schemas, and runs `PROTO.GETFIELD`, `PROTO.SETFIELD`, `PROTO.DELFIELD`, and `PROTO.FIND` directly on the server.
+- **Native HTTP/2 gRPC (`src/grpc_server.pith`):** Enabled at runtime with `--grpc-port 6380`. Built on `std.net.http2` and `std.protobuf`, it serves all 130 `ember.v1.EmberCache` RPCs, bidirectional streaming `Pipeline`, and `Subscribe` server streaming over the same engine, ACLs, protected mode, and TLS certificates as the RESP listener.
 
 ## Background work
 

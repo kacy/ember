@@ -1,5 +1,4 @@
-# Integration tests mirroring Rust `tests/integration/src/auth.rs`,
-# `tests/integration/src/pubsub.rs`, and `tests/integration/src/tls.rs`.
+# Integration tests for authentication, ACLs, Pub/Sub, and TLS/mTLS.
 
 import server as server
 import std.bytes as bytes

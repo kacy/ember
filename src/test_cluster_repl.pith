@@ -1,5 +1,4 @@
-# Integration tests mirroring Rust `tests/integration/src/cluster.rs`
-# and `tests/integration/src/cluster_chaos.rs`.
+# Integration tests for cluster routing, live migration, and primary/replica failover.
 #
 # Covers cluster admin/validation commands, slot routing (MOVED/CROSSSLOT/ASK/
 # ASKING), DUMP/RESTORE, live MIGRATE (normal, COPY, SSRF guard), standalone

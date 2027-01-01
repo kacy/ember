@@ -1,6 +1,6 @@
 # Contributing to Ember
 
-Thanks for your interest in contributing to Ember. This guide covers the Pith development workflow, CI checks, and code standards used in this repository.
+This guide covers the Pith development workflow, CI checks, and code standards for Ember.
 
 ## Getting started
 
@@ -61,8 +61,8 @@ Run `make check` locally before pushing.
 ### Style and safety
 
 - Run `make fmt` (`pith fmt src/*.pith`) before committing.
-- Keep `make lint` (`pith lint --json src/*.pith`) completely clean (zero warnings).
-- **Zero `unsafe`:** Do not introduce `unsafe` blocks or raw `extern "c"` bindings in `src/`. Prefer Pith's standard library (`std.fs`, `std.bytes`, `std.crypto`, `std.math.simd`, `std.net.*`, etc.).
+- Keep `make lint` (`pith lint --json src/*.pith`) at zero warnings; warnings exit non-zero.
+- **Zero `unsafe`:** Do not add `unsafe` blocks or raw `extern "c"` bindings in `src/`. Use Pith's standard library (`std.fs`, `std.bytes`, `std.crypto`, `std.math.simd`, `std.net.*`).
 - Guard all shared mutable state used across green tasks with `guard` / `locked` / `holding`, and handle fallible results (`T!`) explicitly with `!` or `catch`.
 
 ### Documentation

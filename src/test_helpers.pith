@@ -1,4 +1,4 @@
-# Shared live integration-test harness for Pith Ember (`pith/test_*.pith`).
+# Shared live integration-test harness for `src/test_*.pith`.
 #
 # Starts real in-process `server.listen_and_serve` instances on ephemeral ports
 # with fast graceful shutdown, providing concise RESP3 assertion helpers,

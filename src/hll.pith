@@ -1,9 +1,9 @@
 # HyperLogLog probabilistic cardinality estimator (p = 14, m = 16,384 registers).
 #
-# Bit-compatible with Redis and Rust Ember: uses MurmurHash64A (seed 0xadc83b19),
-# sparse sorted packed entries up to 1,024 non-zero registers, and 1-byte-per-register
-# dense `ByteArray` in memory (enabling AVX2/NEON SIMD `ByteArray.max_u8_array` for
-# `PFMERGE`) packed to 12,288-byte 6-bit wire format on snapshot/AOF persistence.
+# Redis-compatible HyperLogLog implementation: MurmurHash64A (seed 0xadc83b19),
+# sparse sorted entries up to 1,024 non-zero registers, and a 1-byte-per-register
+# dense `ByteArray` in RAM so `PFMERGE` runs via SIMD `ByteArray.max_u8_array`.
+# Snapshots and AOF records pack dense registers into the 12,288-byte 6-bit wire layout.
 
 import std.bits as bits
 import std.bytes as bytes
@@ -42,7 +42,7 @@ fn build_inv_pow2() -> List[Float]:
 
 INV_POW2 := build_inv_pow2()
 
-# Deterministic MurmurHash64A matching Redis & Rust Ember bit-for-bit.
+# Deterministic MurmurHash64A (seed 0xadc83b19) matching Redis HyperLogLog bit-for-bit.
 pub fn murmurhash64a(data: Bytes, seed: Int) -> Int:
     n := data.len()
     mut h := bit_xor(seed, n.wrapping_mul(MURMUR_M))

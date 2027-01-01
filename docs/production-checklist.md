@@ -62,7 +62,7 @@ ember-server --maxmemory 25G --eviction allkeys-lru
 
 ### Per-key overhead
 
-Each short string key with a 64-byte value uses roughly 250–271 bytes total (including key, value, expiry/LRU metadata, and Swiss-table bookkeeping).
+Each short string key with a 64-byte value uses roughly 250 to 271 bytes total (including key, value, expiry/LRU metadata, and Swiss-table bookkeeping).
 
 ### Capacity formula
 
@@ -103,7 +103,9 @@ Enable AOF when you want write durability across restarts:
 ember-server --data-dir /var/lib/ember --appendonly --appendfsync everysec
 ```
 
-Ember writes one AOF file per shard (`shard-{id}.aof`). On restart, shards replay their AOF files, and a shard-count manifest prevents accidental `--shards` mismatches. Keep `--shards` constant across restarts.
+Ember writes one AOF file per shard (`shard-{id}.aof`). On restart, shards replay their AOF files and check a shard-count manifest.
+
+**Important:** Keep `--shards` unchanged across restarts when persistence is enabled. Changing `--shards` on an existing `--data-dir` fails startup safely rather than misrouting keys.
 
 `--appendfsync` (`EMBER_APPENDFSYNC`) controls when data is flushed to disk:
 
@@ -117,7 +119,9 @@ Under every policy, writes reach the OS before their replies are sent, so a cras
 
 ### Snapshots
 
-`BGSAVE` triggers a non-blocking, forkless point-in-time snapshot per shard (`shard-{id}.snap`) in `--data-dir` and returns `Background saving started` immediately. Each temp file is fsynced (`sync_all`), atomically renamed into place, and its parent directory synced (`sync_dir`). Concurrent `BGSAVE` calls return `ERR Background save already in progress`. Track progress and results with `rdb_bgsave_in_progress`, `rdb_last_save_time`, and `rdb_last_bgsave_status` in `INFO persistence` (or `LASTSAVE`).
+`BGSAVE` starts a non-blocking, forkless point-in-time snapshot per shard (`shard-{id}.snap`) in `--data-dir` and returns `Background saving started` immediately. Each temporary file is fsynced (`sync_all`), atomically renamed into place, and its parent directory synced (`sync_dir`).
+
+Concurrent `BGSAVE` calls return `ERR Background save already in progress`. Track progress with `rdb_bgsave_in_progress`, `rdb_last_save_time`, and `rdb_last_bgsave_status` in `INFO persistence`, or check `LASTSAVE`.
 
 For periodic automatic snapshots, set `--save-interval` (`EMBER_SAVE_INTERVAL`):
 
@@ -133,7 +137,9 @@ Put `--data-dir` on an SSD. AOF writes are sequential, and spinning disks still 
 
 ### AOF compaction
 
-Over time the AOF grows as writes accumulate. Run `BGREWRITEAOF` to trigger a non-blocking background snapshot and atomically re-anchor each shard's AOF with a checkpoint plus any writes that arrived during the save. It returns `Background append only file rewriting started` immediately and rejects overlapping rewrites with `ERR Background append only file rewriting already in progress`. Monitor `aof_rewrite_in_progress` and `aof_last_bgrewrite_status` in `INFO persistence`, and leave enough free disk space on the volume for temporary snapshot files alongside existing data.
+Over time the AOF grows as writes accumulate. Run `BGREWRITEAOF` to start a background snapshot and atomically re-anchor each shard's AOF with a checkpoint plus any writes that arrived during the save.
+
+`BGREWRITEAOF` returns `Background append only file rewriting started` immediately and rejects overlapping rewrites with `ERR Background append only file rewriting already in progress`. Monitor `aof_rewrite_in_progress` and `aof_last_bgrewrite_status` in `INFO persistence`, and leave enough free disk space on the volume for temporary snapshot files alongside existing data.
 
 ## 4. Monitoring
 
@@ -207,7 +213,9 @@ ember-server \
   --tls-key-file /etc/ember/server.key
 ```
 
-The plain RESP port and the TLS port run independently. You can run both during a migration, then disable the plain port with `--port 0` once clients use TLS (`--port 0` requires `--tls-port` and works in standalone mode only; cluster mode requires a plaintext port). Because `--healthcheck` probes the plain port, probe a TLS-only server via `/health` on `--metrics-port` instead.
+The plain RESP port and the TLS port run independently. You can run both during a migration, then disable the plain port with `--port 0` once all clients use TLS.
+
+**Note:** `--port 0` requires `--tls-port` and works in standalone mode only; cluster mode requires a plaintext port. Because `--healthcheck` probes the plain port, probe a TLS-only server via `/health` on `--metrics-port` instead.
 
 When both `--tls-port` and `--grpc-port` are configured, the gRPC listener uses the same certificate, key, and client-verification settings and refuses plaintext connections. `--tls-port` and `--grpc-port` must use different port numbers.
 
@@ -303,7 +311,9 @@ ember-server \
   --cluster-auth-pass-file /etc/ember/cluster.secret
 ```
 
-Nodes bound to non-loopback addresses refuse to start in cluster mode without a cluster auth secret. Replication handshakes authenticate both sides, though the replication stream itself is unencrypted, so keep cluster traffic on a private network. Signed gossip messages carry a timestamp and nodes drop messages more than 30 seconds off their own clock, so keep clocks synchronized with NTP.
+Nodes bound to non-loopback addresses refuse to start in cluster mode without a cluster auth secret. Replication handshakes authenticate both sides, though the replication stream itself is unencrypted, so keep cluster traffic on a private network.
+
+**Important:** Signed gossip messages carry a timestamp, and nodes drop any packet more than 30 seconds off their local clock. Keep system clocks synchronized with NTP across every cluster node.
 
 ### Key and value size limits
 
@@ -338,15 +348,19 @@ For a single-node test cluster, pass `--cluster-bootstrap` so the node immediate
 
 ### Production topology
 
-For fault tolerance, run at least 3 primaries splitting the 16,384 hash slots, attach at least 1 replica per primary (`CLUSTER REPLICATE <primary-node-id>`), and place primaries and their replicas on separate hosts or availability zones. A 3-primary / 3-replica cluster (6 nodes) tolerates losing any single node without downtime. Verify replica attachment on any primary with `CLUSTER REPLICAS <primary-node-id>`.
+For fault tolerance, run at least 3 primaries splitting the 16,384 hash slots and attach at least 1 replica per primary (`CLUSTER REPLICATE <primary-node-id>`). Place primaries and their replicas on separate hosts or availability zones so a 3-primary / 3-replica cluster (6 nodes) survives losing any single node without downtime. Verify replica attachment on any primary with `CLUSTER REPLICAS <primary-node-id>`.
 
 ### Failover
 
-Run `CLUSTER FAILOVER` on a replica to promote it manually. Automatic failover triggers when a primary becomes unreachable: its replicas run an epoch-based election ranked by replication offset, and the winner needs votes from a majority of all primaries (including the failed one). Automatic failover requires at least 3 primaries; a primary isolated in a minority partition stops accepting writes with `CLUSTERDOWN`.
+Run `CLUSTER FAILOVER` on a replica to promote it manually. Automatic failover starts when a primary becomes unreachable: its replicas run an epoch-based election ranked by replication offset, and the winner needs votes from a majority of all primaries (including the failed one).
+
+Automatic failover requires at least 3 primaries. A primary isolated in a minority partition rejects writes with `CLUSTERDOWN`.
 
 ### Resharding
 
-Migrate slots live between primaries using `CLUSTER SETSLOT <slot> IMPORTING <src-id>`, `CLUSTER SETSLOT <slot> MIGRATING <dst-id>`, `CLUSTER GETKEYSINSLOT` + `MIGRATE`, and `CLUSTER SETSLOT <slot> NODE <dst-id>`. While a slot migrates, the source serves keys it still owns and returns `ASK` redirects for keys already moved or absent, while commands spanning both sides receive `TRYAGAIN`. Once the move finishes, clients receive `MOVED` and update their slot map.
+Migrate slots live between primaries using `CLUSTER SETSLOT <slot> IMPORTING <src-id>`, `CLUSTER SETSLOT <slot> MIGRATING <dst-id>`, `CLUSTER GETKEYSINSLOT` + `MIGRATE`, and `CLUSTER SETSLOT <slot> NODE <dst-id>`.
+
+While a slot migrates, the source serves keys it still owns and returns `ASK` redirects for keys already moved or absent, while commands spanning both sides receive `TRYAGAIN`. Once the move finishes, clients receive `MOVED` and refresh their slot map.
 
 ## 8. Backup and restore
 

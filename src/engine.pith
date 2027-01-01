@@ -1,10 +1,10 @@
-# Sharded KV engine protected by compile-time per-shard `guard` locks.
+# Sharded key-value engine protected by compile-time per-shard `guard` locks.
 #
-# Replaces Rust Ember's async shard-actor channels and oneshot routing with
-# direct, compile-time-verified per-shard mutexes (`Shard.mu`). Cross-shard
+# Every shard owns its own `Keyspace` and write-ahead log buffers behind
+# `Shard.mu`, so single-key traffic never contends across shards. Cross-shard
 # commands (`MSETNX`, `BITOP`, `LMOVE`, `SMOVE`, `SUNION`/`SINTER`/`SDIFF`,
 # `PFCOUNT`, `PFMERGE`, `RENAME`, `COPY`, `SCAN`, `KEYS`) acquire at most one
-# shard lock at a time to guarantee freedom from lock-order deadlocks (`E311`).
+# shard lock at a time, which guarantees freedom from lock-order deadlocks (`E311`).
 
 import acl as acl
 import bitmap as bitmap
@@ -39,8 +39,11 @@ from std.io import FileStream
 from vector import VectorHit, VectorInfo
 from zset import ScoredMember
 
-# Total number of commands implemented in Phases 1–6.
+# Total number of top-level commands registered in `COMMAND_TABLE`.
 pub COMMAND_COUNT := 183
+
+# Returned by `PROTO.*` commands when `--protobuf` was not passed at startup.
+PROTO_DISABLED_ERR := "ERR protobuf support is not enabled (start with --protobuf)"
 
 # Flush threshold for waking the per-shard background AOF writer (64 KiB).
 AOF_WAKE_BYTES := 65536
@@ -577,6 +580,12 @@ fn write_int_result(out: ByteBuffer, res: Int!):
         resp.write_error(out, res.err)
     else:
         resp.write_integer(out, res.ok)
+
+fn write_bool_int_result(out: ByteBuffer, res: Bool!):
+    if res.is_err:
+        resp.write_error(out, res.err)
+    else:
+        resp.write_integer(out, if res.ok: 1 else: 0)
 
 fn write_opt_bytes_result(out: ByteBuffer, res: Bytes?!):
     if res.is_err:
@@ -1694,6 +1703,398 @@ impl Engine:
             SetExpire.ExAt(ts) => max(1, ts * 1000 - time.now())
             SetExpire.PxAt(ts) => max(1, ts - time.now())
 
+    fn exec_set(key: Bytes, val: Bytes, exp: SetExpire, cond: SetCondition, get_old: Bool, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: SetOutcome! := SetOutcome.Ok(none)
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.set(key, val, exp, cond, get_old)
+            if res.is_ok:
+                match res.ok:
+                    SetOutcome.Ok(_) =>
+                        wrote = true
+                        if shard.log.active:
+                            rem_ms := shard.store.pttl(key)
+                            rec := if rem_ms == -2: AofRecord.Del(key) elif rem_ms >= 0: AofRecord.SetExpireAt(key, val, time.now() + rem_ms) else: AofRecord.Set(key, val, -1)
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+                    _ =>
+                        wrote = false
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        match res.ok:
+            SetOutcome.Ok(old) =>
+                if get_old:
+                    if let prev = old:
+                        resp.write_bulk(out, prev)
+                    else:
+                        resp.write_null(out)
+                else:
+                    resp.write_ok(out)
+            SetOutcome.Blocked(old) =>
+                if get_old:
+                    if let prev = old:
+                        resp.write_bulk(out, prev)
+                    else:
+                        resp.write_null(out)
+                else:
+                    resp.write_null(out)
+            SetOutcome.OutOfMemory =>
+                resp.write_error(out, ks.OOM_ERR)
+
+    # Apply a monotonic deadline to `key` and log either `Del` (if already expired)
+    # or `PexpireAt` (using `explicit_unix_ms` when >= 0, or `now + remaining`).
+    fn exec_expire(key: Bytes, dl: Int, expired_now: Bool, explicit_unix_ms: Int, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut ok := false
+        mut pending_len := 0
+        locked shard.mu:
+            ok = shard.store.set_expiry_deadline(key, dl, expired_now)
+            if ok and shard.log.active:
+                rem_ms := shard.store.pttl(key)
+                aof_ts := if explicit_unix_ms >= 0: explicit_unix_ms else: time.now() + max(0, rem_ms)
+                rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, aof_ts)
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+        if ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        resp.write_integer(out, if ok: 1 else: 0)
+
+    fn exec_sort(
+        key: Bytes,
+        desc: Bool,
+        alpha: Bool,
+        has_limit: Bool,
+        offset: Int,
+        count: Int,
+        store: Bytes?,
+        out: ByteBuffer
+    ):
+        shard := self.shard_for(key)
+        mut res: List[Bytes]! := []
+        locked shard.mu:
+            res = shard.store.sort_key(key, desc, alpha, has_limit, offset, count)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        if let dst = store:
+            items := res.ok
+            dst_shard := self.shard_for(dst)
+            mut stored: Int! := 0
+            mut pending_len := 0
+            locked dst_shard.mu:
+                dst_shard.store.del(dst)
+                if not items.is_empty():
+                    stored = dst_shard.store.list_push(dst, items, false)
+                if dst_shard.log.active:
+                    pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.Del(dst))
+                    if not items.is_empty() and stored.is_ok:
+                        pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.RPush(dst, items))
+            if self.has_write_hooks():
+                self.notify_write(dst_shard, pending_len)
+            if not items.is_empty() and stored.is_ok and self.blocking.has_waiters():
+                self.blocking.notify_key(dst)
+            write_int_result(out, stored)
+            return
+        write_bytes_array(out, res.ok)
+
+    fn exec_list_push(key: Bytes, vals: List[Bytes], left: Bool, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Int! := 0
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.list_push(key, vals, left)
+            if res.is_ok and shard.log.active:
+                rec := if left: AofRecord.LPush(key, vals) else: AofRecord.RPush(key, vals)
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+        if res.is_ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_ok and self.blocking.has_waiters():
+            self.blocking.notify_key(key)
+        write_int_result(out, res)
+
+    fn exec_list_pop(key: Bytes, cnt: Int?, left: Bool, out: ByteBuffer):
+        shard := self.shard_for(key)
+        n := cnt.unwrap_or(1)
+        mut res: List[Bytes]! := []
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.list_pop(key, n, left)
+            if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                rec := if left: AofRecord.LPop(key) else: AofRecord.RPop(key)
+                for _ in 0..res.ok.len():
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+        if res.is_ok and not res.ok.is_empty() and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+        elif cnt == none:
+            if res.ok.is_empty():
+                resp.write_null(out)
+            else:
+                resp.write_bulk(out, res.ok[0])
+        elif res.ok.is_empty():
+            resp.write_null(out)
+        else:
+            write_bytes_array(out, res.ok)
+
+    fn exec_pfcount(keys: List[Bytes], out: ByteBuffer):
+        if keys.len() == 1:
+            shard := self.shard_for(keys[0])
+            mut res: Int! := 0
+            locked shard.mu:
+                res = shard.store.pfcount_single(keys[0])
+            write_int_result(out, res)
+            return
+        merged := hll.new_hll()
+        for key in keys:
+            shard := self.shard_for(key)
+            mut clone_res: hll.HyperLogLog?! := none
+            locked shard.mu:
+                clone_res = shard.store.pfclone(key)
+            if clone_res.is_err:
+                resp.write_error(out, clone_res.err)
+                return
+            if let h = clone_res.ok:
+                merged.merge_from(h)
+        resp.write_integer(out, merged.count())
+
+    fn exec_pfmerge(dest: Bytes, srcs: List[Bytes], out: ByteBuffer):
+        merged := hll.new_hll()
+        mut all_keys: List[Bytes] := [dest]
+        all_keys.extend(srcs)
+        for key in all_keys:
+            shard := self.shard_for(key)
+            mut clone_res: hll.HyperLogLog?! := none
+            locked shard.mu:
+                clone_res = shard.store.pfclone(key)
+            if clone_res.is_err:
+                resp.write_error(out, clone_res.err)
+                return
+            if let h = clone_res.ok:
+                merged.merge_from(h)
+        dst_shard := self.shard_for(dest)
+        mut stored: Bool! := false
+        mut pending_len := 0
+        locked dst_shard.mu:
+            stored = dst_shard.store.pfstore(dest, merged)
+            if stored.is_ok and dst_shard.log.active:
+                pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset,
+                    AofRecord.PfSetRegisters(dest, merged.to_dense_bytes())
+                )
+        if stored.is_ok and self.has_write_hooks():
+            self.notify_write(dst_shard, pending_len)
+        if stored.is_err:
+            resp.write_error(out, stored.err)
+        else:
+            resp.write_ok(out)
+
+    fn exec_vadd(key: Bytes, elem: Bytes, v: List[Float], metric: Int, quant: Int, conn: Int, ef_add: Int, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Bool! := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.vadd(key, elem, v, metric, quant, conn, ef_add)
+            if res.is_ok and shard.log.active:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                    AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
+                )
+        if res.is_ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        write_bool_int_result(out, res)
+
+    fn exec_vadd_batch(
+        key: Bytes,
+        elems: List[Bytes],
+        vecs: List[List[Float]],
+        metric: Int,
+        quant: Int,
+        conn: Int,
+        ef_add: Int,
+        out: ByteBuffer
+    ):
+        shard := self.shard_for(key)
+        mut res: Int! := 0
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.vadd_batch(key, elems, vecs, metric, quant, conn, ef_add)
+            if res.is_ok and shard.log.active:
+                for el, idx in elems:
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                        AofRecord.VAdd(key, el, vecs[idx], metric, quant, conn, ef_add)
+                    )
+        if res.is_ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        write_int_result(out, res)
+
+    fn exec_vsim(key: Bytes, query: List[Float], count: Int, ef_search: Int, with_scores: Bool, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: List[VectorHit]! := []
+        locked shard.mu:
+            res = shard.store.vsim(key, query, count, ef_search)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        hits := res.ok
+        resp.write_array_header(out, if with_scores: hits.len() * 2 else: hits.len())
+        for h in hits:
+            resp.write_bulk(out, h.element)
+            if with_scores:
+                resp.write_bulk_str(out, hv.format_float(h.distance))
+
+    fn exec_vinfo(key: Bytes, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: VectorInfo?! := none
+        locked shard.mu:
+            res = shard.store.vinfo(key)
+        if res.is_err:
+            resp.write_error(out, res.err)
+        elif let info = res.ok:
+            resp.write_array_header(out, 12)
+            resp.write_bulk_str(out, "dim")
+            resp.write_integer(out, info.dim)
+            resp.write_bulk_str(out, "count")
+            resp.write_integer(out, info.count)
+            resp.write_bulk_str(out, "metric")
+            resp.write_bulk_str(out, vec.metric_name(info.metric))
+            resp.write_bulk_str(out, "quantization")
+            resp.write_bulk_str(out, vec.quantization_name(info.quantization))
+            resp.write_bulk_str(out, "connectivity")
+            resp.write_integer(out, info.connectivity)
+            resp.write_bulk_str(out, "expansion_add")
+            resp.write_integer(out, info.expansion_add)
+        else:
+            resp.write_null(out)
+
+    fn require_protobuf(out: ByteBuffer) -> Bool:
+        if not self.schemas.is_enabled():
+            resp.write_error(out, PROTO_DISABLED_ERR)
+            return false
+        return true
+
+    fn exec_proto_register(name: String, desc: Bytes, out: ByteBuffer):
+        if not self.require_protobuf(out):
+            return
+        res := self.schemas.register(name, desc)
+        if res.is_err:
+            resp.write_error(out, "ERR {res.err}")
+            return
+        if self.has_write_hooks() and not self.shards.is_empty():
+            sh0 := self.shards[0]
+            mut plen := 0
+            locked sh0.mu:
+                if sh0.log.active:
+                    plen = log_shard_write(sh0.log, sh0.latest_seq, sh0.repl_offset, AofRecord.ProtoRegister(name, desc))
+            self.notify_write(sh0, plen)
+        resp.write_array_header(out, res.ok.len())
+        for tn in res.ok:
+            resp.write_bulk_str(out, tn)
+
+    fn exec_proto_set(key: Bytes, tname: String, data: Bytes, exp: SetExpire, cond: SetCondition, out: ByteBuffer):
+        if not self.require_protobuf(out):
+            return
+        vres := self.schemas.validate(tname, data)
+        if vres.is_err:
+            resp.write_error(out, "ERR {vres.err}")
+            return
+        shard := self.shard_for(key)
+        mut res: SetOutcome! := SetOutcome.Ok(none)
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.proto_set(key, tname, data, exp, cond)
+            if res.is_ok:
+                match res.ok:
+                    SetOutcome.Ok(_) =>
+                        wrote = true
+                        if shard.log.active:
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                                AofRecord.ProtoSet(key, tname, data, self.proto_exp_ms(exp))
+                            )
+                    _ => wrote = false
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        match res.ok:
+            SetOutcome.Ok(_) => resp.write_ok(out)
+            SetOutcome.Blocked(_) => resp.write_null(out)
+            SetOutcome.OutOfMemory => resp.write_error(out, ks.OOM_ERR)
+
+    fn exec_proto_getfield(key: Bytes, fpath: String, out: ByteBuffer):
+        if not self.require_protobuf(out):
+            return
+        shard := self.shard_for(key)
+        mut res: (String, Bytes)?! := none
+        locked shard.mu:
+            res = shard.store.proto_get(key)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        if let pair = res.ok:
+            (tname, data) := pair
+            fres := self.schemas.get_field(tname, data, fpath)
+            if fres.is_err:
+                resp.write_error(out, "ERR {fres.err}")
+                return
+            match fres.ok:
+                ProtoFieldVal.IntVal(n) => resp.write_integer(out, n)
+                ProtoFieldVal.FloatVal(f) => resp.write_bulk_str(out, hv.format_float(f))
+                ProtoFieldVal.BoolVal(b) => resp.write_bulk_str(out, if b: "true" else: "false")
+                ProtoFieldVal.StringVal(s) => resp.write_bulk_str(out, s)
+                ProtoFieldVal.BytesVal(b) => resp.write_bulk(out, b)
+                ProtoFieldVal.NullVal => resp.write_null(out)
+            return
+        resp.write_null(out)
+
+    # Shared read-modify-write path for `PROTO.SETFIELD` (`is_delete = false`)
+    # and `PROTO.DELFIELD` (`is_delete = true`).
+    fn exec_proto_mutate_field(key: Bytes, fpath: String, fval: String, is_delete: Bool, out: ByteBuffer):
+        if not self.require_protobuf(out):
+            return
+        shard := self.shard_for(key)
+        mut cur: (String, Bytes)?! := none
+        locked shard.mu:
+            cur = shard.store.proto_get(key)
+        if cur.is_err:
+            resp.write_error(out, cur.err)
+            return
+        if let pair = cur.ok:
+            (tname, data) := pair
+            upd := if is_delete: self.schemas.del_field(tname, data, fpath) else: self.schemas.set_field(tname, data, fpath, fval)
+            if upd.is_err:
+                resp.write_error(out, "ERR {upd.err}")
+                return
+            new_bytes := upd.ok
+            mut ures: Bool! := false
+            mut pending_len := 0
+            locked shard.mu:
+                ures = shard.store.proto_update_data(key, new_bytes)
+                if ures.is_ok and ures.ok and shard.log.active:
+                    rem := shard.store.pttl(key)
+                    exp_ms := if rem > 0: rem else: -1
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                        AofRecord.ProtoSet(key, tname, new_bytes, exp_ms)
+                    )
+            if ures.is_ok and ures.ok and self.has_write_hooks():
+                self.notify_write(shard, pending_len)
+            if ures.is_err:
+                resp.write_error(out, ures.err)
+            elif is_delete:
+                resp.write_integer(out, if ures.ok: 1 else: 0)
+            elif ures.ok:
+                resp.write_ok(out)
+            else:
+                resp.write_error(out, "ERR no such key")
+            return
+        if is_delete:
+            resp.write_integer(out, 0)
+        else:
+            resp.write_error(out, "ERR no such key")
+
     # Execute a parsed `Command` and serialize its RESP3 reply into `out`.
     # Returns `false` when the client sent `QUIT` (caller flushes and closes).
     pub fn execute(cmd: Command, out: ByteBuffer) -> Bool:
@@ -1712,46 +2113,7 @@ impl Engine:
                 elif rc < 0:
                     resp.write_error(out, ks.WRONGTYPE_ERR)
             Command.Set(key, val, exp, cond, get_old) =>
-                shard := self.shard_for(key)
-                mut res: SetOutcome! := SetOutcome.Ok(none)
-                mut wrote := false
-                mut pending_len := 0
-                locked shard.mu:
-                    res = shard.store.set(key, val, exp, cond, get_old)
-                    if res.is_ok:
-                        match res.ok:
-                            SetOutcome.Ok(_) =>
-                                wrote = true
-                                if shard.log.active:
-                                    rem_ms := shard.store.pttl(key)
-                                    rec := if rem_ms == -2: AofRecord.Del(key) elif rem_ms >= 0: AofRecord.SetExpireAt(key, val, time.now() + rem_ms) else: AofRecord.Set(key, val, -1)
-                                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
-                            _ =>
-                                wrote = false
-                if wrote and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                else:
-                    match res.ok:
-                        SetOutcome.Ok(old) =>
-                            if get_old:
-                                if let prev = old:
-                                    resp.write_bulk(out, prev)
-                                else:
-                                    resp.write_null(out)
-                            else:
-                                resp.write_ok(out)
-                        SetOutcome.Blocked(old) =>
-                            if get_old:
-                                if let prev = old:
-                                    resp.write_bulk(out, prev)
-                                else:
-                                    resp.write_null(out)
-                            else:
-                                resp.write_null(out)
-                        SetOutcome.OutOfMemory =>
-                            resp.write_error(out, ks.OOM_ERR)
+                self.exec_set(key, val, exp, cond, get_old, out)
             Command.GetDel(key) =>
                 shard := self.shard_for(key)
                 mut res: Bytes?! := none
@@ -1941,61 +2303,17 @@ impl Engine:
                             found += 1
                 resp.write_integer(out, found)
             Command.Expire(key, secs) =>
-                shard := self.shard_for(key)
                 dl := if secs <= 0: 0 elif secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_rel_ms(secs * 1000)
-                mut ok := false
-                mut pending_len := 0
-                locked shard.mu:
-                    ok = shard.store.set_expiry_deadline(key, dl, secs <= 0)
-                    if ok and shard.log.active:
-                        rem_ms := shard.store.pttl(key)
-                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
-                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
-                if ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                resp.write_integer(out, if ok: 1 else: 0)
+                self.exec_expire(key, dl, secs <= 0, -1, out)
             Command.PExpire(key, ms) =>
-                shard := self.shard_for(key)
                 dl := if ms <= 0: 0 else: ks.deadline_from_rel_ms(ms)
-                mut ok := false
-                mut pending_len := 0
-                locked shard.mu:
-                    ok = shard.store.set_expiry_deadline(key, dl, ms <= 0)
-                    if ok and shard.log.active:
-                        rem_ms := shard.store.pttl(key)
-                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, time.now() + max(0, rem_ms))
-                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
-                if ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                resp.write_integer(out, if ok: 1 else: 0)
+                self.exec_expire(key, dl, ms <= 0, -1, out)
             Command.ExpireAt(key, unix_secs) =>
-                shard := self.shard_for(key)
                 dl := if unix_secs <= 0: 0 elif unix_secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_unix_ms(unix_secs * 1000)
-                mut ok := false
-                mut pending_len := 0
-                locked shard.mu:
-                    ok = shard.store.set_expiry_deadline(key, dl, unix_secs <= 0)
-                    if ok and shard.log.active:
-                        rem_ms := shard.store.pttl(key)
-                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, unix_secs * 1000)
-                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
-                if ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                resp.write_integer(out, if ok: 1 else: 0)
+                self.exec_expire(key, dl, unix_secs <= 0, unix_secs * 1000, out)
             Command.PExpireAt(key, unix_ms) =>
-                shard := self.shard_for(key)
                 dl := if unix_ms <= 0: 0 else: ks.deadline_from_unix_ms(unix_ms)
-                mut ok := false
-                mut pending_len := 0
-                locked shard.mu:
-                    ok = shard.store.set_expiry_deadline(key, dl, unix_ms <= 0)
-                    if ok and shard.log.active:
-                        rem_ms := shard.store.pttl(key)
-                        rec := if rem_ms == -2: AofRecord.Del(key) else: AofRecord.PexpireAt(key, unix_ms)
-                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
-                if ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                resp.write_integer(out, if ok: 1 else: 0)
+                self.exec_expire(key, dl, unix_ms <= 0, unix_ms, out)
             Command.Ttl(key) =>
                 shard := self.shard_for(key)
                 mut rem := -2
@@ -2079,105 +2397,16 @@ impl Engine:
                 else:
                     resp.write_null(out)
             Command.Sort(key, desc, alpha, has_limit, offset, count, store) =>
-                shard := self.shard_for(key)
-                mut res: List[Bytes]! := []
-                locked shard.mu:
-                    res = shard.store.sort_key(key, desc, alpha, has_limit, offset, count)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                elif let dst = store:
-                    items := res.ok
-                    dst_shard := self.shard_for(dst)
-                    mut stored: Int! := 0
-                    mut pending_len := 0
-                    locked dst_shard.mu:
-                        dst_shard.store.del(dst)
-                        if not items.is_empty():
-                            stored = dst_shard.store.list_push(dst, items, false)
-                        if dst_shard.log.active:
-                            pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.Del(dst))
-                            if not items.is_empty() and stored.is_ok:
-                                pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset, AofRecord.RPush(dst, items))
-                    if self.has_write_hooks():
-                        self.notify_write(dst_shard, pending_len)
-                    if not items.is_empty() and stored.is_ok and self.blocking.has_waiters():
-                        self.blocking.notify_key(dst)
-                    write_int_result(out, stored)
-                else:
-                    write_bytes_array(out, res.ok)
+                self.exec_sort(key, desc, alpha, has_limit, offset, count, store, out)
             # Lists
             Command.LPush(key, vals) =>
-                shard := self.shard_for(key)
-                mut res: Int! := 0
-                mut pending_len := 0
-                locked shard.mu:
-                    res = shard.store.list_push(key, vals, true)
-                    if res.is_ok and shard.log.active:
-                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LPush(key, vals))
-                if res.is_ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                if res.is_ok and self.blocking.has_waiters():
-                    self.blocking.notify_key(key)
-                write_int_result(out, res)
+                self.exec_list_push(key, vals, true, out)
             Command.RPush(key, vals) =>
-                shard := self.shard_for(key)
-                mut res: Int! := 0
-                mut pending_len := 0
-                locked shard.mu:
-                    res = shard.store.list_push(key, vals, false)
-                    if res.is_ok and shard.log.active:
-                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.RPush(key, vals))
-                if res.is_ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                if res.is_ok and self.blocking.has_waiters():
-                    self.blocking.notify_key(key)
-                write_int_result(out, res)
+                self.exec_list_push(key, vals, false, out)
             Command.LPop(key, cnt) =>
-                shard := self.shard_for(key)
-                n := cnt.unwrap_or(1)
-                mut res: List[Bytes]! := []
-                mut pending_len := 0
-                locked shard.mu:
-                    res = shard.store.list_pop(key, n, true)
-                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
-                        for _ in 0..res.ok.len():
-                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.LPop(key))
-                if res.is_ok and not res.ok.is_empty() and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                elif cnt == none:
-                    if res.ok.is_empty():
-                        resp.write_null(out)
-                    else:
-                        resp.write_bulk(out, res.ok[0])
-                elif res.ok.is_empty():
-                    resp.write_null(out)
-                else:
-                    write_bytes_array(out, res.ok)
+                self.exec_list_pop(key, cnt, true, out)
             Command.RPop(key, cnt) =>
-                shard := self.shard_for(key)
-                n := cnt.unwrap_or(1)
-                mut res: List[Bytes]! := []
-                mut pending_len := 0
-                locked shard.mu:
-                    res = shard.store.list_pop(key, n, false)
-                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
-                        for _ in 0..res.ok.len():
-                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.RPop(key))
-                if res.is_ok and not res.ok.is_empty() and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                elif cnt == none:
-                    if res.ok.is_empty():
-                        resp.write_null(out)
-                    else:
-                        resp.write_bulk(out, res.ok[0])
-                elif res.ok.is_empty():
-                    resp.write_null(out)
-                else:
-                    write_bytes_array(out, res.ok)
+                self.exec_list_pop(key, cnt, false, out)
             Command.LRange(key, start, stop) =>
                 shard := self.shard_for(key)
                 mut res: List[Bytes]! := []
@@ -2705,62 +2934,9 @@ impl Engine:
                 else:
                     resp.write_integer(out, if res.ok: 1 else: 0)
             Command.PfCount(keys) =>
-                if keys.len() == 1:
-                    shard := self.shard_for(keys[0])
-                    mut res: Int! := 0
-                    locked shard.mu:
-                        res = shard.store.pfcount_single(keys[0])
-                    write_int_result(out, res)
-                else:
-                    merged := hll.new_hll()
-                    mut err_msg := ""
-                    for key in keys:
-                        shard := self.shard_for(key)
-                        mut clone_res: hll.HyperLogLog?! := none
-                        locked shard.mu:
-                            clone_res = shard.store.pfclone(key)
-                        if clone_res.is_err:
-                            err_msg = clone_res.err
-                            break
-                        if let h = clone_res.ok:
-                            merged.merge_from(h)
-                    if err_msg != "":
-                        resp.write_error(out, err_msg)
-                    else:
-                        resp.write_integer(out, merged.count())
+                self.exec_pfcount(keys, out)
             Command.PfMerge(dest, srcs) =>
-                merged := hll.new_hll()
-                mut all_keys: List[Bytes] := [dest]
-                all_keys.extend(srcs)
-                mut err_msg := ""
-                for key in all_keys:
-                    shard := self.shard_for(key)
-                    mut clone_res: hll.HyperLogLog?! := none
-                    locked shard.mu:
-                        clone_res = shard.store.pfclone(key)
-                    if clone_res.is_err:
-                        err_msg = clone_res.err
-                        break
-                    if let h = clone_res.ok:
-                        merged.merge_from(h)
-                if err_msg != "":
-                    resp.write_error(out, err_msg)
-                else:
-                    dst_shard := self.shard_for(dest)
-                    mut stored: Bool! := false
-                    mut pending_len := 0
-                    locked dst_shard.mu:
-                        stored = dst_shard.store.pfstore(dest, merged)
-                        if stored.is_ok and dst_shard.log.active:
-                            pending_len = log_shard_write(dst_shard.log, dst_shard.latest_seq, dst_shard.repl_offset,
-                                AofRecord.PfSetRegisters(dest, merged.to_dense_bytes())
-                            )
-                    if stored.is_ok and self.has_write_hooks():
-                        self.notify_write(dst_shard, pending_len)
-                    if stored.is_err:
-                        resp.write_error(out, stored.err)
-                    else:
-                        resp.write_ok(out)
+                self.exec_pfmerge(dest, srcs, out)
             # Server & Persistence
             Command.DbSize =>
                 resp.write_integer(out, self.dbsize())
@@ -2804,51 +2980,13 @@ impl Engine:
                 resp.write_array_header(out, 2)
                 resp.write_bulk_str(out, secs.to_string())
                 resp.write_bulk_str(out, usec.to_string())
-            # Vector Similarity Search (Phase 6)
+            # Vector similarity search
             Command.VAdd(key, elem, v, metric, quant, conn, ef_add) =>
-                shard := self.shard_for(key)
-                mut res: Bool! := false
-                mut pending_len := 0
-                locked shard.mu:
-                    res = shard.store.vadd(key, elem, v, metric, quant, conn, ef_add)
-                    if res.is_ok and shard.log.active:
-                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
-                            AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
-                        )
-                if res.is_ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                else:
-                    resp.write_integer(out, if res.ok: 1 else: 0)
+                self.exec_vadd(key, elem, v, metric, quant, conn, ef_add, out)
             Command.VAddBatch(key, elems, vecs, metric, quant, conn, ef_add) =>
-                shard := self.shard_for(key)
-                mut res: Int! := 0
-                mut pending_len := 0
-                locked shard.mu:
-                    res = shard.store.vadd_batch(key, elems, vecs, metric, quant, conn, ef_add)
-                    if res.is_ok and shard.log.active:
-                        for el, idx in elems:
-                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
-                                AofRecord.VAdd(key, el, vecs[idx], metric, quant, conn, ef_add)
-                            )
-                if res.is_ok and self.has_write_hooks():
-                    self.notify_write(shard, pending_len)
-                write_int_result(out, res)
+                self.exec_vadd_batch(key, elems, vecs, metric, quant, conn, ef_add, out)
             Command.VSim(key, query, count, ef_search, with_scores) =>
-                shard := self.shard_for(key)
-                mut res: List[VectorHit]! := []
-                locked shard.mu:
-                    res = shard.store.vsim(key, query, count, ef_search)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                else:
-                    hits := res.ok
-                    resp.write_array_header(out, if with_scores: hits.len() * 2 else: hits.len())
-                    for h in hits:
-                        resp.write_bulk(out, h.element)
-                        if with_scores:
-                            resp.write_bulk_str(out, hv.format_float(h.distance))
+                self.exec_vsim(key, query, count, ef_search, with_scores, out)
             Command.VRem(key, elem) =>
                 shard := self.shard_for(key)
                 mut res: Bool! := false
@@ -2859,10 +2997,7 @@ impl Engine:
                         pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.VRem(key, elem))
                 if res.is_ok and res.ok and self.has_write_hooks():
                     self.notify_write(shard, pending_len)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                else:
-                    resp.write_integer(out, if res.ok: 1 else: 0)
+                write_bool_int_result(out, res)
             Command.VGet(key, elem) =>
                 shard := self.shard_for(key)
                 mut res: List[Float]?! := none
@@ -2889,59 +3024,18 @@ impl Engine:
                     res = shard.store.vdim(key)
                 write_int_result(out, res)
             Command.VInfo(key) =>
-                shard := self.shard_for(key)
-                mut res: VectorInfo?! := none
-                locked shard.mu:
-                    res = shard.store.vinfo(key)
-                if res.is_err:
-                    resp.write_error(out, res.err)
-                elif let info = res.ok:
-                    resp.write_array_header(out, 12)
-                    resp.write_bulk_str(out, "dim")
-                    resp.write_integer(out, info.dim)
-                    resp.write_bulk_str(out, "count")
-                    resp.write_integer(out, info.count)
-                    resp.write_bulk_str(out, "metric")
-                    resp.write_bulk_str(out, vec.metric_name(info.metric))
-                    resp.write_bulk_str(out, "quantization")
-                    resp.write_bulk_str(out, vec.quantization_name(info.quantization))
-                    resp.write_bulk_str(out, "connectivity")
-                    resp.write_integer(out, info.connectivity)
-                    resp.write_bulk_str(out, "expansion_add")
-                    resp.write_integer(out, info.expansion_add)
-                else:
-                    resp.write_null(out)
-            # Protobuf Values (Phase 6)
+                self.exec_vinfo(key, out)
+            # Protobuf values
             Command.ProtoRegister(name, desc) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
-                    res := self.schemas.register(name, desc)
-                    if res.is_err:
-                        resp.write_error(out, "ERR {res.err}")
-                    else:
-                        if self.has_write_hooks() and not self.shards.is_empty():
-                            sh0 := self.shards[0]
-                            mut plen := 0
-                            locked sh0.mu:
-                                if sh0.log.active:
-                                    plen = log_shard_write(sh0.log, sh0.latest_seq, sh0.repl_offset, AofRecord.ProtoRegister(name, desc))
-                            self.notify_write(sh0, plen)
-                        resp.write_array_header(out, res.ok.len())
-                        for tn in res.ok:
-                            resp.write_bulk_str(out, tn)
+                self.exec_proto_register(name, desc, out)
             Command.ProtoSchemas =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
+                if self.require_protobuf(out):
                     names := self.schemas.schema_names()
                     resp.write_array_header(out, names.len())
                     for n in names:
                         resp.write_bulk_str(out, n)
             Command.ProtoDescribe(name) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
+                if self.require_protobuf(out):
                     if let types = self.schemas.describe(name):
                         resp.write_array_header(out, types.len())
                         for tn in types:
@@ -2949,41 +3043,9 @@ impl Engine:
                     else:
                         resp.write_error(out, "ERR schema '{name}' not found")
             Command.ProtoSet(key, tname, data, exp, cond) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
-                    vres := self.schemas.validate(tname, data)
-                    if vres.is_err:
-                        resp.write_error(out, "ERR {vres.err}")
-                    else:
-                        shard := self.shard_for(key)
-                        mut res: SetOutcome! := SetOutcome.Ok(none)
-                        mut wrote := false
-                        mut pending_len := 0
-                        locked shard.mu:
-                            res = shard.store.proto_set(key, tname, data, exp, cond)
-                            if res.is_ok:
-                                match res.ok:
-                                    SetOutcome.Ok(_) =>
-                                        wrote = true
-                                        if shard.log.active:
-                                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
-                                                AofRecord.ProtoSet(key, tname, data, self.proto_exp_ms(exp))
-                                            )
-                                    _ => wrote = false
-                        if wrote and self.has_write_hooks():
-                            self.notify_write(shard, pending_len)
-                        if res.is_err:
-                            resp.write_error(out, res.err)
-                        else:
-                            match res.ok:
-                                SetOutcome.Ok(_) => resp.write_ok(out)
-                                SetOutcome.Blocked(_) => resp.write_null(out)
-                                SetOutcome.OutOfMemory => resp.write_error(out, ks.OOM_ERR)
+                self.exec_proto_set(key, tname, data, exp, cond, out)
             Command.ProtoGet(key) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
+                if self.require_protobuf(out):
                     shard := self.shard_for(key)
                     mut res: (String, Bytes)?! := none
                     locked shard.mu:
@@ -2998,9 +3060,7 @@ impl Engine:
                     else:
                         resp.write_null(out)
             Command.ProtoType(key) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
+                if self.require_protobuf(out):
                     shard := self.shard_for(key)
                     mut res: String?! := none
                     locked shard.mu:
@@ -3012,113 +3072,16 @@ impl Engine:
                     else:
                         resp.write_null(out)
             Command.ProtoGetField(key, fpath) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
-                    shard := self.shard_for(key)
-                    mut res: (String, Bytes)?! := none
-                    locked shard.mu:
-                        res = shard.store.proto_get(key)
-                    if res.is_err:
-                        resp.write_error(out, res.err)
-                    elif let pair = res.ok:
-                        (tname, data) := pair
-                        fres := self.schemas.get_field(tname, data, fpath)
-                        if fres.is_err:
-                            resp.write_error(out, "ERR {fres.err}")
-                        else:
-                            match fres.ok:
-                                ProtoFieldVal.IntVal(n) => resp.write_integer(out, n)
-                                ProtoFieldVal.FloatVal(f) => resp.write_bulk_str(out, hv.format_float(f))
-                                ProtoFieldVal.BoolVal(b) => resp.write_bulk_str(out, if b: "true" else: "false")
-                                ProtoFieldVal.StringVal(s) => resp.write_bulk_str(out, s)
-                                ProtoFieldVal.BytesVal(b) => resp.write_bulk(out, b)
-                                ProtoFieldVal.NullVal => resp.write_null(out)
-                    else:
-                        resp.write_null(out)
+                self.exec_proto_getfield(key, fpath, out)
             Command.ProtoSetField(key, fpath, fval) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
-                    shard := self.shard_for(key)
-                    mut cur: (String, Bytes)?! := none
-                    locked shard.mu:
-                        cur = shard.store.proto_get(key)
-                    if cur.is_err:
-                        resp.write_error(out, cur.err)
-                    elif let pair = cur.ok:
-                        (tname, data) := pair
-                        upd := self.schemas.set_field(tname, data, fpath, fval)
-                        if upd.is_err:
-                            resp.write_error(out, "ERR {upd.err}")
-                        else:
-                            new_bytes := upd.ok
-                            mut ures: Bool! := false
-                            mut pending_len := 0
-                            locked shard.mu:
-                                ures = shard.store.proto_update_data(key, new_bytes)
-                                if ures.is_ok and ures.ok and shard.log.active:
-                                    rem := shard.store.pttl(key)
-                                    exp_ms := if rem > 0: rem else: -1
-                                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
-                                        AofRecord.ProtoSet(key, tname, new_bytes, exp_ms)
-                                    )
-                            if ures.is_ok and ures.ok and self.has_write_hooks():
-                                self.notify_write(shard, pending_len)
-                            if ures.is_err:
-                                resp.write_error(out, ures.err)
-                            elif ures.ok:
-                                resp.write_ok(out)
-                            else:
-                                resp.write_error(out, "ERR no such key")
-                    else:
-                        resp.write_error(out, "ERR no such key")
+                self.exec_proto_mutate_field(key, fpath, fval, false, out)
             Command.ProtoDelField(key, fpath) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
-                    shard := self.shard_for(key)
-                    mut cur: (String, Bytes)?! := none
-                    locked shard.mu:
-                        cur = shard.store.proto_get(key)
-                    if cur.is_err:
-                        resp.write_error(out, cur.err)
-                    elif let pair = cur.ok:
-                        (tname, data) := pair
-                        upd := self.schemas.del_field(tname, data, fpath)
-                        if upd.is_err:
-                            resp.write_error(out, "ERR {upd.err}")
-                        else:
-                            new_bytes := upd.ok
-                            mut ures: Bool! := false
-                            mut pending_len := 0
-                            locked shard.mu:
-                                ures = shard.store.proto_update_data(key, new_bytes)
-                                if ures.is_ok and ures.ok and shard.log.active:
-                                    rem := shard.store.pttl(key)
-                                    exp_ms := if rem > 0: rem else: -1
-                                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
-                                        AofRecord.ProtoSet(key, tname, new_bytes, exp_ms)
-                                    )
-                            if ures.is_ok and ures.ok and self.has_write_hooks():
-                                self.notify_write(shard, pending_len)
-                            if ures.is_err:
-                                resp.write_error(out, ures.err)
-                            elif ures.ok:
-                                resp.write_integer(out, 1)
-                            else:
-                                resp.write_integer(out, 0)
-                    else:
-                        resp.write_integer(out, 0)
+                self.exec_proto_mutate_field(key, fpath, "", true, out)
             Command.ProtoScan(cursor, count, pattern, type_filter) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
+                if self.require_protobuf(out):
                     self.exec_proto_scan(cursor, count, pattern, type_filter, none, "", out)
             Command.ProtoFind(cursor, fpath, fval, count, pattern, type_filter) =>
-                if not self.schemas.is_enabled():
-                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
-                else:
+                if self.require_protobuf(out):
                     self.exec_proto_scan(cursor, count, pattern, type_filter, fpath, fval, out)
             Command.Quit =>
                 resp.write_ok(out)
@@ -3132,7 +3095,7 @@ impl Engine:
                     self.watches.touch_key(k)
         return true
 
-test "engine routes Phase 1 and Phase 2 commands across shards":
+test "engine routes core and collection commands across shards":
     eng := new_engine(8, 0, EvictionPolicy.NoEviction)
     out := bytes.buffer_with_capacity(512)
     defer out.free()

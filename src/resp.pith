@@ -1,8 +1,8 @@
 # RESP3 wire protocol parser and serializer.
 #
-# Enforces the same security limits as Rust Ember: bounded nesting depth,
-# bounded array/bulk/inline sizes, strict CRLF framing, HTTP-on-RESP
-# smuggling rejection, and CR/LF sanitization on simple/error frames.
+# Enforces strict wire-level safety bounds: capped nesting depth, bounded
+# array/bulk/inline sizes, strict CRLF framing, HTTP-on-RESP smuggling
+# rejection, and CR/LF sanitization on simple and error replies.
 
 import std.bytes as bytes
 from std.bytes import ByteBuffer

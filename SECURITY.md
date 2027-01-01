@@ -34,7 +34,7 @@ Ember binds to `127.0.0.1` by default. When exposing it to a network:
 - Restrict access to trusted clients with a firewall or security group.
 - Enable built-in TLS 1.3 via `--tls-port` (with optional mTLS client certificate verification via `--tls-ca-cert-file`), or terminate TLS at a trusted reverse proxy.
 - Set a password with `--requirepass-file` (preferred over `--requirepass` so the password does not appear in process arguments) to require Redis-compatible `AUTH`.
-- Restrict per-user commands, keys, and pub/sub channels using `ACL SETUSER` or an `--aclfile` (one `user <name> <rules...>` line per user, matching Redis syntax). Users added with `ACL SETUSER` stay in memory until written back with `ACL SAVE`; without `--aclfile`, runtime ACL changes are lost on restart.
+- Restrict per-user commands, keys, and pub/sub channels with `ACL SETUSER` or an `--aclfile` (one `user <name> <rules...>` line per user, matching Redis syntax). Users added with `ACL SETUSER` stay in memory until you persist them with `ACL SAVE`; without `--aclfile`, runtime ACL edits are lost on restart.
 - Keep `--protected-mode yes` (the default) as a safeguard: on non-loopback binds where the `default` user has no password, protected mode rejects remote connections on RESP, gRPC, and metrics listeners.
 
 ### Per-IP rate limiting
@@ -76,9 +76,9 @@ Keep the following operational constraints in mind when managing encryption keys
 - Losing the key means losing the data. There is no recovery mechanism if the key file is lost, so back it up separately from `--data-dir`.
 - In production, keep the key in a secrets manager (such as HashiCorp Vault or AWS Secrets Manager) instead of leaving it on the same disk as the data.
 - Restrict key file permissions to `0600` (owner read/write only). On Unix, Ember refuses to start if the key file is readable or writable by group or others.
-- Live in-place key rotation is not supported. `ember-server` loads `--encryption-key-file` once at startup into `SecretBytes` and never re-reads it, so replacing the file on disk and running `BGREWRITEAOF` or `BGSAVE` continues encrypting with the original in-memory key. Never delete the old key while the server is running or while backups encrypted with it remain in use.
-- To rotate keys with zero downtime, bring up a replica configured with the new `--encryption-key-file` and `--appendonly`, allow full sync to complete, and cut traffic over before retiring the old node and key.
-- Plaintext files are rejected when encryption is enabled. If `--encryption-key-file` is set and `--data-dir` contains unencrypted AOF or snapshot files, recovery refuses them and the server exits without modifying them. To migrate an existing unencrypted dataset, replicate it to a fresh instance started with `--encryption-key-file` and `--appendonly` (see [docs/troubleshooting.md](docs/troubleshooting.md)).
+- **Live in-place key rotation is not supported.** `ember-server` reads `--encryption-key-file` once at startup into `SecretBytes` and never reloads it, so replacing the file on disk and running `BGREWRITEAOF` or `BGSAVE` keeps encrypting with the original in-memory key. Keep the old key while the server runs and while any backup encrypted with it is still needed.
+- To rotate keys with zero downtime, bring up a replica configured with the new `--encryption-key-file` and `--appendonly`, wait for full sync to complete, and cut traffic over before retiring the old node and key.
+- **Plaintext files are rejected when encryption is enabled.** If `--encryption-key-file` is set and `--data-dir` holds unencrypted AOF or snapshot files, recovery refuses them and the server exits without modifying disk state. To migrate an unencrypted dataset, replicate it to a fresh instance started with `--encryption-key-file` and `--appendonly` (see [docs/troubleshooting.md](docs/troubleshooting.md)).
 
 ## Security updates
 

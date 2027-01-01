@@ -1,12 +1,14 @@
 # Binary persistence codecs, framing, CRC32, and shard manifest.
 #
-# Wire-compatible byte-for-byte with Rust Ember (`crates/ember-persistence`):
+# Binary persistence wire format (v6/v7):
 # - Headers:
 #     v6 plain:     [magic: 4B ("EAOF"|"ESNP")][6: 1B][0: 1B]
 #     v6 encrypted: [magic: 4B][6: 1B][1: 1B][salt: 16B]
 #     v7 AOF enc:   ["EAOF"][7: 1B][1: 1B][shard_id: 2B LE][salt: 16B]
 # - Frames:
 #     [len: 4B LE][!len: 4B LE][body: len B][crc32(body): 4B LE]
+#   Storing `len` alongside its bitwise inverse lets recovery tell a crash-torn
+#   final frame (which is truncated safely) apart from mid-file corruption.
 # - Snapshots (`ESNP` v6):
 #     [header][shard_id: 2B LE][entry frames...][empty frame][sealed 18B trailer]
 
@@ -53,7 +55,7 @@ U32_MASK := 4294967295
 # Signed 64-bit maximum for clamping unsigned duration/timestamp fields.
 I64_MAX := 9223372036854775807
 
-# Snapshot entry value type tags (matching Rust `snapshot.rs`).
+# Stable on-disk snapshot value type tags (append-only for forward compatibility).
 pub SNAP_TYPE_STRING := 0
 pub SNAP_TYPE_LIST := 1
 pub SNAP_TYPE_SORTED_SET := 2
@@ -71,7 +73,7 @@ pub LEGACY_TRAILER_LEN := 10
 pub MANIFEST_FILE := "shards"
 pub ROTATE_JOURNAL_FILE := ".rotate-commit.journal"
 
-# Stable on-disk AOF record tags (matching Rust `aof/record.rs`).
+# Stable on-disk AOF mutation tags (append-only; never reuse an existing number).
 pub TAG_SET := 1
 pub TAG_DEL := 2
 pub TAG_EXPIRE := 3
@@ -333,8 +335,8 @@ fn is_zero_truncated_header(data: Bytes, pos: Int) -> Bool:
             return true
     return false
 
-# Read one frame starting at `pos` in `data`, enforcing inverted-length check, CRC32,
-# and crash-safe torn-tail / zeroed-block detection matching Rust `frame.rs`.
+# Read one frame starting at `pos` in `data`, checking the inverted length
+# header, CRC32 checksum, and crash-safe torn-tail or zeroed-block endings.
 pub fn read_frame_at(data: Bytes, pos: Int) -> ReadFrameOutcome!:
     total := data.len()
     if pos >= total:
@@ -471,7 +473,7 @@ pub fn write_len_range(out: ByteBuffer, src: Bytes, s: Int, e: Int):
 # AOF Record Representation & Binary Codec
 # ===============================================================
 
-# A single decoded mutation record stored in an AOF file (matching Rust `AofRecord`).
+# A single decoded mutation record stored in an AOF file.
 pub enum AofRecord:
     Set(Bytes, Bytes, Int)
     SetExpireAt(Bytes, Bytes, Int)
@@ -1511,7 +1513,7 @@ test "encrypted and plaintext AOF frames, torn tails, snapshots, and manifest ro
     f3 := read_frame_at(torn, pos)!
     assert_eq(f3, ReadFrameOutcome.Torn)
 
-    # Snapshot round-trip (encrypted) covering all Phase 2 value types.
+    # Encrypted snapshot round-trip covering every supported value type.
     entries := [
         SnapEntry(key: bytes.from_string_utf8("s"), value: SnapValue.String(bytes.from_string_utf8("hello")), expires_at_ms: 0),
         SnapEntry(key: bytes.from_string_utf8("z"), value: SnapValue.SortedSet([ScoredMember(member: bytes.from_string_utf8("a"), score: 1.5)]), expires_at_ms: 0),

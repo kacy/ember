@@ -3,13 +3,13 @@
 ## 0.5.0 (Unreleased)
 
 ### Complete Pith Rewrite
-- Rewrote `ember-server`, `ember-cli`, and the core engine completely from Rust (~113,000 LOC across 7 crates) to [Pith](https://pithlang.org) (`26,198` production LOC across 29 modules under `src/` + `2,496` LOC of integration tests, a **4.3x code reduction**), with **zero `unsafe` blocks** across the entire codebase.
+- Rewrote `ember-server`, `ember-cli`, and the core engine completely from Rust (~113,000 LOC across 7 crates) to [Pith](https://pithlang.org) (`~26,200` production LOC across 29 modules under `src/` + `~2,500` LOC of integration tests, a **4.3x code reduction**), with **zero `unsafe` blocks** across the entire codebase.
 - Single unified binary (`~8.6 MB` `ember-server`, `~3.3 MB` `ember-cli`, zero `libstdc++6` dependency) with vector similarity search (pure-Pith SIMD HNSW via `Float32Buffer`), protobuf storage (`--protobuf`), native HTTP/2 gRPC (`--grpc-port`), and AES-256-GCM encryption at rest (`--encryption-key-file`) all built in without compile-time feature flags.
 - Compile times dropped from ~30s+ (Rust release) to ~5s for `ember-server` and ~3s for `ember-cli` using Pith's LLVM `--release` backend.
 - Full verification under `pith fmt --check`, `pith check --json`, `pith lint --json` (0 warnings), `pith doc --check` (100% public doc coverage), `PITH_CHECK_COUNTS=1` (0 refcount imbalances), and `PITH_QUARANTINE=1` (all unit and integration test modules passing with poison-on-free UAF detection).
 
 ### Performance
-- `memtier_benchmark` (48 connections, 64B, P=16): `7.14M` SET/s (`0.18ms` p99) and `7.89M` GET/s (`0.17ms` p99) — **1.85x–1.91x faster** than v0.4.10 Rust Ember, **2.05x–2.07x faster** than Dragonfly 2.2.1 (`io_uring`), and **2.76x–2.91x faster** than Redis 7.4.12, winning all 8 workloads on both ops/s and p99 latency.
+- `memtier_benchmark` (48 connections, 64B, P=16): `7.14M` SET/s (`0.18ms` p99) and `7.89M` GET/s (`0.17ms` p99), **1.85x to 1.91x faster** than v0.4.10 Rust Ember, **2.05x to 2.07x faster** than Dragonfly 2.2.1 (`io_uring`), and **2.76x to 2.91x faster** than Redis 7.4.12, winning all 8 workloads on both ops/s and p99 latency.
 - Pipeline scaling (`ember-cli benchmark`, 64B, 50c): `7.74M` SET / `8.30M` GET at P=16, `11.54M` / `12.34M` at P=64, `13.28M` / `14.16M` at P=256 (16 shards), peaking at **`17.45M` SET / `20.41M` GET** (`5µs`/`4µs` p99) at 64 shards.
 - Monotonic shard scaling (`1` to `64` shards) and connection-storm resilience (`7.63M` SET/s at 1,000 concurrent connections, 6.4x v0.4.10 Rust Ember).
 - NVMe persistence (`appendfsync everysec`, P=16): `6.11M` SET/s plaintext AOF and `5.28M` SET/s AES-256-GCM encrypted AOF (`4.90x` Redis plaintext AOF).

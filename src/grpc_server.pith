@@ -888,12 +888,35 @@ fn dec_key_scan(raw: Bytes) -> (Bytes, Int, Bytes?, Int)!GrpcError:
                 fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
     return (key, cursor, pat, count)
 
+# Decode a common 3-field request carrying `(key, int64, value)` in fields 1..3
+# (used by SetRange, LSet, and LRem).
+fn dec_key_i64_bytes(raw: Bytes) -> (Bytes, Int, Bytes)!GrpcError:
+    r := pb.reader(raw)
+    mut key := bytes.empty()
+    mut num := 0
+    mut val := bytes.empty()
+    while not r.at_end():
+        t := r.read_tag() catch err:
+            fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        if t.field == 1 and t.wire == pb.WIRE_LEN:
+            key = r.read_bytes() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+            num = r.read_int64() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        elif t.field == 3 and t.wire == pb.WIRE_LEN:
+            val = r.read_bytes() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        else:
+            r.skip(t.wire) catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+    return (key, num, val)
+
 # ===============================================================
 # Unified Unary & Pipeline Dispatcher
 # ===============================================================
 
-fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)!GrpcError:
-    # --- Hot-path Strings ---
+fn dispatch_string_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "Get":
         key := dec_key1(raw)!
         fr := exec_frame(ctx, Command.Get(key))!
@@ -990,28 +1013,11 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
         fr := exec_frame(ctx, Command.GetRange(k, s, e))!
         return (PR_GET, enc_get_resp(frame_as_opt_bytes(fr)!))
     if method == "SetRange":
-        r := pb.reader(raw)
-        mut key := bytes.empty()
-        mut off := 0
-        mut val := bytes.empty()
-        while not r.at_end():
-            t := r.read_tag() catch err:
-                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            if t.field == 1 and t.wire == pb.WIRE_LEN:
-                key = r.read_bytes() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
-                off = r.read_int64() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            elif t.field == 3 and t.wire == pb.WIRE_LEN:
-                val = r.read_bytes() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            else:
-                r.skip(t.wire) catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        (key, off, val) := dec_key_i64_bytes(raw)!
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.SetRange(key, off, val))!)!))
+    return none
 
-    # --- Keys ---
+fn dispatch_key_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "Exists":
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.Exists(dec_keys1(raw)!))!)!))
     if method == "Touch":
@@ -1090,8 +1096,9 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
                     fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
         (nxt, ks_out) := frame_as_scan_pair(exec_frame(ctx, Command.Scan(cursor, count, pat))!)!
         return (PR_SCAN, enc_scan_resp(nxt, ks_out))
+    return none
 
-    # --- Lists ---
+fn dispatch_list_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "LPush" or method == "RPush":
         (k, vs) := dec_key_vals(raw)!
         cmd := if method == "LPush": Command.LPush(k, vs) else: Command.RPush(k, vs)
@@ -1109,25 +1116,7 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
         (k, idx) := dec_key_i64(raw)!
         return (PR_GET, enc_get_resp(frame_as_opt_bytes(exec_frame(ctx, Command.LIndex(k, idx))!)!))
     if method == "LSet":
-        r := pb.reader(raw)
-        mut k := bytes.empty()
-        mut idx := 0
-        mut v := bytes.empty()
-        while not r.at_end():
-            t := r.read_tag() catch err:
-                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            if t.field == 1 and t.wire == pb.WIRE_LEN:
-                k = r.read_bytes() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
-                idx = r.read_int64() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            elif t.field == 3 and t.wire == pb.WIRE_LEN:
-                v = r.read_bytes() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            else:
-                r.skip(t.wire) catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        (k, idx, v) := dec_key_i64_bytes(raw)!
         exec_frame(ctx, Command.LSet(k, idx, v))!
         return (PR_STATUS, enc_status_resp("OK"))
     if method == "LTrim":
@@ -1135,28 +1124,11 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
         exec_frame(ctx, Command.LTrim(k, s, e))!
         return (PR_STATUS, enc_status_resp("OK"))
     if method == "LRem":
-        r := pb.reader(raw)
-        mut k := bytes.empty()
-        mut cnt := 0
-        mut v := bytes.empty()
-        while not r.at_end():
-            t := r.read_tag() catch err:
-                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            if t.field == 1 and t.wire == pb.WIRE_LEN:
-                k = r.read_bytes() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
-                cnt = r.read_int64() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            elif t.field == 3 and t.wire == pb.WIRE_LEN:
-                v = r.read_bytes() catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-            else:
-                r.skip(t.wire) catch err:
-                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        (k, cnt, v) := dec_key_i64_bytes(raw)!
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.LRem(k, cnt, v))!)!))
+    return none
 
-    # --- Hashes ---
+fn dispatch_hash_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "HSet":
         return handle_hset(ctx, raw)!
     if method == "HGet":
@@ -1205,8 +1177,9 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
         (k, cur, pat, cnt) := dec_key_scan(raw)!
         (nxt, flat) := frame_as_scan_pair(exec_frame(ctx, Command.HScan(k, cur, cnt, pat))!)!
         return (PR_HSCAN, enc_hscan_resp(nxt, flat))
+    return none
 
-    # --- Sets ---
+fn dispatch_set_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "SAdd":
         (k, ms) := dec_key_vals(raw)!
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.SAdd(k, ms))!)!))
@@ -1248,8 +1221,9 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
         (k, cur, pat, cnt) := dec_key_scan(raw)!
         (nxt, ms) := frame_as_scan_pair(exec_frame(ctx, Command.SScan(k, cur, cnt, pat))!)!
         return (PR_SSCAN, enc_scan_resp(nxt, ms))
+    return none
 
-    # --- Sorted Sets ---
+fn dispatch_zset_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "ZAdd":
         return handle_zadd(ctx, raw)!
     if method == "ZRem":
@@ -1333,8 +1307,9 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
             pairs.push((flat[i], sc))
             i += 2
         return (PR_ZSCAN, enc_zscan_resp(nxt, pairs))
+    return none
 
-    # --- Bitmaps ---
+fn dispatch_bitmap_and_vector_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "Getbit":
         (k, off) := dec_key_i64(raw)!
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.GetBit(k, off))!)!))
@@ -1359,8 +1334,6 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
                 r.skip(t.wire) catch err:
                     fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.SetBit(k, off, bv))!)!))
-
-    # --- Vectors ---
     if method == "VAdd":
         return handle_vadd(ctx, raw)!
     if method == "VAddBatch":
@@ -1400,8 +1373,9 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
                     w.put_bytes_field(2, enc_field_val_msg(flat[i], flat[i + 1]))
                     i += 2
                 return (PR_VINFO, w.take_bytes())
+    return none
 
-    # --- Server, SlowLog & Pub/Sub ---
+fn dispatch_server_and_pubsub_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "Ping":
         msg := dec_key1(raw)!
         reply := if msg.is_empty(): "PONG" else: bytes.to_string_lossy(msg)
@@ -1458,7 +1432,25 @@ fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byte
         return (PR_NUMSUB, enc_numsub_resp(ctx.pubsub.numsub(chs)))
     if method == "PubSubNumPat":
         return (PR_INT, enc_int_resp(ctx.pubsub.numpat()))
+    return none
 
+fn dispatch_method(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)!GrpcError:
+    if let res = dispatch_string_rpc(ctx, method, raw)!:
+        return res
+    if let res = dispatch_key_rpc(ctx, method, raw)!:
+        return res
+    if let res = dispatch_list_rpc(ctx, method, raw)!:
+        return res
+    if let res = dispatch_hash_rpc(ctx, method, raw)!:
+        return res
+    if let res = dispatch_set_rpc(ctx, method, raw)!:
+        return res
+    if let res = dispatch_zset_rpc(ctx, method, raw)!:
+        return res
+    if let res = dispatch_bitmap_and_vector_rpc(ctx, method, raw)!:
+        return res
+    if let res = dispatch_server_and_pubsub_rpc(ctx, method, raw)!:
+        return res
     fail grpc_err(grpc.GRPC_UNIMPLEMENTED, "unimplemented gRPC method '{method}'")
 
 # Map a `PipelineRequest` oneof field number to its corresponding unary method name.

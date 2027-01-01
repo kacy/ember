@@ -1,5 +1,4 @@
-# Integration tests mirroring Rust `tests/integration/src/bitmap.rs`
-# and `tests/integration/src/hyperloglog.rs`.
+# Integration tests for bitmap and HyperLogLog commands.
 
 import server as server
 import std.fs as fs

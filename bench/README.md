@@ -56,10 +56,10 @@ Redis 7's `redis-benchmark` uses a 250ms timer loop that clips throughput above 
 | `ember-cli benchmark` (50c, 16 shards) | **3.71x** | **3.65x** | **1.87x** | **1.80x** |
 | `ember-cli benchmark` (50c, 64 shards) | **3.81x** | **3.79x** | **1.93x** | **1.87x** |
 
-Ember is a smaller, narrower project than Redis and Dragonfly, which have years of operational history and broader command sets. In particular, Redis and Dragonfly retain important advantages:
+Ember is narrower than Redis and Dragonfly, which have years of production history and broader command sets. Redis and Dragonfly keep clear advantages in three areas:
 
 - Full Redis API compatibility (200+ commands vs Ember's 183 top-level commands, 223 with subcommands), plus Lua scripting, Streams, Geo, and modules.
-- Much lower memory usage per item: Dragonfly's Dashtable and Redis's single-threaded `embstr`/listpack encodings use **1.7x–4.5x less RAM per item** (see [Memory usage](#memory-usage)).
+- Much lower memory usage per item: Dragonfly's Dashtable and Redis's single-threaded `embstr` and listpack encodings use **1.7x to 4.5x less RAM per item** (see [Memory usage](#memory-usage)).
 - Higher `ZADD` throughput on Dragonfly (`4.17M` vs Ember's `3.27M` ops/s).
 
 ## Pipeline and shard scaling
@@ -82,11 +82,11 @@ Ember leads at `P=1` through `P=64` on 16 shards, ties Dragonfly on `P=256` GET 
 | Shards | SET (ops/s) | GET (ops/s) | SET p99 | GET p99 | vs 1 shard |
 |-------:|------------:|------------:|--------:|--------:|-----------:|
 | 1 | 1,548,024 | 1,585,251 | 63µs | 63µs | 1.0x |
-| 4 | 5,129,935 | 5,582,765 | 22µs | 20µs | 3.3x–3.5x |
-| 8 | 6,947,495 | 8,410,484 | 18µs | 12µs | 4.5x–5.3x |
-| 16 | 7,528,402 | 8,165,266 | 16µs | 12µs | 4.9x–5.2x |
-| 32 | 7,847,917 | 8,193,461 | 14µs | 11µs | 5.1x–5.2x |
-| 64 | **7,960,679** | **8,605,951** | **12µs** | **9µs** | **5.1x–5.4x** |
+| 4 | 5,129,935 | 5,582,765 | 22µs | 20µs | 3.3x to 3.5x |
+| 8 | 6,947,495 | 8,410,484 | 18µs | 12µs | 4.5x to 5.3x |
+| 16 | 7,528,402 | 8,165,266 | 16µs | 12µs | 4.9x to 5.2x |
+| 32 | 7,847,917 | 8,193,461 | 14µs | 11µs | 5.1x to 5.2x |
+| 64 | **7,960,679** | **8,605,951** | **12µs** | **9µs** | **5.1x to 5.4x** |
 
 With M:N green tasks and fine-grained per-shard mutexes (no cross-thread channel hops per request), throughput scales monotonically all the way to 64 shards without degrading past 8 shards.
 
@@ -126,7 +126,7 @@ AOF with `appendfsync everysec` on local NVMe (`ember-cli benchmark`, 64B, 50 cl
 | Ember (plaintext AOF `everysec`) | **6,108,396** | **8,668,775** | 81.9% (-18.1%) | **917,100** | 993,436 |
 | Ember (AES-256-GCM AOF `everysec`) | **5,277,596** | 6,993,051 | 70.7% (-13.6% vs plain AOF) | 888,378 | **1,068,207** |
 | Redis (no persistence) | 2,088,162 | 2,271,180 | 100% | 446,047 | 480,530 |
-| Redis (plaintext AOF `everysec`) | 1,076,272 | 2,303,713 | 51.5% (-48.5%) | — | — |
+| Redis (plaintext AOF `everysec`) | 1,076,272 | 2,303,713 | 51.5% (-48.5%) | - | - |
 
 Even with full AES-256-GCM encryption at rest (`SecretBytes` + per-file HKDF + stateful AES-GCM + hardware CLMUL CRC32), Ember writes **4.90x faster than Redis with plaintext AOF** at P=16 and shows no measurable overhead at P=1.
 
@@ -139,7 +139,7 @@ Per-item memory footprint measured across 100,000 items of each type (reporting 
 | String (64B) | 250 B *(271 B RSS Δ)* | 147 B *(144 B RSS Δ)* | **48 B** *(60 B RSS Δ)* |
 | Hash (5 fields) | 246 B *(274 B RSS Δ)* | 131 B *(129 B RSS Δ)* | **64 B** *(80 B RSS Δ)* |
 | Sorted set (100k members) | 152 B *(167 B RSS Δ)* | 97 B *(81 B RSS Δ)* | **54 B** *(59 B RSS Δ)* |
-| Vector (128-dim, cosine, M=16) | 753 B *(INFO)* / ~1.8 KB *(RSS)* | — | — |
+| Vector (128-dim, cosine, M=16) | 753 B *(INFO)* / ~1.8 KB *(RSS)* | - | - |
 
 Dragonfly's Dashtable and Redis's single-threaded `embstr`/listpack encodings use significantly less RAM per item than Ember's ARC-managed 16-shard tables and per-entry expiry/LRU metadata.
 
@@ -155,7 +155,11 @@ Ember (pure-Pith SIMD HNSW, 0 `unsafe`, zero C++ dependencies) vs ChromaDB vs pg
 | Query p99 (ms) | 0.863 | 0.838 | 5.708 | 8.945 | 1.124 | **0.682** | 1.954 |
 | Loaded memory (MB) | 185 MB | 183 MB | 183 MB | 184 MB | **159 MB** | 193 MB | 1,107 MB |
 
-Single-key Ember over gRPC reaches **1,538 queries/sec** (`0.86ms` p99), outperforming ChromaDB (`1,291` qps, `1.12ms` p99) and Qdrant (`671` qps, `1.95ms` p99) while using **6.0x less RAM than Qdrant** (`185 MB` vs `1,107 MB`). pgvector (`2,000` qps, `0.68ms` p99) leads single-key query speed, while Qdrant (`41.9k` vec/s, asynchronous background HNSW segment indexing) and ChromaDB (`11.0k` vec/s) lead bulk insert throughput. Sharding vectors across 16 keys raises Ember's insert rate to `7,929` vec/s; full-dataset sharded queries currently execute sequentially within a single RESP pipeline, increasing fan-out latency.
+Single-key Ember over gRPC reaches **1,538 queries/sec** (`0.86ms` p99), ahead of ChromaDB (`1,291` qps, `1.12ms` p99) and Qdrant (`671` qps, `1.95ms` p99) while using **6.0x less RAM than Qdrant** (`185 MB` vs `1,107 MB`).
+
+pgvector (`2,000` qps, `0.68ms` p99) leads single-key query latency, while Qdrant (`41.9k` vec/s, asynchronous background HNSW segment indexing) and ChromaDB (`11.0k` vec/s) lead bulk insert throughput.
+
+Sharding vectors across 16 keys lifts Ember's insert rate to `7,929` vec/s, though full-dataset sharded queries currently run sequentially inside one RESP pipeline, which raises fan-out latency.
 
 ## gRPC vs RESP3, pub/sub, protobuf, and stress
 
@@ -194,7 +198,7 @@ Single-key Ember over gRPC reaches **1,538 queries/sec** (`0.86ms` p99), outperf
 | PROTO.GETFIELD | 65,771 | 0.015 | 0.016 |
 | PROTO.SETFIELD | 64,137 | 0.015 | 0.017 |
 
-Server-side schema validation and field access add ~5–6% overhead over raw `SET`/`GET` (1 µs p50 delta).
+Server-side schema validation and field access add about 5% to 6% overhead over raw `SET` and `GET` (1 µs p50 delta).
 
 ### Large values, eviction, and connection storm (`ember-cli benchmark`, P=16, 50 clients)
 
@@ -207,8 +211,8 @@ Server-side schema validation and field access add ~5–6% overhead over raw `SE
 | 16KB (P=16) | 384,812 | 777,601 |
 | 64KB (P=16) | 77,774 | 115,081 |
 | 32MB `allkeys-lru` eviction (256B, P=16) | 3,705,135 | 7,571,485 |
-| 32MB `allkeys-lru` eviction (256B, P=1) | 895,421 | — |
-| 100 / 500 / 1,000 clients SET (64B, P=16) | **7.91M / 8.30M / 7.63M** | — |
+| 32MB `allkeys-lru` eviction (256B, P=1) | 895,421 | - |
+| 100 / 500 / 1,000 clients SET (64B, P=16) | **7.91M / 8.30M / 7.63M** | - |
 
 ## Hot-path microbenchmarks
 
@@ -287,7 +291,7 @@ python3 bench/check-regression.py --compare /tmp/ember-base.json /tmp/ember-head
   --max-regression-pct 15
 ```
 
-In GitHub Actions, [.github/workflows/bench.yml](../.github/workflows/bench.yml) compares base (`main`) against head on the same runner to avoid cross-runner CPU variance, writes the diff table to the job summary, and uploads the JSON reports as artifacts. Trigger it by:
+In GitHub Actions, [.github/workflows/bench.yml](../.github/workflows/bench.yml) compares base (`main`) against head on the same runner so cross-runner CPU noise does not skew the diff. It writes the diff table to the job summary and uploads the JSON reports as artifacts. You can trigger it three ways:
 
 - Adding the `benchmark` label to a pull request (normal PRs skip it).
 - Opening the Actions tab, selecting the `bench` workflow, and starting a manual run (with optional `max_regression_pct` and `base_ref` inputs).

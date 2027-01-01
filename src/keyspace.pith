@@ -1,8 +1,10 @@
 # Core single-shard key-value store supporting Strings, Bitmaps, Lists, Hashes,
-# Sets, Sorted Sets, and HyperLogLogs with expiry, O(1) memory accounting, and LRU.
+# Sets, Sorted Sets, HyperLogLogs, Vectors, and Protobuf values with expiry,
+# O(1) memory accounting, and approximate LRU eviction.
 #
-# String payloads live directly on `KvEntry.data` (no enum wrapper allocation) so
-# `GET`/`SET` hot paths stay single-probe and zero-overhead alongside Phase 2 types.
+# String and small compact collection payloads live directly on `KvEntry.data`
+# (no `Collection` enum wrapper allocation), keeping `GET`/`SET` and small-hash
+# hot paths single-probe and allocation-free.
 
 import bitmap as bitmap
 import command as command
@@ -46,7 +48,8 @@ pub ENTRY_OVERHEAD := 176
 # Per-entry overhead for keys tracked in the expiring index.
 pub EXPIRY_OVERHEAD := 48
 
-# Headroom safety margin matching Rust Ember (enforce writes at 90% of max_memory).
+# Trigger eviction or OOM at 90% of `max_memory` to absorb accounting variance
+# and burst allocations before crossing the hard budget.
 pub MEMORY_SAFETY_MARGIN_PERCENT := 90
 
 # Active expiration sampling parameters (matching Redis hz=10).
@@ -276,6 +279,11 @@ fn make_col_entry(kind: ValueKind, col: Collection, deadline: Int, access: Int) 
     )
 
 # Lock-free single-shard keyspace holding keys, values, TTLs, and memory stats.
+#
+# `lru_keys`/`lru_entries` form a flat swap-remove ring used only when eviction
+# is active (`allkeys-lru`), so `evict_one` samples 16 random candidates with
+# zero heap allocations per write. `expiring`/`expiring_pos` do the same for
+# background TTL sweeps without scanning keys that have no expiry.
 pub struct Keyspace:
     entries: Map[Bytes, KvEntry]
     expiring: List[Bytes]

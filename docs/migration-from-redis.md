@@ -1,6 +1,6 @@
 # Migrating from Redis to Ember
 
-Ember speaks RESP3 on port `6379` by default, so most existing Redis client libraries connect without code changes. This guide covers command differences to audit, config mapping from `redis.conf` to CLI flags and `EMBER_*` environment variables, behavioral differences, and a step-by-step cutover plan.
+Ember speaks RESP3 on port `6379` by default, so most existing Redis clients connect without code changes. This guide covers command gaps to audit, config mapping from `redis.conf` to CLI flags and `EMBER_*` environment variables, behavioral differences, and a cutover checklist.
 
 ## Table of contents
 
@@ -15,11 +15,11 @@ Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8
 
 Before migrating, audit your application against the main gaps and differences:
 
-- Unsupported commands: Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT *`, `FCALL`, `FUNCTION *`), Streams (`XADD`, `XREAD`, and related commands), multiple databases (`SELECT`, `MOVE`, `SWAPDB`), `BITFIELD`/`BITFIELD_RO`, Geo commands (`GEOADD`, `GEOSEARCH`, etc., not implemented yet), `SAVE` (use `BGSAVE`), and `SHUTDOWN` (send `SIGTERM`).
-- Same-shard requirement: `RENAME`, `RENAMENX`, and `COPY` require both keys to hash to the same shard. Use `{tag}` hash tags to co-locate keys you plan to rename or copy.
-- Transactions: `MULTI`/`EXEC` is atomic within a single shard; cross-shard transactions run in order without global rollback, matching Redis Cluster.
-- HyperLogLog type: `PFADD`, `PFCOUNT`, and `PFMERGE` work across single-shard and multi-shard keys, though `TYPE` returns `hyperloglog` instead of `string`, so string commands like `GET` return `WRONGTYPE` on HyperLogLog keys.
-- Supported parity and legacy commands: `HMSET`, `RENAMENX`, `LPUSHX`, `RPUSHX`, `ZMSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `BZPOPMIN`, `BZPOPMAX`, `PFADD`, `PFCOUNT`, `PFMERGE`, `CLIENT KILL`, `CLUSTER REPLICAS`, `ACL SAVE`/`LOAD`/`LOG`, `SETNX`, `SETEX`, `PSETEX`, `SUBSTR`, `GETSET`, `FLUSHALL`, `HINCRBYFLOAT`, and `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE` (including cross-shard) all work as-is.
+- **Unsupported commands:** Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT *`, `FCALL`, `FUNCTION *`), Streams (`XADD`, `XREAD`, and related commands), multiple databases (`SELECT`, `MOVE`, `SWAPDB`), `BITFIELD`/`BITFIELD_RO`, Geo commands (`GEOADD`, `GEOSEARCH`, and related commands, not implemented yet), and `SHUTDOWN` (send `SIGTERM` instead).
+- **Same-shard requirement:** `RENAME`, `RENAMENX`, and `COPY` require both keys to hash to the same shard. Use `{tag}` hash tags to co-locate keys you plan to rename or copy.
+- **Transactions:** `MULTI`/`EXEC` is atomic within one shard. Cross-shard transactions run in order without global rollback, matching Redis Cluster.
+- **HyperLogLog type:** `PFADD`, `PFCOUNT`, and `PFMERGE` work on single-shard and multi-shard keys, though `TYPE` returns `hyperloglog` instead of `string`. String commands like `GET` return `WRONGTYPE` on HyperLogLog keys.
+- **Supported legacy and parity commands:** `HMSET`, `RENAMENX`, `LPUSHX`, `RPUSHX`, `ZMSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `BZPOPMIN`, `BZPOPMAX`, `PFADD`, `PFCOUNT`, `PFMERGE`, `CLIENT KILL`, `CLUSTER REPLICAS`, `ACL SAVE`/`LOAD`/`LOG`, `SETNX`, `SETEX`, `PSETEX`, `SUBSTR`, `GETSET`, `FLUSHALL`, `HINCRBYFLOAT`, `SAVE`, `DUMP`, `REPLICAOF`/`SLAVEOF`, and `ZUNIONSTORE`/`ZINTERSTORE`/`ZDIFFSTORE` all work as-is.
 
 ## Configuration mapping
 
@@ -43,8 +43,8 @@ EMBER_PORT=6381 EMBER_MAX_MEMORY=256M EMBER_EVICTION_POLICY=allkeys-lru ember-se
 | `aclfile /path/users.acl` | `--aclfile /path/users.acl` | `EMBER_ACLFILE` | Same `user <name> <rules...>` line format |
 | `protected-mode yes` | `--protected-mode yes` | `EMBER_PROTECTED_MODE` | Default is `yes` |
 | `maxclients 10000` | `--max-clients 10000` | `EMBER_MAX_CLIENTS` | Same default |
-| `tcp-backlog 511` | — | — | Managed by OS (`net.core.somaxconn`) |
-| `databases 16` | — | — | Ember has a single database (`db0`) |
+| `tcp-backlog 511` | - | - | Managed by OS (`net.core.somaxconn`) |
+| `databases 16` | - | - | Ember has a single database (`db0`) |
 
 ### Memory
 
@@ -52,7 +52,7 @@ EMBER_PORT=6381 EMBER_MAX_MEMORY=256M EMBER_EVICTION_POLICY=allkeys-lru ember-se
 |--------------|----------|---------|-------|
 | `maxmemory 256mb` | `--maxmemory 256M` | `EMBER_MAX_MEMORY` | Accepts `K`/`KB`, `M`/`MB`, `G`/`GB` suffixes or raw bytes |
 | `maxmemory-policy noeviction` | `--eviction noeviction` | `EMBER_EVICTION_POLICY` | Supports `noeviction` and `allkeys-lru` |
-| `active-defrag-enabled yes` | — | — | Not applicable |
+| `active-defrag-enabled yes` | - | - | Not applicable |
 
 Eviction begins at 90% of `--maxmemory` (`max_memory_effective`), using random sampling across the shard.
 
@@ -64,8 +64,8 @@ Eviction begins at 90% of `--maxmemory` (`max_memory_effective`), using random s
 | `appendfsync everysec` | `--appendfsync everysec` | `EMBER_APPENDFSYNC` | `always`, `everysec`, or `no` |
 | `dir /var/lib/redis` | `--data-dir /var/lib/ember` | `EMBER_DATA_DIR` | Stores per-shard `.aof` and `.snap` files |
 | `save 900 1` | `--save-interval 900` | `EMBER_SAVE_INTERVAL` | Periodic automatic snapshot every N seconds (`0` disables) |
-| `appendfilename` / `dbfilename` | — | — | Managed per shard (`shard-{id}.aof`, `shard-{id}.snap`) |
-| `rdbcompression yes` | — | — | Not applicable |
+| `appendfilename` / `dbfilename` | - | - | Managed per shard (`shard-{id}.aof`, `shard-{id}.snap`) |
+| `rdbcompression yes` | - | - | Not applicable |
 
 Ember writes one AOF and one snapshot file per shard inside `--data-dir`, and replays shards on startup. `BGSAVE` and `BGREWRITEAOF` write atomic point-in-time snapshots without calling `fork()`; monitor progress with `INFO persistence`.
 
@@ -92,7 +92,7 @@ Ember writes one AOF and one snapshot file per shard inside `--data-dir`, and re
 | `redis.conf` | CLI flag | Env var | Notes |
 |--------------|----------|---------|-------|
 | `cluster-enabled yes` | `--cluster-enabled` | `EMBER_CLUSTER_ENABLED=true` | Requires `--data-dir` |
-| `cluster-config-file nodes.conf` | — | — | Stored as `nodes.conf` inside `--data-dir` |
+| `cluster-config-file nodes.conf` | - | - | Stored as `nodes.conf` inside `--data-dir` |
 | `cluster-node-timeout 15000` | `--cluster-node-timeout 5000` | `EMBER_CLUSTER_NODE_TIMEOUT` | Default is `5000` ms |
 | `cluster-announce-ip` | `--cluster-announce-ip` | `EMBER_CLUSTER_ANNOUNCE_IP` | IP advertised to peers |
 
@@ -133,19 +133,19 @@ Like Redis Cluster, Ember uses 16,384 CRC16 hash slots, SWIM gossip for membersh
 
 ### Memory limits
 
-Ember starts evicting (or returning OOM under `noeviction`) at 90% of `--maxmemory` (`max_memory_effective`) to leave headroom for bursts and accounting variance.
+Eviction (or OOM rejections under `noeviction`) starts at 90% of `--maxmemory` (`max_memory_effective`) to leave headroom for write bursts and accounting variance.
 
 ### Protected mode
 
-When the `default` user has no password and `--host` is a non-loopback address, protected mode refuses remote connections on RESP, gRPC, and metrics listeners. Set `--requirepass-file` (or a password in `--aclfile`), bind to `127.0.0.1`, or set `--protected-mode no` (`EMBER_PROTECTED_MODE=no`) when running on a private container network.
+When the `default` user has no password and you bind `--host` to a non-loopback address, protected mode refuses remote connections on RESP, gRPC, and metrics listeners. Set `--requirepass-file` (or a password in `--aclfile`), bind to `127.0.0.1`, or pass `--protected-mode no` (`EMBER_PROTECTED_MODE=no`) on a private container network.
 
 ### Single database
 
-Ember has one database (`db0`) and does not support `SELECT`, `MOVE`, or `SWAPDB`. If you used Redis numbered databases for isolation, switch to key prefixes or separate Ember instances.
+Only one database (`db0`) exists, so `SELECT`, `MOVE`, and `SWAPDB` are unsupported. If you used Redis numbered databases for isolation, switch to key prefixes or separate instances.
 
 ### Built-in Prometheus metrics
 
-Ember serves `/metrics` and `/health` directly when `--metrics-port` is set, without requiring an external `redis_exporter` sidecar.
+Setting `--metrics-port` serves `/metrics` and `/health` directly from `ember-server`, so you do not need an external `redis_exporter` sidecar.
 
 ## Migration steps
 
@@ -183,7 +183,9 @@ EMBER_METRICS_PORT=9100
 
 For cache workloads, the simplest path is to start Ember empty and let the application warm it up.
 
-Ember does not import Redis RDB files directly. If you need to pre-populate persistent keys from Redis, write a short migration script using your language's Redis client that iterates keys with `SCAN`, inspects each key's `TYPE` and `PTTL`, reads its value with the type-appropriate command (`GET`, `HGETALL`, `LRANGE`, `SMEMBERS`, `ZRANGE WITHSCORES`), and writes it to Ember with the remaining TTL.
+Ember does not import Redis RDB files directly.
+
+To pre-populate persistent keys from Redis, write a short migration script with your language's Redis client: iterate keys with `SCAN`, inspect each key's `TYPE` and `PTTL`, read the value with the matching command (`GET`, `HGETALL`, `LRANGE`, `SMEMBERS`, `ZRANGE WITHSCORES`), and write it to Ember with its remaining TTL.
 
 ### 4. Start Ember
 

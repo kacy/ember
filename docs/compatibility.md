@@ -60,11 +60,11 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | `OBJECT ENCODING` | ✓ | |
 | `OBJECT REFCOUNT` | ✓ | |
 | `WAIT` | ✓ | Waits for replica acknowledgements (capped at 300s) |
-| `RESTORE` | ~ | Used by cluster `MIGRATE` |
+| `RESTORE` | ✓ | Restores binary payloads from `DUMP` or cluster `MIGRATE` |
 | `MOVE` | ✗ | Single database only |
 | `SELECT` | ✗ | Single database only |
 | `SWAPDB` | ✗ | Single database only |
-| `DUMP` | ✗ | Not implemented |
+| `DUMP` | ✓ | Serializes a key in Ember's binary payload format for `RESTORE` and `MIGRATE` |
 
 ## Lists
 
@@ -241,7 +241,7 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `COMMAND LIST` | ✓ | |
 | `COMMAND GETKEYS` | ~ | Returns empty array |
 | `MEMORY USAGE` | ✓ | Estimated key memory in bytes; `SAMPLES` option accepted and ignored |
-| `SAVE` | ✗ | Use `BGSAVE` instead |
+| `SAVE` | ✓ | Synchronous per-shard snapshot; prefer `BGSAVE` in production |
 | `SHUTDOWN` | ✗ | Send `SIGTERM` to `ember-server` |
 | `DEBUG` | ✗ | Not implemented |
 | `CONFIG RESETSTAT` | ✗ | Not implemented |
@@ -253,8 +253,8 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `MEMORY STATS` | ✗ | Not implemented |
 | `MEMORY DOCTOR` | ✗ | Not implemented |
 | `RESET` | ✗ | Not implemented |
-| `REPLICAOF` | ✗ | Use `CLUSTER REPLICATE` instead |
-| `SLAVEOF` | ✗ | Use `CLUSTER REPLICATE` instead |
+| `REPLICAOF` | ✓ | Stream from `host port`, or `REPLICAOF NO ONE` to promote |
+| `SLAVEOF` | ✓ | Alias for `REPLICAOF` |
 | `PSYNC` | ✗ | Internal replication protocol |
 
 ## Transactions
@@ -296,7 +296,7 @@ See [production-checklist.md](production-checklist.md#7-clustering) for setup an
 | `CLUSTER COUNTKEYSINSLOT` | ✓ | |
 | `CLUSTER GETKEYSINSLOT` | ✓ | |
 | `MIGRATE` | ✓ | Cluster mode only; targets known cluster nodes |
-| `RESTORE` | ~ | Used by `MIGRATE` |
+| `RESTORE` | ✓ | Restores payloads from `DUMP` or `MIGRATE` |
 | `ASKING` | ✓ | Allows access to importing slots during migration |
 | `CLUSTER SLAVES` | ✗ | Not implemented |
 | `CLUSTER RESET` | ✗ | Not implemented |

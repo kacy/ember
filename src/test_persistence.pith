@@ -1,4 +1,4 @@
-# Integration tests mirroring Rust `tests/integration/src/persistence.rs`.
+# Integration tests for snapshots, AOF replay, background saves, and encryption at rest.
 #
 # Covers plaintext & AES-256-GCM snapshot/AOF recovery, concurrent mutations
 # during BGSAVE and BGREWRITEAOF, concurrent FLUSHDB + post-flush writes,

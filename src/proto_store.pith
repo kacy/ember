@@ -11,7 +11,7 @@ import std.bytes as bytes
 import std.protobuf as pb
 from std.protobuf import Reader, Writer
 
-# Limits matching Rust Ember's `crates/ember-core/src/schema.rs`.
+# Defensive bounds preventing oversized schemas or deeply nested field paths from exhausting memory.
 pub MAX_DESCRIPTOR_BYTES := 10485760
 pub MAX_TOTAL_DESCRIPTOR_BYTES := 134217728
 pub MAX_PROTO_VALUE_BYTES := 67108864

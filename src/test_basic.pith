@@ -1,4 +1,4 @@
-# Integration tests mirroring Rust `tests/integration/src/basic_operations.rs`.
+# Integration tests for strings, expiry, keyspace commands, transactions, and RESP3 framing.
 #
 # Covers core Strings, Expiry/TTL, Multi-key atomicity, Keyspace utilities,
 # Transactions (MULTI/EXEC/WATCH), Protocol framing (inline, deep pipeline,
@@ -294,10 +294,9 @@ test "observability and clients: CLIENT ID/NAME/LIST/KILL, SLOWLOG, CONFIG GET/S
     defer srv.stop()
     c1 := srv.connect()!
     defer c1.close()
+    id1 := h.req_int(c1, ["CLIENT", "ID"])!
     c2 := srv.connect()!
     defer c2.close()
-
-    id1 := h.req_int(c1, ["CLIENT", "ID"])!
     id2 := h.req_int(c2, ["CLIENT", "ID"])!
     assert(id1 > 0 and id2 > id1)
     h.assert_null(c1, ["CLIENT", "GETNAME"])!

@@ -1,11 +1,12 @@
 # AES-256-GCM encryption at rest with per-file HKDF-SHA256 subkeys.
 #
-# Wire-compatible with Rust Ember (`crates/ember-persistence/src/encryption.rs`):
+# Key derivation and per-frame envelope:
 # - Master keys accept 32 raw bytes or 64 hex chars (rejecting files > 4096 bytes
 #   or readable/writable by group/others via `mode & 0o077 != 0`).
 # - Each file gets a random 16-byte salt; its subkey is derived via HKDF-SHA256
 #   with info `b"ember file key" || bound_header`, binding magic, version, flags,
-#   and (for v7 AOFs) shard_id into the key.
+#   and (for v7 AOFs) shard_id into the key so frames cannot be transplanted
+#   between files or shards.
 # - Each record frame is encrypted with a fresh random 12-byte nonce and 8-byte
 #   little-endian frame position AAD, producing `[nonce: 12B][ciphertext][tag: 16B]`.
 
@@ -43,7 +44,7 @@ pub REKEY_THRESHOLD_FRAMES := 536870912
 # Random OS CSPRNG batch size for AES-GCM nonces (341 x 12 bytes = 4092 bytes).
 NONCE_POOL_BYTES := 4092
 
-# HKDF domain separation prefix matching Rust Ember byte-for-byte.
+# HKDF domain separation prefix mixed with the bound file header.
 FILE_KEY_DOMAIN := "ember file key"
 
 fn hex_nibble(b: Int) -> Int:

@@ -13,7 +13,7 @@
 
 # Ember
 
-A low-latency, memory-safe distributed cache written in [Pith](https://pithlang.org). Ember speaks RESP3, works with `redis-cli` and existing Redis client libraries, and ships with built-in HTTP/2 gRPC, SIMD HNSW vector search, protobuf storage, and AES-256-GCM encryption at rest in a single binary with zero `unsafe` blocks.
+Ember is a low-latency, memory-safe cache written in [Pith](https://pithlang.org). It speaks RESP3 on port `6379`, works with `redis-cli` and existing Redis client libraries, and compiles HTTP/2 gRPC, SIMD HNSW vector search, protobuf storage, and AES-256-GCM encryption at rest into a single binary with zero `unsafe` blocks.
 
 ## Overview
 
@@ -32,16 +32,16 @@ A low-latency, memory-safe distributed cache written in [Pith](https://pithlang.
 
 ### Engine, durability, and security
 
-Ember runs a sharded, M:N green-task engine with compile-time guarded per-shard locks (`guard`/`locked`/`holding`), zero `unsafe` blocks across the entire codebase, pipelined batch dispatch, lazy and active key expiration, per-shard memory tracking with approximate `allkeys-lru` eviction, and graceful shutdown draining on `SIGINT`/`SIGTERM`.
+Ember runs a sharded engine on Pith's M:N green-task scheduler, with compile-time guarded per-shard locks (`guard`/`locked`/`holding`) and zero `unsafe` blocks. It supports pipelined batch dispatch, lazy and active key expiration, per-shard memory accounting with approximate `allkeys-lru` eviction, and graceful shutdown draining on `SIGINT`/`SIGTERM`.
 
-Persistence writes per-shard append-only logs (AOF v6/v7) and point-in-time snapshots (`BGSAVE`, `BGREWRITEAOF`, and `--save-interval`) with hardware CRC32 checksums, atomic file commits (`fsync` + rename + directory sync), parallel recovery on startup, and built-in AES-256-GCM encryption at rest (`--encryption-key-file`) backed by `SecretBytes` zeroize-on-drop key storage.
+Persistence writes per-shard append-only logs (AOF v6/v7) and point-in-time snapshots (`BGSAVE`, `BGREWRITEAOF`, and `--save-interval`) with hardware CRC32 checksums and atomic file commits (`fsync`, atomic rename, and directory sync). Recovery runs across shards at startup, and AES-256-GCM encryption at rest (`--encryption-key-file`) stores master keys in zeroize-on-drop `SecretBytes`.
 
-Everything is compiled into a single `~8.6 MB` binary with no compile-time feature flags:
+Everything compiles into one `~8.6 MB` binary with no compile-time feature flags:
 
-- Cluster mode (`--cluster-enabled`): 16,384 CRC16 hash slots, SWIM gossip over UDP with HMAC-SHA256 authentication, epoch-based failover, replication protocol v5, and live slot migration (`MIGRATE`/`RESTORE`/`ASKING`).
-- Security & observability: `--requirepass` / `--requirepass-file`, `--aclfile`, protected mode on public binds, TLS 1.3 and mTLS (`--tls-port`), and Prometheus `/metrics` + `/health` (`--metrics-port`).
-- Built-in extensions: pure-Pith SIMD HNSW vector similarity search (`VADD`, `VADD_BATCH`, `VSIM`, ...), schema-validated protobuf storage (`--protobuf`, `PROTO.*`), and a native HTTP/2 gRPC server (`--grpc-port 6380`) with official Go, Python, and TypeScript SDKs covering all 130 RPCs, bidirectional streaming `Pipeline`, typed errors, and channel pooling.
-- `ember-cli`: interactive REPL with autocomplete and help, `doctor` health check, `watch`, cluster subcommands, and a multi-client pipelined `benchmark` tool.
+- **Cluster mode (`--cluster-enabled`):** 16,384 CRC16 hash slots, SWIM gossip over UDP with HMAC-SHA256 authentication, epoch-based failover, replication protocol v5, and live slot migration (`MIGRATE`/`RESTORE`/`ASKING`).
+- **Security and observability:** `--requirepass` / `--requirepass-file`, `--aclfile`, protected mode on public binds, TLS 1.3 and mTLS (`--tls-port`), and Prometheus `/metrics` plus `/health` (`--metrics-port`).
+- **Built-in extensions:** pure-Pith SIMD HNSW vector search (`VADD`, `VADD_BATCH`, `VSIM`, `VREM`, `VGET`, `VCARD`, `VDIM`, `VINFO`), schema-validated protobuf storage (`--protobuf`, `PROTO.*`), and a native HTTP/2 gRPC server (`--grpc-port 6380`) with Go, Python, and TypeScript SDKs covering all 130 RPCs, bidirectional `Pipeline`, typed errors, and channel pooling.
+- **`ember-cli`:** interactive REPL with autocomplete and help, `doctor` diagnostics, key `watch`, cluster subcommands, and a multi-client pipelined `benchmark` tool.
 
 ## Quickest start
 
@@ -120,7 +120,7 @@ cd ember
 make release
 ```
 
-This compiles both `./bin/ember-server` and `./bin/ember-cli` in ~5–8 seconds with LLVM optimizations (`PITH_CPU=native` by default; pass `PITH_CPU=generic` for portable binaries).
+This compiles both `./bin/ember-server` and `./bin/ember-cli` in about 5 to 8 seconds with LLVM optimizations (`PITH_CPU=native` by default; pass `PITH_CPU=generic` for portable binaries).
 
 ## Quickstart
 
@@ -319,7 +319,7 @@ Field-level operations decode, mutate, and re-encode on the server, so clients d
 
 ## Vector similarity search
 
-Ember includes a built-in pure-Pith SIMD HNSW index (`std.math.simd` AVX-512F / AVX2+FMA / SSE2 / NEON) for approximate nearest neighbor search in recommendation systems, semantic search, and RAG pipelines — no extra build flags required.
+Ember includes a pure-Pith SIMD HNSW index (`std.math.simd` AVX-512F / AVX2+FMA / SSE2 / NEON) for approximate nearest neighbor search in recommendation systems, semantic search, and RAG pipelines. It compiles into every binary with no extra build flags.
 
 | Command | Description |
 |---------|-------------|
@@ -404,8 +404,8 @@ Runtime changes via `CONFIG SET` apply immediately in memory (`maxmemory`, `maxm
 | `--cluster-announce-ip` | `EMBER_CLUSTER_ANNOUNCE_IP` | none | IP address advertised to cluster peers |
 | `--repl-port` | `EMBER_REPL_PORT` | `0` | Standalone replication server TCP port (`0` = off unless cluster) |
 | `--replicaof` | `EMBER_REPLICAOF` | none | Replicate from primary at `host:port` |
-| `--healthcheck` | — | `false` | Probe local server with `PING` and exit `0` if healthy |
-| `--version` / `-V` | — | — | Print version and exit |
+| `--healthcheck` | - | `false` | Probe local server with `PING` and exit `0` if healthy |
+| `--version` / `-V` | - | - | Print version and exit |
 
 ## Build and development
 
@@ -485,15 +485,15 @@ Tested sequentially on a quiet AMD Ryzen 9 9950X (16 cores / 32 threads, Linux 7
 | GET (`memtier_benchmark`, 48c, 5s) | **2.76x faster** (`7.89M` vs `2.86M`, `0.17ms` vs `0.42ms` p99) | **2.07x faster** (`7.89M` vs `3.82M`, `0.17ms` vs `0.50ms` p99) |
 | SET / GET (`ember-cli`, 50c, 16 shards) | **3.71x / 3.65x faster** (`7.74M / 8.30M`) | **1.87x / 1.80x faster** (`4.13M / 4.60M`) |
 
-Take these comparisons with honest caveats: Ember is a narrower, focused project compared to Redis and Dragonfly, which have years of operational history, broader command sets, and substantially lower per-key RAM footprints (Dragonfly's Dashtable and Redis's single-threaded encodings use 1.7x–4.5x less memory per item). Dragonfly also leads `ZADD` (`4.17M` vs `3.27M`), and pgvector/ChromaDB/Qdrant lead parts of the vector benchmark. See [bench/README.md](bench/README.md) for the complete breakdown.
+Ember is narrower than Redis and Dragonfly, which have years of production history, broader command sets, and lower per-key RAM footprints (Dragonfly's Dashtable and Redis's single-threaded encodings use 1.7x to 4.5x less memory per item). Dragonfly also leads `ZADD` (`4.17M` vs `3.27M`), and pgvector, ChromaDB, and Qdrant lead parts of the vector benchmark. See [bench/README.md](bench/README.md) for the complete breakdown.
 
-Summary from the quiet-host benchmark suite:
+Highlights from the quiet-host benchmark suite:
 
-- Throughput and latency: leads both Redis and Dragonfly on all 8 steady-state `memtier_benchmark` workloads on both ops/s and p99 latency (`7.14M` SET/s, `7.89M` GET/s, `8.03M` mixed 1:10/s at P=16 with `0.17–0.18ms` p99; `999k` SET/s and `1.05M` GET/s at P=1 with `0.09ms` p99). Scales monotonically up to `7.96M` SET/s and `8.61M` GET/s (`12µs`/`9µs` p99) at 64 shards (P=16), and reaches `17.45M` SET/s / `20.41M` GET/s at 64 shards (P=256).
-- Data types, transactions, and connection storms: `5.41M–7.37M` ops/s across `LPUSH`, `SADD`, `HSET`, and `HGET` at P=16 (`3.4x–4.3x` Redis, beating Dragonfly on 6/7 types; `ZADD` `3.27M` = `5.3x` Redis); `634k` `MULTI/SET/EXEC`/s at P=1 (`1.57x` Redis, edging out Dragonfly's `626k`); sustains `7.63M` SET/s at 1,000 concurrent connections.
-- Persistence and encryption: `6.11M` SET/s with plaintext AOF `everysec` and `5.28M` SET/s with AES-256-GCM encrypted AOF on NVMe (`4.90x` Redis plaintext AOF, with ~0% overhead at P=1).
-- Vector similarity (100k x 128-dim, cosine, k=10, M=16, ef=64): pure-Pith SIMD HNSW reaches `1,538` queries/sec (`0.86ms` p99, gRPC) and `1,482` qps (RESP) in `183–185 MB` RSS — faster than ChromaDB (`1,291` qps, `1.12ms` p99) and Qdrant (`671` qps, `1.95ms` p99, `1.11 GB` RAM), while pgvector leads single-key query (`2,000` qps, `0.68ms` p99) and Qdrant/ChromaDB lead bulk insert.
-- Memory: `250 B/key` strings (`271 B` RSS Δ), `246 B/key` 5-field hashes, `152 B/member` sorted sets (Redis: `147 / 131 / 97 B`; Dragonfly: `48 / 64 / 54 B`).
+- **Throughput and latency:** Leads both Redis and Dragonfly across all 8 steady-state `memtier_benchmark` workloads on ops/s and p99 latency (`7.14M` SET/s, `7.89M` GET/s, `8.03M` mixed 1:10/s at P=16 with `0.17ms` to `0.18ms` p99; `999k` SET/s and `1.05M` GET/s at P=1 with `0.09ms` p99). Throughput scales monotonically up to `7.96M` SET/s and `8.61M` GET/s (`12µs`/`9µs` p99) at 64 shards (P=16), and reaches `17.45M` SET/s and `20.41M` GET/s at 64 shards (P=256).
+- **Data types, transactions, and connection storms:** Sustains `5.41M` to `7.37M` ops/s across `LPUSH`, `SADD`, `HSET`, and `HGET` at P=16 (`3.4x` to `4.3x` Redis, ahead of Dragonfly on 6/7 types; `ZADD` `3.27M` = `5.3x` Redis). Runs `634k` `MULTI/SET/EXEC`/s at P=1 (`1.57x` Redis, edging out Dragonfly's `626k`) and sustains `7.63M` SET/s at 1,000 concurrent connections.
+- **Persistence and encryption:** Reaches `6.11M` SET/s with plaintext AOF `everysec` and `5.28M` SET/s with AES-256-GCM encrypted AOF on NVMe (`4.90x` Redis plaintext AOF, with ~0% overhead at P=1).
+- **Vector similarity (100k x 128-dim, cosine, k=10, M=16, ef=64):** Pure-Pith SIMD HNSW reaches `1,538` queries/sec (`0.86ms` p99, gRPC) and `1,482` qps (RESP) in `183` to `185 MB` RSS, faster than ChromaDB (`1,291` qps, `1.12ms` p99) and Qdrant (`671` qps, `1.95ms` p99, `1.11 GB` RAM). pgvector leads single-key query (`2,000` qps, `0.68ms` p99), while Qdrant and ChromaDB lead bulk insert.
+- **Memory:** Uses `250 B/key` for strings (`271 B` RSS delta), `246 B/key` for 5-field hashes, and `152 B/member` for sorted sets (Redis: `147 / 131 / 97 B`; Dragonfly: `48 / 64 / 54 B`).
 
 ```bash
 ./bench/bench-quick.sh       # quick sanity check
@@ -528,7 +528,9 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for vulnerability reporting, memory-safety guarantees, deployment hardening, and encryption key management. Use `--requirepass` / `--requirepass-file` or `--aclfile` for authentication. Protected mode is active by default when the `default` user has no password on public binds, rejecting remote connections. For encryption at rest, back up your `--encryption-key-file` separately from your data directory; key loss means data loss.
+See [SECURITY.md](SECURITY.md) for vulnerability reporting, memory-safety guarantees, deployment hardening, and encryption key management. Configure authentication with `--requirepass-file` or `--aclfile` before exposing Ember beyond loopback; protected mode rejects remote connections on public binds when the `default` user has no password.
+
+**Important:** If you enable encryption at rest, back up your `--encryption-key-file` separately from `--data-dir`. Losing the key means losing the data.
 
 ## License
 

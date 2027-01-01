@@ -21,7 +21,7 @@ from persist_format import AofRecord, FrameCodec, ReadFrameOutcome, SnapEntry, S
 from std.bytes import ByteBuffer
 from std.io import FileStream
 
-# Configurable AOF durability policy (matching Redis / Rust Ember `appendfsync`).
+# Configurable AOF durability policy (`appendfsync`).
 pub enum FsyncPolicy:
     Always
     EverySec
@@ -71,7 +71,8 @@ pub fn aof_path(data_dir: String, shard_id: Int) -> String:
 pub fn snap_path(data_dir: String, shard_id: Int) -> String:
     return path.join(data_dir, "shard-{shard_id}.snap")
 
-# Path to the exclusive data-directory lock file (matching Rust Ember's `.lock`).
+# Path to the exclusive advisory lock file (`data-dir/.lock`) that prevents two
+# server processes from opening the same persistence directory at once.
 pub fn lock_path(data_dir: String) -> String:
     return path.join(data_dir, ".lock")
 

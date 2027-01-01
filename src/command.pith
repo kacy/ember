@@ -1,4 +1,4 @@
-# Typed command AST and decoder for Phase 1–4 Ember commands (135+ commands).
+# Typed command AST and decoder for all supported Ember commands.
 #
 # Decodes parsed RESP arrays into strongly typed commands with Redis-compatible
 # arity checks, option validation, case-insensitive keyword matching, and ACL
@@ -194,7 +194,7 @@ pub enum Command:
     ConfigGet(String)
     ConfigSet(String, String)
     Time
-    # Cluster & Replication (Phase 5)
+    # Cluster & Replication
     ClusterInfo
     ClusterNodes
     ClusterSlots
@@ -223,7 +223,7 @@ pub enum Command:
     Role
     ReadOnly
     ReadWrite
-    # Vector Search (Phase 6)
+    # Vector Search
     VAdd(Bytes, Bytes, List[Float], Int, Int, Int, Int)
     VAddBatch(Bytes, List[Bytes], List[List[Float]], Int, Int, Int, Int)
     VSim(Bytes, List[Float], Int, Int, Bool)
@@ -232,7 +232,7 @@ pub enum Command:
     VCard(Bytes)
     VDim(Bytes)
     VInfo(Bytes)
-    # Protobuf Values (Phase 6)
+    # Protobuf Values
     ProtoRegister(String, Bytes)
     ProtoSchemas
     ProtoDescribe(String)
@@ -1612,45 +1612,8 @@ fn parse_proto_command(name: String, items: List[Frame]) -> Command?!:
         return Command.ProtoFind(cursor, fpath, fval, cnt, pat, tf)
     return none
 
-# Decode a parsed RESP array frame into a validated typed `Command`.
-pub fn parse_command(frame: Frame) -> Command!:
-    items := match frame:
-        Frame.Array(xs) => xs
-        _ => fail "ERR protocol error: expected array"
-    if items.is_empty():
-        fail "ERR empty command"
-    name := frame_keyword(items[0])!
+fn parse_string_command(name: String, items: List[Frame]) -> Command?!:
     argc := items.len()
-
-    # Fast dispatch by command family.
-    if let cmd = parse_list_command(name, items)!:
-        return cmd
-    if let cmd = parse_hash_command(name, items)!:
-        return cmd
-    if let cmd = parse_set_command(name, items)!:
-        return cmd
-    if let cmd = parse_zset_command(name, items)!:
-        return cmd
-    if let cmd = parse_vector_command(name, items)!:
-        return cmd
-    if let cmd = parse_proto_command(name, items)!:
-        return cmd
-
-    # HyperLogLog
-    if name == "PFADD":
-        if argc < 2:
-            fail wrong_arity("pfadd")
-        return Command.PfAdd(frame_bytes(items[1])!, collect_bytes(items, 2)!)
-    if name == "PFCOUNT":
-        if argc < 2:
-            fail wrong_arity("pfcount")
-        return Command.PfCount(collect_bytes(items, 1)!)
-    if name == "PFMERGE":
-        if argc < 2:
-            fail wrong_arity("pfmerge")
-        return Command.PfMerge(frame_bytes(items[1])!, collect_bytes(items, 2)!)
-
-    # Strings & Bitmaps
     if name == "GET":
         if argc != 2:
             fail wrong_arity("get")
@@ -1740,8 +1703,22 @@ pub fn parse_command(frame: Frame) -> Command!:
         return parse_bitpos(items)!
     if name == "BITOP":
         return parse_bitop(items)!
+    if name == "PFADD":
+        if argc < 2:
+            fail wrong_arity("pfadd")
+        return Command.PfAdd(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "PFCOUNT":
+        if argc < 2:
+            fail wrong_arity("pfcount")
+        return Command.PfCount(collect_bytes(items, 1)!)
+    if name == "PFMERGE":
+        if argc < 2:
+            fail wrong_arity("pfmerge")
+        return Command.PfMerge(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    return none
 
-    # Keyspace & Expiry
+fn parse_keyspace_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
     if name == "DEL":
         if argc < 2:
             fail wrong_arity("del")
@@ -1834,8 +1811,10 @@ pub fn parse_command(frame: Frame) -> Command!:
         return Command.ObjectEncoding(frame_bytes(items[2])!)
     if name == "SORT":
         return parse_sort(items)!
+    return none
 
-    # Connection & Server
+fn parse_server_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
     if name == "PING":
         if argc == 1:
             return Command.Ping(none)
@@ -1888,7 +1867,6 @@ pub fn parse_command(frame: Frame) -> Command!:
         return Command.Time
     if name == "QUIT":
         return Command.Quit
-    # Pub/Sub
     if name == "SUBSCRIBE":
         if argc < 2:
             fail wrong_arity("subscribe")
@@ -1907,7 +1885,28 @@ pub fn parse_command(frame: Frame) -> Command!:
         return Command.Publish(frame_bytes(items[1])!, frame_bytes(items[2])!)
     if name == "PUBSUB":
         return parse_pubsub_cmd(items)!
-    # Transactions
+    if name == "AUTH":
+        if argc == 2:
+            return Command.Auth(none, frame_text(items[1])!)
+        if argc == 3:
+            return Command.Auth(frame_text(items[1])!, frame_text(items[2])!)
+        fail wrong_arity("auth")
+    if name == "ACL":
+        return parse_acl_cmd(items)!
+    if name == "SLOWLOG":
+        return parse_slowlog_cmd(items)!
+    if name == "MONITOR":
+        if argc != 1:
+            fail wrong_arity("monitor")
+        return Command.Monitor
+    if name == "CLIENT":
+        return parse_client_cmd(items)!
+    if name == "CONFIG":
+        return parse_config_cmd(items)!
+    return none
+
+fn parse_tx_and_blocking_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
     if name == "MULTI":
         if argc != 1:
             fail wrong_arity("multi")
@@ -1928,7 +1927,6 @@ pub fn parse_command(frame: Frame) -> Command!:
         if argc != 1:
             fail wrong_arity("unwatch")
         return Command.Unwatch
-    # Blocking pops
     if name == "BLPOP":
         (keys, tms) := parse_bpop_args(items, "blpop")!
         return Command.BLPop(keys, tms)
@@ -1941,27 +1939,10 @@ pub fn parse_command(frame: Frame) -> Command!:
     if name == "BZPOPMAX":
         (keys, tms) := parse_bpop_args(items, "bzpopmax")!
         return Command.BZPopMax(keys, tms)
-    # Auth & ACL
-    if name == "AUTH":
-        if argc == 2:
-            return Command.Auth(none, frame_text(items[1])!)
-        if argc == 3:
-            return Command.Auth(frame_text(items[1])!, frame_text(items[2])!)
-        fail wrong_arity("auth")
-    if name == "ACL":
-        return parse_acl_cmd(items)!
-    # Observability, Clients & Config
-    if name == "SLOWLOG":
-        return parse_slowlog_cmd(items)!
-    if name == "MONITOR":
-        if argc != 1:
-            fail wrong_arity("monitor")
-        return Command.Monitor
-    if name == "CLIENT":
-        return parse_client_cmd(items)!
-    if name == "CONFIG":
-        return parse_config_cmd(items)!
-    # Cluster & Replication
+    return none
+
+fn parse_cluster_and_repl_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
     if name == "CLUSTER":
         return parse_cluster_cmd(items)!
     if name == "ASKING":
@@ -1998,6 +1979,40 @@ pub fn parse_command(frame: Frame) -> Command!:
         if argc != 1:
             fail wrong_arity("readwrite")
         return Command.ReadWrite
+    return none
+
+# Decode a parsed RESP array frame into a validated typed `Command`.
+pub fn parse_command(frame: Frame) -> Command!:
+    items := match frame:
+        Frame.Array(xs) => xs
+        _ => fail "ERR protocol error: expected array"
+    if items.is_empty():
+        fail "ERR empty command"
+    name := frame_keyword(items[0])!
+
+    # Check the most frequent families first to keep slow-path dispatch cheap.
+    if let cmd = parse_string_command(name, items)!:
+        return cmd
+    if let cmd = parse_keyspace_command(name, items)!:
+        return cmd
+    if let cmd = parse_list_command(name, items)!:
+        return cmd
+    if let cmd = parse_hash_command(name, items)!:
+        return cmd
+    if let cmd = parse_set_command(name, items)!:
+        return cmd
+    if let cmd = parse_zset_command(name, items)!:
+        return cmd
+    if let cmd = parse_server_command(name, items)!:
+        return cmd
+    if let cmd = parse_tx_and_blocking_command(name, items)!:
+        return cmd
+    if let cmd = parse_cluster_and_repl_command(name, items)!:
+        return cmd
+    if let cmd = parse_vector_command(name, items)!:
+        return cmd
+    if let cmd = parse_proto_command(name, items)!:
+        return cmd
     fail "ERR unknown command '{name}'"
 
 # Extract string argument list from a parsed RESP request frame (for SLOWLOG/MONITOR).

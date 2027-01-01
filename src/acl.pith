@@ -1,6 +1,6 @@
 # Per-user Access Control List (ACL) and authentication (`AUTH`, `ACL *`).
 #
-# Matches Redis and Rust Ember ACL semantics:
+# Redis-compatible ACL rules and authentication:
 # - SHA-256 hashed passwords compared in constant time via `std.crypto.subtle.equal`.
 # - Ordered command rules (`+cmd`, `-cmd`, `+@cat`, `-@cat`, `allcommands`, `nocommands`).
 # - Glob key patterns (`~pattern`, `allkeys`, `resetkeys`) and Pub/Sub channel patterns
@@ -17,7 +17,7 @@ import std.hash as hash
 import std.os.path as path
 import std.time as time
 
-# Command category bitmask flags (18 categories matching Rust Ember).
+# Command category bitmask flags (18 categories).
 pub CAT_ADMIN := 1
 pub CAT_CLUSTER := 2
 pub CAT_CONNECTION := 4

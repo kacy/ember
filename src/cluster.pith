@@ -34,7 +34,7 @@ GOSSIP_TICK_MS := 200
 # Duration a `CLUSTER FORGET` node stays banned from re-entering via gossip (60 s).
 FORGET_BAN_MS := 60000
 
-# Upper bound on tracked cluster nodes (matches Rust Ember `MAX_CLUSTER_NODES`).
+# Upper bound on tracked cluster nodes to cap gossip state memory.
 MAX_CLUSTER_NODES := 1024
 
 # Maximum accepted configuration epoch (leaves huge headroom against overflow).
@@ -1019,7 +1019,7 @@ impl ClusterCoordinator:
                 if owner_id.is_empty() or (owner_id == local_replicates and client_readonly):
                     return SlotCheck.Local
                 if owner_id == local_replicates:
-                    # Also serve local reads on replicas directly (matching Rust Ember).
+                    # Serve local reads directly on replicas without requiring `READONLY`.
                     return SlotCheck.Local
                 if let onode = self.nodes.get(owner_id):
                     if not onode.is_replica:

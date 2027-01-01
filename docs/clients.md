@@ -14,11 +14,11 @@ Ember supports two ways to connect:
 
 ## Official Ember gRPC SDKs
 
-All three official SDKs talk to Ember's built-in HTTP/2 gRPC listener (`--grpc-port 6380`) and implement all 130 `ember.v1.EmberCache` RPCs, bidirectional streaming `Pipeline`, typed errors, TLS/mTLS, ACL username/password auth, and round-robin channel pooling.
+All three official SDKs connect to Ember's built-in HTTP/2 gRPC listener (`--grpc-port 6380`). Each implements all 130 `ember.v1.EmberCache` RPCs, bidirectional streaming `Pipeline`, typed errors, TLS and mTLS, ACL authentication, and round-robin channel pooling.
 
 ### Go (`ember-go`, gRPC)
 
-`ember-go` exposes `*ember.Error` with sentinel values (`ErrWrongType`, `ErrAuth`, `ErrPermissionDenied`, `ErrOutOfMemory`, compatible with `errors.Is`, `errors.As`, and `grpc/status.FromError`) and lock-free round-robin channel pooling via `ember.DialPool`. See [clients/ember-go/README.md](../clients/ember-go/README.md) for full examples.
+`ember-go` returns `*ember.Error` with sentinel values (`ErrWrongType`, `ErrAuth`, `ErrPermissionDenied`, `ErrOutOfMemory`) compatible with `errors.Is`, `errors.As`, and `grpc/status.FromError`. For concurrent callers, `ember.DialPool` spreads requests across `N` independent gRPC channels. See [clients/ember-go/README.md](../clients/ember-go/README.md) for full examples.
 
 ```bash
 go get github.com/kacy/ember-go
@@ -58,7 +58,7 @@ Pass `ember.WithPassword("secret")`, `ember.WithUsername("alice")`, and `ember.W
 
 ### Python (`ember-py`, gRPC)
 
-`ember-py` raises typed `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`) and provides thread-safe round-robin channel pooling via `EmberPool`. See [clients/ember-py/README.md](../clients/ember-py/README.md) for full examples.
+`ember-py` raises typed `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`). `EmberPool` provides thread-safe round-robin channel pooling across multiple gRPC channels. See [clients/ember-py/README.md](../clients/ember-py/README.md) for full examples.
 
 ```bash
 pip install ember-py
@@ -76,7 +76,7 @@ Pass `password="secret"`, `username="alice"`, and `tls=True` (or `root_certifica
 
 ### TypeScript and Node.js (`emberdb`, gRPC)
 
-`ember-ts` is published on npm as `emberdb` and provides typed `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`) and round-robin channel pooling via `EmberPool`. See [clients/ember-ts/README.md](../clients/ember-ts/README.md) for full examples.
+`ember-ts` is published on npm as `emberdb` and exposes typed `EmberError` subclasses (`WrongTypeError`, `AuthError`, `AclError`, `OutOfMemoryError`, `InvalidArgumentError`, `UnavailableError`, `TimeoutError`). Use `EmberPool` for round-robin channel pooling across concurrent calls. See [clients/ember-ts/README.md](../clients/ember-ts/README.md) for full examples.
 
 ```bash
 npm install emberdb

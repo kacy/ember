@@ -6,9 +6,9 @@ Common operational problems and how to diagnose or resolve them.
 
 ### "DENIED: protected mode is enabled"
 
-Ember enables protected mode when the `default` user has no password and the server binds to a non-loopback address such as `0.0.0.0`. In that state, RESP, gRPC, and metrics listeners only accept loopback connections so an unauthenticated instance is not exposed on a public interface by accident.
+Ember turns on protected mode when the `default` user has no password and the server binds to a non-loopback address such as `0.0.0.0`. In that state, RESP, gRPC, and metrics listeners accept loopback connections only so an unauthenticated instance is not exposed publicly by accident.
 
-To fix this, give the `default` user a password via `--requirepass-file` (or in your `--aclfile`), or bind to `127.0.0.1`. On a private container network where clients connect over the container bridge, set `--protected-mode no` (or `EMBER_PROTECTED_MODE=no`). The Docker Compose quickstart and Helm chart set this by default.
+Give the `default` user a password via `--requirepass-file` (or in `--aclfile`), or bind to `127.0.0.1`. On a private container network where clients connect across the container bridge, set `--protected-mode no` (`EMBER_PROTECTED_MODE=no`). The Docker Compose quickstart and Helm chart set this by default.
 
 ### Connection refused
 
@@ -53,7 +53,7 @@ Verify that clients connect to `--tls-port` for RESP over TLS or `--grpc-port` f
 
 ### "ERR OOM command not allowed when used memory > 'maxmemory'"
 
-Ember is rejecting writes because tracked memory reached the effective memory limit (90% of `--maxmemory`). You can raise `maxmemory` if the host has headroom, or switch `maxmemory-policy` to `allkeys-lru` so Ember evicts least-recently-used keys automatically (Ember supports `noeviction` and `allkeys-lru`).
+Ember is rejecting writes because tracked memory reached the effective limit (90% of `--maxmemory`). Raise `maxmemory` if the host has headroom, or switch `maxmemory-policy` to `allkeys-lru` so Ember evicts least-recently-used keys (Ember supports `noeviction` and `allkeys-lru`).
 
 Both settings can be changed live:
 
@@ -88,9 +88,9 @@ A rolling restart compacts heap memory immediately. Also verify host Transparent
 
 ### "ERR the aof can't be written"
 
-A shard failed to write or fsync its AOF, usually because the disk holding `--data-dir` is full. The shard rejects writes until a retry succeeds; reads continue to work. Free disk space on the volume (logs, old backups, etc.), or move `--data-dir` to a larger volume and restart.
+A shard failed to write or fsync its AOF, usually because the disk holding `--data-dir` is full. The shard rejects writes until a retry succeeds; reads still work. Free space on the volume or move `--data-dir` to a larger volume and restart.
 
-`BGSAVE` and `BGREWRITEAOF` run asynchronously in the background and write temporary snapshot files alongside existing data before atomically renaming them into place. Leave sufficient disk headroom, and check `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, and `aof_last_bgrewrite_status` in `INFO persistence` if a save fails or returns `ERR Background save already in progress`.
+`BGSAVE` and `BGREWRITEAOF` write temporary snapshot files beside existing data before atomically renaming them into place. Leave enough free disk space for a full copy, and check `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, and `aof_last_bgrewrite_status` in `INFO persistence` when a save fails or returns `ERR Background save already in progress`.
 
 ### Slow startup
 
@@ -139,7 +139,9 @@ Check three factors first:
 
 ### CPU not fully utilized
 
-Ember distributes keyspace operations across `--shards` independent shards on Pith's M:N green-task scheduler. If CPU usage stays low under load, verify that `--shards` matches the cores allocated to the process (especially inside containers with CPU limits), and confirm clients are generating concurrent or pipelined traffic by checking `instantaneous_ops_per_sec` and `total_commands_processed` in `INFO stats`, or `rate(ember_commands_total[1m])` on `/metrics`.
+Ember spreads keyspace work across `--shards` independent shards on Pith's M:N green-task scheduler. If CPU usage stays low under load, confirm `--shards` matches the cores allocated to the process (especially inside containers with CPU limits).
+
+Check `instantaneous_ops_per_sec` and `total_commands_processed` in `INFO stats`, or `rate(ember_commands_total[1m])` on `/metrics`, to verify clients are sending concurrent or pipelined traffic.
 
 ## Cluster issues
 
@@ -158,7 +160,7 @@ When bringing up a cluster:
 
 ### Split-brain
 
-If a network partition separates nodes, a replica can only win promotion with votes from a majority of all primaries (including the failed primary), so a minority partition cannot elect a new primary. A primary isolated from a majority rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` and serves reads only. Writes accepted before failure detection fired can still be lost when the majority promotes a replica.
+If a network partition splits the cluster, a replica can only win promotion with votes from a majority of all primaries (including the failed primary), so a minority partition cannot elect a new primary. A primary isolated from a majority rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` and serves reads only. Writes accepted before failure detection fired can still be lost when the majority promotes a replica.
 
 To recover:
 
@@ -166,7 +168,7 @@ To recover:
 2. Check `CLUSTER NODES` on each node until every node agrees on slot owners.
 3. Confirm `CLUSTER INFO` reports `cluster_state:ok`.
 
-If a primary is permanently lost and no replica can win an election, reassign its slots manually on the replacement node with `CLUSTER SETSLOT <slot> NODE <replacement-node-id>` (claiming them at a new config epoch), then run `CLUSTER FORGET <lost-node-id>` on every node. Do this only when the lost node will not return.
+If a primary is permanently lost and no replica can win an election, reassign its slots manually on the replacement node with `CLUSTER SETSLOT <slot> NODE <replacement-node-id>` (claiming them at a new config epoch). Then run `CLUSTER FORGET <lost-node-id>` on every node. Do this only when the lost node will not return.
 
 ### Slot migration stuck
 
