@@ -24,28 +24,8 @@ echo ""
 
 # --- build ---
 
-FEATURES="jemalloc"
-
-# add optional features if their deps are available
-[[ -d "crates/ember-server/src" ]] && FEATURES="$FEATURES,vector"
-
-# check for grpc feature support
-if grep -q 'grpc' crates/ember-server/Cargo.toml 2>/dev/null; then
-    FEATURES="$FEATURES,grpc"
-fi
-
-# check for protobuf feature support
-if grep -q 'protobuf' crates/ember-server/Cargo.toml 2>/dev/null; then
-    FEATURES="$FEATURES,protobuf"
-fi
-
-# check for encryption feature support
-if grep -q 'encryption' crates/ember-server/Cargo.toml 2>/dev/null; then
-    FEATURES="$FEATURES,encryption"
-fi
-
-echo "building ember-server with features: $FEATURES"
-cargo build --release -p ember-server --features "$FEATURES"
+echo "building ember-server and ember-cli (all features built in)..."
+make release
 echo ""
 
 # --- run benchmarks ---

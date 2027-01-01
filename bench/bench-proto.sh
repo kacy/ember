@@ -10,7 +10,7 @@
 #   bash bench/bench-proto.sh --quick    # 10k requests
 #
 # requirements:
-#   - ember built with: cargo build --release -p ember-server --features jemalloc,protobuf
+#   - ember built with: make release
 #   - protoc on PATH (for compiling the test schema)
 #   - python3 with redis-py
 #
@@ -22,7 +22,7 @@ set -euo pipefail
 
 EMBER_PORT="${EMBER_PORT:-6379}"
 REQUESTS="${BENCH_REQUESTS:-100000}"
-EMBER_BIN="${EMBER_BIN:-./target/release/ember-server}"
+EMBER_BIN="${EMBER_BIN:-./bin/ember-server}"
 RESULTS_DIR="bench/results"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 BENCH_SCRIPT="bench/bench-proto.py"
@@ -52,7 +52,7 @@ trap cleanup EXIT
 
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN" >&2
-    echo "build with: cargo build --release -p ember-server --features jemalloc,protobuf" >&2
+    echo "build with: make release" >&2
     exit 1
 fi
 

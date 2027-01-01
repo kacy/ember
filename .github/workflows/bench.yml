@@ -27,15 +27,11 @@ concurrency:
   group: bench-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
 jobs:
   benchmark:
     name: benchmark regression check
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     if: >-
       github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'benchmark')
@@ -44,9 +40,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - name: install pith
+        run: |
+          curl -fsSL https://pithlang.org/install.sh | sh
+          echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
 
       - name: resolve base and head refs
         id: refs
@@ -95,31 +92,23 @@ jobs:
         run: |
           python3 "$GITHUB_WORKSPACE/bench/check-regression.py" \
             --repo-root "${RUNNER_TEMP}/ember-base" \
-            --target-dir "$GITHUB_WORKSPACE/target" \
             --save-baseline "${RUNNER_TEMP}/bench-results/base.json" \
-            --suite all \
+            --suite throughput \
             --clients 16 \
             --requests-p1 50000 \
             --requests-p16 200000 \
-            --rounds 3 \
-            --criterion-sample-size 40 \
-            --criterion-warm-up-secs 1 \
-            --criterion-measurement-secs 2
+            --rounds 3
 
       - name: benchmark head
         run: |
           python3 "$GITHUB_WORKSPACE/bench/check-regression.py" \
             --repo-root "$GITHUB_WORKSPACE" \
-            --target-dir "$GITHUB_WORKSPACE/target" \
             --save-baseline "${RUNNER_TEMP}/bench-results/head.json" \
-            --suite all \
+            --suite throughput \
             --clients 16 \
             --requests-p1 50000 \
             --requests-p16 200000 \
-            --rounds 3 \
-            --criterion-sample-size 40 \
-            --criterion-warm-up-secs 1 \
-            --criterion-measurement-secs 2
+            --rounds 3
 
       - name: compare base vs head
         env:
@@ -130,7 +119,6 @@ jobs:
             --compare "${RUNNER_TEMP}/bench-results/base.json" \
             "${RUNNER_TEMP}/bench-results/head.json" \
             --max-regression-pct "$MAX_REGRESSION_PCT" \
-            --min-criterion-delta-ns 2.0 \
             --min-latency-delta-us 25.0 \
             --markdown-out "${RUNNER_TEMP}/bench-results/summary.md"
           status=$?

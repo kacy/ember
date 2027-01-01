@@ -1,6 +1,5 @@
 .git
-target/
-crates/*/target/
+bin/
 bench/
 bench/__pycache__/
 .bench-venv/

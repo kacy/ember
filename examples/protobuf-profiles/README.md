@@ -2,7 +2,7 @@
 
 A user profile service storing client-serialized protobuf messages in Ember through standard gRPC `SET` and `HSET` calls, with field-level reads and updates that avoid deserializing the full payload on every access.
 
-> Note: this example serializes and deserializes `UserProfile` messages on the client over gRPC (`SET`, `GET`, `HSET`, `HGET`). It does not use Ember's server-side `PROTO.*` commands (`PROTO.SET`, `PROTO.GETFIELD`, etc.), which are available over RESP3 when `ember-server` is built with `--features protobuf` and started with `--protobuf`.
+> Note: this example serializes and deserializes `UserProfile` messages on the client over gRPC (`SET`, `GET`, `HSET`, `HGET`). It does not use Ember's server-side `PROTO.*` commands (`PROTO.SET`, `PROTO.GETFIELD`, etc.), which are available over RESP3 when `ember-server` is started with `--protobuf`.
 
 ## Storage layout
 

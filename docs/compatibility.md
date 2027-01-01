@@ -2,7 +2,7 @@
 
 Ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. Clients that speak RESP2 also work out of the box.
 
-Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8 optional vector `V*` commands, and 11 optional protobuf `PROTO.*` commands; 223 distinct commands and subcommands).
+Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`; 223 distinct commands and subcommands).
 
 Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
@@ -217,8 +217,8 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `DBSIZE` | ✓ | |
 | `FLUSHDB` | ✓ | `ASYNC` mode supported |
 | `FLUSHALL` | ✓ | `ASYNC` mode supported; single-database, equivalent to `FLUSHDB` |
-| `BGSAVE` | ✓ | Non-blocking forkless point-in-time snapshot per shard; returns immediately (check `INFO persistence` or `LASTSAVE`) |
-| `BGREWRITEAOF` | ✓ | Non-blocking forkless background snapshot and AOF re-anchoring with post-snapshot delta replay; returns immediately (check `INFO persistence`) |
+| `BGSAVE` | ✓ | Non-blocking per-shard point-in-time snapshot; check `INFO persistence` or `LASTSAVE` |
+| `BGREWRITEAOF` | ✓ | Non-blocking per-shard snapshot and AOF re-anchoring; check `INFO persistence` |
 | `TIME` | ✓ | |
 | `LASTSAVE` | ✓ | Unix timestamp of last successful save |
 | `ROLE` | ✓ | Returns master/slave role and replication info |
@@ -228,7 +228,7 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `SLOWLOG RESET` | ✓ | |
 | `CONFIG GET` | ✓ | Glob pattern matching |
 | `CONFIG SET` | ✓ | Runtime-mutable: `slowlog-log-slower-than`, `slowlog-max-len`, `maxmemory`, `maxmemory-policy`, `notify-keyspace-events` |
-| `CONFIG REWRITE` | ✓ | Flushes runtime config back to file |
+| `CONFIG REWRITE` | ~ | Accepted (`OK`) for client compatibility; runtime settings are managed via CLI flags and `EMBER_*` env vars |
 | `CLIENT ID` | ✓ | |
 | `CLIENT SETNAME` | ✓ | |
 | `CLIENT GETNAME` | ✓ | |

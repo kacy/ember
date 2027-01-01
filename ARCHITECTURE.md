@@ -1,273 +1,141 @@
 # Architecture
 
-This document covers how Ember is structured: which crates own each subsystem, how requests move through the server, and where the main engineering trade-offs sit.
+This document covers how Ember is structured in Pith: which modules under `src/` own each subsystem, how requests move through the server, and where the main engineering trade-offs sit.
 
 For a user-facing overview and usage examples, start with [README.md](README.md).
 
 ## Table of contents
 
-1. [Crate map](#crate-map)
-2. [Request flow](#request-flow)
-3. [Sharded engine](#sharded-engine)
-4. [Keyspace and data types](#keyspace-and-data-types)
-5. [Expiration, memory, and eviction](#expiration-memory-and-eviction)
-6. [Protocol and connection handling](#protocol-and-connection-handling)
-7. [Persistence and recovery](#persistence-and-recovery)
-8. [Clustering and replication](#clustering-and-replication)
-9. [Optional features](#optional-features)
-10. [Background work](#background-work)
+1. [Module map](#module-map)
+2. [Concurrency and memory safety](#concurrency-and-memory-safety)
+3. [Request flow](#request-flow)
+4. [Sharded engine](#sharded-engine)
+5. [Keyspace and data types](#keyspace-and-data-types)
+6. [Expiration, memory, and eviction](#expiration-memory-and-eviction)
+7. [Protocol and connection handling](#protocol-and-connection-handling)
+8. [Persistence and recovery](#persistence-and-recovery)
+9. [Clustering and replication](#clustering-and-replication)
+10. [Built-in extensions (vector, protobuf, gRPC)](#built-in-extensions-vector-protobuf-grpc)
+11. [Background work](#background-work)
 
-## Crate map
+## Module map
 
-Ember is split into seven crates with strict boundaries between them:
+Ember is a single Pith package (`pith.toml`, `root = "src/main.pith"`) organized into 29 production modules (~26.2k LOC) and 9 dedicated integration test modules (~2.5k LOC) with **zero `unsafe` blocks**:
 
-| Crate | Role |
+| Module(s) | Role |
 |---|---|
-| `crates/ember-protocol` | RESP3 parsing, frame types, and command decoding |
-| `crates/ember-core` | Sharded engine, keyspace, data types, memory tracking, expiration |
-| `crates/ember-persistence` | AOF, snapshots, recovery, offline key rotation, and optional encryption at rest |
-| `crates/ember-cluster` | Slot routing, gossip, config epochs, and migration state |
-| `crates/ember-server` | TCP/TLS listeners, auth, ACLs, connection handlers, metrics, replication, cluster integration |
-| `crates/ember-cli` | Interactive REPL, `doctor` health check, cluster management, and benchmark tool |
-| `crates/ember-client` | Async RESP3 Rust client library with connection pooling, pipelining, pub/sub, and TLS |
+| `src/resp.pith`, `src/command.pith`, `src/slots.pith`, `src/glob.pith` | Zero-copy RESP3 parser/serializer, command decoder + `COMMAND_TABLE`, CRC16 hash slots & `{tag}` extraction, iterative glob matcher |
+| `src/engine.pith`, `src/keyspace.pith`, `src/blocking.pith` | Sharded engine, per-shard Swiss-table keyspace, TTLs, approximate LRU, `WATCH` version tracking, blocking list/zset waiters |
+| `src/list_val.pith`, `src/hash_val.pith`, `src/set_val.pith`, `src/zset.pith`, `src/bitmap.pith`, `src/hll.pith` | Core collection types: ring-buffer list, packed listpack/Swiss-table hash, Swiss-table set, dual-indexed `BlockList` + `Map` sorted set, SIMD bitmaps, sparse/dense HyperLogLog |
+| `src/vector.pith`, `src/proto_store.pith` | Pure-Pith SIMD HNSW vector similarity index (`Float32Buffer`) and dynamic protobuf schema registry + field-level wire codec |
+| `src/persistence.pith`, `src/persist_format.pith`, `src/crypto_store.pith` | Per-shard AOF v6/v7, snapshots, hardware CLMUL CRC32 framing, atomic commits, parallel recovery, HKDF + AES-256-GCM encryption at rest |
+| `src/cluster.pith`, `src/replication.pith` | 16,384 hash slots, SWIM UDP gossip with HMAC-SHA256 auth, config epochs, failover elections, slot migration, replication v5 |
+| `src/server.pith`, `src/server_cmds.pith`, `src/acl.pith`, `src/pubsub.pith`, `src/observability.pith` | TCP/TLS/mTLS listeners, connection pipeline loop, protected mode, ACLs (`ACL SAVE/LOAD/LOG`), bounded-inbox pub/sub, `SLOWLOG`, `MONITOR`, Prometheus `/metrics` & `/health` |
+| `src/grpc_server.pith` | Native HTTP/2 gRPC server (`std.net.http2` + `std.protobuf`) implementing all 130 `ember.v1.EmberCache` RPCs and bidirectional streaming `Pipeline` |
+| `src/main.pith`, `src/client.pith`, `src/cli_main.pith` | `ember-server` entrypoint (CLI flags, `EMBER_*` env vars, `--healthcheck`), reusable RESP3/TLS client, and `ember-cli` (REPL, `doctor`, `watch`, `cluster`, `benchmark`) |
 
-`ember-core` knows nothing about sockets or RESP, and `ember-protocol` knows nothing about the keyspace.
+## Concurrency and memory safety
+
+Ember relies on Pith's compiler-checked memory and concurrency model:
+
+- **Zero `unsafe`:** Every module under `src/` compiles with zero `unsafe` blocks and zero hand-written C bindings. File sync/locking, SIMD vector distance, hardware CRC32, AES-256-GCM, TLS 1.3, and HTTP/2 come from Pith's audited standard library.
+- **Deterministic ARC:** Reference counts are inserted statically by the compiler, avoiding GC pause spikes. CI verifies zero refcount leaks (`PITH_CHECK_COUNTS=1`) and runs the entire test suite under `PITH_QUARANTINE=1` (poison-on-free use-after-free detector).
+- **M:N green tasks + guarded locks:** Every client connection, gossip loop, replication stream, and background sweeper runs on lightweight M:N green tasks. Shared mutable state lives behind `guard` mutexes (`locked` / `holding`), and `pith lint` statically rejects unguarded shared globals (`E309`), blocking calls under locks (`E310`), lock-order inversions (`E311`), and reentrant locks (`E312`).
 
 ## Request flow
 
-A typical RESP request passes through six stages:
+A typical RESP3 request passes through five stages:
 
-1. A connection handler reads bytes from TCP or TLS into a reusable buffer.
-2. `ember-protocol` parses one or more RESP3 frames.
-3. `ember-server` enforces authentication, ACL checks, command limits, pub/sub mode, and command dispatch.
-4. `ember-core` routes the request to one shard, several shards, or all shards.
-5. The shard updates its local keyspace, writes AOF records if needed, emits replication events, and returns a typed response.
-6. The connection handler serializes that response into a RESP frame and writes it back to the client.
+1. A connection green task reads bytes from TCP or TLS into a reusable `ByteBuffer` (`tcp.read_into`) without per-read allocation.
+2. `src/resp.pith` parses all complete frames currently in the read buffer using zero-copy span scanning.
+3. For pipelined simple single-key `GET`/`SET` fast paths, the connection handler dispatches directly to the target shard (`get_into` / `set_raw`), writing the RESP reply straight into the connection's output `ByteBuffer` without constructing intermediate `Command` or `Frame` objects.
+4. General commands decode via `src/command.pith`, pass authentication, ACL, protected-mode, and cluster slot checks, and execute through `src/engine.pith` against one shard, a subset of shards, or all shards.
+5. The connection task flushes the serialized output `ByteBuffer` to the socket in a single `tcp.write_all_buffer` write.
 
 ## Sharded engine
 
-Source files: `crates/ember-core/src/engine.rs`, `crates/ember-core/src/shard/mod.rs`.
+Source file: [src/engine.pith](src/engine.pith).
 
-Ember runs a shared-nothing sharded engine:
+Ember partitions the keyspace across `N` independent shards (default: `std.os.cpu_count()`):
 
-- One shard owns one partition of the keyspace.
-- Each shard executes requests serially.
-- Hot-path operations take no locks inside a shard.
-- Callers communicate with shards over bounded channels.
+- Each shard owns its own `Keyspace`, `AofWriter`, expiry state, and memory accounting behind its own shard lock.
+- Single-key operations acquire only the owning shard's lock — there is no global keyspace lock on the hot path.
+- Routing extracts any `{tag}` cluster hash tag (`src/slots.pith`) and hashes it with 64-bit FNV-1a (`bit_and` mask for powers of two, modulo otherwise). Co-locating `{tag}` keys on the same shard makes `RENAME`, `RENAMENX`, `COPY`, and single-shard `MULTI`/`EXEC` transactions atomic without cross-shard locking, and ensures restart recovery maps every key back to the same shard.
+- Cluster slot routing sits above the local engine and computes CRC16 over the same `{tag}` slice.
 
-By default, `Engine::with_available_cores()` reads `std::thread::available_parallelism()` and creates one shard per logical CPU. `Engine::prepare()` supports thread-per-core deployment, where each OS thread runs a single-threaded Tokio runtime paired with one shard.
-
-Single-key routing hashes the key's cluster hash tag (`ember_protocol::slots::extract_hash_tag`, called from `crates/ember-core/src/engine.rs`) with 64-bit FNV-1a, using a bitmask for power-of-two shard counts and 64-bit modulo otherwise. Hashing the tag places keys sharing a `{tag}` on the same shard so `RENAME`, `RENAMENX`, `COPY`, and single-shard transactions work on them. Deterministic hashing guarantees persistence recovery maps every key back to the same shard after a restart. Cluster slot routing sits in a separate layer above the engine and computes CRC16 over the same hash tag.
-
-The engine exposes five routing primitives:
-
-| Method | Use |
-|---|---|
-| `route()` | Single-key commands like `GET`, `SET`, `HGET`, and `ZADD` |
-| `route_multi()` | Multi-key commands that fan out to several shards |
-| `broadcast()` | Full fan-out commands like `DBSIZE`, `INFO`, and `FLUSHDB` |
-| `send_to_shard()` | Direct shard access, mainly for shard-aware scans |
-| `dispatch_to_shard()` / `dispatch_batch_to_shard()` | Non-blocking dispatch used by the connection layer |
-
-Inside each shard, the event loop waits on four sources of work:
-
-- Inbound requests from the engine
-- Active expiry ticks
-- Fsync ticks, which fsync the AOF under `appendfsync everysec`, retry failed AOF writes, and trigger auto-rekey background snapshots for encrypted AOFs
-- Background snapshot events (`ReadyToFeed`, `WriterChannelClosed`, `Completed`) while a forkless point-in-time snapshot is in flight
-
-Once the loop wakes up for a request, it drains as much queued work as is ready before returning to `select!`. For pipelined clients, draining in bursts avoids waking the task once per command. At the end of each burst, the shard writes all AOF records for that burst to the OS in a single call before sending any replies, so a process crash cannot lose an acknowledged write.
-
-One layer up, the RESP connection handler groups pipelined commands by target shard and sends them through `dispatch_batch_to_shard()` whenever several commands in a pipeline hit the same shard. That keeps deep pipelines from consuming one channel slot per command.
+Pipelined commands on a connection are grouped into shard batches where possible (`exec_pipeline`), amortizing shard lock acquisition across consecutive commands targeting the same shard while preserving strict reply order.
 
 ## Keyspace and data types
 
-Source files: `crates/ember-core/src/keyspace/`, `crates/ember-core/src/types/`.
+Source files: [src/keyspace.pith](src/keyspace.pith), `src/*_val.pith`, [src/zset.pith](src/zset.pith), [src/bitmap.pith](src/bitmap.pith), [src/hll.pith](src/hll.pith), [src/vector.pith](src/vector.pith), [src/proto_store.pith](src/proto_store.pith).
 
-Each shard owns a `Keyspace` backed by an `IndexMap<CompactString, Entry, ahash::RandomState>`. `IndexMap` gives fast hash lookups along with O(1) random sampling for active expiry and eviction, and backward cursor-stable `SCAN`.
-
-An `Entry` holds three fields ordered for cache-line packing:
-
-- `value` (`Value`)
-- `expires_at_ms` (`u64`, monotonic expiry timestamp in milliseconds, or `NO_EXPIRY`)
-- `last_access_secs` (`u32`, monotonic last access time in seconds for approximate LRU)
-
-Each value type tracks its own byte count, so `Entry::value_size()` runs in O(1) without storing a separate cached size field on `Entry`.
-
-`WATCH` support avoids placing a version counter on every key. `Keyspace` keeps a lazy side table of watched-key versions instead, so mutations pay nothing for version tracking unless a client is actively watching that key.
-
-The `Value` enum covers core Redis-compatible data types plus optional feature-gated types:
+Each shard's `Keyspace` stores entries in Pith's Swiss-table `Map[Bytes, Entry]`, using native `Map.scan` for cursor-stable `SCAN` and `Map.random_key` for O(1) `RANDOMKEY`. `WATCH` uses a lazy side table of watched-key version counters so unwatched mutations pay zero overhead.
 
 | Type | Backing structure | Notes |
 |---|---|---|
-| string | `Bytes` | Cheap cloning and slicing |
-| list | `ListValue` | `VecDeque<Bytes>` with running byte count for O(1) memory accounting |
-| sorted set | boxed `SortedSet` | `BlockList` and `AHashMap` dual index sharing `Arc<str>` members; `TYPE` returns `zset` |
-| hash | boxed `HashValue` | Packed byte buffer for small hashes, `IndexMap` once grown |
-| set | boxed `SetValue` | `IndexSet<String, ahash::RandomState>` for O(1) random sampling and cursor-stable `SSCAN` |
-| hyperloglog | boxed `HyperLogLog` | 14-bit precision (16,384 registers); sparse `Vec<u32>` promoting to a 12 KiB packed dense array; `TYPE` returns `hyperloglog` |
-| vector | boxed `VectorSet` | Compiled when `--features vector` is enabled |
-| proto | `{ type_name, data }` | Compiled when `--features protobuf` is enabled |
-
-Small hashes (up to 32 fields) stay in a packed byte layout for cache locality and lower allocation overhead, then promote to an `IndexMap` once they grow for O(count) `HSCAN` and O(1) `HRANDFIELD`. HyperLogLog values follow a similar dual representation: they start as a sorted sparse `Vec<u32>` of non-zero `(register_index << 6) | value` entries (up to 1,024 entries, or 4 KiB) and promote automatically to a 12,288-byte packed dense array of 16,384 6-bit registers (4 registers per 3 bytes). Hashing uses deterministic MurmurHash64A (`0xadc83b19` seed), and each HyperLogLog caches its cardinality in an `AtomicU64` so repeated `PFCOUNT` calls run in O(1).
+| string | `Bytes` | Zero-copy slicing (`Bytes.slice`), direct `get_into` RESP serialization |
+| list | `ListValue` | Circular ring-buffer deque with running byte count |
+| sorted set | `SortedSet` | Dual-indexed `BlockList` (cache-friendly sorted blocks) + Swiss-table `Map` |
+| hash | `HashValue` | Packed byte listpack for small hashes (<= 32 fields), promoting to Swiss-table `Map` |
+| set | `SetValue` | Swiss-table `Map[Bytes, Bool]` with native `Map.scan` and `Map.random_key` |
+| bitmap | `Bytes` + `src/bitmap.pith` | SIMD `std.bytes.popcount_range` and `bitop_{and,or,xor,not}` kernels |
+| hyperloglog | `HyperLogLog` | 14-bit precision (16,384 registers); sparse `List[Int]` promoting to 12 KiB packed dense array, SIMD `max_u8_array` merges, cached cardinality |
+| vector | `VectorSet` | Pure-Pith HNSW with `Float32Buffer` (AVX-512F / AVX2+FMA / SSE2 / NEON), generation-stamped visit marks, parallel binary heaps, direct layer-0 neighbors |
+| proto | `ProtoValue` | Validated message `{ type_name, data }` backed by `ProtoRegistry` |
 
 ## Expiration, memory, and eviction
 
-Source files: `crates/ember-core/src/expiry.rs`, `crates/ember-core/src/memory.rs`, `crates/ember-core/src/keyspace/mod.rs`.
-
-Keys expire through two mechanisms. Lazy expiration checks a key's deadline on every access and deletes it on the spot if expired. Active expiration runs a periodic sampler on each shard that inspects a small random subset of expiring keys and deletes expired ones in the background.
-
-Active expiration draws samples from a dedicated `ExpirySet` (`IndexSet<CompactString, ahash::RandomState>`) containing only keys that carry a TTL. Sampling in O(1) from that set finds expired keys even when most of the keyspace has no TTL, without maintaining a sorted timer heap.
-
-Memory accounting is explicit. `MemoryTracker` updates a running byte estimate on every mutation, so normal requests never scan the keyspace. Because these numbers are structural estimates instead of exact allocator traces, Ember enforces an effective limit at 90% of `maxmemory` before evicting keys or rejecting writes.
-
-The supported eviction policy is approximate `allkeys-lru`. When a shard crosses its effective memory limit, it samples a small set of keys and evicts the least recently accessed key in that sample. That bounds eviction work per write.
-
-Large collections are freed off the shard thread. When dropping a value would block the shard, the shard sends it to a background drop thread to run its destructor asynchronously.
+- **Lazy + active expiration:** Every lookup checks `expires_at_ms` and deletes expired keys immediately. A background green task periodically sweeps a small random sample of keys carrying TTLs from each shard's `expiry_keys` table so expired keys are reclaimed even without reads.
+- **Explicit memory tracking:** Every mutation updates the shard's `used_bytes` counter in O(1). Because these are structural estimates rather than exact allocator telemetry, Ember enforces an effective limit at 90% of `--maxmemory` before evicting or returning `OOM`.
+- **Approximate `allkeys-lru`:** Each shard maintains a compact zero-allocation `lru_keys` / `lru_entries` array for O(1) random sampling of 16 candidates under eviction pressure, evicting the oldest-accessed entry without heap allocations on the write hot path.
 
 ## Protocol and connection handling
 
-Source files: `crates/ember-protocol/src/parse.rs`, `crates/ember-server/src/connection/`.
+Source files: [src/resp.pith](src/resp.pith), [src/command.pith](src/command.pith), [src/server.pith](src/server.pith), [src/acl.pith](src/acl.pith), [src/pubsub.pith](src/pubsub.pith).
 
-The RESP3 request parser (`parse_request`) scans flat command arrays in two passes using `memchr` and a stack-allocated span array. Incomplete frames allocate nothing, and parsed bulk values are copied out so stored keys never pin large network read buffers. The general frame parser (`parse_frame`) enforces hard limits on nesting depth, array length, and bulk string size to bound memory use on malformed input.
-
-The sharded RESP handler in `crates/ember-server/src/connection/mod.rs` processes batches in five steps:
-
-1. Parse all complete frames currently in the read buffer.
-2. Prepare and dispatch each command.
-3. Collect shard replies in input order.
-4. Serialize all responses into a single output buffer.
-5. Flush the buffer to the socket.
-
-Because dispatch happens before awaiting replies, pipelined batches scale cleanly even when commands touch multiple shards.
-
-Authentication runs before command execution and supports both `requirepass` passwords and ACL users with per-user command, key, and channel rules, using constant-time password checks.
-
-Pub/sub uses a dedicated subscriber mode. Once a connection subscribes, the handler enters a loop multiplexing incoming channel messages (from a single 1,024-message bounded inbox per subscriber) and unsubscribe commands until the client leaves subscriber mode. `MONITOR` works similarly, subscribing to a broadcast stream of observed commands until disconnect.
-
-TLS uses the exact same connection loop after the TLS handshake completes.
+- **Zero-copy RESP3 parser:** `parse_request` scans flat command arrays directly inside the connection's read `ByteBuffer` and records byte offsets without copying intermediate strings. Hard limits cap nesting depth, array length, key length (`512 KiB`), value length (`512 MiB`), and read buffer growth (`64 MiB`).
+- **Connection loop:** Reads available bytes via `tcp.read_into`, processes all complete pipelined commands into a reusable output `ByteBuffer`, and writes once via `tcp.write_all_buffer`. TLS connections (`std.net.tls`) run the same command dispatch path after handshake completion.
+- **Auth, ACLs, and protected mode:** Constant-time password comparison (`std.crypto.subtle`), per-user command/category/key/pub-sub channel ACL rules, bounded 128-entry `ACL LOG`, atomic `ACL SAVE` / live `ACL LOAD`, and protected mode rejecting remote unauthenticated traffic on public binds across RESP, gRPC, and metrics listeners.
+- **Pub/sub and `MONITOR`:** Each subscriber owns a bounded 1,024-message channel inbox multiplexed with subscribe/unsubscribe commands. `UNSUBSCRIBE` stops delivery immediately, and `PSUBSCRIBE` validates channel rules against ACLs.
 
 ## Persistence and recovery
 
-Source files: `crates/ember-persistence/src/aof/`, `crates/ember-persistence/src/snapshot.rs`, `crates/ember-persistence/src/recovery.rs`, `crates/ember-persistence/src/rotate.rs`, `crates/ember-core/src/shard/persistence.rs`.
+Source files: [src/persistence.pith](src/persistence.pith), [src/persist_format.pith](src/persist_format.pith), [src/crypto_store.pith](src/crypto_store.pith).
 
-Persistence is organized per shard: each shard owns one `.aof` file and one `.snap` file, so startup recovery runs across all shards in parallel.
+Persistence is organized per shard (`shard-{id}.aof` and `shard-{id}.snap` inside `--data-dir`), protected by an exclusive advisory lock (`FileStream.try_lock_exclusive` on `data-dir/.lock`) and a shard-count manifest so mismatched `--shards` restarts fail safely.
 
-AOF and snapshot files share a binary frame layout: a header carrying version and flags, followed by one frame per record or entry. Every frame stores its byte length twice (once normal and once bitwise-inverted), followed by the payload and a CRC32 checksum. During recovery, this layout distinguishes a torn final frame from a crash (which recovery truncates) from mid-file corruption (which halts startup). Snapshots record key expirations as absolute Unix timestamps in milliseconds, so keys whose TTL elapsed while the server was stopped are skipped on reload.
-
-Both snapshots and AOF rewrites commit safely:
-
-1. Write to a temporary file next to the target file.
-2. Flush and fsync the temporary file.
-3. Atomically rename it over the live file and fsync the parent directory.
-
-A crash partway through leaves the last committed file intact.
-
-### Forkless background snapshots and shutdown
-
-`BGSAVE`, `BGREWRITEAOF`, periodic `--save-interval` saves, and encrypted AOF auto-rekey all use a non-blocking, forkless point-in-time snapshot per shard (`BgSaveState` in `crates/ember-core/src/shard/persistence.rs`). `BGSAVE` and `BGREWRITEAOF` return immediately once started, and a server-level `op_lock` serializes overlapping snapshot or rewrite operations so shards never collide on temporary files.
-
-1. At snapshot start (`T0`), each shard inserts every live key into an `unemitted` `IndexSet`, snapshots registered protobuf schemas when AOF is active, and spawns a blocking writer on Tokio's blocking pool (`tokio::task::spawn_blocking`) behind a bounded 32-batch channel.
-2. While the snapshot runs, pre-mutation copy-on-write capture checks every write, delete, rename, copy, or LRU eviction. If a modified key is still in `unemitted`, the shard removes it and captures its pre-mutation `SnapEntry` before applying the change (`FLUSHDB` captures all remaining unemitted keys first).
-3. The shard's `select!` loop drains up to 256 unemitted keys (`BG_SAVE_CHUNK_SIZE`) whenever the bounded writer channel has room so live traffic stays responsive. Encoding, CRC32 framing, optional AES-256-GCM encryption, `sync_all`, atomic rename, and parent-directory fsync all run inside `spawn_blocking`.
-4. The writer renames the temporary file over `shard-{id}.snap` only after receiving an explicit `SnapshotMsg::Finish` sentinel. If the shard drops the channel early on error or panic, the temp file guard deletes `.snap.tmp` and preserves the previous snapshot.
-5. Writes arriving between `T0` and completion (`T1`) still append to the live AOF and are also buffered in `post_snapshot_aof`. When the writer finishes with a new 64-bit `snapshot_id`, the shard atomically resets the AOF to `[Checkpoint(snapshot_id), ...schema_records, ...post_snapshot_aof]`. If the server stops after committing the snapshot but before resetting the AOF, recovery detects that the old AOF checkpoint references an earlier snapshot and skips it instead of replaying stale writes.
-
-On `SIGINT` or `SIGTERM`, `ember-server` runs a two-phase shutdown (`crates/ember-server/src/server.rs`). Phase 1 stops all listeners (RESP, TLS, and gRPC) and drains active connections up to a 5-second timeout. Phase 2 signals every shard (`shard_shutdown_tx`) to drain remaining queued requests, drive any active background snapshot to completion (`finish_on_shutdown`, sending `SnapshotMsg::Finish` and re-anchoring the AOF), and flush and fsync its AOF before worker runtimes exit.
-
-Recovery reads files via `ember-persistence` and replays them into each shard's keyspace (`crates/ember-core/src/shard/persistence.rs`):
-
-1. Load the snapshot if present, dropping keys whose expiry passed while the server was stopped.
-2. Scan the entire AOF once without mutating state to locate the replay starting point and verify file integrity.
-3. Replay AOF records through the shard's normal dispatch path so replayed mutations match live command behavior (HyperLogLog merges replay from `AofRecord::PfSetRegisters` so cross-shard merges recover identically).
-4. Abort startup without modifying files if any file cannot be read (mid-file corruption, missing or wrong encryption key, or unsupported format version). Starting with partial state would risk overwriting good data on the next rewrite. A torn tail record at the end of an AOF is truncated safely and does not block startup.
-
-Memory limits stay disabled during replay because every recovered key was already accepted before shutdown.
-
-### Encryption at rest
-
-When compiled with `--features encryption` and started with `--encryption-key-file`, Ember encrypts AOF records and snapshot entries with AES-256-GCM. A header flag identifies encrypted files (`crates/ember-persistence/src/frame.rs`).
-
-Records are encrypted individually so incremental replay does not need to decrypt an entire file to read one entry. Each record uses a fresh random 12-byte nonce from `OsRng` stored inline as `[nonce: 12B][ciphertext][tag: 16B]`. Files are capped at `MAX_ENCRYPTED_FRAMES = 1 << 30` frames, with a soft rekey threshold at `REKEY_THRESHOLD_FRAMES = 1 << 29`, to keep AES-GCM random-nonce collision probability well below NIST SP 800-38D bounds (`crates/ember-persistence/src/encryption.rs`, `crates/ember-persistence/src/frame.rs`).
-
-Each file header contains a random 16-byte salt. Records inside that file are encrypted with a per-file subkey derived from the master key and salt via HKDF-SHA256 bound to the file header (magic, version, flags, and for v7 shard-bound AOFs, the shard ID). Because no two files share a subkey, copying a record into another file or shard fails decryption. Each record also authenticates its 0-based frame index as AAD so records cannot be reordered, duplicated, or deleted from the middle. Before appending to an existing AOF, the writer counts the records already present.
-
-When an encryption key is configured, Ember refuses plaintext persistence files so an attacker with write access to `data-dir` cannot downgrade storage to unencrypted files. Two forms of tampering remain outside per-record encryption's detection scope: truncating an AOF cleanly on a record boundary (indistinguishable from a crash mid-write) and replacing an entire file with an older file encrypted under the same key.
-
-Offline key rotation (`ember-server --rotate-key --data-dir ... --encryption-key-file ... --new-encryption-key-file ...`, implemented in `crates/ember-persistence/src/rotate.rs`) re-encrypts all shard snapshots and AOFs in two phases while the server is stopped and `data-dir/.lock` is held:
-
-1. Stage and verify: every `shard-*.snap` and `shard-*.aof` is decrypted and validated under the old key, re-encrypted with a fresh random salt under the new key into a sibling `*.rotate.tmp` file (preserving each snapshot's `snapshot_id` so AOF checkpoints remain valid, and upgrading legacy v6 encrypted AOFs to v7 shard-bound AOFs), fsynced, and read back end-to-end under the new key to confirm decryptability and entry counts. Any error removes all `*.rotate.tmp` files and leaves live files untouched.
-2. Atomic swap: every verified `*.rotate.tmp` file is atomically renamed over its live target, followed by an fsync of `data-dir`.
+- **Binary framing (v6/v7):** Every record and snapshot entry is framed with a doubled length header (`len` and `bit_not(len)`) and a hardware CLMUL CRC32 checksum (`std.checksum.Crc32Hasher`). Torn tail frames from a crash are truncated cleanly on startup; mid-file corruption halts startup without modifying files.
+- **Atomic commits:** Snapshots and AOF rewrites write to a sibling temp file, fsync via `sync_all`, atomically rename into place (`fs.write_bytes_atomic_mode`), and fsync the parent directory (`fs.sync_dir`).
+- **Background snapshots (`BGSAVE`, `BGREWRITEAOF`, `--save-interval`):** Serialized across the server so shards never collide on temp files. AOF rewrites re-anchor the AOF with a `Checkpoint(snapshot_id)` and preserve concurrent writes arriving during snapshot serialization.
+- **Encryption at rest (`--encryption-key-file`):** Always compiled in. Master keys are stored in `SecretBytes` (zeroized on drop) and verified for `0600` permissions on Unix. Each file derives an independent per-file subkey via HKDF-SHA256 bound to the file header (including shard ID for v7 encrypted AOFs), encrypts each frame with stateful `Aes256Gcm` using a fresh 12-byte CSPRNG nonce and the 0-based frame index as AAD, and refuses plaintext files when encryption is configured.
 
 ## Clustering and replication
 
-Source files: `crates/ember-cluster/src/`, `crates/ember-server/src/cluster/`, `crates/ember-server/src/replication.rs`.
+Source files: [src/cluster.pith](src/cluster.pith), [src/replication.pith](src/replication.pith).
 
-The cluster layer runs on top of the local shard engine.
+- **Hash slots and redirects:** 16,384 CRC16 slots with `{tag}` extraction, `MOVED` redirects for stable ownership, `ASK` redirects during live migration (`MIGRATE` / `RESTORE` / `ASKING`), and `TRYAGAIN` for multi-key commands straddling a migrating slot.
+- **SWIM gossip:** UDP gossip bus (`port + cluster-port-offset`) with HMAC-SHA256 message signing (`hmac.sha256_secret`), 30-second replay window, epidemic `RoleChanged` / `SlotsChanged` dissemination, config epochs, and replica failover elections ranked by replication offset with primary-majority quorum checks.
+- **Replication v5:** Mutual HMAC challenge-response handshake, per-shard chunked full-sync snapshot streaming followed by incremental `AofRecord` streaming, offset acknowledgements driving `WAIT`, and automatic full resync if a replica falls past its send buffer.
 
-### Hash slots and routing
+## Built-in extensions (vector, protobuf, gRPC)
 
-Cluster routing follows the Redis Cluster model: 16,384 hash slots, CRC16 slot calculation, `{...}` hash tags for co-locating related keys, and `MOVED` / `ASK` redirects during topology changes.
+Unlike earlier Rust builds that gated these behind Cargo feature flags, all three are compiled into every `ember-server` binary:
 
-Cluster slot ownership and local shard ownership are separate layers. A request must first reach the node owning its hash slot; that node's local engine then routes it to the owning shard.
-
-### Membership and topology changes
-
-Membership and failure detection use SWIM-style gossip. Each primary owns its slots at a config epoch and announces them over gossip. When two nodes claim the same slot, the higher epoch wins, with ties broken by the higher node ID. A replica that wins a failover election claims its primary's slots at a new epoch. There is no external consensus group; normal reads and writes execute locally on the node owning the slot.
-
-`GossipEngine` (`crates/ember-cluster/src/gossip/`) relays accepted `RoleChanged` and `SlotsChanged` updates epidemically through its bounded `DisseminationQueue` (piggybacked on outgoing `Ping` and `Ack` datagrams, capped at 40 KiB) and includes periodic anti-entropy reminders of the sender's local slot claim and `local_role` so peers converge after packet loss. It tracks `role_incarnations` separately from `MemberState::incarnation` so liveness `Alive` updates cannot mask pending `RoleChanged` anti-entropy at the same incarnation, stale `Welcome` entries cannot certify outdated roles, and empty `SlotsChanged` updates cannot flip a replica back to primary.
-
-`crates/ember-server/src/cluster/` bridges `ember-cluster` and the running server, owning the local `ClusterState`, gossip engine, and migration manager.
-
-### Replication
-
-Replication streams primary mutations to replicas using the same snapshot and AOF record types used for local durability:
-
-1. A replica connects and completes a mutual challenge-response handshake proving both sides hold the cluster secret.
-2. The primary sends one in-memory snapshot per shard alongside each shard's current offset.
-3. The replica loads the snapshots and acknowledges their offsets.
-4. The primary streams incremental `AofRecord` updates, and the replica acknowledges them as it applies them.
-
-Each record written by a shard gets the next per-shard offset. A shard collects its records across a burst of requests and sends them as one `ReplicationEvent` on a broadcast channel, locking the channel once per burst. For each connected replica, the primary copies events into a dedicated per-replica queue capped at 256 MiB; writes occurring during full sync buffer there until the replica finishes loading. A replica that falls past the queue limit is told to perform a fresh full sync. Replicas apply incoming records in batches, one message per shard. Acknowledged offsets drive `WAIT`, which counts a replica only after its full sync completes.
-
-### Slot migration
-
-Live resharding moves hash slots between nodes without taking the cluster offline. While a slot migrates, source and target nodes track migration state and direct clients with `ASK` redirects (or `TRYAGAIN` for multi-key commands split across both nodes). Once migration finishes, clients receive `MOVED` and update their slot maps.
-
-## Optional features
-
-Several subsystems are gated behind Cargo features so default builds stay small:
-
-| Feature | Effect |
-|---|---|
-| `vector` | HNSW-backed vector similarity search and the `V*` command family |
-| `protobuf` | Schema-validated protobuf storage and `PROTO.*` commands |
-| `grpc` | Tonic gRPC service alongside the RESP listener |
-| `encryption` | AES-256-GCM encryption at rest and offline `--rotate-key` |
-
-All four features run through the main engine and shard loop:
-
-- Vector commands route through `ShardRequest` and execute inside the normal shard loop.
-- Protobuf values live in the same `Keyspace` as core types.
-- The gRPC service translates RPC calls into the same engine operations as the RESP handler.
+- **Vector similarity (`src/vector.pith`):** Exact scan up to 128 vectors, transitioning to a multi-layer HNSW graph (`M`, `ef_construction`, `COSINE` / `L2` / `IP`). Embeddings live in packed 32-bit `Float32Buffer`s scored with runtime-dispatched AVX-512F / AVX2+FMA / SSE2 / NEON kernels. Search uses generation-stamped visit marks, parallel min/max binary heaps, and direct layer-0 neighbor arrays with zero heap tuple boxing.
+- **Protobuf storage (`src/proto_store.pith`):** Enabled at runtime with `--protobuf`. Parses `FileDescriptorSet` binaries (`PROTO.REGISTER`), validates incoming wire payloads against registered schemas, and executes `PROTO.GETFIELD` / `PROTO.SETFIELD` / `PROTO.DELFIELD` / `PROTO.FIND` directly on the server.
+- **Native HTTP/2 gRPC (`src/grpc_server.pith`):** Enabled at runtime with `--grpc-port 6380`. Built on `std.net.http2` and `std.protobuf`, implementing all 130 `ember.v1.EmberCache` RPCs, bidirectional streaming `Pipeline`, `Subscribe` server streaming, and sharing the exact same engine, ACLs, protected mode, and TLS certificates as the RESP listener.
 
 ## Background work
 
-Blocking and cleanup-heavy tasks run off the shard request path to keep command latency steady:
-
-| Subsystem | Purpose |
-|---|---|
-| Drop thread | Frees large collections without stalling a shard |
-| Background snapshot writers | Encode, encrypt, fsync, and commit per-shard snapshots inside `spawn_blocking` |
-| Metrics and ops-rate tasks | Collect statistics for Prometheus `/metrics`, `/health`, and `instantaneous_ops_per_sec` |
-| Keyspace notification task | Dispatches expired-key and write event broadcasts when enabled |
-| Gossip and cluster tasks | Drive membership, state reconciliation, and failover elections |
-| Replication server | Streams snapshots and incremental AOF records to replicas |
+- **Active expiry task:** Periodically samples expiring keys per shard and deletes expired entries.
+- **AOF fsync & periodic snapshot tasks:** Flush `everysec` AOFs via `sync_data` and trigger `--save-interval` snapshots.
+- **Observability HTTP server (`--metrics-port`):** Serves Prometheus `/metrics` and JSON `/health` endpoints.
+- **Cluster gossip & replication tasks:** Drive SWIM probes, failover timers, and primary/replica streaming connections.
 
 When tracing a bug through the codebase, the main entry points are:
 
-- `crates/ember-server/src/connection/` for command parsing and dispatch
-- `crates/ember-core/src/shard/mod.rs` for shard execution
-- `crates/ember-core/src/keyspace/` for data structure behavior
-- `crates/ember-persistence/src/` for durability, recovery, and key rotation
-- `crates/ember-server/src/cluster/` and `crates/ember-cluster/src/` for clustering and replication
+- `src/server.pith` and `src/server_cmds.pith` for connection handling and command dispatch
+- `src/engine.pith` and `src/keyspace.pith` for shard routing and data structure behavior
+- `src/persistence.pith`, `src/persist_format.pith`, and `src/crypto_store.pith` for durability, recovery, and encryption
+- `src/cluster.pith` and `src/replication.pith` for clustering and replication
+- `src/grpc_server.pith` for gRPC RPC handling

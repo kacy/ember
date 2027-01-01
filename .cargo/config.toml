@@ -1,8 +1,0 @@
-# Cargo aliases for common development commands.
-# Release and dev profiles live in Cargo.toml.
-
-[alias]
-b = "build"
-c = "check"
-t = "test"
-r = "run"

@@ -25,7 +25,7 @@
 #   QUERY_COUNT      query vector count     (default: 1000)
 #   BATCH_SIZE       vectors per batch      (default: 2000)
 #   PIPELINE_DEPTH   redis pipeline depth   (default: 4, ember only)
-#   EMBER_BIN        ember-server binary    (default: ./target/release/ember-server)
+#   EMBER_BIN        ember-server binary    (default: ./bin/ember-server)
 
 set -euo pipefail
 
@@ -42,7 +42,7 @@ QUERY_COUNT="${QUERY_COUNT:-1000}"
 K=10
 BATCH_SIZE="${BATCH_SIZE:-2000}"
 PIPELINE_DEPTH="${PIPELINE_DEPTH:-4}"
-EMBER_BIN="${EMBER_BIN:-./target/release/ember-server}"
+EMBER_BIN="${EMBER_BIN:-./bin/ember-server}"
 RESULTS_DIR="bench/results"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 BENCH_SCRIPT="bench/bench-vector.py"
@@ -259,7 +259,7 @@ if [[ ! -x "$EMBER_BIN" ]]; then
         FEATURES="$FEATURES,grpc"
     fi
     echo "building ember-server with features: $FEATURES..."
-    cargo build --release -p ember-server --features "$FEATURES"
+    make release"$FEATURES"
 fi
 
 # download SIFT dataset if needed

@@ -1,13 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (Unreleased)
+
+### Complete Pith Rewrite
+- Rewrote `ember-server`, `ember-cli`, and the core engine completely from Rust (~113,000 LOC across 7 crates) to [Pith](https://pithlang.org) (`26,198` production LOC across 29 modules under `src/` + `2,496` LOC of integration tests, a **4.3x code reduction**), with **zero `unsafe` blocks** across the entire codebase.
+- Single unified binary (`~8.6 MB` `ember-server`, `~3.3 MB` `ember-cli`, zero `libstdc++6` dependency) with vector similarity search (pure-Pith SIMD HNSW via `Float32Buffer`), protobuf storage (`--protobuf`), native HTTP/2 gRPC (`--grpc-port`), and AES-256-GCM encryption at rest (`--encryption-key-file`) all built in without compile-time feature flags.
+- Compile times dropped from ~30s+ (Rust release) to ~5s for `ember-server` and ~3s for `ember-cli` using Pith's LLVM `--release` backend.
+- Full verification under `pith fmt --check`, `pith check --json`, `pith lint --json` (0 warnings), `pith doc --check` (100% public doc coverage), `PITH_CHECK_COUNTS=1` (0 refcount imbalances), and `PITH_QUARANTINE=1` (all unit and integration test modules passing with poison-on-free UAF detection).
+
+### Performance
+- `memtier_benchmark` (48 connections, 64B, P=16): `7.14M` SET/s (`0.18ms` p99) and `7.89M` GET/s (`0.17ms` p99) — **1.85x–1.91x faster** than v0.4.10 Rust Ember, **2.05x–2.07x faster** than Dragonfly 2.2.1 (`io_uring`), and **2.76x–2.91x faster** than Redis 7.4.12, winning all 8 workloads on both ops/s and p99 latency.
+- Pipeline scaling (`ember-cli benchmark`, 64B, 50c): `7.74M` SET / `8.30M` GET at P=16, `11.54M` / `12.34M` at P=64, `13.28M` / `14.16M` at P=256 (16 shards), peaking at **`17.45M` SET / `20.41M` GET** (`5µs`/`4µs` p99) at 64 shards.
+- Monotonic shard scaling (`1` to `64` shards) and connection-storm resilience (`7.63M` SET/s at 1,000 concurrent connections, 6.4x v0.4.10 Rust Ember).
+- NVMe persistence (`appendfsync everysec`, P=16): `6.11M` SET/s plaintext AOF and `5.28M` SET/s AES-256-GCM encrypted AOF (`4.90x` Redis plaintext AOF).
+- Pub/sub fan-out (+23% to +70% across all 8 cases), Protobuf `PROTO.*` (+25% to +31%), and RESP3 sequential/pipelined (+20% to +49%) improved across the board.
 
 ### Breaking Changes
+- Removed the Rust Cargo workspace (`crates/`, `Cargo.toml`, `fuzz/`, `ember-client` crate); official client SDKs remain `clients/ember-go`, `clients/ember-py`, and `clients/ember-ts` (`emberdb`) plus any standard RESP3/RESP2 Redis client.
+- Configuration is driven by CLI flags and `EMBER_*` environment variables (`--maxmemory`, `--eviction`, `--max-clients`, `--grpc-port`, etc.); TOML `--config` files (`ember.example.toml`) and offline `--rotate-key` are not included in the initial Pith cutover (rotate encryption keys via replica sync).
+- `--grpc-port` defaults to `0` (disabled until `--grpc-port 6380` or `EMBER_GRPC_PORT=6380` is set).
+- Pure-Pith SIMD HNSW replaces the C++ `usearch` dependency (zero C++ dependencies and zero `unsafe`, trading peak single-key HNSW throughput for a pure-Pith implementation while still outperforming ChromaDB and Qdrant on single-key query speed).
 - On-disk persistence formats v6 and v7: data directories created by `0.4.10` cannot be loaded in place and fail with `UnsupportedVersion`. Dump and restore data or start with a fresh data directory.
 - Wire protocol compatibility: replication protocol v5 (chunked streaming full sync) and updated SWIM gossip framing prevent rolling cluster or replica upgrades from `0.4.x`.
-- Removed modes: concurrent mode (`--concurrent`, `EMBER_CONCURRENT`, TOML `concurrent`, Helm `ember.concurrent`) and Raft (`openraft`) have been removed.
+- Removed modes: concurrent mode (`--concurrent`, `EMBER_CONCURRENT`, Helm `ember.concurrent`) and Raft (`openraft`) have been removed.
 - Security and operational defaults: `--tls-auth-clients` defaults to `"auto"` (enforcing mTLS whenever `--tls-ca-cert-file` is set), `--cluster-auth-pass` is required on non-loopback cluster binds, `--protected-mode` defaults to `"yes"` across RESP, gRPC, and metrics listeners, shard-count manifest mismatches refuse startup, and plaintext persistence files are refused when encryption is enabled.
-- Library and SDK APIs: Rust workspace crates include breaking public API changes; `ember-py` raises `EmberError` subclasses instead of `grpc.RpcError`, and `emberdb` (TypeScript) rejects with `EmberError` (`.grpcCode`) instead of `ServiceError` (`.code`).
+- SDK APIs: `ember-py` raises `EmberError` subclasses instead of `grpc.RpcError`, and `emberdb` (TypeScript) rejects with `EmberError` (`.grpcCode`) instead of `ServiceError` (`.code`).
 
 ### Added
 - First-class HyperLogLog data type (`PFADD`, `PFCOUNT`, `PFMERGE`) with 14-bit precision (16,384 registers, ~0.81% standard error), automatic sparse-to-dense promotion (12 KiB packed dense registers), cached cardinality counts, single-shard and cross-shard multi-key `PFCOUNT` and `PFMERGE`, AOF (`PfAdd`, `PfSetRegisters`) and snapshot persistence, and replication support (`TYPE` returns `hyperloglog`, `OBJECT ENCODING` returns `sparse` or `dense`).

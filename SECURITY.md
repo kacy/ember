@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.4.x   | Yes       |
-| < 0.4   | No        |
+| 0.5.x   | Yes       |
+| < 0.5   | No        |
 
 ## Reporting a vulnerability
 
@@ -17,6 +17,14 @@ If you discover a security vulnerability in Ember, please report it responsibly:
 
 We aim to respond within 48 hours and will work with you to understand and address the issue.
 
+## Memory safety and compiler verification
+
+Ember is written in Pith with **zero `unsafe` blocks** across the entire codebase (`src/*.pith`), enforced in CI:
+
+- **Memory safety:** Deterministic ARC memory management eliminates buffer overflows, double-frees, and use-after-free bugs without garbage-collection pauses. Every test module runs under `PITH_QUARANTINE=1` (poison-on-free UAF detection) and builds verify zero refcount imbalances via `PITH_CHECK_COUNTS=1`.
+- **Concurrency safety:** All shared mutable state is protected by compile-time checked `guard` / `locked` / `holding` mutexes, and `pith lint` checks for unguarded globals, blocking under locks, lock-order inversions, and reentrant locks.
+- **Secret handling:** Encryption master keys, HMAC cluster secrets, and authentication tokens use `std.crypto.SecretBytes` (zeroized on drop) and constant-time comparison (`std.crypto.subtle`).
+
 ## Security considerations
 
 ### Network exposure
@@ -24,10 +32,10 @@ We aim to respond within 48 hours and will work with you to understand and addre
 Ember binds to `127.0.0.1` by default. When exposing it to a network:
 
 - Restrict access to trusted clients with a firewall or security group.
-- Consider terminating TLS at a reverse proxy, or enable built-in TLS via `--tls-port` (with optional mTLS client certificate verification).
-- Set a password with `--requirepass` (or `--requirepass-file` so the password does not appear in process arguments) to require Redis-compatible `AUTH`.
+- Enable built-in TLS 1.3 via `--tls-port` (with optional mTLS client certificate verification via `--tls-ca-cert-file`), or terminate TLS at a trusted reverse proxy.
+- Set a password with `--requirepass-file` (preferred over `--requirepass` so the password does not appear in process arguments) to require Redis-compatible `AUTH`.
 - Restrict per-user commands, keys, and pub/sub channels using `ACL SETUSER` or an `--aclfile` (one `user <name> <rules...>` line per user, matching Redis syntax). Users added with `ACL SETUSER` stay in memory until written back with `ACL SAVE`; without `--aclfile`, runtime ACL changes are lost on restart.
-- Keep `--protected-mode` enabled (the default) as a safeguard: on non-loopback binds where the `default` user has no password, protected mode rejects remote connections on RESP, gRPC, and metrics ports.
+- Keep `--protected-mode yes` (the default) as a safeguard: on non-loopback binds where the `default` user has no password, protected mode rejects remote connections on RESP, gRPC, and metrics listeners.
 
 ### Per-IP rate limiting
 
@@ -35,23 +43,25 @@ Ember does not implement per-IP brute-force protection natively. When exposing t
 
 ### Memory limits
 
-Configure `--max-memory` in production to prevent unbounded memory growth:
+Configure `--maxmemory` (`EMBER_MAX_MEMORY`) in production to prevent unbounded memory growth:
 
 ```bash
-ember-server --max-memory 1G --eviction-policy allkeys-lru
+ember-server --maxmemory 1G --eviction allkeys-lru
 ```
 
-### Untrusted input
+### Untrusted input and SSRF protection
 
-Command parsing rejects malformed input and enforces caps on nesting depth, array size, bulk string length, and buffer sizes to prevent memory exhaustion. Pattern matching in `SCAN MATCH` runs iteratively so hostile glob patterns cannot trigger regex backtracking DoS.
+- Command parsing rejects malformed input and enforces caps on nesting depth, array size, key length (`512 KiB`), value length (`512 MiB`), and read buffer growth (`64 MiB`).
+- Pattern matching in `SCAN MATCH` and `PSUBSCRIBE` runs iteratively (`src/glob.pith`) so hostile glob patterns cannot trigger backtracking DoS.
+- `MIGRATE` validates that its target `host:port` is a known peer in the cluster topology, preventing SSRF against arbitrary internal hosts.
 
 ### Persistence
 
-When using AOF or snapshots, restrict permissions on `data-dir`. AOF files record every write command in binary format, and snapshots store the full keyspace state.
+When using AOF or snapshots, restrict permissions on `--data-dir`. AOF files record every write command in binary format, and snapshots store the full keyspace state. Temporary files are created with `0600` permissions via atomic writes (`fs.write_bytes_atomic_mode`).
 
 ### Encryption at rest
 
-Ember supports optional AES-256-GCM encryption for AOF and snapshot files. Build with `--features encryption` and pass `--encryption-key-file`:
+AES-256-GCM encryption for AOF and snapshot files is built into every `ember-server` binary. Pass `--encryption-key-file` (`EMBER_ENCRYPTION_KEY_FILE`) pointing to a 32-byte raw (or 64-char hex) key file:
 
 ```bash
 # generate a 32-byte random key
@@ -63,23 +73,12 @@ ember-server --data-dir ./data --appendonly --encryption-key-file /path/to/ember
 
 Keep the following operational constraints in mind when managing encryption keys:
 
-- Losing the key means losing the data. There is no recovery mechanism if the key file is lost, so back it up separately from `data-dir`.
+- Losing the key means losing the data. There is no recovery mechanism if the key file is lost, so back it up separately from `--data-dir`.
 - In production, keep the key in a secrets manager (such as HashiCorp Vault or AWS Secrets Manager) instead of leaving it on the same disk as the data.
 - Restrict key file permissions to `0600` (owner read/write only). On Unix, Ember refuses to start if the key file is readable or writable by group or others.
-- Live in-place key rotation is not supported. `ember-server` loads `--encryption-key-file` once at startup and never re-reads it, so replacing the file on disk and running `BGREWRITEAOF` or `BGSAVE` continues encrypting with the original in-memory key. Never delete the old key while the server is running or while any data files or backups encrypted with it remain in use.
-- To rotate keys offline, stop `ember-server`, re-encrypt the data directory with `--rotate-key`, restart with the new key, and retire the old key once verified:
-
-  ```bash
-  ember-server --rotate-key \
-    --data-dir ./data \
-    --encryption-key-file /path/to/old.key \
-    --new-encryption-key-file /path/to/new.key
-
-  ember-server --data-dir ./data --appendonly --encryption-key-file /path/to/new.key
-  ```
-
-  `--rotate-key` acquires `data-dir/.lock`, stages and verifies every file under the new key before swapping them into place, and leaves existing files untouched if any check fails. For zero-downtime rotation, bring up a replica configured with the new key and cut traffic over before retiring the old key.
-- Plaintext files are rejected when encryption is enabled. If `--encryption-key-file` is set and `data-dir` contains unencrypted AOF or snapshot files, recovery refuses them and the server exits without modifying them. To migrate an existing unencrypted dataset, replicate it to a fresh instance started with `--encryption-key-file` and `--appendonly` (see [docs/troubleshooting.md](docs/troubleshooting.md)).
+- Live in-place key rotation is not supported. `ember-server` loads `--encryption-key-file` once at startup into `SecretBytes` and never re-reads it, so replacing the file on disk and running `BGREWRITEAOF` or `BGSAVE` continues encrypting with the original in-memory key. Never delete the old key while the server is running or while backups encrypted with it remain in use.
+- To rotate keys with zero downtime, bring up a replica configured with the new `--encryption-key-file` and `--appendonly`, allow full sync to complete, and cut traffic over before retiring the old node and key.
+- Plaintext files are rejected when encryption is enabled. If `--encryption-key-file` is set and `--data-dir` contains unencrypted AOF or snapshot files, recovery refuses them and the server exits without modifying them. To migrate an existing unencrypted dataset, replicate it to a fresh instance started with `--encryption-key-file` and `--appendonly` (see [docs/troubleshooting.md](docs/troubleshooting.md)).
 
 ## Security updates
 

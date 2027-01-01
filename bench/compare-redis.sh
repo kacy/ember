@@ -16,7 +16,7 @@
 #   BENCH_CLIENTS           concurrent clients            (default: 50)
 #   BENCH_PIPELINE          pipeline depth for P>1 tests  (default: 16)
 #   BENCH_THREADS           redis-benchmark threads       (default: CPU cores)
-#   EMBER_BIN               path to ember-server binary   (default: ./target/release/ember-server)
+#   EMBER_BIN               path to ember-server binary   (default: ./bin/ember-server)
 #   DRAGONFLY_BIN           path to dragonfly binary      (default: dragonfly)
 
 set -euo pipefail
@@ -29,7 +29,7 @@ DRAGONFLY_PORT="${DRAGONFLY_PORT:-6389}"
 REQUESTS="${BENCH_REQUESTS:-100000}"
 CLIENTS="${BENCH_CLIENTS:-50}"
 PIPELINE="${BENCH_PIPELINE:-16}"
-EMBER_BIN="${EMBER_BIN:-./target/release/ember-server}"
+EMBER_BIN="${EMBER_BIN:-./bin/ember-server}"
 
 # detect CPU cores early for THREADS default
 CPU_CORES=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
@@ -126,7 +126,7 @@ fi
 
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "building ember-server in release mode..."
-    cargo build --release -p ember-server
+    make release
 fi
 
 EMBER_GRPC_ARGS=()

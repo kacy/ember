@@ -42,17 +42,17 @@ cd ~/ember
 pip3 install --quiet ./clients/ember-py
 
 echo ""
-echo "=== rebuilding ember with vector + grpc support ==="
+echo "=== building ember (vector + gRPC built in) ==="
 
-source ~/.cargo/env
-cargo build --release -p ember-server --features jemalloc,vector,grpc
+export PATH="$HOME/.pith/bin:$PATH"
+make release
 
 echo ""
 echo "=== verifying ==="
 
 python3 -c "import redis, chromadb, psycopg2, numpy, qdrant_client; print('python deps: ok')"
 sudo docker images | grep -E "chroma|pgvector|qdrant" || true
-./target/release/ember-server --help | head -3
+./bin/ember-server --help | head -3
 
 echo ""
 echo "=== vector benchmark setup complete ==="

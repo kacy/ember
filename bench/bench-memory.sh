@@ -52,10 +52,10 @@ cleanup() {
 
 trap cleanup EXIT
 
-EMBER_BIN="./target/release/ember-server"
+EMBER_BIN="./bin/ember-server"
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN"
-    echo "run: cargo build --release"
+    echo "run: make release"
     exit 1
 fi
 

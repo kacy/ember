@@ -1,22 +1,21 @@
-FROM rust:1.93-slim AS builder
-
-ARG TARGETARCH
+FROM debian:trixie-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config \
-    make \
-    g++ \
-    protobuf-compiler \
+    build-essential \
+    ca-certificates \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /usr/src/ember
-COPY . .
+RUN curl -fsSL https://pithlang.org/install.sh | sh
+ENV PATH="/root/.pith/bin:${PATH}"
 
-RUN if [ "$TARGETARCH" = "arm64" ] || [ "$(uname -m)" = "aarch64" ]; then \
-      export JEMALLOC_SYS_WITH_LG_PAGE=16; \
-    fi && \
-    cargo build --release --bin ember-server --features grpc,encryption,protobuf,vector && \
-    cargo build --release --bin ember-cli
+WORKDIR /usr/src/ember
+COPY pith.toml ./
+COPY src ./src
+
+RUN mkdir -p bin && \
+    PITH_CPU=generic pith build --release src/main.pith -o bin/ember-server && \
+    PITH_CPU=generic pith build --release src/cli_main.pith -o bin/ember-cli
 
 # ---
 
@@ -24,14 +23,13 @@ FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 65532 ember && \
     useradd -u 65532 -g ember -s /sbin/nologin -M ember
 
-COPY --from=builder /usr/src/ember/target/release/ember-server /usr/local/bin/ember-server
-COPY --from=builder /usr/src/ember/target/release/ember-cli /usr/local/bin/ember-cli
+COPY --from=builder /usr/src/ember/bin/ember-server /usr/local/bin/ember-server
+COPY --from=builder /usr/src/ember/bin/ember-cli /usr/local/bin/ember-cli
 
 RUN mkdir -p /data && chown ember:ember /data
 VOLUME /data

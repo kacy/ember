@@ -19,7 +19,7 @@
 #   MEMTIER_CLIENTS         clients per thread            (default: 12)
 #   MEMTIER_REQUESTS        requests per client           (default: 10000)
 #   MEMTIER_PIPELINE        pipeline depth for P>1 tests  (default: 16)
-#   EMBER_BIN               path to ember-server binary   (default: ./target/release/ember-server)
+#   EMBER_BIN               path to ember-server binary   (default: ./bin/ember-server)
 #   DRAGONFLY_BIN           path to dragonfly binary      (default: dragonfly)
 
 set -euo pipefail
@@ -34,7 +34,7 @@ MEMTIER_THREADS="${MEMTIER_THREADS:-4}"
 MEMTIER_CLIENTS="${MEMTIER_CLIENTS:-12}"
 MEMTIER_REQUESTS="${MEMTIER_REQUESTS:-10000}"
 PIPELINE="${MEMTIER_PIPELINE:-16}"
-EMBER_BIN="${EMBER_BIN:-./target/release/ember-server}"
+EMBER_BIN="${EMBER_BIN:-./bin/ember-server}"
 DRAGONFLY_BIN="${DRAGONFLY_BIN:-dragonfly}"
 
 TOTAL_CONNECTIONS=$((MEMTIER_THREADS * MEMTIER_CLIENTS))
@@ -203,7 +203,7 @@ fi
 
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "building ember-server in release mode..."
-    cargo build --release -p ember-server
+    make release
 fi
 
 EMBER_GRPC_ARGS=()

@@ -1,6 +1,6 @@
 # Migrating from Redis to Ember
 
-Ember speaks RESP3 on port `6379` by default, so most existing Redis client libraries connect without code changes. This guide covers command differences to audit, config mapping from `redis.conf` to `ember.toml`, behavioral differences, and a step-by-step cutover plan.
+Ember speaks RESP3 on port `6379` by default, so most existing Redis client libraries connect without code changes. This guide covers command differences to audit, config mapping from `redis.conf` to CLI flags and `EMBER_*` environment variables, behavioral differences, and a step-by-step cutover plan.
 
 ## Table of contents
 
@@ -11,7 +11,7 @@ Ember speaks RESP3 on port `6379` by default, so most existing Redis client libr
 
 ## Command compatibility
 
-Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands plus 8 optional vector `V*` commands and 11 optional protobuf `PROTO.*` commands; 223 distinct commands and subcommands). See [compatibility.md](compatibility.md) for the complete command support matrix.
+Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`; 223 distinct commands and subcommands). See [compatibility.md](compatibility.md) for the complete command support matrix.
 
 Before migrating, audit your application against the main gaps and differences:
 
@@ -23,105 +23,101 @@ Before migrating, audit your application against the main gaps and differences:
 
 ## Configuration mapping
 
-Ember uses TOML instead of `redis.conf`. Configuration resolves from lowest to highest priority: built-in defaults, config file (`--config`), environment variables (`EMBER_` prefix), and CLI flags.
+Ember is configured via environment variables (`EMBER_` prefix) and CLI flags, resolving from lowest to highest priority: built-in defaults, environment variables, and CLI flags.
 
 ```bash
-# start with a config file
-ember-server --config /etc/ember/ember.toml
+# start with CLI flags
+ember-server --host 127.0.0.1 --port 6379 --maxmemory 256M --eviction allkeys-lru
 
-# override a setting via env var
-EMBER_PORT=6381 ember-server --config /etc/ember/ember.toml
+# configure with environment variables (used by Docker Compose and Helm)
+EMBER_PORT=6381 EMBER_MAX_MEMORY=256M EMBER_EVICTION_POLICY=allkeys-lru ember-server
 ```
 
 ### Server and connections
 
-| `redis.conf` | `ember.toml` | Notes |
-|--------------|--------------|-------|
-| `bind 127.0.0.1` | `bind = "127.0.0.1"` | Default is `127.0.0.1` |
-| `port 6379` | `port = 6379` | Same default (`0` disables plaintext when `tls-port` is set) |
-| `requirepass secret` | `requirepass = "secret"` | Prefer `--requirepass-file` / `EMBER_REQUIREPASS_FILE` in production |
-| `aclfile /path/users.acl` | `aclfile = "/path/users.acl"` | Same `user <name> <rules...>` line format |
-| `protected-mode yes` | `protected-mode = "yes"` | Default is `"yes"` |
-| `maxclients 10000` | `maxclients = 10000` | Same default |
-| `timeout 300` | `idle-timeout-secs = 300` | `0` disables idle timeout; write timeout still defaults to 300s |
-| `tcp-backlog 511` | - | Managed by OS/Tokio |
-| `databases 16` | - | Ember has a single database |
-| `hz 10` | `active-expiry-interval-ms = 100` | Background expiry sweep interval |
+| `redis.conf` | CLI flag | Env var | Notes |
+|--------------|----------|---------|-------|
+| `bind 127.0.0.1` | `--host 127.0.0.1` | `EMBER_HOST` | Default is `127.0.0.1` |
+| `port 6379` | `--port 6379` | `EMBER_PORT` | `0` disables plaintext when `--tls-port` is set |
+| `requirepass secret` | `--requirepass secret` | `EMBER_REQUIREPASS` | Prefer `--requirepass-file` / `EMBER_REQUIREPASS_FILE` in production |
+| `aclfile /path/users.acl` | `--aclfile /path/users.acl` | `EMBER_ACLFILE` | Same `user <name> <rules...>` line format |
+| `protected-mode yes` | `--protected-mode yes` | `EMBER_PROTECTED_MODE` | Default is `yes` |
+| `maxclients 10000` | `--max-clients 10000` | `EMBER_MAX_CLIENTS` | Same default |
+| `tcp-backlog 511` | — | — | Managed by OS (`net.core.somaxconn`) |
+| `databases 16` | — | — | Ember has a single database (`db0`) |
 
 ### Memory
 
-| `redis.conf` | `ember.toml` | Notes |
-|--------------|--------------|-------|
-| `maxmemory 256mb` | `maxmemory = "256mb"` | Accepts `kb`, `mb`, `gb` suffixes (quoted string in TOML) |
-| `maxmemory-policy noeviction` | `maxmemory-policy = "noeviction"` | Supports `noeviction` and `allkeys-lru` |
-| `active-defrag-enabled yes` | - | Not implemented |
+| `redis.conf` | CLI flag | Env var | Notes |
+|--------------|----------|---------|-------|
+| `maxmemory 256mb` | `--maxmemory 256M` | `EMBER_MAX_MEMORY` | Accepts `K`/`KB`, `M`/`MB`, `G`/`GB` suffixes or raw bytes |
+| `maxmemory-policy noeviction` | `--eviction noeviction` | `EMBER_EVICTION_POLICY` | Supports `noeviction` and `allkeys-lru` |
+| `active-defrag-enabled yes` | — | — | Not applicable |
 
-Eviction begins at 90% of `maxmemory` (`max_memory_effective`), using random sampling across the shard.
+Eviction begins at 90% of `--maxmemory` (`max_memory_effective`), using random sampling across the shard.
 
 ### Persistence
 
-| `redis.conf` | `ember.toml` | Notes |
-|--------------|--------------|-------|
-| `appendonly yes` | `appendonly = true` | Requires `data-dir` |
-| `appendfsync everysec` | `appendfsync = "everysec"` | `always`, `everysec`, or `no` |
-| `dir /var/lib/redis` | `data-dir = "/var/lib/ember"` | Stores per-shard `.aof` and `.snap` files |
-| `save 900 1` | `save-interval-secs = 900` | Periodic automatic snapshot every N seconds (`0` disables; CLI: `--save-interval`) |
-| `appendfilename` / `dbfilename` | - | Managed per shard (`shard-{id}.aof`, `shard-{id}.snap`) |
-| `rdbcompression yes` | - | Not applicable |
+| `redis.conf` | CLI flag | Env var | Notes |
+|--------------|----------|---------|-------|
+| `appendonly yes` | `--appendonly` | `EMBER_APPENDONLY=true` | Requires `--data-dir` |
+| `appendfsync everysec` | `--appendfsync everysec` | `EMBER_APPENDFSYNC` | `always`, `everysec`, or `no` |
+| `dir /var/lib/redis` | `--data-dir /var/lib/ember` | `EMBER_DATA_DIR` | Stores per-shard `.aof` and `.snap` files |
+| `save 900 1` | `--save-interval 900` | `EMBER_SAVE_INTERVAL` | Periodic automatic snapshot every N seconds (`0` disables) |
+| `appendfilename` / `dbfilename` | — | — | Managed per shard (`shard-{id}.aof`, `shard-{id}.snap`) |
+| `rdbcompression yes` | — | — | Not applicable |
 
-Ember writes one AOF and one snapshot file per shard inside `data-dir`, and replays shards in parallel on startup. `BGSAVE` and `BGREWRITEAOF` run forkless point-in-time snapshots in the background without calling `fork()` or blocking shard traffic on disk or encryption I/O; monitor progress with `INFO persistence`.
+Ember writes one AOF and one snapshot file per shard inside `--data-dir`, and replays shards on startup. `BGSAVE` and `BGREWRITEAOF` write atomic point-in-time snapshots without calling `fork()`; monitor progress with `INFO persistence`.
 
 ### Monitoring
 
-| `redis.conf` | `ember.toml` | Notes |
-|--------------|--------------|-------|
-| `slowlog-log-slower-than 10000` | `slowlog-log-slower-than = 10000` | Microseconds (`-1` disables) |
-| `slowlog-max-len 128` | `slowlog-max-len = 128` | |
-| `latency-tracking yes` | `metrics-port = 9100` | Built-in Prometheus `/metrics` histograms and `/health` JSON |
-| `loglevel notice` | - | Controlled via `RUST_LOG` env var (for example `RUST_LOG=info`) |
+| `redis.conf` | CLI flag | Env var | Notes |
+|--------------|----------|---------|-------|
+| `slowlog-log-slower-than 10000` | `--slowlog-log-slower-than 10000` | `EMBER_SLOWLOG_LOG_SLOWER_THAN` | Microseconds (`-1` disables) |
+| `slowlog-max-len 128` | `--slowlog-max-len 128` | `EMBER_SLOWLOG_MAX_LEN` | |
+| `latency-tracking yes` | `--metrics-port 9100` | `EMBER_METRICS_PORT` | Built-in Prometheus `/metrics` histograms and `/health` JSON |
 
 ### TLS
 
-| `redis.conf` | `ember.toml` | Notes |
-|--------------|--------------|-------|
-| `tls-port 6381` | `tls-port = 6381` | Must differ from `port` and `grpc-port` (default `6380` in `grpc` builds) |
-| `tls-cert-file /path/to/cert.pem` | `tls-cert-file = "/path/to/cert.pem"` | |
-| `tls-key-file /path/to/key.pem` | `tls-key-file = "/path/to/key.pem"` | |
-| `tls-ca-cert-file /path/to/ca.pem` | `tls-ca-cert-file = "/path/to/ca.pem"` | Enables mTLS when `tls-auth-clients` is `"auto"` or `"yes"` |
-| `tls-auth-clients yes` | `tls-auth-clients = "yes"` | `"auto"` (default), `"yes"`, or `"no"` |
+| `redis.conf` | CLI flag | Env var | Notes |
+|--------------|----------|---------|-------|
+| `tls-port 6381` | `--tls-port 6381` | `EMBER_TLS_PORT` | Must differ from `--port` and `--grpc-port` |
+| `tls-cert-file /path/cert.pem` | `--tls-cert-file /path/cert.pem` | `EMBER_TLS_CERT_FILE` | PEM server certificate |
+| `tls-key-file /path/key.pem` | `--tls-key-file /path/key.pem` | `EMBER_TLS_KEY_FILE` | PEM private key |
+| `tls-ca-cert-file /path/ca.pem` | `--tls-ca-cert-file /path/ca.pem` | `EMBER_TLS_CA_CERT_FILE` | Enables mTLS when `--tls-auth-clients` is `auto` or `yes` |
+| `tls-auth-clients yes` | `--tls-auth-clients yes` | `EMBER_TLS_AUTH_CLIENTS` | `auto` (default), `yes`, or `no` |
 
 ### Cluster
 
-| `redis.conf` | `ember.toml` | Notes |
-|--------------|--------------|-------|
-| `cluster-enabled yes` | `[cluster]` + `enabled = true` | Requires `data-dir` |
-| `cluster-config-file nodes.conf` | - | Stored as `nodes.conf` inside `data-dir` |
-| `cluster-node-timeout 15000` | `node-timeout-ms = 5000` | Default is 5000 ms |
-| `cluster-announce-ip` | - | Ember uses `bind` |
+| `redis.conf` | CLI flag | Env var | Notes |
+|--------------|----------|---------|-------|
+| `cluster-enabled yes` | `--cluster-enabled` | `EMBER_CLUSTER_ENABLED=true` | Requires `--data-dir` |
+| `cluster-config-file nodes.conf` | — | — | Stored as `nodes.conf` inside `--data-dir` |
+| `cluster-node-timeout 15000` | `--cluster-node-timeout 5000` | `EMBER_CLUSTER_NODE_TIMEOUT` | Default is `5000` ms |
+| `cluster-announce-ip` | `--cluster-announce-ip` | `EMBER_CLUSTER_ANNOUNCE_IP` | IP advertised to peers |
 
-A minimal cluster config:
+A minimal cluster node command:
 
-```toml
-bind = "10.0.1.11"
-port = 6379
-data-dir = "/var/lib/ember"
-
-[cluster]
-enabled = true
-auth-pass = "shared-cluster-secret"
+```bash
+ember-server \
+  --host 10.0.1.11 \
+  --port 6379 \
+  --data-dir /var/lib/ember \
+  --cluster-enabled \
+  --cluster-auth-pass-file /etc/ember/cluster.secret
 ```
 
 ## Behavioral differences
 
 These differences follow from Ember's sharded architecture and operational defaults.
 
-### Threading model
+### Concurrency model
 
-Redis processes commands on a single main thread. Ember runs a shared-nothing shard per CPU core by default, with no cross-shard locks on the hot path. Throughput scales with core count when keys spread across shards; workloads hammering a single hot key stay bounded by one shard.
+Redis processes commands on a single main thread. Ember runs M:N green tasks over `N` independent shards (default: CPU core count), with per-shard guarded locks and no global keyspace lock on the hot path. Throughput scales across shards when keys distribute evenly; workloads hammering a single hot key stay bounded by one shard.
 
 ### Per-shard persistence files
 
-Redis writes a single `appendonly.aof` and `dump.rdb`. Ember writes `shard-{id}.aof` and `shard-{id}.snap` per shard inside `data-dir` so startup recovers shards in parallel. Back up the entire `data-dir` instead of a single file, and keep `shards` unchanged across restarts.
+Redis writes a single `appendonly.aof` and `dump.rdb`. Ember writes `shard-{id}.aof` and `shard-{id}.snap` per shard inside `--data-dir`. Back up the entire `--data-dir` instead of a single file, and keep `--shards` unchanged across restarts (a shard-count manifest prevents accidental mismatches).
 
 ### `RENAME`, `RENAMENX`, and `COPY` same-shard constraint
 
@@ -135,13 +131,13 @@ Redis stores HyperLogLogs inside string values, so `TYPE` returns `string`. Embe
 
 Like Redis Cluster, Ember uses 16,384 CRC16 hash slots, SWIM gossip for membership and failure detection, and config epochs for slot ownership. Failover elections rank replicas by replication offset and require votes from a majority of all primaries (including the failed primary); isolated primaries reject writes with `CLUSTERDOWN`.
 
-### Memory limits and lazy freeing
+### Memory limits
 
-Ember starts evicting (or returning OOM under `noeviction`) at 90% of `maxmemory` (`max_memory_effective`) to leave headroom for bursts and accounting variance. Large collections are handed off to a background drop thread even on `DEL`, so command latency stays steady.
+Ember starts evicting (or returning OOM under `noeviction`) at 90% of `--maxmemory` (`max_memory_effective`) to leave headroom for bursts and accounting variance.
 
 ### Protected mode
 
-When the `default` user has no password and `bind` is a non-loopback address, protected mode refuses remote connections on RESP, gRPC, and metrics listeners. Set `requirepass` (or a password in `aclfile`), bind to `127.0.0.1`, or set `protected-mode = "no"` when running on a private container network.
+When the `default` user has no password and `--host` is a non-loopback address, protected mode refuses remote connections on RESP, gRPC, and metrics listeners. Set `--requirepass-file` (or a password in `--aclfile`), bind to `127.0.0.1`, or set `--protected-mode no` (`EMBER_PROTECTED_MODE=no`) when running on a private container network.
 
 ### Single database
 
@@ -149,7 +145,7 @@ Ember has one database (`db0`) and does not support `SELECT`, `MOVE`, or `SWAPDB
 
 ### Built-in Prometheus metrics
 
-Ember serves `/metrics` and `/health` directly when `metrics-port` is set, without requiring an external `redis_exporter` sidecar.
+Ember serves `/metrics` and `/health` directly when `--metrics-port` is set, without requiring an external `redis_exporter` sidecar.
 
 ## Migration steps
 
@@ -168,19 +164,19 @@ Commands including `HMSET`, `SETNX`, `SETEX`, `PSETEX`, `FLUSHALL`, `SUBSTR`, `H
 
 ### 2. Translate your config
 
-Map your `redis.conf` into `ember.toml` using the tables above, or start from `ember-server --config-template > ember.toml`:
+Map your `redis.conf` settings to an environment file (for systemd, Docker Compose, or Kubernetes) or CLI arguments using the tables above:
 
-```toml
-bind = "127.0.0.1"
-port = 6379
-requirepass = "your-password"
-maxmemory = "256mb"
-maxmemory-policy = "allkeys-lru"
-
-appendonly = true
-appendfsync = "everysec"
-save-interval-secs = 900
-data-dir = "/var/lib/ember"
+```bash
+EMBER_HOST=127.0.0.1
+EMBER_PORT=6379
+EMBER_REQUIREPASS_FILE=/etc/ember/pass
+EMBER_MAX_MEMORY=256M
+EMBER_EVICTION_POLICY=allkeys-lru
+EMBER_APPENDONLY=true
+EMBER_APPENDFSYNC=everysec
+EMBER_SAVE_INTERVAL=900
+EMBER_DATA_DIR=/var/lib/ember
+EMBER_METRICS_PORT=9100
 ```
 
 ### 3. Plan data migration
@@ -192,19 +188,26 @@ Ember does not import Redis RDB files directly. If you need to pre-populate pers
 ### 4. Start Ember
 
 ```bash
-# single node with a config file
-ember-server --config /etc/ember/ember.toml
+# single node
+ember-server \
+  --host 127.0.0.1 \
+  --port 6379 \
+  --requirepass-file /etc/ember/pass \
+  --maxmemory 256M \
+  --eviction allkeys-lru \
+  --data-dir /var/lib/ember \
+  --appendonly \
+  --metrics-port 9100
 
 # side-by-side testing while Redis still runs on 6379
-# (avoid port 6380 if built with --features grpc, or pass --no-grpc)
-ember-server --port 6381 --config /etc/ember/ember.toml
+ember-server --port 6381 --requirepass-file /etc/ember/pass
 ```
 
 ### 5. Verify with `ember-cli`
 
 ```bash
-ember-cli --port 6381 -a your-password doctor
-ember-cli --port 6381 -a your-password
+ember-cli --port 6381 --password-file /etc/ember/pass doctor
+ember-cli --port 6381 --password-file /etc/ember/pass
 ```
 
 `ember-cli doctor` prints a one-shot health summary covering ping latency, memory, persistence, stats, and cluster state. You can also run a smoke test in the REPL:
@@ -225,13 +228,7 @@ Point your existing Redis client at Ember's host and port. In cluster mode, use 
 
 ### 7. Enable monitoring
 
-Set `metrics-port` in `ember.toml` and scrape `http://your-host:9100/metrics`:
-
-```toml
-metrics-port = 9100
-```
-
-Watch these metrics during cutover:
+Start Ember with `--metrics-port 9100` (`EMBER_METRICS_PORT=9100`) and scrape `http://your-host:9100/metrics`. Watch these metrics during cutover:
 
 - `ember_commands_total`: command rate by `cmd`
 - `ember_commands_duration_seconds`: per-command latency histogram

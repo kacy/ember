@@ -1,0 +1,706 @@
+# Standalone `ember-cli` client, interactive REPL, batch runner, cluster tool,
+# diagnostic `doctor`, key `watch`, and multi-client pipelined `benchmark`.
+#
+# Built directly on `client.EmberClient` in pure Pith with zero external deps.
+
+import client as client
+import std.bytes as bytes
+import std.env as env
+import std.fs as fs
+import std.rand as rand
+import std.term.tty as tty
+import std.time as time
+from client import EmberClient, TlsOptions
+from resp import Frame
+from std.bytes import ByteBuffer
+
+# Maximum latency samples retained per benchmark worker (keeps memory bounded).
+MAX_SAMPLES_PER_WORKER := 20000
+
+# Ember CLI version printed by `--version`.
+EMBER_CLI_VERSION := "0.5.0"
+
+# Parsed global connection flags for `ember-cli`.
+struct CliConnOpts:
+    host: String
+    port: Int
+    user: String?
+    password: String?
+    tls: TlsOptions
+
+# Format a RESP3 `Frame` for human-readable terminal display.
+pub fn format_frame(frame: Frame, indent: String = "") -> String:
+    return match frame:
+        Frame.Simple(s) => s
+        Frame.Error(msg) => "(error) {msg}"
+        Frame.Integer(n) => "(integer) {n}"
+        Frame.Null => "(nil)"
+        Frame.Bulk(b) =>
+            s := bytes.to_string_lossy(b)
+            if s.contains("\n"):
+                return s
+            return "\"{s}\""
+        Frame.Array(xs) =>
+            if xs.is_empty():
+                return "(empty array)"
+            mut lines: List[String] := []
+            for item, i in xs:
+                prefix := if i == 0: "{i + 1}) " else: "{indent}{i + 1}) "
+                sub_indent := "{indent}   "
+                lines.push("{prefix}{format_frame(item, sub_indent)}")
+            return lines.join("\n")
+
+# Tokenize a shell-quoted command line (supports single/double quotes and `\` escapes).
+pub fn tokenize_line(line: String) -> List[String]!:
+    mut tokens: List[String] := []
+    mut cur: List[String] := []
+    mut in_single := false
+    mut in_double := false
+    mut escaped := false
+    mut has_token := false
+    chars := line.chars()
+    for ch in chars:
+        if escaped:
+            if ch == "n":
+                cur.push("\n")
+            elif ch == "r":
+                cur.push("\r")
+            elif ch == "t":
+                cur.push("\t")
+            else:
+                cur.push(ch)
+            escaped = false
+            has_token = true
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = false
+            else:
+                cur.push(ch)
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_double = false
+            else:
+                cur.push(ch)
+            continue
+        if ch == " " or ch == "\t" or ch == "\r" or ch == "\n":
+            if has_token:
+                tokens.push(cur.join(""))
+                cur = []
+                has_token = false
+        elif ch == "'":
+            in_single = true
+            has_token = true
+        elif ch == "\"":
+            in_double = true
+            has_token = true
+        elif ch == "\\":
+            escaped = true
+            has_token = true
+        else:
+            cur.push(ch)
+            has_token = true
+    if in_single or in_double:
+        fail "unterminated quote in command line"
+    if has_token:
+        tokens.push(cur.join(""))
+    return tokens
+
+fn open_client(opts: CliConnOpts, timeout_ms: Int = 10000) -> EmberClient!:
+    c := client.connect_tls(opts.host, opts.port, opts.tls, timeout_ms)!
+    if let pw = opts.password:
+        c.auth(opts.user, pw) catch err:
+            c.close()
+            fail "AUTH failed: {err}"
+    elif let u = opts.user:
+        c.auth(u, "") catch err:
+            c.close()
+            fail "AUTH failed: {err}"
+    return c
+
+fn print_help():
+    print("ember-cli (Pith) — interactive client, doctor, watch, cluster & benchmark tool")
+    print("")
+    print("USAGE:")
+    print("    ember-cli [OPTIONS] [SUBCOMMAND | COMMAND ...]")
+    print("")
+    print("OPTIONS:")
+    print("    -H, --host <HOST>             Server hostname (default: 127.0.0.1)")
+    print("    -p, --port <PORT>             Server port (default: 6379)")
+    print("    -u, --user <USER>             ACL username (env: EMBER_USER)")
+    print("    -a, --password <PASS>         AUTH password (env: EMBER_PASSWORD)")
+    print("        --password-file <PATH>    Read AUTH password from file")
+    print("        --tls                     Enable TLS")
+    print("        --tls-ca-cert <PATH>      CA certificate PEM (implies --tls)")
+    print("        --tls-cert <PATH>         Client certificate PEM for mTLS")
+    print("        --tls-key <PATH>          Client private key PEM for mTLS")
+    print("        --tls-domain <NAME>       Override TLS SNI server name")
+    print("        --tls-insecure            Skip TLS certificate verification")
+    print("")
+    print("SUBCOMMANDS:")
+    print("    benchmark [FLAGS]             Run pipelined multi-client benchmark")
+    print("    doctor                        Print server health & diagnostic snapshot")
+    print("    watch <KEY> [INTERVAL_MS]     Poll key and print changes")
+    print("    cluster <SUBCMD> [ARGS...]    Cluster management (`info`, `nodes`, `slots`, ...)")
+    print("    <CMD> [ARGS...]               One-shot raw command (e.g. `SET foo bar`)")
+
+# ===============================================================
+# Doctor Diagnostic Report
+# ===============================================================
+
+fn parse_info_map(raw: String) -> Map[String, String]:
+    mut out: Map[String, String] := {}
+    for raw_line in raw.split("\n"):
+        line := raw_line.trim()
+        if line.is_empty() or line.starts_with("#"):
+            continue
+        if let pair = line.split_once(":"):
+            out[pair.0.trim()] = pair.1.trim()
+    return out
+
+fn run_doctor(opts: CliConnOpts) -> Int:
+    c := open_client(opts, 5000) catch err:
+        print_err("ember-cli doctor: {err}")
+        return 1
+    defer c.close()
+
+    t0 := time.mono_nanos()
+    c.ping() catch err:
+        print_err("PING failed on {opts.host}:{opts.port}: {err}")
+        return 1
+    ping_us := max(1, (time.mono_nanos() - t0) / 1000)
+
+    info_raw := c.info() catch err:
+        print_err("INFO failed: {err}")
+        return 1
+    imap := parse_info_map(info_raw)
+    dbsize := c.dbsize() catch -1
+    slow_len := c.slowlog_len() catch -1
+    cl_frame := c.send_str(["CLUSTER", "INFO"]) catch Frame.Null
+    mut cl_summary := "standalone"
+    mut warnings: List[String] := []
+    match cl_frame:
+        Frame.Bulk(b) =>
+            cmap := parse_info_map(bytes.to_string_lossy(b))
+            if cmap.get("cluster_enabled").unwrap_or("0") != "0":
+                st := cmap.get("cluster_state").unwrap_or("unknown")
+                assigned := cmap.get("cluster_slots_assigned").unwrap_or("0")
+                known := cmap.get("cluster_known_nodes").unwrap_or("0")
+                cl_summary = "enabled (state={st}, slots={assigned}/16384, nodes={known})"
+                if st != "ok":
+                    warnings.push("cluster state is '{st}' (not ok)")
+        _ =>
+            cl_summary = "standalone"
+
+    ver := imap.get("ember_version").unwrap_or(imap.get("redis_version").unwrap_or("unknown"))
+    uptime := imap.get("uptime_in_seconds").unwrap_or("0")
+    clients := imap.get("connected_clients").unwrap_or("0")
+    used_mem := imap.get("used_memory_human").unwrap_or(imap.get("used_memory").unwrap_or("0"))
+    max_mem := imap.get("maxmemory").unwrap_or("0")
+    aof := imap.get("aof_enabled").unwrap_or("0")
+
+    print("Ember Doctor — {opts.host}:{opts.port}")
+    print("  status:      OK (ping {ping_us} us)")
+    print("  version:     {ver} (uptime {uptime}s)")
+    print("  clients:     {clients}")
+    print("  keys:        {dbsize}")
+    print("  memory:      {used_mem} (maxmemory={max_mem})")
+    print("  persistence: aof={aof}")
+    print("  slowlog:     {slow_len} entries")
+    print("  cluster:     {cl_summary}")
+
+    if slow_len > 64:
+        warnings.push("slowlog has {slow_len} entries")
+    if warnings.is_empty():
+        print("  health:      healthy (0 warnings)")
+        return 0
+    for w in warnings:
+        print("  warning:     {w}")
+    return 1
+
+# ===============================================================
+# Watch Mode
+# ===============================================================
+
+fn run_watch(opts: CliConnOpts, key: String, interval_ms: Int) -> Int:
+    c := open_client(opts, 5000) catch err:
+        print_err("ember-cli watch: {err}")
+        return 1
+    defer c.close()
+    mut last_val := ""
+    mut initialized := false
+    step_ms := if interval_ms < 50: 50 else: interval_ms
+    while true:
+        fr := c.send_str(["GET", key]) catch err:
+            print_err("watch error: {err}")
+            return 1
+        rendered := format_frame(fr)
+        if not initialized or rendered != last_val:
+            print("[{time.unix()}] {key} = {rendered}")
+            last_val = rendered
+            initialized = true
+        time.delay(step_ms)
+    return 0
+
+# ===============================================================
+# Built-In Multi-Client Pipelined Benchmark
+# ===============================================================
+
+struct BenchConfig:
+    requests: Int
+    clients: Int
+    pipeline: Int
+    data_size: Int
+    keyspace: Int
+    tests: List[String]
+    quiet: Bool
+
+struct WorkerStats:
+    completed: Int
+    errors: Int
+    samples_ns: List[Int]
+
+fn build_payload(n: Int) -> Bytes:
+    sz := if n < 1: 1 else: n
+    buf := bytes.buffer_with_capacity(sz)
+    defer buf.free()
+    for _ in 0..sz:
+        buf.write_word(120, 1)
+    return buf.take_bytes()
+
+fn encode_workload_cmd(buf: ByteBuffer, kind: String, idx: Int, val: Bytes):
+    if kind == "ping":
+        buf.write_string_utf8("*1\r\n$4\r\nPING\r\n") catch 0
+        return
+    if kind == "set":
+        client.encode_command(buf, [bytes.from_string_utf8("SET"), bytes.from_string_utf8("key:{idx}"), val])
+        return
+    if kind == "get":
+        client.encode_command(buf, [bytes.from_string_utf8("GET"), bytes.from_string_utf8("key:{idx}")])
+        return
+    if kind == "multi":
+        buf.write_string_utf8("*1\r\n$5\r\nMULTI\r\n") catch 0
+        client.encode_command(buf, [bytes.from_string_utf8("SET"), bytes.from_string_utf8("key:{idx}"), val])
+        buf.write_string_utf8("*1\r\n$4\r\nEXEC\r\n") catch 0
+        return
+    if kind == "lpush":
+        client.encode_command(buf, [bytes.from_string_utf8("LPUSH"), bytes.from_string_utf8("list:{idx}"), val])
+        return
+    if kind == "sadd":
+        client.encode_command(buf, [bytes.from_string_utf8("SADD"), bytes.from_string_utf8("set:{idx}"), bytes.from_string_utf8("m:{idx}")])
+        return
+    if kind == "zadd":
+        client.encode_command(buf, [bytes.from_string_utf8("ZADD"), bytes.from_string_utf8("zset:{idx}"), bytes.from_string_utf8("{idx}"), bytes.from_string_utf8("m:{idx}")])
+        return
+    if kind == "hset":
+        client.encode_command(buf, [bytes.from_string_utf8("HSET"), bytes.from_string_utf8("hash:{idx}"), bytes.from_string_utf8("field"), val])
+        return
+    if kind == "hget":
+        client.encode_command(buf, [bytes.from_string_utf8("HGET"), bytes.from_string_utf8("hash:{idx}"), bytes.from_string_utf8("field")])
+
+fn bench_worker(
+    opts: CliConnOpts,
+    kind: String,
+    ops: Int,
+    pipeline: Int,
+    keyspace: Int,
+    val: Bytes,
+    seed: Int
+) -> WorkerStats:
+    c := open_client(opts, 30000) catch:
+        return WorkerStats(completed: 0, errors: ops, samples_ns: [])
+    defer c.close()
+
+    mut rng := seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    mut done := 0
+    mut errs := 0
+    mut samples: List[Int] := []
+    mut batches := 0
+    sample_stride := max(1, (ops / max(1, pipeline)) / MAX_SAMPLES_PER_WORKER)
+    wire_buf := bytes.buffer_with_capacity(max(256, pipeline * (val.len() + 64)))
+    defer wire_buf.free()
+
+    while done < ops:
+        batch := min(pipeline, ops - done)
+        wire_buf.clear()
+        for _ in 0..batch:
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            kidx := bit_and(bit_shr(rng, 33), 2147483647) % keyspace
+            encode_workload_cmd(wire_buf, kind, kidx, val)
+        reply_cnt := if kind == "multi": batch * 3 else: batch
+        t0 := time.mono_nanos()
+        e := c.send_raw_pipeline(wire_buf.take_bytes(), reply_cnt) catch -1
+        dt := time.mono_nanos() - t0
+        if e < 0:
+            errs += batch
+            break
+        errs += e
+        done += batch
+        if batches % sample_stride == 0 and samples.len() < MAX_SAMPLES_PER_WORKER:
+            samples.push(dt / max(1, batch))
+        batches += 1
+    return WorkerStats(completed: done, errors: errs, samples_ns: samples)
+
+fn prepopulate_keys(opts: CliConnOpts, kind: String, keyspace: Int, val: Bytes):
+    c := open_client(opts, 30000) catch:
+        return
+    defer c.close()
+    mut done := 0
+    wire_buf := bytes.buffer_with_capacity(16384)
+    defer wire_buf.free()
+    seed_kind := if kind == "hget": "hset" else: "set"
+    while done < keyspace:
+        batch := min(256, keyspace - done)
+        wire_buf.clear()
+        for i in 0..batch:
+            encode_workload_cmd(wire_buf, seed_kind, done + i, val)
+        c.send_raw_pipeline(wire_buf.take_bytes(), batch) catch:
+            break
+        done += batch
+
+fn fmt_latency_ns(ns: Int) -> String:
+    if ns < 1000:
+        return "{ns}ns"
+    if ns < 1000000:
+        us := ns.to_float() / 1000.0
+        return "{us:.1}us"
+    ms := ns.to_float() / 1000000.0
+    return "{ms:.2}ms"
+
+fn run_benchmark(opts: CliConnOpts, args: List[String]) -> Int:
+    mut requests := 100000
+    mut clients := 50
+    mut pipeline := 1
+    mut data_size := 64
+    mut keyspace := 100000
+    mut tests_raw := "set,get"
+    mut quiet := false
+    mut i := 0
+    while i < args.len():
+        a := args[i]
+        if (a == "-n" or a == "--requests") and i + 1 < args.len():
+            requests = parse_int(args[i + 1]) catch 100000
+            i += 2
+        elif (a == "-c" or a == "--clients") and i + 1 < args.len():
+            clients = parse_int(args[i + 1]) catch 50
+            i += 2
+        elif (a == "-P" or a == "--pipeline") and i + 1 < args.len():
+            pipeline = parse_int(args[i + 1]) catch 1
+            i += 2
+        elif (a == "-d" or a == "--data-size") and i + 1 < args.len():
+            data_size = parse_int(args[i + 1]) catch 64
+            i += 2
+        elif (a == "-t" or a == "--tests") and i + 1 < args.len():
+            tests_raw = args[i + 1]
+            i += 2
+        elif a == "--keyspace" and i + 1 < args.len():
+            keyspace = parse_int(args[i + 1]) catch 100000
+            i += 2
+        elif a == "-q" or a == "--quiet":
+            quiet = true
+            i += 1
+        else:
+            print_err("ember-cli benchmark: unknown option '{a}'")
+            return 2
+
+    if clients < 1:
+        clients = 1
+    if pipeline < 1:
+        pipeline = 1
+    if keyspace < 1:
+        keyspace = 1
+    mut tests: List[String] := []
+    for raw_t in tests_raw.split(","):
+        t := raw_t.trim().to_lower()
+        if not t.is_empty():
+            tests.push(t)
+    cfg := BenchConfig(
+        requests: requests,
+        clients: clients,
+        pipeline: pipeline,
+        data_size: data_size,
+        keyspace: keyspace,
+        tests: tests,
+        quiet: quiet
+    )
+    payload := build_payload(cfg.data_size)
+
+    for kind in cfg.tests:
+        if kind == "get" or kind == "hget":
+            prepopulate_keys(opts, kind, min(cfg.keyspace, cfg.requests), payload)
+        per_worker := cfg.requests / cfg.clients
+        rem := cfg.requests % cfg.clients
+        t0 := time.mono_nanos()
+        mut tasks: List[Task[WorkerStats]] := []
+        for wi in 0..cfg.clients:
+            ops := per_worker + (if wi < rem: 1 else: 0)
+            if ops <= 0:
+                continue
+            seed := rand.int(1, 2000000000) + wi
+            w_opts := CliConnOpts(
+                host: opts.host,
+                port: opts.port,
+                user: opts.user,
+                password: opts.password,
+                tls: TlsOptions(
+                    enabled: opts.tls.enabled,
+                    ca_cert: opts.tls.ca_cert,
+                    client_cert: opts.tls.client_cert,
+                    client_key: opts.tls.client_key,
+                    server_name: opts.tls.server_name,
+                    insecure: opts.tls.insecure
+                )
+            )
+            w_kind := kind
+            w_pipe := cfg.pipeline
+            w_ks := cfg.keyspace
+            w_val := payload
+            tasks.push(spawn bench_worker(w_opts, w_kind, ops, w_pipe, w_ks, w_val, seed))
+        mut total_done := 0
+        mut total_errs := 0
+        mut all_samples: List[Int] := []
+        for t in tasks:
+            st := await t
+            total_done += st.completed
+            total_errs += st.errors
+            all_samples.extend(st.samples_ns)
+        elapsed_ns := max(1, time.mono_nanos() - t0)
+        elapsed_s := elapsed_ns.to_float() / 1000000000.0
+        rps := total_done.to_float() / elapsed_s
+        sorted := all_samples.sort()
+        n := sorted.len()
+        p50 := if n > 0: sorted[(n * 50) / 100] else: 0
+        p99 := if n > 0: sorted[min(n - 1, (n * 99) / 100)] else: 0
+        p999 := if n > 0: sorted[min(n - 1, (n * 999) / 1000)] else: 0
+        mx := if n > 0: sorted[n - 1] else: 0
+        label := kind.to_upper()
+        if cfg.quiet:
+            print("{label}: {rps:.0} rps")
+        else:
+            print("{label}: {rps:.0} rps ({total_done} reqs in {elapsed_s:.2}s, c={cfg.clients}, P={cfg.pipeline}, errs={total_errs}) p50={fmt_latency_ns(p50)} p99={fmt_latency_ns(p99)} p99.9={fmt_latency_ns(p999)} max={fmt_latency_ns(mx)}")
+    return 0
+
+# ===============================================================
+# One-Shot, Batch, Interactive REPL & Cluster Modes
+# ===============================================================
+
+fn run_oneshot(opts: CliConnOpts, tokens: List[String]) -> Int:
+    c := open_client(opts, 10000) catch err:
+        print_err("error: {err}")
+        return 1
+    defer c.close()
+    fr := c.send_str(tokens) catch err:
+        print_err("error: {err}")
+        return 1
+    print(format_frame(fr))
+    if let Frame.Error(_) = fr:
+        return 1
+    return 0
+
+fn run_batch(opts: CliConnOpts) -> Int:
+    raw := fs.read("/dev/stdin") catch err:
+        print_err("error reading stdin: {err}")
+        return 1
+    c := open_client(opts, 30000) catch err:
+        print_err("error: {err}")
+        return 1
+    defer c.close()
+    mut exit_code := 0
+    for raw_line in raw.split("\n"):
+        line := raw_line.trim()
+        if line.is_empty() or line.starts_with("#"):
+            continue
+        tokens := tokenize_line(line) catch err:
+            print_err("parse error: {err}")
+            exit_code = 1
+            continue
+        if tokens.is_empty():
+            continue
+        up := tokens[0].to_upper()
+        if up == "QUIT" or up == "EXIT":
+            break
+        fr := c.send_str(tokens) catch err:
+            print_err("error: {err}")
+            return 1
+        print(format_frame(fr))
+        if let Frame.Error(_) = fr:
+            exit_code = 1
+    return exit_code
+
+fn run_repl(opts: CliConnOpts) -> Int:
+    c := open_client(opts, 30000) catch err:
+        print_err("error: {err}")
+        return 1
+    defer c.close()
+    prompt := "{opts.host}:{opts.port}> "
+    while true:
+        tty.write_str(prompt) catch 0
+        line := input().trim()
+        if line.is_empty():
+            continue
+        tokens := tokenize_line(line) catch err:
+            print_err("error: {err}")
+            continue
+        if tokens.is_empty():
+            continue
+        up := tokens[0].to_upper()
+        if up == "QUIT" or up == "EXIT":
+            c.send_str(["QUIT"]) catch Frame.Null
+            break
+        fr := c.send_str(tokens) catch err:
+            print_err("error: {err}")
+            return 1
+        print(format_frame(fr))
+    return 0
+
+fn main() -> Int!:
+    raw := args()
+    mut host := "127.0.0.1"
+    mut port := 6379
+    mut user: String? := env.get("EMBER_USER")
+    mut password: String? := env.get("EMBER_PASSWORD")
+    mut password_file: String? := env.get("EMBER_PASSWORD_FILE")
+    mut tls_on := false
+    mut tls_ca := ""
+    mut tls_cert := ""
+    mut tls_key := ""
+    mut tls_domain := ""
+    mut tls_insecure := false
+
+    mut rest: List[String] := []
+    mut i := 1
+    while i < raw.len():
+        a := raw[i]
+        if a == "-h" or a == "--help":
+            print_help()
+            return 0
+        if a == "-V" or a == "--version":
+            print("ember-cli {EMBER_CLI_VERSION}")
+            return 0
+        if (a == "-H" or a == "--host") and i + 1 < raw.len():
+            host = raw[i + 1]
+            i += 2
+        elif (a == "-p" or a == "--port") and i + 1 < raw.len():
+            port = parse_int(raw[i + 1]) catch:
+                print_err("invalid --port value '{raw[i + 1]}'")
+                exit(2)
+            i += 2
+        elif (a == "-u" or a == "--user") and i + 1 < raw.len():
+            user = raw[i + 1]
+            i += 2
+        elif (a == "-a" or a == "--password") and i + 1 < raw.len():
+            password = raw[i + 1]
+            i += 2
+        elif a == "--password-file" and i + 1 < raw.len():
+            password_file = raw[i + 1]
+            i += 2
+        elif a == "--tls":
+            tls_on = true
+            i += 1
+        elif a == "--tls-ca-cert" and i + 1 < raw.len():
+            tls_on = true
+            tls_ca = raw[i + 1]
+            i += 2
+        elif a == "--tls-cert" and i + 1 < raw.len():
+            tls_on = true
+            tls_cert = raw[i + 1]
+            i += 2
+        elif a == "--tls-key" and i + 1 < raw.len():
+            tls_on = true
+            tls_key = raw[i + 1]
+            i += 2
+        elif a == "--tls-domain" and i + 1 < raw.len():
+            tls_on = true
+            tls_domain = raw[i + 1]
+            i += 2
+        elif a == "--tls-insecure":
+            tls_on = true
+            tls_insecure = true
+            i += 1
+        else:
+            for j in i..raw.len():
+                rest.push(raw[j])
+            break
+
+    if let pf_path = password_file:
+        if password != none:
+            print_err("error: --password and --password-file are mutually exclusive")
+            exit(2)
+        pw_txt := fs.read(pf_path) catch err:
+            print_err("error reading --password-file '{pf_path}': {err}")
+            exit(2)
+        password = pw_txt.trim()
+
+    opts := CliConnOpts(
+        host: host,
+        port: port,
+        user: user,
+        password: password,
+        tls: TlsOptions(
+            enabled: tls_on,
+            ca_cert: tls_ca,
+            client_cert: tls_cert,
+            client_key: tls_key,
+            server_name: tls_domain,
+            insecure: tls_insecure
+        )
+    )
+
+    if rest.is_empty():
+        rc := if tty.is_tty(0): run_repl(opts) else: run_batch(opts)
+        if rc != 0:
+            exit(rc)
+        return rc
+
+    sub := rest[0].to_lower()
+    if sub == "doctor":
+        rc := run_doctor(opts)
+        if rc != 0:
+            exit(rc)
+        return rc
+    if sub == "watch":
+        if rest.len() < 2:
+            print_err("usage: ember-cli watch <key> [interval_ms]")
+            exit(2)
+            return 2
+        iv := if rest.len() >= 3: parse_int(rest[2]) catch 1000 else: 1000
+        rc := run_watch(opts, rest[1], iv)
+        if rc != 0:
+            exit(rc)
+        return rc
+    if sub == "benchmark":
+        sub_args := rest.slice(1, rest.len())
+        rc := run_benchmark(opts, sub_args)
+        if rc != 0:
+            exit(rc)
+        return rc
+    if sub == "cluster":
+        if rest.len() < 2:
+            print_err("usage: ember-cli cluster <info|nodes|slots|keyslot|meet|addslots|failover|...>")
+            exit(2)
+            return 2
+        mut cmd_tokens: List[String] := ["CLUSTER"]
+        for j in 1..rest.len():
+            cmd_tokens.push(rest[j])
+        rc := run_oneshot(opts, cmd_tokens)
+        if rc != 0:
+            exit(rc)
+        return rc
+
+    rc := run_oneshot(opts, rest)
+    if rc != 0:
+        exit(rc)
+    return rc
+
+test "tokenize_line and format_frame handle quoted args and nested RESP arrays":
+    toks := tokenize_line("SET \"my key\" 'hello world' \\\"escaped\\\"")!
+    assert_eq(toks, ["SET", "my key", "hello world", "\"escaped\""])
+    assert(tokenize_line("SET \"unterminated").is_err)
+    assert_eq(format_frame(Frame.Simple("OK")), "OK")
+    assert_eq(format_frame(Frame.Integer(42)), "(integer) 42")
+    assert_eq(format_frame(Frame.Null), "(nil)")
+    arr := Frame.Array([Frame.Bulk(bytes.from_string_utf8("a")), Frame.Integer(7)])
+    assert_eq(format_frame(arr), "1) \"a\"\n2) (integer) 7")

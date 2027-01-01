@@ -5,7 +5,7 @@
 # usage: ./bench/bench-datatypes.sh [--ember-only]
 #
 # requirements:
-#   - ember built with: cargo build --release
+#   - ember built with: make release
 #   - redis-server and redis-benchmark installed (unless --ember-only)
 
 set -e
@@ -33,10 +33,10 @@ cleanup() {
 
 trap cleanup EXIT
 
-EMBER_BIN="./target/release/ember-server"
+EMBER_BIN="./bin/ember-server"
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN"
-    echo "run: cargo build --release"
+    echo "run: make release"
     exit 1
 fi
 
@@ -45,10 +45,10 @@ if "$EMBER_BIN" --help 2>&1 | grep -q -- '--no-grpc'; then
     EMBER_GRPC_ARGS=(--no-grpc)
 fi
 
-EMBER_CLI="./target/release/ember-cli"
+EMBER_CLI="./bin/ember-cli"
 if [[ ! -x "$EMBER_CLI" ]]; then
     echo "error: ember-cli not found at $EMBER_CLI"
-    echo "run: cargo build --release"
+    echo "run: make release"
     exit 1
 fi
 
