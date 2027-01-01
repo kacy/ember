@@ -14,8 +14,8 @@ import std.bytes as bytes
 import std.crypto.subtle as subtle
 import std.fs as fs
 import std.hash as hash
+import std.os.path as path
 import std.time as time
-import sys as sys
 
 # Command category bitmask flags (18 categories matching Rust Ember).
 pub CAT_ADMIN := 1
@@ -747,7 +747,10 @@ impl AclStore:
         if target.is_empty():
             fail "ERR This Ember instance is not configured to use an ACL file"
         payload := bytes.from_string_utf8(lines.join("\n") + "\n")
-        sys.write_atomic_private(target, payload)!
+        fs.write_bytes_atomic_mode(target, payload, 384)!
+        parent := path.dir(target)
+        if not parent.is_empty():
+            fs.sync_dir(parent) catch false
         return true
 
     # Reload ACL users from the configured `--aclfile` (`ACL LOAD`).

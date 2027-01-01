@@ -71,7 +71,8 @@ pub struct EmberClient:
 
 # Connect to an Ember server over plain TCP with optional `timeout_ms` (`0` = no timeout).
 pub fn connect(host: String, port: Int, timeout_ms: Int = 5000) -> EmberClient!:
-    fd := tcp.connect(host, port) catch err:
+    res := if timeout_ms > 0: tcp.connect_timeout(host, port, timeout_ms) else: tcp.connect(host, port)
+    fd := res catch err:
         fail "failed to connect to {host}:{port}: {err}"
     if timeout_ms > 0:
         tcp.set_timeout(fd, timeout_ms)
@@ -144,7 +145,7 @@ impl EmberClient:
             chunk = self.tls_conn.read_bytes(READ_CHUNK_BYTES) catch err:
                 fail "TLS read failed: {err}"
         else:
-            chunk = tcp_read_bytes(self.fd, READ_CHUNK_BYTES) catch err:
+            chunk = tcp.read_bytes(self.fd, READ_CHUNK_BYTES) catch err:
                 fail "TCP read failed: {err}"
         if chunk.is_empty():
             fail "connection closed by peer"

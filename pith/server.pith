@@ -18,6 +18,7 @@ import server_cmds as scmds
 import std.bytes as bytes
 import std.net.tcp as tcp
 import std.net.tls as tls
+import std.os as os
 import std.shutdown as shutdown
 import std.time as time
 from cluster import ClusterConfig, ClusterCoordinator, SlotCheck
@@ -77,13 +78,14 @@ pub struct ServerConfig:
     pub replicaof_port: Int
     pub grpc_port: Int
     pub protobuf_enabled: Bool
+    pub reuse_port: Bool
 
 # Return a sensible default server configuration.
 pub fn default_config() -> ServerConfig:
     return ServerConfig(
         host: "127.0.0.1",
         port: 6379,
-        shards: 16,
+        shards: max(1, os.cpu_count()),
         max_memory: 0,
         eviction: EvictionPolicy.NoEviction,
         max_clients: 10000,
@@ -112,7 +114,8 @@ pub fn default_config() -> ServerConfig:
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
 
 # Per-connection session state (owned solely by that connection's green task).
@@ -918,7 +921,7 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
 fn transport_read(fd: Int, is_tls: Bool, tls_conn: tls.Conn, max_bytes: Int) -> Bytes!:
     if is_tls:
         return tls_conn.read_bytes(max_bytes)!
-    return tcp_read_bytes(fd, max_bytes)!
+    return tcp.read_bytes(fd, max_bytes)!
 
 fn transport_write_bytes(fd: Int, is_tls: Bool, tls_conn: tls.Conn, data: Bytes, write_timeout_ms: Int) -> Bool:
     if data.is_empty():
@@ -935,6 +938,14 @@ fn transport_write_bytes(fd: Int, is_tls: Bool, tls_conn: tls.Conn, data: Bytes,
 fn flush_out(fd: Int, is_tls: Bool, tls_conn: tls.Conn, out: ByteBuffer, write_timeout_ms: Int) -> Bool:
     if out.len() == 0:
         return true
+    if not is_tls:
+        if write_timeout_ms > 0:
+            tcp.set_write_deadline(fd, write_timeout_ms)
+        wrote := tcp.write_all_buffer(fd, out)
+        if write_timeout_ms > 0:
+            tcp.set_write_deadline(fd, 0)
+        out.clear()
+        return wrote.is_ok
     return transport_write_bytes(fd, is_tls, tls_conn, out.take_bytes(), write_timeout_ms)
 
 fn write_pubsub_ack(out: ByteBuffer, kind: String, target: Bytes, total_subs: Int):
@@ -1199,25 +1210,46 @@ fn serve_client_loop(
     defer out_buf.free()
     mut chunk_size := MIN_READ_CHUNK
     while not shutdown.requested() and conn.kill_flag.load() == 0:
-        chunk := transport_read(fd, is_tls, tls_conn, chunk_size)!
-        clen := chunk.len()
-        if clen == 0:
-            return 0
-        if clen == chunk_size and chunk_size < MAX_READ_CHUNK:
-            chunk_size = min(chunk_size * 4, MAX_READ_CHUNK)
-        elif clen < MIN_READ_CHUNK / 2 and chunk_size > MIN_READ_CHUNK:
-            chunk_size = MIN_READ_CHUNK
-
-        mut work := chunk
-        mut wlen := clen
-        if in_buf.len() > 0:
-            if in_buf.len() + clen > MAX_CONN_READ_BUF:
+        mut work := bytes.empty()
+        mut wlen := 0
+        if not is_tls:
+            if in_buf.len() >= MAX_CONN_READ_BUF:
                 resp.write_error(out_buf, "ERR max client input buffer exceeded")
                 flush_out(fd, is_tls, tls_conn, out_buf, write_timeout_ms)
                 return 0
-            in_buf.write(chunk) catch 0
+            got := tcp.read_into(fd, in_buf, chunk_size)!
+            if got == 0:
+                return 0
+            if got == chunk_size and chunk_size < MAX_READ_CHUNK:
+                chunk_size = min(chunk_size * 4, MAX_READ_CHUNK)
+            elif got < MIN_READ_CHUNK / 2 and chunk_size > MIN_READ_CHUNK:
+                chunk_size = MIN_READ_CHUNK
+            if in_buf.len() > MAX_CONN_READ_BUF:
+                resp.write_error(out_buf, "ERR max client input buffer exceeded")
+                flush_out(fd, is_tls, tls_conn, out_buf, write_timeout_ms)
+                return 0
             work = in_buf.take_bytes()
             wlen = work.len()
+        else:
+            chunk := tls_conn.read_bytes(chunk_size)!
+            clen := chunk.len()
+            if clen == 0:
+                return 0
+            if clen == chunk_size and chunk_size < MAX_READ_CHUNK:
+                chunk_size = min(chunk_size * 4, MAX_READ_CHUNK)
+            elif clen < MIN_READ_CHUNK / 2 and chunk_size > MIN_READ_CHUNK:
+                chunk_size = MIN_READ_CHUNK
+            if in_buf.len() > 0:
+                if in_buf.len() + clen > MAX_CONN_READ_BUF:
+                    resp.write_error(out_buf, "ERR max client input buffer exceeded")
+                    flush_out(fd, is_tls, tls_conn, out_buf, write_timeout_ms)
+                    return 0
+                in_buf.write(chunk) catch 0
+                work = in_buf.take_bytes()
+                wlen = work.len()
+            else:
+                work = chunk
+                wlen = clen
 
         consumed := process_conn_buffer(ctx, conn, work, wlen, out_buf)
         if ctx.engine.aof_always:
@@ -1328,7 +1360,7 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
 
     engine := eng.new_engine_with_persistence(cfg.shards, cfg.max_memory, cfg.eviction, cfg.persistence)!
     engine.schemas.set_enabled(cfg.protobuf_enabled)
-    listener := tcp.listen(cfg.host, cfg.port) catch err:
+    listener := tcp.listen_options(cfg.host, cfg.port, reuse_port = cfg.reuse_port) catch err:
         engine.shutdown_persistence()
         fail err
     shutdown.register_listener(listener)
@@ -1543,7 +1575,7 @@ test "tcp server serves pipelined clients, MULTI/EXEC, and shuts down cleanly":
         "*1\r\n$4\r\nEXEC\r\n" +
         "*1\r\n$4\r\nQUIT\r\n"
     )!
-    reply := tcp_read_bytes(cli, 4096)!
+    reply := tcp.read_bytes(cli, 4096)!
     assert_eq(bytes.to_string_utf8(reply)!, "+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n+OK\r\n$3\r\nbar\r\n+OK\r\n")
     await srv
     shutdown.close_listener(listener)

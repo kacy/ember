@@ -18,7 +18,6 @@ import std.checksum as checksum
 import std.crypto.random as random
 import std.fs as fs
 import std.os.path as path
-import sys as sys
 import vector as vec
 from crypto_store import EncryptionKey, FileCipher
 from std.bytes import ByteBuffer
@@ -117,44 +116,17 @@ pub TAG_PFADD := 41
 pub TAG_PFSETREGISTERS := 42
 
 # ===============================================================
-# Incremental IEEE 802.3 CRC32 (for Snapshot Trailer)
+# Durable Atomic Private Writes (`0600` + Parent Dir Sync)
 # ===============================================================
 
-fn build_crc32_table() -> List[Int]:
-    mut tbl: List[Int] := []
-    for i in 0..256:
-        mut c := i
-        for _ in 0..8:
-            if bit_and(c, 1) != 0:
-                c = bit_xor(bits.shr(c, 1), 3988292384)
-            else:
-                c = bits.shr(c, 1)
-        tbl.push(c)
-    return tbl
-
-CRC32_TABLE: List[Int] := build_crc32_table()
-
-# Streaming IEEE 802.3 CRC32 accumulator (matches `std.checksum.crc32` across chunks).
-pub struct Crc32Stream:
-    mut state: Int
-
-# Create a new incremental CRC32 stream.
-pub fn new_crc32_stream() -> Crc32Stream:
-    return Crc32Stream(state: U32_MASK)
-
-impl Crc32Stream:
-    # Feed all bytes of `data` into the running CRC32.
-    pub fn update(data: Bytes):
-        mut c := self.state
-        n := data.len()
-        for i in 0..n:
-            idx := bit_and(bit_xor(c, bytes.get(data, i)), 255)
-            c = bit_xor(CRC32_TABLE[idx], bits.shr(c, 8))
-        self.state = c
-
-    # Finalize and return the unsigned 32-bit CRC32 value.
-    pub fn finalize() -> Int:
-        return bit_xor(self.state, U32_MASK)
+# Atomically write `data` to `target_path` with `0600` permissions via `std.fs`,
+# flushing both the replacement file and its parent directory to stable storage.
+pub fn write_atomic_private(target_path: String, data: Bytes) -> Bool!:
+    fs.write_bytes_atomic_mode(target_path, data, 384)!
+    parent := path.dir(target_path)
+    if not parent.is_empty():
+        fs.sync_dir(parent) catch false
+    return true
 
 # ===============================================================
 # Frame Codec & Header I/O
@@ -176,9 +148,9 @@ pub fn encrypted_codec(fc: FileCipher) -> FrameCodec:
 
 impl FrameCodec:
     # Return an unshared copy of this `FrameCodec` at the same frame position.
-    pub fn clone() -> FrameCodec:
+    pub fn clone() -> FrameCodec!:
         if let fc = self.cipher:
-            return FrameCodec(encrypted: self.encrypted, cipher: fc.clone(), next_pos: self.next_pos)
+            return FrameCodec(encrypted: self.encrypted, cipher: fc.clone()!, next_pos: self.next_pos)
         return FrameCodec(encrypted: self.encrypted, cipher: none, next_pos: self.next_pos)
 
     # True when an encrypted file has reached the soft rekey threshold (`2^29` frames).
@@ -382,18 +354,18 @@ pub fn read_frame_at(data: Bytes, pos: Int) -> ReadFrameOutcome!:
     crc_end := body_end + 4
     if crc_end > total:
         return ReadFrameOutcome.Torn
-    body := if blen == 0: bytes.empty() else: data.slice(body_start, body_end)
     stored_crc := bytes.read_word(data, body_end, 4)
-    computed_crc := checksum.crc32(body)
+    computed_crc := if blen == 0: 0 else: checksum.crc32_update_range(0, data, body_start, body_end)
     if computed_crc != stored_crc:
         extra_zeros := total - crc_end
         tail_zero := all_zeros_from(data, crc_end)
-        last_body_zero := blen > 0 and bytes.get(body, blen - 1) == 0
+        last_body_zero := blen > 0 and bytes.get(data, body_end - 1) == 0
         last_crc_zero := bytes.get(data, crc_end - 1) == 0
         looks_zeroed := (stored_crc == 0 and (extra_zeros > 0 or last_body_zero)) or (extra_zeros > 0 and last_crc_zero)
         if tail_zero and looks_zeroed:
             return ReadFrameOutcome.Torn
         fail "crc32 mismatch (expected {stored_crc}, got {computed_crc})"
+    body := if blen == 0: bytes.empty() else: data.slice(body_start, body_end)
     return ReadFrameOutcome.Body(body, 8 + blen + 4)
 
 # ===============================================================
@@ -1351,7 +1323,7 @@ pub fn encode_snapshot_file_with_id(
     out := bytes.buffer_with_capacity(256 + entries.len() * 64)
     codec := write_file_header(out, SNAP_MAGIC, key, -1)!
     out.write_word(shard_id, 2)
-    crc := new_crc32_stream()
+    crc := checksum.crc32_hasher()
     for entry in entries:
         plain := encode_snap_entry(entry)!
         body := write_sealed_frame(out, codec, plain)!
@@ -1399,7 +1371,7 @@ pub fn decode_snapshot_file(
     if expected_shard_id >= 0 and file_sid != expected_shard_id:
         fail "snapshot shard_id {file_sid} does not match expected {expected_shard_id}"
     codec := hdr.codec
-    crc := new_crc32_stream()
+    crc := checksum.crc32_hasher()
     mut entries: List[SnapEntry] := []
     mut saw_sentinel := false
     while true:
@@ -1490,13 +1462,13 @@ pub fn check_shard_manifest(data_dir: String, shard_count: Int) -> Bool!:
     if let inferred = infer_shard_count_from_dir(data_dir):
         if inferred != shard_count:
             fail "{data_dir} holds data for {inferred} shards, but server is configured for {shard_count}; set --shards {inferred}"
-    sys.write_atomic_private(manifest, bytes.from_string_utf8("{shard_count}\n"))!
+    write_atomic_private(manifest, bytes.from_string_utf8("{shard_count}\n"))!
     return true
 
-test "streaming crc32 matches std.checksum.crc32 across multi-chunk inputs":
+test "streaming hardware crc32 matches one-shot std.checksum.crc32 across multi-chunk inputs":
     a := bytes.from_string_utf8("hello ")
     b := bytes.from_string_utf8("world 123456789")
-    s := new_crc32_stream()
+    s := checksum.crc32_hasher()
     s.update(a)
     s.update(b)
     assert_eq(s.finalize(), checksum.crc32(a.concat(b)))

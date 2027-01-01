@@ -45,7 +45,8 @@ fn make_auth_cfg(port: Int, requirepass: String, acl_file: String) -> ServerConf
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
 
 test "auth and ACL: requirepass, user switching, read-only & key/channel rules, live epoch revalidation, ACL LOG/SAVE/LOAD":
@@ -244,7 +245,8 @@ test "TLS 1.3 and mTLS: encrypted KV ops, plain TCP rejected on TLS port, client
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
     srv := h.start_server(cfg)!
     defer srv.stop()

@@ -14,12 +14,12 @@ import persist_format as pf
 import std.bytes as bytes
 import std.fs as fs
 import std.os.path as path
-import sys as sys
 import zset as zs
 from crypto_store import EncryptionKey
 from keyspace import Keyspace
 from persist_format import AofRecord, FrameCodec, ReadFrameOutcome, SnapEntry, SnapValue
 from std.bytes import ByteBuffer
+from std.io import FileStream
 
 # Configurable AOF durability policy (matching Redis / Rust Ember `appendfsync`).
 pub enum FsyncPolicy:
@@ -93,12 +93,12 @@ fn is_all_zeros(data: Bytes) -> Bool:
     return true
 
 fn truncate_torn_tail(file_path: String, valid_len: Int) -> Bool!:
-    rfd := sys.open_rdwr(file_path)!
-    defer sys.close_fd(rfd)
-    cur_len := sys.file_size_fd(rfd)!
+    cur_len := fs.size(file_path)!
     if cur_len > valid_len:
-        sys.ftruncate_fd(rfd, valid_len)!
-        sys.fsync_fd(rfd)!
+        stream := fs.open_read_write(file_path)!
+        defer stream.close()
+        stream.set_len(valid_len)!
+        stream.sync_all()!
     return true
 
 # Decoded, verified snapshot entries and AOF records ready to apply to a `Keyspace`.
@@ -265,7 +265,7 @@ pub fn save_shard_snapshot_with_id(
     key: EncryptionKey?
 ) -> Bool!:
     snap_bytes := pf.encode_snapshot_file_with_id(shard_id, snap_id, entries, key)!
-    sys.write_atomic_private(snap_path(data_dir, shard_id), snap_bytes)!
+    pf.write_atomic_private(snap_path(data_dir, shard_id), snap_bytes)!
     return true
 
 # Atomically save `entries` as shard `shard_id`'s binary snapshot (`ESNP` v6).
@@ -322,14 +322,14 @@ fn append_snap_entry_as_aof(out: ByteBuffer, codec: FrameCodec, entry: SnapEntry
 
 # Atomically create or replace shard `shard_id`'s AOF file with an optional leading
 # `Checkpoint(checkpoint_id)` and compacted `entries` (using a fresh HKDF salt when
-# encrypted), then open the replaced file for appending and return `(fd, codec)`.
+# encrypted), then open the replaced file for appending and return `(file, codec)`.
 pub fn write_fresh_aof(
     data_dir: String,
     shard_id: Int,
     checkpoint_id: Int,
     entries: List[SnapEntry],
     key: EncryptionKey?
-) -> (Int, FrameCodec)!:
+) -> (FileStream, FrameCodec)!:
     out := bytes.buffer_with_capacity(256 + entries.len() * 64)
     codec := pf.write_file_header(out, pf.AOF_MAGIC, key, shard_id)!
     if checkpoint_id != 0:
@@ -337,9 +337,9 @@ pub fn write_fresh_aof(
     for entry in entries:
         append_snap_entry_as_aof(out, codec, entry)!
     ap := aof_path(data_dir, shard_id)
-    sys.write_atomic_private(ap, out.take_bytes())!
-    fd := sys.open_append(ap)!
-    return (fd, codec)
+    pf.write_atomic_private(ap, out.take_bytes())!
+    file := fs.open_append(ap)!
+    return (file, codec)
 
 # Open shard `shard_id`'s AOF for live appending after startup recovery.
 # Re-initializes the file atomically when absent, stale, or unanchored after a snapshot.
@@ -348,11 +348,11 @@ pub fn open_aof_after_recovery(
     shard_id: Int,
     key: EncryptionKey?,
     rec: RecoveryResult
-) -> (Int, FrameCodec)!:
+) -> (FileStream, FrameCodec)!:
     if rec.needs_fresh_aof:
         return write_fresh_aof(data_dir, shard_id, rec.snapshot_id, [], key)!
-    fd := sys.open_append(aof_path(data_dir, shard_id))!
-    return (fd, rec.codec)
+    file := fs.open_append(aof_path(data_dir, shard_id))!
+    return (file, rec.codec)
 
 test "encrypted snapshot + post-snapshot AOF + torn tail + BGREWRITEAOF recovery":
     dir := fs.make_temp_dir("ember-persist-test-")!
@@ -371,14 +371,14 @@ test "encrypted snapshot + post-snapshot AOF + torn tail + BGREWRITEAOF recovery
     snap_id := save_shard_snapshot(dir, 0, s1.export_snap_entries(), key)!
 
     # 2. Write a checkpointed AOF with one post-snapshot mutation + a simulated torn tail.
-    (fd, codec) := write_fresh_aof(dir, 0, snap_id, [], key)!
+    (af, codec) := write_fresh_aof(dir, 0, snap_id, [], key)!
     pending := bytes.buffer_with_capacity(128)
     pf.append_set_frame(pending, codec, bytes.from_string_utf8("k:after"), 0, 7, bytes.from_string_utf8("post-snap"), -1)!
-    sys.write_all_fd(fd, pending.take_bytes())!
+    af.write_all_bytes(pending.take_bytes())!
     # Append 5 garbage/torn bytes simulating crash mid-write.
-    sys.write_all_fd(fd, bytes.from_string_utf8("\0\0\0\0\0"))!
-    sys.fsync_fd(fd)!
-    sys.close_fd(fd)
+    af.write_all_bytes(bytes.from_string_utf8("\0\0\0\0\0"))!
+    af.sync_all()!
+    af.close()
 
     # 3. Recover into a fresh keyspace and verify snapshot + post-snapshot AOF + torn-tail repair.
     s2 := ks.default_keyspace()
@@ -397,11 +397,23 @@ test "encrypted snapshot + post-snapshot AOF + torn tail + BGREWRITEAOF recovery
 
     # 4. Compact via write_fresh_aof (BGREWRITEAOF) and verify recovery from compacted AOF alone.
     fs.remove(snap_path(dir, 0))
-    (rfd, _) := write_fresh_aof(dir, 0, 0, s2.export_snap_entries(), key)!
-    sys.close_fd(rfd)
+    (rf, _) := write_fresh_aof(dir, 0, 0, s2.export_snap_entries(), key)!
+    rf.close()
     s3 := ks.default_keyspace()
     res3 := recover_shard_into(dir, 0, key, s3)!
     assert(not res3.loaded_snapshot)
     assert(res3.replayed_aof)
     assert(bytes.eq(s3.get(bytes.from_string_utf8("k:str"))!.value(), bytes.from_string_utf8("hello")))
     assert(bytes.eq(s3.get(bytes.from_string_utf8("k:after"))!.value(), bytes.from_string_utf8("post-snap")))
+
+    # 5. Verify exclusive advisory lock on data directory using pure std.fs.
+    lp := lock_path(dir)
+    l1 := fs.open_read_write(lp)!
+    assert(l1.try_lock_exclusive()!)
+    l2 := fs.open_read_write(lp)!
+    assert(not l2.try_lock_exclusive()!)
+    l2.close()
+    l1.close()
+    l3 := fs.open_read_write(lp)!
+    assert(l3.try_lock_exclusive()!)
+    l3.close()

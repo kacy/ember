@@ -60,7 +60,8 @@ fn make_proto_cfg(
         replicaof_host: rep_host,
         replicaof_port: rep_port,
         grpc_port: 0,
-        protobuf_enabled: proto_on
+        protobuf_enabled: proto_on,
+        reuse_port: false
     )
 
 test "protobuf: disabled without --protobuf; register, describe, duplicate/invalid errors, set/get/type/nx/xx/ttl":

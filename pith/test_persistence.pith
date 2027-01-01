@@ -62,7 +62,8 @@ fn make_persist_cfg(port: Int, dir: String, aof: Bool, policy: FsyncPolicy, key:
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
 
 fn wait_bg_idle(c: client.EmberClient, field: String):

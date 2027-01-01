@@ -7,7 +7,6 @@
 
 import bitmap as bitmap
 import glob as glob
-import hash_val as hv
 import std.bytes as bytes
 
 # Maximum member count kept in compact packed encoding before promoting to `SortedSet`.
@@ -49,21 +48,9 @@ pub struct ScoredMember:
     pub member: Bytes
     pub score: Float
 
-# Lexicographic unsigned byte comparison on ranges: `a[a_off..a_off+al]` vs `b[b_off..b_off+bl]`.
+# Lexicographic unsigned byte comparison on ranges via `std.bytes.cmp_range` (`memcmp`).
 pub fn cmp_bytes_range(a: Bytes, a_off: Int, al: Int, b: Bytes, b_off: Int, bl: Int) -> Int:
-    limit := min(al, bl)
-    mut i := 0
-    while i + 8 <= limit:
-        if bytes.read_word(a, a_off + i, 8) != bytes.read_word(b, b_off + i, 8):
-            break
-        i += 8
-    while i < limit:
-        ba := bytes.get(a, a_off + i)
-        bb := bytes.get(b, b_off + i)
-        if ba != bb:
-            return ba - bb
-        i += 1
-    return al - bl
+    return bytes.cmp_range(a, a_off, al, b, b_off, bl)
 
 # Lexicographic unsigned byte comparison: <0 if a<b, 0 if a==b, >0 if a>b.
 # Skips matching 8-byte words first so shared prefixes (`member:...`) compare fast.
@@ -118,7 +105,7 @@ pub fn packed_new_one(score: Float, mbuf: Bytes, ms: Int, me: Int) -> Bytes:
     mlen := me - ms
     out := bytes.buffer_with_capacity(14 + mlen)
     out.write_word(1, 2)
-    out.write_word(float_to_bits(score), 8)
+    out.write_word(score.to_bits(), 8)
     out.write_word(mlen, 4)
     if mlen > 0:
         out.write_range(mbuf, ms, mlen)
@@ -140,7 +127,7 @@ pub fn packed_score(buf: Bytes, member: Bytes) -> Float?:
         m_end := m_start + mlen
         if m_end > blen:
             return none
-        if mlen == want and hv.range_eq(buf, m_start, member, 0, mlen):
+        if mlen == want and bytes.eq_range(buf, m_start, member, 0, mlen):
             return float_from_bits(bytes.read_word(buf, pos, 8))
         pos = m_end
     return none
@@ -161,7 +148,7 @@ pub fn packed_rank(buf: Bytes, member: Bytes) -> Int?:
         m_end := m_start + mlen
         if m_end > blen:
             return none
-        if mlen == want and hv.range_eq(buf, m_start, member, 0, mlen):
+        if mlen == want and bytes.eq_range(buf, m_start, member, 0, mlen):
             return idx
         pos = m_end
     return none
@@ -201,7 +188,7 @@ pub fn packed_add_range(
         m_end := m_start + elen
         if m_end > blen:
             break
-        if elen == mlen and hv.range_eq(buf, m_start, mbuf, ms, mlen):
+        if elen == mlen and bytes.eq_range(buf, m_start, mbuf, ms, mlen):
             old_es = pos
             old_ee = m_end
             old_score = sc
@@ -224,7 +211,7 @@ pub fn packed_add_range(
         if ins_off <= old_es:
             if ins_off > 2:
                 out.write_range(buf, 2, ins_off - 2)
-            out.write_word(float_to_bits(score), 8)
+            out.write_word(score.to_bits(), 8)
             out.write_word(mlen, 4)
             if mlen > 0:
                 out.write_range(mbuf, ms, mlen)
@@ -237,7 +224,7 @@ pub fn packed_add_range(
                 out.write_range(buf, 2, old_es - 2)
             if ins_off > old_ee:
                 out.write_range(buf, old_ee, ins_off - old_ee)
-            out.write_word(float_to_bits(score), 8)
+            out.write_word(score.to_bits(), 8)
             out.write_word(mlen, 4)
             if mlen > 0:
                 out.write_range(mbuf, ms, mlen)
@@ -252,7 +239,7 @@ pub fn packed_add_range(
     out.write_word(count + 1, 2)
     if ins_off > 2:
         out.write_range(buf, 2, ins_off - 2)
-    out.write_word(float_to_bits(score), 8)
+    out.write_word(score.to_bits(), 8)
     out.write_word(mlen, 4)
     if mlen > 0:
         out.write_range(mbuf, ms, mlen)
@@ -276,7 +263,7 @@ pub fn packed_remove(buf: Bytes, member: Bytes) -> (Bytes, Bool):
         m_end := m_start + mlen
         if m_end > blen:
             return (buf, false)
-        if mlen == want and hv.range_eq(buf, m_start, member, 0, mlen):
+        if mlen == want and bytes.eq_range(buf, m_start, member, 0, mlen):
             if count <= 1:
                 return (bytes.empty(), true)
             out := bytes.buffer_with_capacity(blen - (m_end - pos))
@@ -399,7 +386,7 @@ pub fn packed_pop(buf: Bytes, count: Int, is_max: Bool) -> (Bytes, List[ScoredMe
     out.write_word(rem, 2)
     for i in keep_start..keep_end:
         sm := items[i]
-        out.write_word(float_to_bits(sm.score), 8)
+        out.write_word(sm.score.to_bits(), 8)
         out.write_word(sm.member.len(), 4)
         if sm.member.len() > 0:
             out.write(sm.member) catch 0

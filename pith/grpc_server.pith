@@ -95,19 +95,17 @@ fn read_packed_floats(r: Reader, wire: Int, out: List[Float]) -> Bool!GrpcError:
     if wire == pb.WIRE_I32:
         f := r.read_float() catch err:
             fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        if not f.is_finite():
+            fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, "vector contains non-finite float (NaN/infinity)")
         out.push(f)
         return true
     if wire == pb.WIRE_LEN:
-        raw := r.read_bytes() catch err:
+        vals := r.read_packed_floats() catch err:
             fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-        if raw.len() % 4 != 0:
-            fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, "packed float length must be a multiple of 4")
-        mut off := 0
-        while off < raw.len():
-            f := vec.read_f32_le(raw, off) catch err:
-                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err)
+        for f in vals:
+            if not f.is_finite():
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, "vector contains non-finite float (NaN/infinity)")
             out.push(f)
-            off += 4
         return true
     r.skip(wire) catch err:
         fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
@@ -116,11 +114,7 @@ fn read_packed_floats(r: Reader, wire: Int, out: List[Float]) -> Bool!GrpcError:
 fn write_packed_floats(w: Writer, field: Int, vals: List[Float]):
     if vals.is_empty():
         return
-    tmp := bytes.buffer_with_capacity(vals.len() * 4)
-    defer tmp.free()
-    for f in vals:
-        vec.write_f32_le(tmp, f)
-    w.put_bytes_field(field, tmp.take_bytes())
+    w.write_packed_floats(field, vals) catch false
 
 fn parse_score_bound_str(s: String) -> ScoreBound!GrpcError:
     t := s.trim()

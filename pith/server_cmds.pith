@@ -12,6 +12,7 @@ import replication as repl
 import resp as resp
 import slots as slots
 import std.bytes as bytes
+import std.debug as debug
 import std.net.http as http
 import std.net.tcp as tcp
 import std.net.tls as tls
@@ -227,7 +228,7 @@ pub fn exec_admin_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool
 # Send pipelined RESP commands to a `MIGRATE` target node and fail if any reply is an error.
 fn migrate_send_commands(host: String, port: Int, timeout_ms: Int, cmds: List[List[Bytes]]) -> Bool!:
     clamped := clamp(timeout_ms, 1000, 60000)
-    fd := tcp.connect(host, port) catch err:
+    fd := tcp.connect_timeout(host, port, clamped) catch err:
         fail "IOERR error talking to the target: {err}"
     defer tcp.close(fd)
     tcp.set_timeout(fd, clamped)
@@ -239,7 +240,7 @@ fn migrate_send_commands(host: String, port: Int, timeout_ms: Int, cmds: List[Li
         resp.write_array_header(wire, cmd.len())
         for arg in cmd:
             resp.write_bulk(wire, arg)
-    tcp.write_all_bytes(fd, wire.take_bytes()) catch err:
+    tcp.write_all_buffer(fd, wire) catch err:
         fail "IOERR error talking to the target: {err}"
 
     in_buf := bytes.buffer_with_capacity(256)
@@ -248,11 +249,10 @@ fn migrate_send_commands(host: String, port: Int, timeout_ms: Int, cmds: List[Li
     while got < cmds.len():
         if in_buf.len() > 65536:
             fail "IOERR error talking to the target: reply too long"
-        chunk := tcp_read_bytes(fd, 4096) catch err:
+        nread := tcp.read_into(fd, in_buf, 4096) catch err:
             fail "IOERR error talking to the target: {err}"
-        if chunk.is_empty():
+        if nread == 0:
             fail "IOERR error talking to the target: connection closed by target"
-        in_buf.write(chunk) catch 0
         data := in_buf.take_bytes()
         mut pos := 0
         while got < cmds.len() and pos < data.len():
@@ -559,6 +559,7 @@ pub fn render_prometheus_text(ctx: ServerContext) -> String:
     rep_role := if ctx.repl.is_replica(): 1 else: 0
     rep_conns := ctx.repl.connected_replicas.load()
     rep_off := if ctx.repl.is_replica(): ctx.repl.replica_applied_offset.load() else: ctx.engine.total_repl_offset()
+    mem := debug.memory_stats()
     mut lines: List[String] := [
         "# HELP ember_uptime_seconds Server uptime in seconds.",
         "# TYPE ember_uptime_seconds gauge",
@@ -584,6 +585,9 @@ pub fn render_prometheus_text(ctx: ServerContext) -> String:
         "# HELP ember_memory_used_bytes Estimated keyspace memory usage in bytes.",
         "# TYPE ember_memory_used_bytes gauge",
         "ember_memory_used_bytes {st.used_bytes}",
+        "# HELP ember_memory_rss_bytes OS process resident set size in bytes.",
+        "# TYPE ember_memory_rss_bytes gauge",
+        "ember_memory_rss_bytes {mem.rss_bytes}",
         "# HELP ember_memory_limit_bytes Configured maxmemory in bytes (0 = unlimited).",
         "# TYPE ember_memory_limit_bytes gauge",
         "ember_memory_limit_bytes {ctx.engine.configured_max_memory()}",

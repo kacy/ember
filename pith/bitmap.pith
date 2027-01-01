@@ -1,7 +1,8 @@
 # Redis-compatible bitmap operations over `Bytes` (big-endian bit order).
 #
 # Bit 0 is the most significant bit of byte 0 (`byte = offset / 8`,
-# `bit_pos = 7 - (offset % 8)`). Uses a static 256-entry popcount lookup table.
+# `bit_pos = 7 - (offset % 8)`). Uses AVX2/NEON SIMD `std.bytes.popcount_range`
+# and `std.bytes.bitop_*` / `ByteArray.bitop_*_inplace` kernels.
 
 import std.bytes as bytes
 
@@ -11,25 +12,11 @@ pub MAX_BITMAP_BYTES := 536870912
 # Largest bit offset allowed by SETBIT (2^32 - 1).
 pub MAX_BIT_OFFSET := 4294967295
 
-# Precomputed popcount table for every byte value 0..255.
-POPCNT: Array[UInt8, 256] := [
-    0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
-    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
-    1, 2, 2, 3, 2, 3, 3, 4, 2, 3, 3, 4, 3, 4, 4, 5,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
-    2, 3, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5, 4, 5, 5, 6,
-    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
-    3, 4, 4, 5, 4, 5, 5, 6, 4, 5, 5, 6, 5, 6, 6, 7,
-    4, 5, 5, 6, 5, 6, 6, 7, 5, 6, 6, 7, 6, 7, 7, 8
-]
+fn popcnt8(b: Int) -> Int:
+    mut x := bit_and(b, 255)
+    x = x - bit_and(bit_shr(x, 1), 85)
+    x = bit_and(x, 51) + bit_and(bit_shr(x, 2), 51)
+    return bit_and(x + bit_shr(x, 4), 15)
 
 # Bitwise operation kind for BITOP.
 pub enum BitOpKind:
@@ -91,18 +78,12 @@ pub fn bit_count(data: Bytes, has_range: Bool, start: Int, end: Int, is_bit: Boo
     if n == 0:
         return 0
     if not has_range:
-        mut total := 0
-        for i in 0..n:
-            total += POPCNT[bytes.get(data, i)].to_int()
-        return total
+        return bytes.popcount(data)
     if not is_bit:
         (s, e) := normalize_range(start, end, n)
         if s > e:
             return 0
-        mut total := 0
-        for i in s..=e:
-            total += POPCNT[bytes.get(data, i)].to_int()
-        return total
+        return bytes.popcount_range(data, s, e + 1)
     (sb, eb) := normalize_range(start, end, n * 8)
     if sb > eb:
         return 0
@@ -114,12 +95,12 @@ pub fn bit_count(data: Bytes, has_range: Bool, start: Int, end: Int, is_bit: Boo
         top_mask := bit_shr(255, first_shift)
         bot_mask := bit_and(bit_shl(255, 8 - last_keep), 255)
         masked := bit_and(bytes.get(data, first_byte), bit_and(top_mask, bot_mask))
-        return POPCNT[masked].to_int()
-    mut total := POPCNT[bit_and(bytes.get(data, first_byte), bit_shr(255, first_shift))].to_int()
-    for i in (first_byte + 1)..last_byte:
-        total += POPCNT[bytes.get(data, i)].to_int()
+        return popcnt8(masked)
+    mut total := popcnt8(bit_and(bytes.get(data, first_byte), bit_shr(255, first_shift)))
+    if first_byte + 1 < last_byte:
+        total += bytes.popcount_range(data, first_byte + 1, last_byte)
     bot_mask := bit_and(bit_shl(255, 8 - last_keep), 255)
-    total += POPCNT[bit_and(bytes.get(data, last_byte), bot_mask)].to_int()
+    total += popcnt8(bit_and(bytes.get(data, last_byte), bot_mask))
     return total
 
 fn first_set_bit_in_byte(b: Int) -> Int:
@@ -160,6 +141,20 @@ pub fn bit_pos(data: Bytes, bit: Int, has_range: Bool, start: Int, end: Int, is_
         return n * 8
     return -1
 
+fn padded_array(src: Bytes, target_len: Int) -> bytes.ByteArray:
+    if src.len() == target_len:
+        return bytes.array_from_bytes(src)
+    buf := bytes.buffer_with_capacity(target_len)
+    if src.len() > 0:
+        buf.write(src) catch 0
+    mut rem := target_len - src.len()
+    while rem >= 8:
+        buf.write_word(0, 8)
+        rem -= 8
+    if rem > 0:
+        buf.write_word(0, rem)
+    return bytes.array_from_bytes(buf.take_bytes())
+
 # Compute bitwise `op` across `sources`, returning the resulting `Bytes`.
 pub fn bit_op(op: BitOpKind, sources: List[Bytes]) -> Bytes!:
     if sources.is_empty():
@@ -170,35 +165,30 @@ pub fn bit_op(op: BitOpKind, sources: List[Bytes]) -> Bytes!:
             max_len = src.len()
     if max_len == 0:
         return bytes.empty()
-    out := bytes.buffer_with_capacity(max_len)
-    defer out.free()
     match op:
         BitOpKind.Not =>
-            src := sources[0]
-            for i in 0..max_len:
-                out.write_byte(bit_xor(bytes.get(src, i), 255))!
+            return bytes.bitop_not(sources[0])
         BitOpKind.And =>
-            for i in 0..max_len:
-                mut acc := 255
-                for src in sources:
-                    b := if i < src.len(): bytes.get(src, i) else: 0
-                    acc = bit_and(acc, b)
-                out.write_byte(acc)!
+            if sources.len() == 2 and sources[0].len() == max_len and sources[1].len() == max_len:
+                return bytes.bitop_and(sources[0], sources[1])
+            acc := padded_array(sources[0], max_len)
+            for i in 1..sources.len():
+                acc.bitop_and_inplace(sources[i])
+            return acc.take_bytes()
         BitOpKind.Or =>
-            for i in 0..max_len:
-                mut acc := 0
-                for src in sources:
-                    if i < src.len():
-                        acc = bit_or(acc, bytes.get(src, i))
-                out.write_byte(acc)!
+            if sources.len() == 2 and sources[0].len() == max_len and sources[1].len() == max_len:
+                return bytes.bitop_or(sources[0], sources[1])
+            acc := padded_array(sources[0], max_len)
+            for i in 1..sources.len():
+                acc.bitop_or_inplace(sources[i])
+            return acc.take_bytes()
         BitOpKind.Xor =>
-            for i in 0..max_len:
-                mut acc := 0
-                for src in sources:
-                    if i < src.len():
-                        acc = bit_xor(acc, bytes.get(src, i))
-                out.write_byte(acc)!
-    return out.take_bytes()
+            if sources.len() == 2 and sources[0].len() == max_len and sources[1].len() == max_len:
+                return bytes.bitop_xor(sources[0], sources[1])
+            acc := padded_array(sources[0], max_len)
+            for i in 1..sources.len():
+                acc.bitop_xor_inplace(sources[i])
+            return acc.take_bytes()
 
 test "bitmap get_bit, set_bit, bit_count, bit_pos, and bit_op match Redis":
     (b1, old1) := set_bit(bytes.empty(), 7, 1)!

@@ -20,10 +20,10 @@ import proto_store as pstore
 import resp as resp
 import slots as slots
 import std.bytes as bytes
+import std.debug as debug
 import std.fs as fs
 import std.rand as rand
 import std.time as time
-import sys as sys
 import vector as vec
 import zset as zs
 from bitmap import BitOpKind
@@ -35,6 +35,7 @@ from persist_format import AofRecord, FrameCodec, SnapEntry
 from persistence import FsyncPolicy, PersistenceConfig
 from proto_store import ProtoFieldVal, SchemaRegistry
 from std.bytes import ByteBuffer
+from std.io import FileStream
 from vector import VectorHit, VectorInfo
 from zset import ScoredMember
 
@@ -47,9 +48,9 @@ AOF_WAKE_BYTES := 65536
 # Per-shard staging high-water mark before applying write backpressure (4 MiB).
 AOF_MAX_PENDING_BYTES := 4194304
 
-# Target `(fd, optional new codec)` handed to a paused AOF writer on swap.
+# Target `(file, optional new codec)` handed to a paused AOF writer on swap.
 struct SwapTarget:
-    fd: Int
+    file: FileStream?
     codec: FrameCodec?
 
 # Control messages delivered to each shard's dedicated AOF writer task.
@@ -107,7 +108,7 @@ pub struct Engine:
     # Protobuf schema registry (`PROTO.*`, enabled via `--protobuf`).
     pub frozen schemas: SchemaRegistry
     guard persist_mu:
-        mut lock_fd: Int
+        mut lock_file: FileStream?
         mut master_key: EncryptionKey?
         mut last_save_unix: Int
         mut bgsave_in_progress: Bool
@@ -122,18 +123,20 @@ fn drain_shard_pending(shard: Shard) -> (Bytes, Int):
             return (bytes.empty(), seq)
         return (shard.log.aof_pending.take_bytes(), seq)
 
-fn write_staged_to_fd(fd: Int, codec: FrameCodec, out_buf: ByteBuffer, staged: Bytes) -> Bool:
-    if staged.is_empty() or fd < 0:
+fn write_staged_to_file(file: FileStream?, codec: FrameCodec, out_buf: ByteBuffer, staged: Bytes) -> Bool:
+    if staged.is_empty():
         return false
-    out_buf.clear()
-    ok := pf.seal_staged_batch(out_buf, codec, staged) catch false
-    if not ok or out_buf.len() == 0:
-        return false
-    sys.write_all_fd(fd, out_buf.take_bytes()) catch 0
-    return true
+    if let f = file:
+        out_buf.clear()
+        ok := pf.seal_staged_batch(out_buf, codec, staged) catch false
+        if not ok or out_buf.len() == 0:
+            return false
+        f.write_all_bytes(out_buf.take_bytes()) catch 0
+        return true
+    return false
 
-fn run_shard_aof_writer(shard: Shard, init_fd: Int, init_codec: FrameCodec, policy: FsyncPolicy) -> Int:
-    mut fd := init_fd
+fn run_shard_aof_writer(shard: Shard, init_file: FileStream?, init_codec: FrameCodec, policy: FsyncPolicy) -> Int:
+    mut file := init_file
     mut codec := init_codec
     mut dirty := false
     mut written_seq := 0
@@ -182,7 +185,7 @@ fn run_shard_aof_writer(shard: Shard, init_fd: Int, init_codec: FrameCodec, poli
                         break
 
         (batch, seq) := drain_shard_pending(shard)
-        if write_staged_to_fd(fd, codec, out_buf, batch):
+        if write_staged_to_file(file, codec, out_buf, batch):
             dirty = true
         if seq > written_seq:
             written_seq = seq
@@ -191,8 +194,9 @@ fn run_shard_aof_writer(shard: Shard, init_fd: Int, init_codec: FrameCodec, poli
             ack.send(true)
 
         if not sync_acks.is_empty():
-            if dirty and fd >= 0:
-                sys.fdatasync_fd(fd) catch false
+            if dirty:
+                if let f = file:
+                    f.sync_data() catch false
                 dirty = false
                 last_fsync_ms = time.mono_millis()
             shard.synced_seq.store(written_seq)
@@ -202,44 +206,49 @@ fn run_shard_aof_writer(shard: Shard, init_fd: Int, init_codec: FrameCodec, poli
         if let sp = special:
             match sp:
                 AofMsg.PauseForSwap(paused_ack, resume_ch) =>
-                    if dirty and fd >= 0:
-                        sys.fdatasync_fd(fd) catch false
+                    if dirty:
+                        if let f = file:
+                            f.sync_data() catch false
                         dirty = false
                     shard.synced_seq.store(written_seq)
-                    sys.close_fd(fd)
-                    fd = -1
+                    if let f = file:
+                        f.close()
+                    file = none
                     paused_ack.send(true)
                     if let target = resume_ch.recv():
-                        fd = target.fd
+                        file = target.file
                         if let nc = target.codec:
                             codec = nc
                         dirty = false
                         last_fsync_ms = time.mono_millis()
                         (after_swap, swap_seq) := drain_shard_pending(shard)
-                        if write_staged_to_fd(fd, codec, out_buf, after_swap):
-                            sys.fdatasync_fd(fd) catch false
+                        if write_staged_to_file(file, codec, out_buf, after_swap):
+                            if let f = file:
+                                f.sync_data() catch false
                         if swap_seq > written_seq:
                             written_seq = swap_seq
                         shard.synced_seq.store(written_seq)
                 AofMsg.Shutdown(ack) =>
                     (tail, tail_seq) := drain_shard_pending(shard)
-                    if write_staged_to_fd(fd, codec, out_buf, tail):
+                    if write_staged_to_file(file, codec, out_buf, tail):
                         dirty = true
                     if tail_seq > written_seq:
                         written_seq = tail_seq
-                    if dirty and fd >= 0:
-                        sys.fsync_fd(fd) catch false
+                    if let f = file:
+                        if dirty:
+                            f.sync_all() catch false
+                        f.close()
+                    file = none
                     shard.synced_seq.store(written_seq)
-                    sys.close_fd(fd)
-                    fd = -1
                     ack.send(true)
                     return 0
                 _ =>
                     dirty = dirty
-        elif got_msg == none and policy == FsyncPolicy.EverySec and dirty and fd >= 0:
+        elif got_msg == none and policy == FsyncPolicy.EverySec and dirty:
             now := time.mono_millis()
             if now - last_fsync_ms >= 1000:
-                sys.fdatasync_fd(fd) catch false
+                if let f = file:
+                    f.sync_data() catch false
                 dirty = false
                 last_fsync_ms = now
                 shard.synced_seq.store(written_seq)
@@ -283,6 +292,15 @@ fn make_restore_record(dst: Bytes, snap_entry: SnapEntry) -> AofRecord?:
         ttl_ms = if rem > 0: rem else: 1
     return AofRecord.Restore(dst, ttl_ms, buf.take_bytes())
 
+fn open_append_opt(p: String) -> FileStream?:
+    f := fs.open_append(p) catch:
+        return none
+    return f
+
+fn write_fresh_swap_target(data_dir: String, shard_id: Int, snap_id: Int, key: EncryptionKey?) -> SwapTarget!:
+    (f, c) := persist.write_fresh_aof(data_dir, shard_id, snap_id, [], key)!
+    return SwapTarget(file: f, codec: c)
+
 fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKey?) -> Bool!:
     snap_id := pf.generate_snapshot_id()!
     schema_descs := if shard.id == 0: engine.schemas.all_descriptors() else: []
@@ -325,16 +343,13 @@ fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKe
     shard.aof_ch.send(AofMsg.PauseForSwap(paused, resume))
     paused.recv()
 
-    fresh_res := persist.write_fresh_aof(engine.data_dir, shard.id, snap_id, [], key)
-    if fresh_res.is_err:
-        reopened := sys.open_append(persist.aof_path(engine.data_dir, shard.id)) catch -1
+    target := write_fresh_swap_target(engine.data_dir, shard.id, snap_id, key) catch err:
+        reopened := open_append_opt(persist.aof_path(engine.data_dir, shard.id))
         locked shard.mu:
             shard.log.capture_tail = false
             shard.log.tail_staged.clear()
-        resume.send(SwapTarget(fd: reopened, codec: none))
-        fail fresh_res.err
-
-    (new_fd, new_codec) := fresh_res.ok
+        resume.send(SwapTarget(file: reopened, codec: none))
+        fail err
     locked shard.mu:
         captured := shard.log.tail_staged.take_bytes()
         shard.log.capture_tail = false
@@ -342,7 +357,7 @@ fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKe
         if not captured.is_empty():
             shard.log.aof_pending.write(captured) catch 0
             shard.latest_seq.fetch_add(1)
-    resume.send(SwapTarget(fd: new_fd, codec: new_codec))
+    resume.send(target)
     return true
 
 fn run_bg_persistence(engine: Engine, is_rewrite: Bool) -> Int:
@@ -360,7 +375,7 @@ fn run_bg_persistence(engine: Engine, is_rewrite: Bool) -> Int:
     return 0
 
 struct RecoveredShard:
-    fd: Int
+    file: FileStream?
     codec: FrameCodec
     err: String
 
@@ -378,7 +393,7 @@ fn recover_shard_task(
 ) -> RecoveredShard:
     prep_res := persist.prepare_shard_recovery(data_dir, shard.id, key)
     if prep_res.is_err:
-        return RecoveredShard(fd: -1, codec: pf.plain_codec(), err: "shard {shard.id} recovery failed: {prep_res.err}")
+        return RecoveredShard(file: none, codec: pf.plain_codec(), err: "shard {shard.id} recovery failed: {prep_res.err}")
     prep := prep_res.ok
     if not prep.stale:
         for rec, i in prep.records:
@@ -390,10 +405,10 @@ fn recover_shard_task(
     if append_only:
         opened := persist.open_aof_after_recovery(data_dir, shard.id, key, prep.result)
         if opened.is_err:
-            return RecoveredShard(fd: -1, codec: pf.plain_codec(), err: "shard {shard.id} AOF open failed: {opened.err}")
-        (fd, codec) := opened.ok
-        return RecoveredShard(fd: fd, codec: codec, err: "")
-    return RecoveredShard(fd: -1, codec: pf.plain_codec(), err: "")
+            return RecoveredShard(file: none, codec: pf.plain_codec(), err: "shard {shard.id} AOF open failed: {opened.err}")
+        (af, codec) := opened.ok
+        return RecoveredShard(file: af, codec: codec, err: "")
+    return RecoveredShard(file: none, codec: pf.plain_codec(), err: "")
 
 fn snapshot_shard_task(engine: Engine, sid: Int, key: EncryptionKey?) -> String:
     res := snapshot_and_checkpoint_shard(engine, engine.shards[sid], key)
@@ -413,13 +428,21 @@ pub fn new_engine_with_persistence(
     has_dir := not pcfg.data_dir.is_empty()
     if pcfg.append_only and not has_dir:
         fail "--data-dir is required when --appendonly is set"
-    mut lock_fd := -1
+    mut lock_file: FileStream? := none
     if has_dir:
         pf.check_shard_manifest(pcfg.data_dir, count)!
-        lock_fd = sys.flock_exclusive(persist.lock_path(pcfg.data_dir))!
+        lp := persist.lock_path(pcfg.data_dir)
+        lf := fs.open_read_write(lp)!
+        got_lock := lf.try_lock_exclusive() catch err:
+            lf.close()
+            fail "data directory lock '{lp}' failed: {err}"
+        if not got_lock:
+            lf.close()
+            fail "data directory lock '{lp}' is already held by another process"
+        lock_file = lf
 
     mut list: List[Shard] := []
-    mut aof_fds: List[Int] := []
+    mut aof_files: List[FileStream?] := []
     mut aof_codecs: List[FrameCodec] := []
     mut any_err := ""
     append_only := has_dir and pcfg.append_only
@@ -459,25 +482,27 @@ pub fn new_engine_with_persistence(
             rec := await t
             if any_err.is_empty() and not rec.err.is_empty():
                 any_err = rec.err
-            aof_fds.push(rec.fd)
+            aof_files.push(rec.file)
             aof_codecs.push(rec.codec)
     else:
         for _ in 0..count:
-            aof_fds.push(-1)
+            aof_files.push(none)
             aof_codecs.push(pf.plain_codec())
 
     if not any_err.is_empty():
-        for fd in aof_fds:
-            sys.close_fd(fd)
-        sys.close_fd(lock_fd)
+        for af in aof_files:
+            if let f = af:
+                f.close()
+        if let lf = lock_file:
+            lf.close()
         fail any_err
 
     policy := pcfg.fsync_policy
     if has_dir and pcfg.append_only:
         for shard, i in list:
-            sfd := aof_fds[i]
-            scodec := aof_codecs[i].clone()
-            spawn run_shard_aof_writer(shard, sfd, scodec, policy)
+            sfile := aof_files[i]
+            scodec := aof_codecs[i].clone()!
+            spawn run_shard_aof_writer(shard, sfile, scodec, policy)
 
     mut owned_key: EncryptionKey? := none
     if let k = pcfg.encryption_key:
@@ -499,7 +524,7 @@ pub fn new_engine_with_persistence(
         blocking: blocking.new_blocking_broker(),
         watches: blocking.new_watch_tracker(),
         schemas: schemas,
-        lock_fd: lock_fd,
+        lock_file: lock_file,
         master_key: owned_key,
         last_save_unix: 0,
         bgsave_in_progress: false,
@@ -526,7 +551,7 @@ pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -
         blocking: blocking.new_blocking_broker(),
         watches: blocking.new_watch_tracker(),
         schemas: pstore.new_schema_registry(false),
-        lock_fd: -1,
+        lock_file: none,
         master_key: none,
         last_save_unix: 0,
         bgsave_in_progress: false,
@@ -1152,12 +1177,12 @@ impl Engine:
                 ack := Channel[Bool](1)
                 shard.aof_ch.send(AofMsg.Shutdown(ack))
                 ack.recv()
-        mut fd := -1
+        mut lf: FileStream? := none
         locked self.persist_mu:
-            fd = self.lock_fd
-            self.lock_fd = -1
-        if fd >= 0:
-            sys.close_fd(fd)
+            lf = self.lock_file
+            self.lock_file = none
+        if let f = lf:
+            f.close()
 
     # Run one active-expiration sweep across every shard.
     pub fn expire_tick() -> Int:
@@ -1212,8 +1237,11 @@ impl Engine:
             lines.push("uptime_in_seconds:{uptime_secs}")
             lines.push("")
         if sec == "ALL" or sec == "DEFAULT" or sec == "MEMORY":
+            mem := debug.memory_stats()
             lines.push("# Memory")
             lines.push("used_memory:{st.used_bytes}")
+            lines.push("used_memory_rss:{mem.rss_bytes}")
+            lines.push("used_memory_virt:{mem.virt_bytes}")
             lines.push("maxmemory:{self.max_memory}")
             lines.push("")
         if sec == "ALL" or sec == "DEFAULT" or sec == "STATS":

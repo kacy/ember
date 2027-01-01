@@ -366,15 +366,18 @@ impl Keyspace:
             self.expiring_pos[key] = idx
             self.add_used(expiry_mem(key.len()))
 
-    fn track_expiring_remove(key: Bytes):
-        if let idx = self.expiring_pos.pop(key):
+    fn track_expiring_remove_range(buf: Bytes, ks: Int, ke: Int):
+        if let idx = self.expiring_pos.pop(buf.slice(ks, ke)):
             last_idx := self.expiring.len() - 1
             if idx < last_idx:
                 moved := self.expiring[last_idx]
                 self.expiring[idx] = moved
                 self.expiring_pos[moved] = idx
             self.expiring.pop()
-            self.sub_used(expiry_mem(key.len()))
+            self.sub_used(expiry_mem(ke - ks))
+
+    fn track_expiring_remove(key: Bytes):
+        self.track_expiring_remove_range(key, 0, key.len())
 
     fn sync_expiring(key: Bytes, had_expiry: Bool, has_expiry: Bool):
         if had_expiry and not has_expiry:
@@ -546,7 +549,7 @@ impl Keyspace:
                     set_entry_access(old, self.lru_now())
                 self.adjust_used(old_len, vlen)
                 if had_exp:
-                    self.track_expiring_remove(buf.slice(ks, ke))
+                    self.track_expiring_remove_range(buf, ks, ke)
                 return 0
         key := buf.slice(ks, ke)
         needed := entry_mem(klen, vlen)
@@ -2659,7 +2662,7 @@ impl Keyspace:
                     _ => fail WRONGTYPE_ERR
         return false
 
-    # Incremental per-shard scan of protobuf keys matching optional `pattern` and `type_filter`.
+    # Incremental per-shard scan of protobuf keys via O(count) Swiss-table scan.
     pub fn proto_scan_entries(
         offset: Int,
         count: Int,
@@ -2667,17 +2670,13 @@ impl Keyspace:
         type_filter: String?
     ) -> (Int, List[(Bytes, String, Bytes)]):
         target := if count <= 0: 10 else: count
-        all := self.entries.keys()
-        n := all.len()
-        if offset < 0 or offset >= n:
-            return (0, [])
         now := now_ms()
-        mut pos := offset
+        mut cur := if offset < 0: 0 else: offset
         mut out: List[(Bytes, String, Bytes)] := []
-        while pos < n and out.len() < target:
-            k := all[pos]
-            pos += 1
-            if let entry = self.entries.get(k):
+        while out.len() < target:
+            (next_cur, batch) := self.entries.scan(cur, target - out.len())
+            for pair in batch:
+                (k, entry) := pair
                 if entry.kind == ValueKind.Proto and (entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms):
                     if let col = entry.collection:
                         match col:
@@ -2691,23 +2690,28 @@ impl Keyspace:
                                         ok = glob.glob_match(pat, k)
                                 if ok:
                                     out.push((k, tname, data))
-                            _ => pos = pos
-        next_off := if pos >= n: 0 else: pos
-        return (next_off, out)
+                            _ => cur = cur
+            cur = next_cur
+            if cur == 0 or batch.is_empty():
+                break
+        return (cur, out)
 
     # ===============================================================
     # Whole-Key & Utility Operations
     # ===============================================================
 
-    # Delete `buf[ks..ke]`. Returns 1 if a live key was deleted, 0 otherwise.
+    # Delete `buf[ks..ke]` via single-probe zero-alloc `Map.pop`. Returns 1 if live key deleted.
     pub fn del_range(buf: Bytes, ks: Int, ke: Int) -> Int:
-        if let entry = self.entries.get(buf.slice(ks, ke)):
-            key := buf.slice(ks, ke)
+        if let entry = self.entries.pop(buf.slice(ks, ke)):
             payload := entry_payload_bytes(entry)
-            if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                self.remove_expired(key, entry, payload, true)
-                return 0
-            self.remove_entry(key, entry, payload, entry.expires_at_ms != NO_EXPIRY)
+            self.sub_used(entry_mem(ke - ks, payload))
+            self.track_lru_remove(entry)
+            had_exp := entry.expires_at_ms != NO_EXPIRY
+            if had_exp:
+                self.track_expiring_remove_range(buf, ks, ke)
+                if now_ms() >= entry.expires_at_ms:
+                    self.expired_total += 1
+                    return 0
             return 1
         return 0
 
@@ -2910,46 +2914,43 @@ impl Keyspace:
     pub fn keys(pattern: Bytes) -> List[Bytes]:
         now := now_ms()
         mut out: List[Bytes] := []
-        for k in self.entries.keys():
-            if let entry = self.entries.get(k):
-                if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
-                    if glob.glob_match(pattern, k):
-                        out.push(k)
+        for k, entry in self.entries:
+            if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
+                if glob.glob_match(pattern, k):
+                    out.push(k)
         return out
 
-    # Incremental per-shard cursor scan returning `(next_offset, batch)`.
+    # Incremental per-shard cursor scan via O(count) Swiss-table scan returning `(next_offset, batch)`.
     pub fn scan_keys(offset: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
         target := if count <= 0: 10 else: count
-        all := self.entries.keys()
-        n := all.len()
-        if offset < 0 or offset >= n:
-            return (0, [])
         now := now_ms()
-        mut pos := offset
+        mut cur := if offset < 0: 0 else: offset
         mut out: List[Bytes] := []
-        while pos < n and out.len() < target:
-            k := all[pos]
-            pos += 1
-            if let entry = self.entries.get(k):
+        while out.len() < target:
+            (next_cur, batch) := self.entries.scan(cur, target - out.len())
+            for pair in batch:
+                (k, entry) := pair
                 if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
                     mut ok := true
                     if let pat = pattern:
                         ok = glob.glob_match(pat, k)
                     if ok:
                         out.push(k)
-        next_off := if pos >= n: 0 else: pos
-        return (next_off, out)
+            cur = next_cur
+            if cur == 0 or batch.is_empty():
+                break
+        return (cur, out)
 
-    # Pick a random live key from this shard, or `none` if empty (`RANDOMKEY`).
+    # Pick a random live key from this shard in O(1), or `none` if empty (`RANDOMKEY`).
     pub fn random_key() -> Bytes?:
-        all := self.entries.keys()
-        n := all.len()
-        if n == 0:
+        if self.entries.is_empty():
             return none
         for _ in 0..5:
-            k := all[self.next_rand(n)]
-            if self.live_entry(k) != none:
-                return k
+            if let k = self.entries.random_key():
+                if self.live_entry(k) != none:
+                    return k
+            else:
+                return none
         return none
 
     # Set a monotonic expiration deadline on an existing key. Non-positive or past

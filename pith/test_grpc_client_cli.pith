@@ -46,7 +46,8 @@ fn make_grpc_cfg(tcp_port: Int, grpc_port: Int, requirepass: String) -> ServerCo
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: grpc_port,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
 
 fn pb_str1(s: String) -> Bytes:

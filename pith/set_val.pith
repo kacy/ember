@@ -8,7 +8,6 @@
 # - Larger sets auto-promote to `SetValue` backed by a single `Map[Bytes, Int]`.
 
 import glob as glob
-import hash_val as hv
 import std.bytes as bytes
 import std.rand as rand
 
@@ -46,7 +45,7 @@ pub fn packed_find(buf: Bytes, mbuf: Bytes, ms: Int, me: Int) -> (Int, Int):
         m_end := m_start + mlen
         if m_end > blen:
             return (-1, -1)
-        if mlen == want and hv.range_eq(buf, m_start, mbuf, ms, mlen):
+        if mlen == want and bytes.eq_range(buf, m_start, mbuf, ms, mlen):
             return (pos, m_end)
         pos = m_end
     return (-1, -1)
@@ -235,9 +234,8 @@ impl SetValue:
 
     # Add `member`. Returns true if it was newly inserted.
     pub fn add(member: Bytes) -> Bool:
-        if self.members.contains_key(member):
+        if self.members.replace(member, 1) != none:
             return false
-        self.members[member] = 1
         self.payload_bytes += member.len()
         return true
 
@@ -269,13 +267,41 @@ impl SetValue:
             self.remove(m)
         return picked
 
-    # Sample random members (`count > 0` distinct, `count < 0` with replacement).
+    # Sample random members (`count > 0` distinct, `count < 0` with replacement) via Swiss-table sampling.
     pub fn rand_members(count: Int) -> List[Bytes]:
-        return sample_members(self.members.keys(), count)
+        if self.members.is_empty() or count == 0:
+            return []
+        if count == 1:
+            if let m = self.members.random_key():
+                return [m]
+            return []
+        if count > 0:
+            return self.members.sample_keys(count)
+        reps := 0 - count
+        mut out: List[Bytes] := []
+        for _ in 0..reps:
+            if let m = self.members.random_key():
+                out.push(m)
+        return out
 
-    # Cursor-based SSCAN returning `(next_cursor, members)`.
+    # Cursor-based SSCAN returning `(next_cursor, members)` via O(count) Swiss-table scan.
     pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
-        return scan_members(self.members.keys(), cursor, count, pattern)
+        target := if count <= 0: 10 else: count
+        mut cur := if cursor < 0: 0 else: cursor
+        mut out: List[Bytes] := []
+        while out.len() < target:
+            (next_cur, batch) := self.members.scan(cur, target - out.len())
+            for pair in batch:
+                (m, _) := pair
+                mut ok := true
+                if let pat = pattern:
+                    ok = glob.glob_match(pat, m)
+                if ok:
+                    out.push(m)
+            cur = next_cur
+            if cur == 0 or batch.is_empty():
+                break
+        return (cur, out)
 
     # Deep-copy this set (for COPY command).
     pub fn clone() -> SetValue:

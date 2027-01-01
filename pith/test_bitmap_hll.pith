@@ -102,7 +102,8 @@ test "hyperloglog: pfadd, pfcount multi/cross-shard, pfmerge, type/encoding/memo
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
     srv1 := h.start_server(cfg1)!
     c1 := srv1.connect()!
@@ -172,7 +173,8 @@ test "hyperloglog: pfadd, pfcount multi/cross-shard, pfmerge, type/encoding/memo
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
     srv2 := h.start_server(cfg2)!
     defer srv2.stop()

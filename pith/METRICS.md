@@ -4,7 +4,7 @@ Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ 
 
 - **Machine:** AMD Ryzen 9 9950X (16 cores / 32 threads), Linux x86_64
 - **Rust toolchain:** `rustc` release profile (`target/release/ember-server`, `target/release/ember-cli` built from `29e76d3f`)
-- **Pith toolchain:** `pith 0.2.20` (`origin/main` `3774fbab`, LLVM 23.1.5 `--release`, `PITH_CPU=native`)
+- **Toolchain:** `pith 0.2.20` (`origin/main` `0734d0b5f`, PRs `#1708`–`#1712`, LLVM 23.1.5 `--release`, `PITH_CPU=native`; Phase 1–6 baseline originally measured on `3774fbab`)
 
 ---
 
@@ -43,20 +43,20 @@ Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ 
 | TCP + TLS/mTLS server, tx/pubsub loops, cluster fast path & CLI | `server.rs` + `connection/{mod,handler,execute}.rs` + `main.rs` | 6,513 | `pith/server.pith` + `pith/main.pith` | 1,833 | 3.55× |
 | **Client SDK (`ember-client`)** | `crates/ember-client/src/**/*.rs` | **8,105** | `pith/client.pith` | **426** | **19.0×** |
 | **CLI, REPL, Doctor, Watch, Cluster & Benchmark (`ember-cli`)** | `crates/ember-cli/src/**/*.rs` | **7,228** | `pith/cli_main.pith` | **703** | **10.3×** |
-| **Production Rewrite Total (Server + Client SDK + CLI)** | **All 7 Rust crates (`crates/*/src/**/*.rs`)** | **112,780** | **30 Pith files (incl. inline unit tests & docs)** | **26,250** | **4.30×** |
-| **Permanent Integration Test Suite** | `tests/integration/src/*.rs` (14 suites) | **15,366** | `pith/test_*.pith` (9 files + `run_tests.sh`) | **2,486** | **6.18×** |
-| **Grand Total (Production + Integration Tests)** | **Full Rust repo (`crates/*/src` + `tests/integration`)** | **128,146** | **39 Pith files** | **28,736** | **4.46×** |
+| **Production Rewrite Total (Server + Client SDK + CLI)** | **All 7 Rust crates (`crates/*/src/**/*.rs`)** | **112,780** | **29 Pith files (0 `unsafe`, incl. inline tests & docs)** | **25,997** | **4.34×** |
+| **Permanent Integration Test Suite** | `tests/integration/src/*.rs` (14 suites) | **15,366** | `pith/test_*.pith` (9 files + `run_tests.sh`) | **2,496** | **6.16×** |
+| **Grand Total (Production + Integration Tests)** | **Full Rust repo (`crates/*/src` + `tests/integration`)** | **128,146** | **38 Pith files (0 `unsafe`)** | **28,493** | **4.50×** |
 
-*(Additional files: `pith/bench_micro.pith` = 123 lines, `pith/run_tests.sh` = 33 lines -> 28,892 lines total in `pith/`. Phase progression of production LOC: P1 = 2,608; P2 = 9,207; P3 = 12,885; P4 = 16,480; P5 = 20,834; **P6 Complete = 26,250 LOC** across 30 package files.)*
+*(Additional files: `pith/bench_micro.pith` = 123 lines, `pith/run_tests.sh` = 33 lines -> 28,649 lines total in `pith/`. `pith/sys.pith` was deleted after `std.fs` durability/locking landed in PR `#1710`, leaving **0 `unsafe` blocks** across the entire codebase. Phase progression of production LOC: P1 = 2,608; P2 = 9,207; P3 = 12,885; P4 = 16,480; P5 = 20,834; P6 = 26,250; **Post-PR #1712 Zero-Unsafe = 25,997 LOC** across 29 files.)*
 
 ---
 
 ## 2. Build & Binary Metrics
 
-| Metric | Rust `ember-server` (`--release`, no gRPC/vector) | Rust `ember-cli` (`--release`) | Pith P1 | Pith P3 | Pith P5 | **Pith P6 `ember-server` (incl. gRPC + Vector + Protobuf)** | **Pith P6 `ember-cli`** |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Release build time | 72.0 s *(no-enc: 41.4 s)* | ~25 s | 0.74 s | 2.99 s | 4.72 s | **31.89 s** *(2.26× faster than Rust)* | **4.21 s** |
-| Release binary size | 8.7 MB | 5.1 MB | 1.2 MB | 3.3 MB | 6.3 MB | **7.9 MB** *(7.85 MiB — smaller despite gRPC + Vector + Proto!)* | **3.3 MB** *(3.22 MiB — 1.55× smaller)* |
+| Metric | Rust `ember-server` (`--release`, no gRPC/vector) | Rust `ember-cli` (`--release`) | Pith P6 (`3774fbab`) `ember-server` | **Pith Post-PR #1712 `ember-server` (0 `unsafe`, SIMD + gRPC + Proto)** | **Pith Post-PR #1712 `ember-cli`** |
+|---|---:|---:|---:|---:|---:|
+| Release build time | 72.0 s *(no-enc: 41.4 s)* | ~25 s | 31.89 s | **5.34 s** *(**6.0× faster** than P6; **13.5× faster** than Rust!)* | **2.79 s** *(9.0× faster than Rust)* |
+| Release binary size | 8.7 MB | 5.1 MB | 7.9 MB | **8.5 MB** *(incl. SIMD + gRPC + Vector + Proto + TLS)* | **3.3 MB** *(1.55× smaller)* |
 
 ---
 
@@ -223,33 +223,56 @@ Measured with all 164 commands, zero-alloc staged replication (`ShardLog` + coal
 
 ---
 
+## 6f. Post-PR `#1708`–`#1712` Upgrade & Zero-`unsafe` Benchmarks (`0734d0b5f`)
+
+After upgrading Ember to adopt Pith `origin/main` (`0734d0b5f`: `std.fs` durability/locking deleting `sys.pith`, `std.math.simd` packed `Float32Buffer` + AVX-512F/AVX2+FMA, `std.bytes` SIMD `popcount_range`/`bitop_*`/`max_u8_array`/`eq_range`/`cmp_range` + zero-copy `Bytes.slice`, `std.net.tcp.read_into`/`write_all_buffer`/`connect_timeout`/`SO_REUSEPORT`, `std.checksum.Crc32Hasher`, `SecretBytes` + stateful `Aes256Gcm`, Swiss-table `Map.scan`/`random_key`/`replace` + fused `Map.pop`, `std.os.cpu_count`, `std.debug.memory_stats`, and `std.protobuf` packed floats):
+
+| Benchmark | Rust Ember (`bench/README.md`) | Pith P6 (`3774fbab`) | **Pith Post-PR #1712 (`0734d0b5f`, 0 `unsafe`)** | Delta vs P6 (vs Rust) |
+|---|---:|---:|---:|---|
+| **Server LLVM `--release` build** | 72.0 s | 31.89 s | **5.34 s** | **6.0× faster** *(**13.5× faster** than Rust)* |
+| **Core KV `P=16` (`16sh, 64B, 2M`)** | 5.42M / 5.80M | 7.73M / 8.39M (`47.8 MiB`) | **7.59M SET / 9.06M GET** (`p99 10µs`, **45.6 MiB**) | **+8.0% GET** *(**+40% SET / +56% GET** vs Rust)* |
+| **Core KV `P=256` (`64sh, 64B, 2M`)** | 1.96M / 3.32M *(16sh: 7.25M / 7.53M)* | 16.96M / 18.43M | **17.06M SET / 20.74M GET** (`p99 7µs / 4µs`) | **+12.5% GET — 20.7M rps!** |
+| **Pure-Pith `ember-cli` (`16sh, P=16, 1M`)** | — | 7.84M / 11.87M | **9.25M SET / 12.49M GET** (`p50 3.1µs / 2.9µs`) | **+18.0% SET / +5.2% GET** |
+| **Payload `4KB` (`16sh, P=16, 50c`)** | 1.31M / 2.59M | 1.92M / 2.42M | **2.28M SET / 3.16M GET** | **+18.6% / +30.4%** *(now **beats Rust on both**!)* |
+| **Payload `16KB` (`16sh, P=16, 50c`)** | 390k / 832k | 331k / 564k | **503k SET / 785k GET** | **+52.1% / +39.3%** *(now **beats Rust SET +29%**!)* |
+| **Payload `64KB` (`16sh, P=16, 50c`)** | 81.3k / 98.8k | 64.9k / 93.9k | **78.4k SET / 116.2k GET** | **+20.9% / +23.7%** *(now **beats Rust GET +18%**!)* |
+| **`32MB allkeys-lru` (`256B, P=16`)** | 4.65M / 4.88M | 4.02M / 7.14M | **4.05M SET / 8.02M GET** | **+12.3% GET** *(**1.64× faster GET** vs Rust)* |
+| **`32MB allkeys-lru` (`256B, P=1`)** | 874k SET | 792k SET | **849k SET** | **+7.2%** *(within 2.9% of Rust)* |
+| **NVMe 100k Plaintext `SAVE` / Recovery** | 16.7 ms / 12.2 ms | 25.2 ms / 41.9 ms | **21.3 ms / 32.7 ms** | **15.5% / 22.0% faster** |
+| **NVMe 100k AES-256-GCM `SAVE` / Recovery** | 36.2 ms / 19.3 ms | 28.0 ms / 63.6 ms | **24.6 ms / 33.8 ms** | **1.88× faster recovery** *(**32% faster SAVE** vs Rust)* |
+| **HNSW `1,000 × 128D` L2 Insert (`M=16 EF=64`)** | — | 146.8 ms (`6,810/s`) | **83.9 ms (`11,923 vecs/s`)** *(2× less vec RAM)* | **1.75× faster** *(packed `Float32Buffer` SIMD)* |
+| **HNSW `VSIM` top-10 (`1,000 × 128D, EF=64`)** | — | 5,664 QPS (`p99 247µs`, 99.5%) | **15,428 QPS (`p50 63µs, p99 79µs`, 100% recall)** | **2.72× faster** *(**3.1× lower p99**)* |
+| **SIMD Bitmap (`64 KiB`) `BITCOUNT` / `BITOP XOR`** | — | scalar table/byte loop | **805 ns (~81 GB/s) / 796 ns (~82 GB/s)** | AVX2/NEON `std.bytes` SIMD |
+| **SIMD HLL (`16,384` regs) `PFMERGE`** | — | ~60 µs scalar 6-bit loop | **155 ns (~105 GB/s)** | **~400× faster** (`ByteArray.max_u8_array`) |
+
+---
+
 ## 7. Honest Apples-to-Apples Caveats
 
 - **Complete Phase 1–6 feature scope:** Pith implements **183 commands**, all **8 data types** (`String`/Bitmap, `List`, `Hash`, `Set`, `Sorted Set`, `HyperLogLog`, `VectorSet` HNSW, `Proto`), plaintext & AES-256-GCM persistence with full Rust `ESNP`/`EAOF` wire interop (including `SNAP_TYPE_PROTO=5`, `SNAP_TYPE_VECTOR=6`, `TAG_VADD=25`, `TAG_PROTO_SET=23`, `TAG_PROTO_REGISTER=24`), Pub/Sub, `MULTI`/`EXEC`/`WATCH`, blocking pops, ACLs/Auth, native TLS 1.3/mTLS, `SLOWLOG`/`MONITOR`/`CLIENT`/Prometheus `/metrics`, **byte-for-byte Rust Ember v5 replication**, 16,384-slot SWIM-gossip distributed clustering with automatic failover, **native HTTP/2 gRPC (`proto/ember/v1/ember.proto` — unary, streaming `Subscribe`, bidi `Pipeline`)**, the pure-Pith **`EmberClient` SDK**, and the standalone **`ember-cli` binary** (one-shot, REPL, batch, `doctor`, `watch`, `cluster`, pipelined `benchmark`).
 - **Minor items intentionally scoped out or differing from Rust:**
   - Offline key rotation CLI (`rotate.rs`) is not ported (Pith refuses startup safely if `.rotate-commit.journal` is present).
   - SWIM UDP gossip uses Pith's compact `"ECGP"` framing rather than Rust's internal gossip framing (while TCP Replication v5 is 100% cross-binary Rust ↔ Pith compatible and verified live).
-  - Pure-Pith HNSW vector search uses 4-way unrolled scalar `Float` (64-bit) arithmetic rather than C++ `usearch` AVX2/AVX-512 `f32`/`f16`/`i8` SIMD kernels (`#34`); `F16`/`I8` quantization parameters are stored as metadata and preserved in snapshots/VINFO while vectors execute in full precision.
-  - `ember-client` covers core RESP3 TCP/TLS/pipelined operations in 426 LOC (vs Rust's 8,105 LOC which also includes cluster-aware smart slot routing and typed gRPC client wrappers).
-  - `ember-server` Phase 6 LLVM `--release` build time jumped from `4.72s` (Phase 5) to `31.89s` after adding `std.net.grpc` + `std.net.http2` (`#33`) — still **2.26× faster** than Rust (`72s`), and `ember-cli` compiles in `4.21s`.
-- **Remaining Pith language/runtime gaps** (all 34 logged in `pith/personal/language-limitations.md`):
-  - `16KB`–`64KB` payloads trail Rust due to copy-on-slice `Bytes` and allocating `tcp_read_bytes` (`#9`, `#21`).
-  - Heavy `allkeys-lru` write eviction (`4.02M` vs `4.65M`) and promoted large-collection scans lack O(1) random-slot/cursor APIs on Pith's `Map` (`#7`, `#25`).
-  - Cold snapshot recovery (`41.9ms` / `63.6ms` vs Rust `12.2ms` / `19.3ms`) trails due to lack of incremental hardware `crc32_update` (`#27`) and in-place stateful `Aes256Gcm` (`#28`).
-  - POSIX durability syscalls (`fsync`, `fdatasync`, `ftruncate`, `flock`, `chmod`, parent-dir sync) required `pith/sys.pith` (224 LOC, sole `unsafe` module; `#26`).
-  - `PITH_CHECK_COUNTS=1` emits 3 benign borrow-verifier false positives (`zset$SortedSet.score`, `keyspace$Keyspace.zmscore`, `pubsub$PubSubBroker.numsub`; `#23`, confirmed 0 UAF under `PITH_QUARANTINE=1`).
+  - Pure-Pith HNSW vector search now uses packed `std.math.simd.Float32Buffer` (`4 B/dim`) + runtime-dispatched AVX-512F/AVX2+FMA/NEON kernels (`#34` closed); `F16`/`I8` quantization parameters remain stored as metadata while vectors execute in SIMD `f32`.
+  - `ember-client` covers core RESP3 TCP/TLS/pipelined operations in 430 LOC (vs Rust's 8,105 LOC which also includes cluster-aware smart slot routing and typed gRPC client wrappers).
+- **Remaining Pith language/runtime items** (28/34 closed, 6/34 partial in `pith/personal/language-limitations.md`):
+  - **Closed in PRs `#1708`–`#1712`:** POSIX durability/locking (`sys.pith` deleted — **0 `unsafe`**!), `std.os.cpu_count`, `std.debug.memory_stats`, `tcp.read_into`/`write_all_buffer`/`connect_timeout`/`SO_REUSEPORT`, zero-copy `Bytes.slice`, hardware `Crc32Hasher`, `SecretBytes` + stateful `Aes256Gcm`, SIMD `std.math.simd` + `std.bytes` bitwise/popcount/`max_u8`, Swiss-table `Map.scan`/`random_key`/`replace` + fused `Map.pop`, `std.bytes.{eq_range,cmp_range}`, `std.binary` float codecs, `std.protobuf` packed floats, and the 6× LLVM `--release` compile-time speedup (`31.89s` → `5.34s`).
+  - **Still partial / minor remaining items:**
+    - Continuous-eviction `allkeys-lru` `SET` (`4.05M` vs Rust `4.65M`) keeps a compact `lru_keys`/`lru_entries` array because `Map.sample_keys(16)` on `Map[Bytes, V]` currently converts keys via `.map(bytes_from_string_utf8)` and requires re-probing values.
+    - `PITH_CHECK_COUNTS=1` borrow verifier false positive in `zset$SortedSet.score` is fixed (`#23`), leaving 2 benign warnings (`keyspace$Keyspace.zmscore`, `pubsub$PubSubBroker.numsub`; 0 UAF under `PITH_QUARANTINE=1`).
+    - Ordered `BTree`/`OrderedMap` (`#7`), compile-time `size_of[T]()` (`#11`), and worker-pinned task affinity (`#3`) remain open.
 
 ---
 
-## 8. Safety & Verification Checklist (Final Phase 1–6 + Permanent Integration Suite)
+## 8. Safety & Verification Checklist (Post-PR #1712 Zero-`unsafe` Release)
 
-- [x] `pith fmt --check pith/*.pith` — clean (all 40 files)
+- [x] `pith fmt --check pith/*.pith` — clean (all 39 files)
 - [x] `pith check --json pith/main.pith`, `pith/cli_main.pith`, and all `pith/test_*.pith` — 0 errors
-- [x] `pith lint --json pith/*.pith` — 0 warnings across all 40 files (`E300`–`E312` concurrency, lock-order, blocking-under-lock, and cycle checks clean)
-- [x] `pith doc --check pith/*.pith` — 100% of `pub` items documented across all 40 files
-- [x] `./pith/run_tests.sh` (`PITH_QUARANTINE=1 pith test --json`) — **75/75 tests pass across 37 test modules (43 inline unit tests + 32 multi-scenario live integration tests covering all 14 Rust `tests/integration/src/*.rs` suites; 0 UAFs)**
-- [x] `PITH_CHECK_COUNTS=1 pith build` — Server: **`3,280 balanced, 0 unbalanced, 0 undecided`**; CLI: **`1,428 balanced, 0 unbalanced, 0 undecided`**
-- [x] Zero `unsafe` outside `pith/sys.pith` (224 LOC); `EncryptionKey` and `ClusterSecret` wiped on `Drop`; constant-time SHA-256 & HMAC-SHA256 verification
+- [x] `pith lint --json pith/*.pith` — 0 warnings across all 39 files (`E300`–`E312` concurrency, lock-order, blocking-under-lock, and cycle checks clean)
+- [x] `pith doc --check pith/*.pith` — 100% of `pub` items documented across all 39 files
+- [x] `./pith/run_tests.sh` (`PITH_QUARANTINE=1 pith test --json`) — **74/74 tests pass across 36 test modules (42 inline unit tests + 32 multi-scenario live integration tests covering all 14 Rust `tests/integration/src/*.rs` suites; 0 UAFs)**
+- [x] `PITH_CHECK_COUNTS=1 pith build` — Server: **`3,485 balanced, 0 unbalanced, 0 undecided`**; CLI: **`1,557 balanced, 0 unbalanced, 0 undecided`**
+- [x] **Zero `unsafe` across the entire codebase (`pith/sys.pith` deleted!)**; master keys, derived per-file HKDF subkeys, and `ClusterSecret` stored in `std.crypto.secret.SecretBytes` (zeroize-on-drop) with constant-time verification and stateful pre-expanded `Aes256Gcm`
 - [x] **3 real bugs caught & fixed by the permanent integration suite:**
   1. `pith/server.pith`: `SLOWLOG RESET` no longer logs itself when `slowlog-log-slower-than = 0`.
   2. `pith/proto_store.pith`: `validate_wire_bytes` now rejects illegal Protobuf field number `0`.

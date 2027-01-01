@@ -581,7 +581,6 @@ fn main() -> Int!:
             port = parse_int(raw[i + 1]) catch:
                 print_err("invalid --port value '{raw[i + 1]}'")
                 exit(2)
-                return 2
             i += 2
         elif (a == "-u" or a == "--user") and i + 1 < raw.len():
             user = raw[i + 1]
@@ -624,11 +623,9 @@ fn main() -> Int!:
         if password != none:
             print_err("error: --password and --password-file are mutually exclusive")
             exit(2)
-            return 2
         pw_txt := fs.read(pf_path) catch err:
             print_err("error reading --password-file '{pf_path}': {err}")
             exit(2)
-            return 2
         password = pw_txt.trim()
 
     opts := CliConnOpts(

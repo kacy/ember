@@ -10,14 +10,13 @@
 #   little-endian frame position AAD, producing `[nonce: 12B][ciphertext][tag: 16B]`.
 
 import std.bytes as bytes
-import std.c as c
 import std.crypto.aead as aead
 import std.crypto.kdf as kdf
 import std.crypto.random as random
-import std.crypto.subtle as subtle
+import std.crypto.secret as secret
 import std.fs as fs
 import std.os.path as path
-import sys as sys
+from std.crypto.secret import SecretBytes
 
 # AES-256-GCM nonce length in bytes.
 pub NONCE_SIZE := 12
@@ -73,18 +72,14 @@ fn decode_hex_key(trimmed: String) -> Bytes!:
 
 # 256-bit master encryption key with automatic zeroization on drop.
 pub struct EncryptionKey:
-    buf: c.Buffer
-
-impl Drop for EncryptionKey:
-    fn drop():
-        self.buf.wipe()
+    key: SecretBytes
 
 # Construct an `EncryptionKey` from exactly 32 raw bytes.
 pub fn key_from_bytes(raw: Bytes) -> EncryptionKey!:
     if raw.len() != KEY_SIZE:
         fail "encryption key must be exactly 32 bytes (got {raw.len()})"
-    buf := sys.buffer_from_bytes(raw)!
-    return EncryptionKey(buf: buf)
+    sec := secret.from_bytes(raw)!
+    return EncryptionKey(key: sec)
 
 # Load an `EncryptionKey` from `file_path` (32 raw bytes or 64 hex characters).
 # Rejects files larger than 4096 bytes or accessible by group/others (`mode & 0o077 != 0`).
@@ -118,8 +113,9 @@ impl EncryptionKey:
         info_buf := bytes.buffer_with_capacity(FILE_KEY_DOMAIN.len() + bound_header.len())
         info_buf.write_string_utf8(FILE_KEY_DOMAIN) catch 0
         info_buf.write(bound_header) catch 0
-        subkey := kdf.hkdf_sha256(self.buf.bytes(KEY_SIZE), salt, info_buf.take_bytes(), KEY_SIZE)!
-        return FileCipher(subkey: subkey, nonce_pool: bytes.empty(), nonce_off: 0)
+        subkey := kdf.hkdf_sha256_secret(self.key, salt, info_buf.take_bytes(), KEY_SIZE)!
+        cipher := aead.aes_256_gcm_secret(subkey)!
+        return FileCipher(subkey: subkey, cipher: cipher, nonce_pool: bytes.empty(), nonce_off: 0)
 
     # Generate a fresh 16-byte OS random salt and derive a `FileCipher` for a new file.
     pub fn new_file_cipher(bound_header: Bytes) -> (Bytes, FileCipher)!:
@@ -129,15 +125,16 @@ impl EncryptionKey:
 
     # Constant-time equality comparison against `other`.
     pub fn ct_eq(other: EncryptionKey) -> Bool:
-        return subtle.equal(self.buf.bytes(KEY_SIZE), other.buf.bytes(KEY_SIZE))
+        return self.key.eq_constant_time(other.key)
 
     # Clone this key into a fresh zeroize-on-drop buffer (for sharing across shards/tasks).
     pub fn clone_key() -> EncryptionKey!:
-        return key_from_bytes(self.buf.bytes(KEY_SIZE))!
+        return EncryptionKey(key: self.key.copy_secret()!)
 
-# Per-file AES-256-GCM cipher keyed by a unique HKDF-SHA256 derived subkey.
+# Per-file stateful AES-256-GCM cipher keyed by a zeroize-on-drop HKDF-SHA256 subkey.
 pub struct FileCipher:
-    subkey: Bytes
+    subkey: SecretBytes
+    cipher: aead.Aes256Gcm
     mut nonce_pool: Bytes
     mut nonce_off: Int
 
@@ -147,9 +144,11 @@ fn position_aad(position: Int) -> Bytes:
     return buf.take_bytes()
 
 impl FileCipher:
-    # Return an independent `FileCipher` sharing the same derived subkey with a fresh nonce pool.
-    pub fn clone() -> FileCipher:
-        return FileCipher(subkey: self.subkey, nonce_pool: bytes.empty(), nonce_off: 0)
+    # Return an independent `FileCipher` with its own derived subkey copy, expanded cipher, and nonce pool.
+    pub fn clone() -> FileCipher!:
+        sub := self.subkey.copy_secret()!
+        cipher := aead.aes_256_gcm_secret(sub)!
+        return FileCipher(subkey: sub, cipher: cipher, nonce_pool: bytes.empty(), nonce_off: 0)
 
     fn next_nonce() -> Bytes!:
         if self.nonce_off + NONCE_SIZE > self.nonce_pool.len():
@@ -163,11 +162,11 @@ impl FileCipher:
     pub fn encrypt_frame(position: Int, plaintext: Bytes) -> Bytes!:
         nonce := self.next_nonce()!
         aad := position_aad(position)
-        ct_tag := aead.aes_256_gcm_seal(self.subkey, nonce, aad, plaintext) catch err:
-            fail "encryption failed: {err}"
-        out := bytes.buffer_with_capacity(NONCE_SIZE + ct_tag.len())
+        out := bytes.buffer_with_capacity(NONCE_SIZE + plaintext.len() + TAG_SIZE)
+        errdefer out.free()
         out.write(nonce) catch 0
-        out.write(ct_tag) catch 0
+        self.cipher.seal_into(out, nonce, aad, plaintext) catch err:
+            fail "encryption failed: {err}"
         return out.take_bytes()
 
     # Decrypt `[nonce: 12B][ciphertext][tag: 16B]` at 0-based frame `position`.
@@ -176,11 +175,12 @@ impl FileCipher:
         if body.len() < NONCE_SIZE + TAG_SIZE:
             fail "decryption failed (wrong key or tampered data)"
         nonce := body.slice(0, NONCE_SIZE)
-        ct_tag := body.slice(NONCE_SIZE, body.len())
         aad := position_aad(position)
-        plain := aead.aes_256_gcm_open(self.subkey, nonce, aad, ct_tag) catch:
+        out := bytes.buffer_with_capacity(body.len() - NONCE_SIZE - TAG_SIZE)
+        errdefer out.free()
+        self.cipher.open_range_into(out, nonce, aad, body, NONCE_SIZE, body.len() - NONCE_SIZE) catch:
             fail "decryption failed (wrong key or tampered data)"
-        return plain
+        return out.take_bytes()
 
 test "encryption key enforces permissions, hex/raw formats, and AES-GCM position auth":
     dir := fs.make_temp_dir("ember-crypto-test-")!
@@ -188,17 +188,17 @@ test "encryption key enforces permissions, hex/raw formats, and AES-GCM position
 
     hex_path := path.join(dir, "hex.key")
     hex_str := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
-    sys.write_atomic_private(hex_path, bytes.from_string_utf8(hex_str))!
+    fs.write_bytes_atomic_mode(hex_path, bytes.from_string_utf8(hex_str), 384)!
     k1 := key_from_file(hex_path)!
 
     # Overly permissive mode must be rejected.
-    sys.set_mode(hex_path, 420)!
+    fs.write_bytes_atomic_mode(hex_path, bytes.from_string_utf8(hex_str), 420)!
     assert(key_from_file(hex_path).is_err)
-    sys.set_mode(hex_path, 384)!
+    fs.write_bytes_atomic_mode(hex_path, bytes.from_string_utf8(hex_str), 384)!
 
     raw_path := path.join(dir, "raw.key")
     raw_bytes := random.bytes(32)!
-    sys.write_atomic_private(raw_path, raw_bytes)!
+    fs.write_bytes_atomic_mode(raw_path, raw_bytes, 384)!
     k2 := key_from_file(raw_path)!
     assert(not k1.ct_eq(k2))
     assert(k1.ct_eq(k1.clone_key()!))

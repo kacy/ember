@@ -15,7 +15,6 @@ import std.rand as rand
 import std.shutdown as shutdown
 import std.time as time
 import std.uuid as uuid
-import sys as sys
 from keyspace import EvictionPolicy
 from replication import ClusterSecret, ReplicationHub
 from std.bytes import ByteBuffer
@@ -889,7 +888,8 @@ impl ClusterCoordinator:
             )
         if not fs.exists(self.data_dir):
             fs.make_dirs(self.data_dir)
-        sys.write_atomic_private(nodes_conf_path(self.data_dir), bytes.from_string_utf8(content))!
+        fs.write_bytes_atomic_mode(nodes_conf_path(self.data_dir), bytes.from_string_utf8(content), 384)!
+        fs.sync_dir(self.data_dir) catch false
         return true
 
     # Snapshot `(local_summary, peer_summaries)` under lock for outgoing gossip.

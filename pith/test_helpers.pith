@@ -118,7 +118,8 @@ pub fn start_default() -> TestServer!:
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
     return start_server(cfg)!
 
@@ -207,7 +208,7 @@ pub fn raw_exchange_to_eof(port: Int, wire: Bytes, timeout_ms: Int = 2000) -> By
     buf := bytes.buffer_with_capacity(256)
     defer buf.free()
     while true:
-        chunk := tcp_read_bytes(fd, 4096) catch bytes.empty()
+        chunk := tcp.read_bytes(fd, 4096) catch bytes.empty()
         if chunk.is_empty():
             break
         buf.write(chunk) catch 0

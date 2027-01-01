@@ -28,17 +28,9 @@ pub HASH_FIELD_OVERHEAD := 128
 # Base memory overhead for a promoted `HashValue` (`Map` + struct wrapper).
 pub HASH_BASE_OVERHEAD := 384
 
-# Compare `a[a_off .. a_off + n]` against `b[b_off .. b_off + n]` 8 bytes at a time.
+# Compare `a[a_off .. a_off + n]` against `b[b_off .. b_off + n]` via `std.bytes.eq_range` (`memcmp`).
 pub fn range_eq(a: Bytes, a_off: Int, b: Bytes, b_off: Int, n: Int) -> Bool:
-    mut i := 0
-    while i + 8 <= n:
-        if bytes.read_word(a, a_off + i, 8) != bytes.read_word(b, b_off + i, 8):
-            return false
-        i += 8
-    rem := n - i
-    if rem > 0:
-        return bytes.read_word(a, a_off + i, rem) == bytes.read_word(b, b_off + i, rem)
-    return true
+    return bytes.eq_range(a, a_off, b, b_off, n)
 
 # Format a finite float cleanly without `-0` or unnecessary `.0` suffix.
 pub fn format_float(val: Float) -> String:
@@ -50,7 +42,7 @@ pub fn format_float(val: Float) -> String:
 
 # Return true when `x` is finite (neither NaN nor +/-Inf).
 pub fn is_finite(x: Float) -> Bool:
-    return x == x and (x - x) == 0.0
+    return x.is_finite()
 
 # True when a field/value pair can be encoded in the compact packed format.
 pub fn packed_can_fit(flen: Int, vlen: Int) -> Bool:
@@ -382,11 +374,9 @@ impl HashValue:
 
     # Set `field` to `val`. Returns `true` if `field` was newly added, `false` if updated.
     pub fn set(field: Bytes, val: Bytes) -> Bool:
-        if let old = self.fields.get(field):
+        if let old = self.fields.replace(field, val):
             self.payload_bytes = self.payload_bytes - old.len() + val.len()
-            self.fields[field] = val
             return false
-        self.fields[field] = val
         self.payload_bytes += field.len() + val.len()
         return true
 
@@ -465,30 +455,44 @@ impl HashValue:
             out.push(v)
         return out
 
-    # Cursor-based HSCAN returning `(next_cursor, [field, val, ...])`.
+    # Cursor-based HSCAN returning `(next_cursor, [field, val, ...])` via O(count) Swiss-table scan.
     pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
-        keys := self.fields.keys()
         target := if count <= 0: 10 else: count
-        n := keys.len()
-        mut pos := if cursor <= 0 or cursor > n: n else: cursor
+        mut cur := if cursor < 0: 0 else: cursor
         mut out: List[Bytes] := []
         mut matched := 0
-        while pos > 0 and matched < target:
-            pos -= 1
-            k := keys[pos]
-            mut ok := true
-            if let pat = pattern:
-                ok = glob.glob_match(pat, k)
-            if ok:
-                if let v = self.fields.get(k):
+        while matched < target:
+            (next_cur, batch) := self.fields.scan(cur, target - matched)
+            for pair in batch:
+                (k, v) := pair
+                mut ok := true
+                if let pat = pattern:
+                    ok = glob.glob_match(pat, k)
+                if ok:
                     out.push(k)
                     out.push(v)
                     matched += 1
-        return (pos, out)
+            cur = next_cur
+            if cur == 0 or batch.is_empty():
+                break
+        return (cur, out)
 
-    # Return random fields (count > 0 distinct, count < 0 with replacement).
+    # Return random fields (count > 0 distinct, count < 0 with replacement) via O(count) Swiss-table sampling.
     pub fn rand_fields(count: Int) -> List[Bytes]:
-        return sample_list(self.fields.keys(), count)
+        if self.fields.is_empty() or count == 0:
+            return []
+        if count == 1:
+            if let k = self.fields.random_key():
+                return [k]
+            return []
+        if count > 0:
+            return self.fields.sample_keys(count)
+        reps := 0 - count
+        mut out: List[Bytes] := []
+        for _ in 0..reps:
+            if let k = self.fields.random_key():
+                out.push(k)
+        return out
 
     # Deep-copy this hash (for COPY command).
     pub fn clone() -> HashValue:

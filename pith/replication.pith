@@ -14,18 +14,18 @@ import engine as eng
 import keyspace as ks
 import persist_format as pf
 import std.bytes as bytes
-import std.c as c
 import std.crypto.hmac as hmac
 import std.crypto.random as random
+import std.crypto.secret as secret
 import std.fs as fs
 import std.net.tcp as tcp
 import std.shutdown as shutdown
 import std.time as time
-import sys as sys
 from engine import Engine
 from keyspace import EvictionPolicy
 from persist_format import SnapEntry
 from std.bytes import ByteBuffer
+from std.crypto.secret import SecretBytes
 
 # Replication wire protocol version (matches Rust Ember v5).
 pub REPL_VERSION := 5
@@ -75,42 +75,31 @@ REPL_TIMEOUT_MS := 60000
 HANDSHAKE_TIMEOUT_MS := 10000
 
 # Shared secret used to authenticate cluster gossip UDP and replication TCP traffic.
-# Stored in a wipeable buffer scrubbed on `Drop`.
+# Stored in a zeroize-on-drop `SecretBytes` buffer.
 pub struct ClusterSecret:
-    buf: c.Buffer
-    key_len: Int
-
-impl Drop for ClusterSecret:
-    fn drop():
-        self.buf.wipe()
+    key: SecretBytes
 
 impl ClusterSecret:
-    fn raw_bytes() -> Bytes:
-        return self.buf.bytes(self.key_len)
-
     # Compute a 32-byte HMAC-SHA256 tag over `payload`.
     pub fn sign(payload: Bytes) -> Bytes:
-        return hmac.sha256(self.raw_bytes(), payload)
+        return hmac.sha256_secret(self.key, payload) catch bytes.empty()
 
     # Verify a 32-byte HMAC-SHA256 tag over `payload` in constant time.
     pub fn verify(payload: Bytes, tag: Bytes) -> Bool:
         if tag.len() != TAG_LEN:
             return false
-        return hmac.verify_sha256(self.raw_bytes(), payload, tag)
+        return hmac.verify_sha256_secret(self.key, payload, tag)
 
-    # Clone this secret into an independent wipeable buffer (for spawned tasks).
+    # Clone this secret into an independent zeroize-on-drop buffer (for spawned tasks).
     pub fn clone_secret() -> ClusterSecret!:
-        raw := self.buf.bytes(self.key_len)
-        nbuf := sys.buffer_from_bytes(raw)!
-        return ClusterSecret(buf: nbuf, key_len: self.key_len)
+        return ClusterSecret(key: self.key.copy_secret()!)
 
 # Create a `ClusterSecret` from an in-memory password string.
 pub fn secret_from_password(password: String) -> ClusterSecret!:
     raw := bytes.from_string_utf8(password)
     if raw.is_empty():
         fail "cluster auth password cannot be empty"
-    nbuf := sys.buffer_from_bytes(raw)!
-    return ClusterSecret(buf: nbuf, key_len: raw.len())
+    return ClusterSecret(key: secret.from_bytes(raw)!)
 
 # Load a `ClusterSecret` from `file_path`, rejecting overly permissive modes (`mode & 0o077 != 0`),
 # files larger than 4 KiB, and empty/whitespace-only files.
@@ -182,10 +171,9 @@ impl TcpReader:
         if self.pos < self.buf.len():
             acc.write_range(self.buf, self.pos, self.buf.len() - self.pos)
         while acc.len() < n:
-            chunk := tcp_read_bytes(self.fd, 65536)!
-            if chunk.is_empty():
+            got := tcp.read_into(self.fd, acc, 65536)!
+            if got == 0:
                 fail "unexpected EOF on replication stream"
-            acc.write(chunk)!
         self.buf = acc.take_bytes()
         self.pos = 0
         return true
@@ -778,7 +766,7 @@ fn serve_replica_conn(fd: Int, hub: ReplicationHub, secret: ClusterSecret?) -> I
                 last_send_ms = now
 
     stop_flag.store(1)
-    tcp_shutdown(fd)
+    tcp.shutdown(fd)
     await ack_task
     return 0
 
@@ -835,7 +823,7 @@ fn replica_session(
     expected_primary_id: String,
     secret: ClusterSecret?
 ) -> Bool!:
-    fd := tcp.connect(host, repl_port)!
+    fd := tcp.connect_timeout(host, repl_port, HANDSHAKE_TIMEOUT_MS)!
     defer tcp.close(fd)
     tcp.set_timeout(fd, HANDSHAKE_TIMEOUT_MS)
     tcp.set_write_deadline(fd, HANDSHAKE_TIMEOUT_MS)
@@ -1044,10 +1032,10 @@ test "ClusterSecret signs, verifies, and rejects weak file permissions":
     dir := fs.make_temp_dir("ember-csec-test-")!
     defer fs.remove_tree(dir)
     p := "{dir}/pass.txt"
-    sys.write_atomic_private(p, bytes.from_string_utf8("cluster-secret-key\n"))!
+    fs.write_bytes_atomic_mode(p, bytes.from_string_utf8("cluster-secret-key\n"), 384)!
     from_f := secret_from_file(p)!
     assert(from_f.verify(payload, tag))
-    sys.set_mode(p, 420)!
+    fs.write_bytes_atomic_mode(p, bytes.from_string_utf8("cluster-secret-key\n"), 420)!
     assert(secret_from_file(p).is_err)
 
 test "primary to replica full sync, incremental stream, HMAC auth, and WAIT":

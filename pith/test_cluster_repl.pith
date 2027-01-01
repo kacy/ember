@@ -59,7 +59,8 @@ fn make_repl_cfg(
         replicaof_host: replicaof_host,
         replicaof_port: replicaof_port,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
 
 fn make_cluster_cfg(port: Int, offset: Int, dir: String, bootstrap: Bool, secret: String) -> ServerConfig:
@@ -102,7 +103,8 @@ fn make_cluster_cfg(port: Int, offset: Int, dir: String, bootstrap: Bool, secret
         replicaof_host: "",
         replicaof_port: 0,
         grpc_port: 0,
-        protobuf_enabled: false
+        protobuf_enabled: false,
+        reuse_port: false
     )
 
 fn find_key_for_slot(target_slot: Int) -> String:
