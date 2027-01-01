@@ -9,7 +9,7 @@ All head-to-head results below were measured sequentially on the same quiet mach
 | Component | Configuration |
 |-----------|---------------|
 | Hardware | AMD Ryzen 9 9950X (16 cores / 32 threads), Linux 7.3.8 |
-| Ember | `v0.5.0` (Pith `0.2.20`, LLVM `--release`, `PITH_CPU=native`, 16 shards unless noted, **0 `unsafe`**, `8.6 MB` binary with all features built in) |
+| Ember | `v0.5.0` (Pith `0.2.21`, LLVM `--release`, `PITH_CPU=native`, 16 shards unless noted, **0 `unsafe`**, `8.4 MB` binary with all features built in) |
 | Redis | `v7.4.12` (`docker.io/library/redis:7-alpine`, `--save "" --appendonly no`) |
 | Dragonfly | `v2.2.1` (`docker.dragonflydb.io/dragonflydb/dragonfly:latest`, native `io_uring`, `--dbfilename ""`) |
 | Vector databases | ChromaDB (`chromadb/chroma:latest`), pgvector (PostgreSQL 18, `shared_buffers=256MB`, `maintenance_work_mem=256MB`), Qdrant `v1.20.4` |

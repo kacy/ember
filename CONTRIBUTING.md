@@ -4,7 +4,7 @@ This guide covers the Pith development workflow, CI checks, and code standards f
 
 ## Getting started
 
-Install the [Pith](https://pithlang.org) toolchain (`0.2.20+`), clone the repo, and run the full check suite:
+Install the [Pith](https://pithlang.org) toolchain (`0.2.21+`), clone the repo, and run the full check suite:
 
 ```bash
 curl -fsSL https://pithlang.org/install.sh | sh

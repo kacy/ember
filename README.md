@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/kacy/ember/actions"><img src="https://github.com/kacy/ember/workflows/ci/badge.svg" alt="build status"></a>
-  <img src="https://img.shields.io/badge/pith-0.2.20%2B-orange.svg" alt="pith version">
+  <img src="https://img.shields.io/badge/pith-0.2.21%2B-orange.svg" alt="pith version">
   <img src="https://img.shields.io/badge/unsafe-0%20blocks-brightgreen.svg" alt="zero unsafe">
   <a href="https://github.com/kacy/ember/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="license"></a>
   <a href="https://charts.emberdb.com"><img src="https://img.shields.io/badge/helm-charts.emberdb.com-0f1689.svg" alt="helm chart"></a>
@@ -111,7 +111,7 @@ curl -fsSL https://emberdb.com/install | bash -s -- --prefix ~/.local/bin
 
 ### From source
 
-Install the [Pith](https://pithlang.org) toolchain (`0.2.20+`), then build:
+Install the [Pith](https://pithlang.org) toolchain (`0.2.21+`), then build:
 
 ```bash
 curl -fsSL https://pithlang.org/install.sh | sh
