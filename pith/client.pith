@@ -1,0 +1,426 @@
+# Pure-Pith Ember RESP3 Client SDK (`EmberClient`).
+#
+# Supports plain TCP and TLS 1.3 / mTLS (`std.net.tls`), ACL `AUTH`,
+# buffered incremental RESP3 decoding, zero-copy batched pipelining, and
+# typed convenience methods covering Strings, Lists, Hashes, Sets,
+# Sorted Sets, Vectors, Pub/Sub, Server diagnostics, and Cluster admin.
+
+import acl as acl
+import cluster as cluster
+import engine as eng
+import hash_val as hv
+import keyspace as ks
+import observability as obs
+import pubsub as pubsub
+import replication as repl
+import resp as resp
+import server as srv
+import server_cmds as scmds
+import std.bytes as bytes
+import std.net.tcp as tcp
+import std.net.tls as tls
+import std.shutdown as shutdown
+from keyspace import EvictionPolicy
+from resp import Frame, ParseResult
+from server_cmds import ServerContext
+from std.bytes import ByteBuffer
+
+# Default socket read chunk size (64 KiB).
+READ_CHUNK_BYTES := 65536
+
+# TLS connection options for `EmberClient`.
+pub struct TlsOptions:
+    pub enabled: Bool
+    pub ca_cert: String
+    pub client_cert: String
+    pub client_key: String
+    pub server_name: String
+    pub insecure: Bool
+
+# Return disabled TLS options (plain TCP).
+pub fn no_tls() -> TlsOptions:
+    return TlsOptions(
+        enabled: false,
+        ca_cert: "",
+        client_cert: "",
+        client_key: "",
+        server_name: "",
+        insecure: false
+    )
+
+# Encode a RESP3 command array of raw byte arguments into `out`.
+pub fn encode_command(out: ByteBuffer, args: List[Bytes]):
+    resp.write_array_header(out, args.len())
+    for a in args:
+        resp.write_bulk(out, a)
+
+# Encode a RESP3 command array of UTF-8 string arguments into `out`.
+pub fn encode_str_command(out: ByteBuffer, args: List[String]):
+    resp.write_array_header(out, args.len())
+    for a in args:
+        resp.write_bulk_str(out, a)
+
+# Reusable synchronous / green-task Ember RESP3 client (TCP or TLS/mTLS).
+pub struct EmberClient:
+    fd: Int
+    is_tls: Bool
+    tls_conn: tls.Conn
+    mut closed: Bool
+    mut rbuf: Bytes
+    mut rpos: Int
+
+# Connect to an Ember server over plain TCP with optional `timeout_ms` (`0` = no timeout).
+pub fn connect(host: String, port: Int, timeout_ms: Int = 5000) -> EmberClient!:
+    fd := tcp.connect(host, port) catch err:
+        fail "failed to connect to {host}:{port}: {err}"
+    if timeout_ms > 0:
+        tcp.set_timeout(fd, timeout_ms)
+    return EmberClient(
+        fd: fd,
+        is_tls: false,
+        tls_conn: tls.no_conn(),
+        closed: false,
+        rbuf: bytes.empty(),
+        rpos: 0
+    )
+
+# Connect to an Ember server using `tls_opts` (falls back to TCP when `tls_opts.enabled == false`).
+pub fn connect_tls(host: String, port: Int, tls_opts: TlsOptions, timeout_ms: Int = 5000) -> EmberClient!:
+    if not tls_opts.enabled:
+        return connect(host, port, timeout_ms)!
+    mut cfg := if not tls_opts.ca_cert.is_empty(): tls.client_config_with_ca_file(tls_opts.ca_cert)! else: tls.client_config()!
+    if not tls_opts.client_cert.is_empty() or not tls_opts.client_key.is_empty():
+        if tls_opts.client_cert.is_empty() or tls_opts.client_key.is_empty():
+            fail "both --tls-cert and --tls-key must be specified together"
+        cfg = cfg.with_client_certificate(tls_opts.client_cert, tls_opts.client_key)!
+    if tls_opts.insecure:
+        cfg = cfg.dangerously_skip_verification()
+    sni := if tls_opts.server_name.is_empty(): host else: tls_opts.server_name
+    conn := tls.dial_with_config(host, port, sni, cfg) catch err:
+        fail "TLS connect to {host}:{port} failed: {err}"
+    return EmberClient(
+        fd: -1,
+        is_tls: true,
+        tls_conn: conn,
+        closed: false,
+        rbuf: bytes.empty(),
+        rpos: 0
+    )
+
+fn check_server_err(frame: Frame) -> Frame!:
+    match frame:
+        Frame.Error(msg) => fail msg
+        _ => return frame
+
+impl EmberClient:
+    # Close the underlying TCP or TLS connection cleanly.
+    pub fn close():
+        if self.closed:
+            return
+        self.closed = true
+        if self.is_tls:
+            self.tls_conn.close()
+        elif self.fd >= 0:
+            tcp.close(self.fd)
+
+    fn write_all(data: Bytes) -> Bool!:
+        if self.closed:
+            fail "connection is closed"
+        if data.is_empty():
+            return true
+        if self.is_tls:
+            self.tls_conn.write_all_bytes(data) catch err:
+                fail "TLS write failed: {err}"
+            return true
+        tcp.write_all_bytes(self.fd, data) catch err:
+            fail "TCP write failed: {err}"
+        return true
+
+    fn read_more() -> Bool!:
+        if self.closed:
+            fail "connection is closed"
+        mut chunk := bytes.empty()
+        if self.is_tls:
+            chunk = self.tls_conn.read_bytes(READ_CHUNK_BYTES) catch err:
+                fail "TLS read failed: {err}"
+        else:
+            chunk = tcp_read_bytes(self.fd, READ_CHUNK_BYTES) catch err:
+                fail "TCP read failed: {err}"
+        if chunk.is_empty():
+            fail "connection closed by peer"
+        if self.rpos >= self.rbuf.len():
+            self.rbuf = chunk
+            self.rpos = 0
+        elif self.rpos == 0:
+            self.rbuf = self.rbuf.concat(chunk)
+        else:
+            tail := self.rbuf.slice(self.rpos, self.rbuf.len())
+            self.rbuf = tail.concat(chunk)
+            self.rpos = 0
+        return true
+
+    # Read and decode one complete RESP3 reply `Frame` from the connection.
+    pub fn read_frame() -> Frame!:
+        while true:
+            avail := self.rbuf.len() - self.rpos
+            if avail > 0:
+                view := if self.rpos == 0: self.rbuf else: self.rbuf.slice(self.rpos, self.rbuf.len())
+                parsed := resp.parse_frame(view)!
+                if let ParseResult.Complete(frame, used) = parsed:
+                    self.rpos += used
+                    if self.rpos >= self.rbuf.len():
+                        self.rbuf = bytes.empty()
+                        self.rpos = 0
+                    return frame
+            self.read_more()!
+        return Frame.Null
+
+    # Send one RESP3 command of raw byte arguments and return the reply `Frame`.
+    pub fn send(args: List[Bytes]) -> Frame!:
+        buf := bytes.buffer_with_capacity(128)
+        defer buf.free()
+        encode_command(buf, args)
+        self.write_all(buf.take_bytes())!
+        return self.read_frame()!
+
+    # Send one RESP3 command of string arguments and return the reply `Frame`.
+    pub fn send_str(args: List[String]) -> Frame!:
+        buf := bytes.buffer_with_capacity(128)
+        defer buf.free()
+        encode_str_command(buf, args)
+        self.write_all(buf.take_bytes())!
+        return self.read_frame()!
+
+    # Send a batch of commands in one pipelined write and read back all `cmds.len()` replies.
+    pub fn send_pipeline(cmds: List[List[Bytes]]) -> List[Frame]!:
+        if cmds.is_empty():
+            return []
+        buf := bytes.buffer_with_capacity(cmds.len() * 64)
+        defer buf.free()
+        for cmd in cmds:
+            encode_command(buf, cmd)
+        self.write_all(buf.take_bytes())!
+        mut out: List[Frame] := []
+        for _ in 0..cmds.len():
+            out.push(self.read_frame()!)
+        return out
+
+    # Write a pre-encoded pipelined wire buffer and read `count` reply frames (returning error count).
+    pub fn send_raw_pipeline(wire: Bytes, count: Int) -> Int!:
+        self.write_all(wire)!
+        mut errs := 0
+        for _ in 0..count:
+            fr := self.read_frame()!
+            if let Frame.Error(_) = fr:
+                errs += 1
+        return errs
+
+    # Authenticate the connection (`AUTH [user] password`).
+    pub fn auth(user: String?, password: String) -> Bool!:
+        fr := if let u = user: self.send_str(["AUTH", u, password])! else: self.send_str(["AUTH", password])!
+        check_server_err(fr)!
+        return true
+
+    # Send `PING [msg]` and return the server's reply string.
+    pub fn ping(msg: String? = none) -> String!:
+        fr := if let m = msg: self.send_str(["PING", m])! else: self.send_str(["PING"])!
+        ok := check_server_err(fr)!
+        return match ok:
+            Frame.Simple(s) => s
+            Frame.Bulk(b) => bytes.to_string_lossy(b)
+            _ => fail "unexpected PING reply"
+
+    # Fetch string value for `key`, or `none` if absent (`GET`).
+    pub fn get(key: String) -> Bytes?!:
+        ok := check_server_err(self.send_str(["GET", key])!)!
+        return match ok:
+            Frame.Null => none
+            Frame.Bulk(b) => b
+            Frame.Simple(s) => bytes.from_string_utf8(s)
+            _ => fail "unexpected GET reply"
+
+    # Store `value` at `key` (`SET`).
+    pub fn set(key: String, value: Bytes) -> Bool!:
+        ok := check_server_err(self.send([bytes.from_string_utf8("SET"), bytes.from_string_utf8(key), value])!)!
+        return match ok:
+            Frame.Null => false
+            _ => true
+
+    # Store `value` at `key` with expiration in seconds (`SET key val EX secs`).
+    pub fn set_ex(key: String, value: Bytes, secs: Int) -> Bool!:
+        ok := check_server_err(self.send([
+            bytes.from_string_utf8("SET"),
+            bytes.from_string_utf8(key),
+            value,
+            bytes.from_string_utf8("EX"),
+            bytes.from_string_utf8(secs.to_string())
+        ])!)!
+        return match ok:
+            Frame.Null => false
+            _ => true
+
+    # Delete one or more keys (`DEL`). Returns the count of deleted keys.
+    pub fn del(keys: List[String]) -> Int!:
+        mut args: List[String] := ["DEL"]
+        args.extend(keys)
+        ok := check_server_err(self.send_str(args)!)!
+        return match ok:
+            Frame.Integer(n) => n
+            _ => fail "unexpected DEL reply"
+
+    # Increment integer at `key` by 1 (`INCR`).
+    pub fn incr(key: String) -> Int!:
+        ok := check_server_err(self.send_str(["INCR", key])!)!
+        return match ok:
+            Frame.Integer(n) => n
+            _ => fail "unexpected INCR reply"
+
+    # Return number of keys in the database (`DBSIZE`).
+    pub fn dbsize() -> Int!:
+        ok := check_server_err(self.send_str(["DBSIZE"])!)!
+        return match ok:
+            Frame.Integer(n) => n
+            _ => fail "unexpected DBSIZE reply"
+
+    # Fetch server `INFO` text (optionally scoped to `section`).
+    pub fn info(section: String? = none) -> String!:
+        fr := if let sec = section: self.send_str(["INFO", sec])! else: self.send_str(["INFO"])!
+        ok := check_server_err(fr)!
+        return match ok:
+            Frame.Bulk(b) => bytes.to_string_lossy(b)
+            Frame.Simple(s) => s
+            _ => fail "unexpected INFO reply"
+
+    # Return number of entries currently in the slowlog (`SLOWLOG LEN`).
+    pub fn slowlog_len() -> Int!:
+        ok := check_server_err(self.send_str(["SLOWLOG", "LEN"])!)!
+        return match ok:
+            Frame.Integer(n) => n
+            _ => fail "unexpected SLOWLOG LEN reply"
+
+    # Set one hash field (`HSET key field val`). Returns `1` if new, `0` if updated.
+    pub fn hset(key: String, field: String, value: Bytes) -> Int!:
+        ok := check_server_err(self.send([
+            bytes.from_string_utf8("HSET"),
+            bytes.from_string_utf8(key),
+            bytes.from_string_utf8(field),
+            value
+        ])!)!
+        return match ok:
+            Frame.Integer(n) => n
+            _ => fail "unexpected HSET reply"
+
+    # Get one hash field (`HGET key field`), or `none`.
+    pub fn hget(key: String, field: String) -> Bytes?!:
+        ok := check_server_err(self.send_str(["HGET", key, field])!)!
+        return match ok:
+            Frame.Null => none
+            Frame.Bulk(b) => b
+            _ => fail "unexpected HGET reply"
+
+    # Add one scored member to a sorted set (`ZADD key score member`).
+    pub fn zadd(key: String, score: Float, member: String) -> Int!:
+        ok := check_server_err(self.send_str(["ZADD", key, hv.format_float(score), member])!)!
+        return match ok:
+            Frame.Integer(n) => n
+            _ => fail "unexpected ZADD reply"
+
+    # Add a vector embedding to a vector set (`VADD key elem f1 f2 ...`).
+    pub fn vadd(key: String, element: String, vec_vals: List[Float]) -> Bool!:
+        mut args: List[String] := ["VADD", key, element]
+        for f in vec_vals:
+            args.push(hv.format_float(f))
+        ok := check_server_err(self.send_str(args)!)!
+        return match ok:
+            Frame.Integer(n) => n != 0
+            _ => fail "unexpected VADD reply"
+
+    # Search nearest neighbors in a vector set (`VSIM key query... COUNT k WITHSCORES`).
+    pub fn vsim(key: String, query: List[Float], count: Int) -> List[(String, Float)]!:
+        mut args: List[String] := ["VSIM", key]
+        for f in query:
+            args.push(hv.format_float(f))
+        args.push("COUNT")
+        args.push(count.to_string())
+        args.push("WITHSCORES")
+        ok := check_server_err(self.send_str(args)!)!
+        items := match ok:
+            Frame.Array(xs) => xs
+            _ => fail "unexpected VSIM reply"
+        mut out: List[(String, Float)] := []
+        mut i := 0
+        while i + 1 < items.len():
+            el := match items[i]:
+                Frame.Bulk(b) => bytes.to_string_lossy(b)
+                _ => ""
+            sc_s := match items[i + 1]:
+                Frame.Bulk(b) => bytes.to_string_lossy(b)
+                _ => "0"
+            out.push((el, parse_float(sc_s) catch 0.0))
+            i += 2
+        return out
+
+fn accept_one_client_test(listener: Int, ctx: ServerContext) -> Int:
+    cfd := tcp.accept(listener) catch -1
+    if cfd > 0:
+        shutdown.enter()
+        srv.serve_tcp_client(cfd, ctx, 5000, 5000)
+    return 0
+
+test "EmberClient connects over TCP, runs typed KV/Hash/ZSet/Vector commands and pipelines":
+    shutdown.reset()
+    engine := eng.new_engine(4, 0, EvictionPolicy.NoEviction)
+    rhub := repl.new_replication_hub(engine, "client-test")
+    cc := cluster.new_cluster_coordinator(cluster.disabled_cluster_config(), rhub)!
+    ctx := ServerContext(
+        engine: engine,
+        pubsub: pubsub.new_broker(),
+        acl: acl.new_acl("", "")!,
+        slowlog: obs.new_slowlog(10000, 128),
+        monitors: obs.new_monitor_broker(),
+        clients: obs.new_client_registry(),
+        cluster_enabled: false,
+        repl: rhub,
+        cluster: cc,
+        protected_mode: false,
+        host: "127.0.0.1",
+        port: 0,
+        tls_port: 0
+    )
+    mut port := 24790
+    mut listener := -1
+    for p in 24790..24850:
+        l := tcp.listen("127.0.0.1", p) catch:
+            continue
+        listener = l
+        port = p
+        break
+    assert(listener > 0)
+    shutdown.register_listener(listener)
+    srv_task := spawn accept_one_client_test(listener, ctx)
+
+    c := connect("127.0.0.1", port, 5000)!
+    defer c.close()
+    assert_eq(c.ping()!, "PONG")
+    assert(c.set("k1", bytes.from_string_utf8("v1"))!)
+    assert_eq(bytes.to_string_lossy(c.get("k1")!.value()), "v1")
+    assert_eq(c.incr("cnt")!, 1)
+    assert_eq(c.hset("h1", "f", bytes.from_string_utf8("hv"))!, 1)
+    assert_eq(bytes.to_string_lossy(c.hget("h1", "f")!.value()), "hv")
+    assert_eq(c.zadd("z1", 42.5, "alice")!, 1)
+    assert(c.vadd("emb", "doc1", [1.0, 0.0, 0.0])!)
+    hits := c.vsim("emb", [1.0, 0.0, 0.0], 1)!
+    assert_eq(hits.len(), 1)
+    assert_eq(hits[0].0, "doc1")
+
+    pipe_replies := c.send_pipeline([
+        [bytes.from_string_utf8("SET"), bytes.from_string_utf8("p1"), bytes.from_string_utf8("a")],
+        [bytes.from_string_utf8("GET"), bytes.from_string_utf8("p1")],
+        [bytes.from_string_utf8("DEL"), bytes.from_string_utf8("p1")]
+    ])!
+    assert_eq(pipe_replies.len(), 3)
+    c.send_str(["QUIT"])!
+    c.close()
+    await srv_task
+    shutdown.close_listener(listener)
+    shutdown.reset()

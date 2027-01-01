@@ -9,6 +9,7 @@ import bitmap as bitmap
 import resp as resp
 import slots as slots
 import std.bytes as bytes
+import vector as vec
 import zset as zs
 from bitmap import BitOpKind
 from resp import Frame
@@ -222,6 +223,27 @@ pub enum Command:
     Role
     ReadOnly
     ReadWrite
+    # Vector Search (Phase 6)
+    VAdd(Bytes, Bytes, List[Float], Int, Int, Int, Int)
+    VAddBatch(Bytes, List[Bytes], List[List[Float]], Int, Int, Int, Int)
+    VSim(Bytes, List[Float], Int, Int, Bool)
+    VRem(Bytes, Bytes)
+    VGet(Bytes, Bytes)
+    VCard(Bytes)
+    VDim(Bytes)
+    VInfo(Bytes)
+    # Protobuf Values (Phase 6)
+    ProtoRegister(String, Bytes)
+    ProtoSchemas
+    ProtoDescribe(String)
+    ProtoSet(Bytes, String, Bytes, SetExpire, SetCondition)
+    ProtoGet(Bytes)
+    ProtoType(Bytes)
+    ProtoGetField(Bytes, String)
+    ProtoSetField(Bytes, String, String)
+    ProtoDelField(Bytes, String)
+    ProtoScan(Int, Int, Bytes?, String?)
+    ProtoFind(Int, String, String, Int, Bytes?, String?)
 
 fn wrong_arity(name: String) -> String:
     return "ERR wrong number of arguments for '{name}' command"
@@ -1291,6 +1313,305 @@ fn parse_replicaof_cmd(items: List[Frame], name: String) -> Command!:
         fail "ERR invalid port number"
     return Command.ReplicaOf(arg1, port)
 
+fn parse_metric_arg(frame: Frame) -> Int!:
+    kw := frame_keyword(frame)!
+    if kw == "COSINE":
+        return vec.METRIC_COSINE
+    if kw == "L2" or kw == "EUCLIDEAN":
+        return vec.METRIC_L2
+    if kw == "IP" or kw == "INNER_PRODUCT":
+        return vec.METRIC_IP
+    fail "ERR unknown METRIC '{kw}' (expected COSINE, L2, or IP)"
+
+fn parse_quant_arg(frame: Frame) -> Int!:
+    kw := frame_keyword(frame)!
+    if kw == "F32" or kw == "NONE":
+        return vec.QUANT_F32
+    if kw == "F16":
+        return vec.QUANT_F16
+    if kw == "I8":
+        return vec.QUANT_I8
+    fail "ERR unknown QUANT '{kw}' (expected F32, F16, or I8)"
+
+fn parse_vector_flags(items: List[Frame], start: Int) -> (Int, Int, Int, Int)!:
+    mut metric := vec.METRIC_COSINE
+    mut quant := vec.QUANT_F32
+    mut conn := 16
+    mut ef_add := 64
+    mut i := start
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if i + 1 >= items.len():
+            fail "ERR syntax error"
+        if kw == "METRIC":
+            metric = parse_metric_arg(items[i + 1])!
+            i += 2
+        elif kw == "QUANT":
+            quant = parse_quant_arg(items[i + 1])!
+            i += 2
+        elif kw == "M":
+            conn = parse_i64_arg(items[i + 1])!
+            if conn < 4 or conn > vec.MAX_HNSW_PARAM:
+                fail "ERR M must be between 4 and {vec.MAX_HNSW_PARAM}"
+            i += 2
+        elif kw == "EF":
+            ef_add = parse_i64_arg(items[i + 1])!
+            if ef_add < 8 or ef_add > vec.MAX_HNSW_PARAM:
+                fail "ERR EF must be between 8 and {vec.MAX_HNSW_PARAM}"
+            i += 2
+        else:
+            fail "ERR syntax error: unexpected vector option '{kw}'"
+    return (metric, quant, conn, ef_add)
+
+fn is_vec_opt_kw(kw: String) -> Bool:
+    return kw == "METRIC" or kw == "QUANT" or kw == "M" or kw == "EF"
+
+fn parse_vadd(items: List[Frame]) -> Command!:
+    if items.len() < 4:
+        fail wrong_arity("vadd")
+    key := frame_bytes(items[1])!
+    elem := frame_bytes(items[2])!
+    mut vals: List[Float] := []
+    mut i := 3
+    while i < items.len():
+        kw := frame_keyword(items[i]) catch ""
+        if is_vec_opt_kw(kw):
+            break
+        v := parse_f64_arg(items[i])!
+        if v != v or v == 1.0 / 0.0 or v == -1.0 / 0.0:
+            fail "ERR vector elements must be finite floats"
+        vals.push(v)
+        i += 1
+    if vals.is_empty():
+        fail "ERR VADD requires at least one float component"
+    (metric, quant, conn, ef_add) := parse_vector_flags(items, i)!
+    return Command.VAdd(key, elem, vals, metric, quant, conn, ef_add)
+
+fn parse_vadd_batch(items: List[Frame]) -> Command!:
+    if items.len() < 6:
+        fail wrong_arity("vadd_batch")
+    key := frame_bytes(items[1])!
+    if frame_keyword(items[2])! != "DIM":
+        fail "ERR VADD_BATCH requires DIM <n>"
+    dim := parse_i64_arg(items[3])!
+    if dim <= 0 or dim > vec.MAX_VECTOR_DIMS:
+        fail "ERR invalid DIM value: {dim}"
+    mut i := 4
+    mut binary := false
+    if i < items.len() and (frame_keyword(items[i]) catch "") == "BINARY":
+        binary = true
+        i += 1
+    mut elems: List[Bytes] := []
+    mut vecs: List[List[Float]] := []
+    while i < items.len():
+        kw := frame_keyword(items[i]) catch ""
+        if is_vec_opt_kw(kw):
+            break
+        el := frame_bytes(items[i])!
+        i += 1
+        if binary:
+            if i >= items.len():
+                fail "ERR VADD_BATCH missing binary vector blob"
+            blob := frame_bytes(items[i])!
+            v := vec.decode_f32_blob(blob, dim)!
+            elems.push(el)
+            vecs.push(v)
+            i += 1
+        else:
+            if i + dim > items.len():
+                fail "ERR VADD_BATCH expected {dim} floats for element"
+            mut v: List[Float] := []
+            for _ in 0..dim:
+                fv := parse_f64_arg(items[i])!
+                if fv != fv or fv == 1.0 / 0.0 or fv == -1.0 / 0.0:
+                    fail "ERR vector elements must be finite floats"
+                v.push(fv)
+                i += 1
+            elems.push(el)
+            vecs.push(v)
+    if elems.is_empty():
+        fail "ERR VADD_BATCH requires at least one entry"
+    (metric, quant, conn, ef_add) := parse_vector_flags(items, i)!
+    return Command.VAddBatch(key, elems, vecs, metric, quant, conn, ef_add)
+
+fn parse_vsim(items: List[Frame]) -> Command!:
+    if items.len() < 5:
+        fail wrong_arity("vsim")
+    key := frame_bytes(items[1])!
+    mut query: List[Float] := []
+    mut i := 2
+    while i < items.len():
+        kw := frame_keyword(items[i]) catch ""
+        if kw == "COUNT":
+            break
+        v := parse_f64_arg(items[i])!
+        if v != v or v == 1.0 / 0.0 or v == -1.0 / 0.0:
+            fail "ERR query vector must contain finite floats"
+        query.push(v)
+        i += 1
+    if query.is_empty() or i + 1 >= items.len() or frame_keyword(items[i])! != "COUNT":
+        fail "ERR VSIM requires <query...> COUNT <k>"
+    count := parse_i64_arg(items[i + 1])!
+    if count < 0:
+        fail "ERR COUNT must be non-negative"
+    i += 2
+    mut ef_search := 0
+    mut with_scores := false
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if kw == "WITHSCORES":
+            with_scores = true
+            i += 1
+        elif kw == "EF":
+            if i + 1 >= items.len():
+                fail "ERR syntax error"
+            ef_search = parse_i64_arg(items[i + 1])!
+            if ef_search <= 0:
+                fail "ERR EF must be positive"
+            i += 2
+        else:
+            fail "ERR syntax error"
+    return Command.VSim(key, query, count, ef_search, with_scores)
+
+fn parse_vector_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
+    if name == "VADD":
+        return parse_vadd(items)!
+    if name == "VADD_BATCH":
+        return parse_vadd_batch(items)!
+    if name == "VSIM":
+        return parse_vsim(items)!
+    if name == "VREM":
+        if argc != 3:
+            fail wrong_arity("vrem")
+        return Command.VRem(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "VGET":
+        if argc != 3:
+            fail wrong_arity("vget")
+        return Command.VGet(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "VCARD":
+        if argc != 2:
+            fail wrong_arity("vcard")
+        return Command.VCard(frame_bytes(items[1])!)
+    if name == "VDIM":
+        if argc != 2:
+            fail wrong_arity("vdim")
+        return Command.VDim(frame_bytes(items[1])!)
+    if name == "VINFO":
+        if argc != 2:
+            fail wrong_arity("vinfo")
+        return Command.VInfo(frame_bytes(items[1])!)
+    return none
+
+fn parse_proto_scan_opts(items: List[Frame], start: Int) -> (Int, Bytes?, String?)!:
+    mut count := 10
+    mut pattern: Bytes? := none
+    mut type_filter: String? := none
+    mut i := start
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if i + 1 >= items.len():
+            fail "ERR syntax error"
+        if kw == "MATCH":
+            pattern = frame_bytes(items[i + 1])!
+            i += 2
+        elif kw == "COUNT":
+            count = parse_i64_arg(items[i + 1])!
+            if count <= 0:
+                fail "ERR syntax error"
+            i += 2
+        elif kw == "TYPE":
+            type_filter = frame_text(items[i + 1])!
+            i += 2
+        else:
+            fail "ERR syntax error"
+    return (count, pattern, type_filter)
+
+fn parse_proto_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
+    if name == "PROTO.REGISTER":
+        if argc != 3:
+            fail wrong_arity("proto.register")
+        return Command.ProtoRegister(frame_text(items[1])!, frame_bytes(items[2])!)
+    if name == "PROTO.SCHEMAS":
+        if argc != 1:
+            fail wrong_arity("proto.schemas")
+        return Command.ProtoSchemas
+    if name == "PROTO.DESCRIBE":
+        if argc != 2:
+            fail wrong_arity("proto.describe")
+        return Command.ProtoDescribe(frame_text(items[1])!)
+    if name == "PROTO.SET":
+        if argc < 4:
+            fail wrong_arity("proto.set")
+        key := frame_bytes(items[1])!
+        tname := frame_text(items[2])!
+        data := frame_bytes(items[3])!
+        mut expire := SetExpire.None
+        mut has_exp := false
+        mut nx := false
+        mut xx := false
+        mut i := 4
+        while i < argc:
+            kw := frame_keyword(items[i])!
+            if kw == "NX":
+                nx = true
+                i += 1
+            elif kw == "XX":
+                xx = true
+                i += 1
+            elif kw == "EX" or kw == "PX" or kw == "EXAT" or kw == "PXAT":
+                if has_exp or i + 1 >= argc:
+                    fail "ERR syntax error"
+                n := if kw == "EX" or kw == "PX": parse_positive_ttl(items[i + 1], "proto.set")! else: parse_nonneg_ts(items[i + 1], "proto.set")!
+                expire = match kw:
+                    "EX" => SetExpire.Ex(n)
+                    "PX" => SetExpire.Px(n)
+                    "EXAT" => SetExpire.ExAt(n)
+                    _ => SetExpire.PxAt(n)
+                has_exp = true
+                i += 2
+            else:
+                fail "ERR syntax error"
+        if nx and xx:
+            fail "ERR XX and NX options at the same time are not compatible"
+        cond := if nx: SetCondition.Nx elif xx: SetCondition.Xx else: SetCondition.Always
+        return Command.ProtoSet(key, tname, data, expire, cond)
+    if name == "PROTO.GET":
+        if argc != 2:
+            fail wrong_arity("proto.get")
+        return Command.ProtoGet(frame_bytes(items[1])!)
+    if name == "PROTO.TYPE":
+        if argc != 2:
+            fail wrong_arity("proto.type")
+        return Command.ProtoType(frame_bytes(items[1])!)
+    if name == "PROTO.GETFIELD":
+        if argc != 3:
+            fail wrong_arity("proto.getfield")
+        return Command.ProtoGetField(frame_bytes(items[1])!, frame_text(items[2])!)
+    if name == "PROTO.SETFIELD":
+        if argc != 4:
+            fail wrong_arity("proto.setfield")
+        return Command.ProtoSetField(frame_bytes(items[1])!, frame_text(items[2])!, frame_text(items[3])!)
+    if name == "PROTO.DELFIELD":
+        if argc != 3:
+            fail wrong_arity("proto.delfield")
+        return Command.ProtoDelField(frame_bytes(items[1])!, frame_text(items[2])!)
+    if name == "PROTO.SCAN":
+        if argc < 2:
+            fail wrong_arity("proto.scan")
+        (cnt, pat, tf) := parse_proto_scan_opts(items, 2)!
+        return Command.ProtoScan(parse_i64_arg(items[1])!, cnt, pat, tf)
+    if name == "PROTO.FIND":
+        if argc < 4:
+            fail wrong_arity("proto.find")
+        cursor := parse_i64_arg(items[1])!
+        fpath := frame_text(items[2])!
+        fval := frame_text(items[3])!
+        (cnt, pat, tf) := parse_proto_scan_opts(items, 4)!
+        return Command.ProtoFind(cursor, fpath, fval, cnt, pat, tf)
+    return none
+
 # Decode a parsed RESP array frame into a validated typed `Command`.
 pub fn parse_command(frame: Frame) -> Command!:
     items := match frame:
@@ -1309,6 +1630,10 @@ pub fn parse_command(frame: Frame) -> Command!:
     if let cmd = parse_set_command(name, items)!:
         return cmd
     if let cmd = parse_zset_command(name, items)!:
+        return cmd
+    if let cmd = parse_vector_command(name, items)!:
+        return cmd
+    if let cmd = parse_proto_command(name, items)!:
         return cmd
 
     # HyperLogLog
@@ -1869,6 +2194,25 @@ pub fn command_meta(cmd: Command) -> (String, Int):
         Command.Role => ("role", acl.CAT_SERVER + acl.CAT_FAST + acl.CAT_DANGEROUS)
         Command.ReadOnly => ("readonly", acl.CAT_CLUSTER + acl.CAT_FAST)
         Command.ReadWrite => ("readwrite", acl.CAT_CLUSTER + acl.CAT_FAST)
+        Command.VAdd(_, _, _, _, _, _, _) => ("vadd", acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.VAddBatch(_, _, _, _, _, _, _) => ("vadd_batch", acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.VSim(_, _, _, _, _) => ("vsim", acl.CAT_READ + acl.CAT_SLOW)
+        Command.VRem(_, _) => ("vrem", acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.VGet(_, _) => ("vget", acl.CAT_READ + acl.CAT_FAST)
+        Command.VCard(_) => ("vcard", acl.CAT_READ + acl.CAT_FAST)
+        Command.VDim(_) => ("vdim", acl.CAT_READ + acl.CAT_FAST)
+        Command.VInfo(_) => ("vinfo", acl.CAT_READ + acl.CAT_FAST)
+        Command.ProtoRegister(_, _) => ("proto.register", acl.CAT_ADMIN + acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.ProtoSchemas => ("proto.schemas", acl.CAT_READ + acl.CAT_FAST)
+        Command.ProtoDescribe(_) => ("proto.describe", acl.CAT_READ + acl.CAT_FAST)
+        Command.ProtoSet(_, _, _, _, _) => ("proto.set", acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.ProtoGet(_) => ("proto.get", acl.CAT_READ + acl.CAT_FAST)
+        Command.ProtoType(_) => ("proto.type", acl.CAT_READ + acl.CAT_FAST)
+        Command.ProtoGetField(_, _) => ("proto.getfield", acl.CAT_READ + acl.CAT_SLOW)
+        Command.ProtoSetField(_, _, _) => ("proto.setfield", acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.ProtoDelField(_, _) => ("proto.delfield", acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.ProtoScan(_, _, _, _) => ("proto.scan", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW)
+        Command.ProtoFind(_, _, _, _, _, _) => ("proto.find", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_SLOW)
 
 # Return all key names accessed by `cmd` (for ACL `~pattern` enforcement).
 pub fn command_keys(cmd: Command) -> List[Bytes]:
@@ -1984,6 +2328,20 @@ pub fn command_keys(cmd: Command) -> List[Bytes]:
         Command.Dump(k) => [k]
         Command.Restore(k, _, _, _) => [k]
         Command.Migrate(_, _, k, _, _, _, _, _, _) => [k]
+        Command.VAdd(k, _, _, _, _, _, _) => [k]
+        Command.VAddBatch(k, _, _, _, _, _, _) => [k]
+        Command.VSim(k, _, _, _, _) => [k]
+        Command.VRem(k, _) => [k]
+        Command.VGet(k, _) => [k]
+        Command.VCard(k) => [k]
+        Command.VDim(k) => [k]
+        Command.VInfo(k) => [k]
+        Command.ProtoSet(k, _, _, _, _) => [k]
+        Command.ProtoGet(k) => [k]
+        Command.ProtoType(k) => [k]
+        Command.ProtoGetField(k, _) => [k]
+        Command.ProtoSetField(k, _, _) => [k]
+        Command.ProtoDelField(k, _) => [k]
         _ => []
 
 # Return `(channels_or_patterns, is_pattern_subscribe)` accessed by `cmd` (for ACL `&pattern` checks).

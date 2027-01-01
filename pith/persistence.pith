@@ -310,6 +310,12 @@ fn append_snap_entry_as_aof(out: ByteBuffer, codec: FrameCodec, entry: SnapEntry
             pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.ZAdd(entry.key, scores, members))!)!
         SnapValue.HyperLogLog(regs) =>
             pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.PfSetRegisters(entry.key, regs))!)!
+        SnapValue.Proto(tname, data) =>
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.ProtoSet(entry.key, tname, data, -1))!)!
+        SnapValue.Vector(metric, quant, conn, ef_add, _, elems) =>
+            for pair in elems:
+                (el, v) := pair
+                pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.VAdd(entry.key, el, v, metric, quant, conn, ef_add))!)!
     if has_exp:
         pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.PexpireAt(entry.key, entry.expires_at_ms))!)!
     return true

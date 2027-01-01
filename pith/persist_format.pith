@@ -19,6 +19,7 @@ import std.crypto.random as random
 import std.fs as fs
 import std.os.path as path
 import sys as sys
+import vector as vec
 from crypto_store import EncryptionKey, FileCipher
 from std.bytes import ByteBuffer
 from zset import ScoredMember
@@ -59,6 +60,8 @@ pub SNAP_TYPE_LIST := 1
 pub SNAP_TYPE_SORTED_SET := 2
 pub SNAP_TYPE_HASH := 3
 pub SNAP_TYPE_SET := 4
+pub SNAP_TYPE_PROTO := 5
+pub SNAP_TYPE_VECTOR := 6
 pub SNAP_TYPE_HLL := 7
 
 # Snapshot trailer lengths (18B with random 64-bit snapshot_id, 10B legacy).
@@ -92,6 +95,10 @@ pub TAG_INCRBY := 19
 pub TAG_DECRBY := 20
 pub TAG_APPEND := 21
 pub TAG_RENAME := 22
+pub TAG_PROTO_SET := 23
+pub TAG_PROTO_REGISTER := 24
+pub TAG_VADD := 25
+pub TAG_VREM := 26
 pub TAG_COPY := 27
 pub TAG_LSET := 28
 pub TAG_LTRIM := 29
@@ -531,6 +538,10 @@ pub enum AofRecord:
     Restore(Bytes, Int, Bytes)
     PfAdd(Bytes, List[Bytes])
     PfSetRegisters(Bytes, Bytes)
+    VAdd(Bytes, Bytes, List[Float], Int, Int, Int, Int)
+    VRem(Bytes, Bytes)
+    ProtoSet(Bytes, String, Bytes, Int)
+    ProtoRegister(String, Bytes)
 
 # Encode `rec` into raw record bytes (`[tag][payload...]`, without framing).
 pub fn encode_aof_record(rec: AofRecord) -> Bytes!:
@@ -712,6 +723,31 @@ pub fn encode_aof_record(rec: AofRecord) -> Bytes!:
             out.write_word(TAG_PFSETREGISTERS, 1)
             write_len_bytes(out, key)
             write_len_bytes(out, regs)
+        AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add) =>
+            out.write_word(TAG_VADD, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, elem)
+            out.write_word(v.len(), 4)
+            for f in v:
+                vec.write_f32_le(out, f)
+            out.write_word(metric, 1)
+            out.write_word(quant, 1)
+            out.write_word(conn, 4)
+            out.write_word(ef_add, 4)
+        AofRecord.VRem(key, elem) =>
+            out.write_word(TAG_VREM, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, elem)
+        AofRecord.ProtoSet(key, tname, data, exp_ms) =>
+            out.write_word(TAG_PROTO_SET, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, bytes.from_string_utf8(tname))
+            write_len_bytes(out, data)
+            out.write_word(exp_ms, 8)
+        AofRecord.ProtoRegister(name, desc) =>
+            out.write_word(TAG_PROTO_REGISTER, 1)
+            write_len_bytes(out, bytes.from_string_utf8(name))
+            write_len_bytes(out, desc)
     return out.take_bytes()
 
 # Decode one raw AOF record payload, rejecting unknown tags or trailing bytes.
@@ -885,6 +921,33 @@ pub fn decode_aof_record(raw: Bytes) -> AofRecord!:
         if regs.len() != hll.HLL_DENSE_SIZE:
             fail "invalid HLL registers length: {regs.len()}"
         rec = AofRecord.PfSetRegisters(key, regs)
+    elif tag == TAG_VADD:
+        key := cur.read_bytes()!
+        elem := cur.read_bytes()!
+        dim := cur.read_u32()!
+        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
+            fail "invalid vector dim in VAdd AOF record: {dim}"
+        raw_v := cur.read_exact(dim * 4)!
+        v := vec.decode_f32_blob(raw_v, dim)!
+        metric := cur.read_u8()!
+        quant := cur.read_u8()!
+        conn := cur.read_u32()!
+        ef_add := cur.read_u32()!
+        rec = AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
+    elif tag == TAG_VREM:
+        key := cur.read_bytes()!
+        rec = AofRecord.VRem(key, cur.read_bytes()!)
+    elif tag == TAG_PROTO_SET:
+        key := cur.read_bytes()!
+        tname := bytes.to_string_utf8(cur.read_bytes()!) catch:
+            fail "invalid UTF-8 type_name in ProtoSet"
+        data := cur.read_bytes()!
+        exp_ms := cur.read_i64()!
+        rec = AofRecord.ProtoSet(key, tname, data, exp_ms)
+    elif tag == TAG_PROTO_REGISTER:
+        name := bytes.to_string_utf8(cur.read_bytes()!) catch:
+            fail "invalid UTF-8 schema name in ProtoRegister"
+        rec = AofRecord.ProtoRegister(name, cur.read_bytes()!)
     else:
         fail "unknown AOF record tag: {tag}"
     if cur.remaining() != 0:
@@ -1131,6 +1194,8 @@ pub enum SnapValue:
     Hash(List[Bytes], List[Bytes])
     Set(List[Bytes])
     HyperLogLog(Bytes)
+    Proto(String, Bytes)
+    Vector(Int, Int, Int, Int, Int, List[(Bytes, List[Float])])
 
 # A single entry in a binary snapshot file (`expires_at_ms` is Unix ms, or 0 for none).
 pub struct SnapEntry:
@@ -1180,6 +1245,23 @@ pub fn encode_snap_value(out: ByteBuffer, val: SnapValue) -> Bool!:
                 fail "hyperloglog registers length {regs.len()} != {hll.HLL_DENSE_SIZE}"
             out.write_word(SNAP_TYPE_HLL, 1)
             write_len_bytes(out, regs)
+        SnapValue.Proto(tname, data) =>
+            out.write_word(SNAP_TYPE_PROTO, 1)
+            write_len_bytes(out, bytes.from_string_utf8(tname))
+            write_len_bytes(out, data)
+        SnapValue.Vector(metric, quant, conn, ef_add, dim, elems) =>
+            out.write_word(SNAP_TYPE_VECTOR, 1)
+            out.write_word(metric, 1)
+            out.write_word(quant, 1)
+            out.write_word(conn, 4)
+            out.write_word(ef_add, 4)
+            out.write_word(dim, 4)
+            out.write_word(elems.len(), 4)
+            for pair in elems:
+                (el, v) := pair
+                write_len_bytes(out, el)
+                for f in v:
+                    vec.write_f32_le(out, f)
     return true
 
 # Decode `[type_tag: 1B][payload]` from `cur`.
@@ -1217,6 +1299,28 @@ pub fn decode_snap_value(cur: BinCursor) -> SnapValue!:
         if regs.len() != hll.HLL_DENSE_SIZE:
             fail "hyperloglog registers length {regs.len()} != {hll.HLL_DENSE_SIZE}"
         return SnapValue.HyperLogLog(regs)
+    if tag == SNAP_TYPE_PROTO:
+        tname := bytes.to_string_utf8(cur.read_bytes()!) catch:
+            fail "invalid UTF-8 proto type_name in snapshot"
+        return SnapValue.Proto(tname, cur.read_bytes()!)
+    if tag == SNAP_TYPE_VECTOR:
+        metric := cur.read_u8()!
+        quant := cur.read_u8()!
+        conn := cur.read_u32()!
+        ef_add := cur.read_u32()!
+        dim := cur.read_u32()!
+        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
+            fail "invalid vector dim in snapshot: {dim}"
+        cnt := cur.read_u32()!
+        if cnt == 0 or cnt > MAX_COLLECTION_COUNT:
+            fail "invalid vector count in snapshot: {cnt}"
+        mut elems: List[(Bytes, List[Float])] := []
+        for _ in 0..cnt:
+            el := cur.read_bytes()!
+            raw_v := cur.read_exact(dim * 4)!
+            v := vec.decode_f32_blob(raw_v, dim)!
+            elems.push((el, v))
+        return SnapValue.Vector(metric, quant, conn, ef_add, dim, elems)
     fail "unknown snapshot value type tag: {tag}"
 
 # Encode one `SnapEntry` as `[key][type_tag][payload][expires_at_ms: 8B]`.

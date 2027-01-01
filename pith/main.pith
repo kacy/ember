@@ -115,7 +115,9 @@ fn build_cli() -> cli.Cli:
             cli.option("cluster-auth-pass-file", "", "Path to 0600 file containing cluster auth secret", ""),
             cli.option("cluster-announce-ip", "", "IP address advertised to cluster peers", ""),
             cli.option("repl-port", "", "Standalone replication server TCP port (0 = off unless cluster)", "0"),
-            cli.option("replicaof", "", "Replicate from primary at host:port (e.g. 127.0.0.1:16381)", "")
+            cli.option("replicaof", "", "Replicate from primary at host:port (e.g. 127.0.0.1:16381)", ""),
+            cli.option("grpc-port", "", "Native HTTP/2 gRPC server port (0 = off)", "0"),
+            cli.flag("protobuf", "", "Enable PROTO.* protobuf schema registry and value commands")
         ],
         [],
         []
@@ -171,6 +173,9 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
     cluster_announce_ip := parsed.values.get("cluster-announce-ip").unwrap_or("").trim()
     repl_port := parse_int(parsed.values.get("repl-port").unwrap_or("0")) catch:
         fail "invalid --repl-port value"
+    grpc_port := parse_int(parsed.values.get("grpc-port").unwrap_or("0")) catch:
+        fail "invalid --grpc-port value"
+    protobuf_enabled := parsed.flags.contains("protobuf")
     replicaof_raw := parsed.values.get("replicaof").unwrap_or("").trim()
     mut replicaof_host := ""
     mut replicaof_port := 0
@@ -188,6 +193,8 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
         fail "port out of range: {port}"
     if repl_port < 0 or repl_port > 65535:
         fail "repl-port out of range: {repl_port}"
+    if grpc_port < 0 or grpc_port > 65535:
+        fail "grpc-port out of range: {grpc_port}"
     if cluster_node_timeout < 200:
         fail "--cluster-node-timeout must be at least 200 ms"
     if metrics_port < 0 or metrics_port > 65535:
@@ -245,7 +252,9 @@ fn config_from_args(argv: List[String]) -> ServerConfig!:
         cluster_announce_ip: cluster_announce_ip,
         repl_port: repl_port,
         replicaof_host: replicaof_host,
-        replicaof_port: replicaof_port
+        replicaof_port: replicaof_port,
+        grpc_port: grpc_port,
+        protobuf_enabled: protobuf_enabled
     )
 
 fn main() -> Int!:

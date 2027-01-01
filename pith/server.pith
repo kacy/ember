@@ -6,6 +6,7 @@ import acl as acl
 import cluster as cluster
 import command as command
 import engine as eng
+import grpc_server as grpc_srv
 import hash_val as hv
 import keyspace as ks
 import observability as obs
@@ -74,6 +75,8 @@ pub struct ServerConfig:
     pub repl_port: Int
     pub replicaof_host: String
     pub replicaof_port: Int
+    pub grpc_port: Int
+    pub protobuf_enabled: Bool
 
 # Return a sensible default server configuration.
 pub fn default_config() -> ServerConfig:
@@ -107,7 +110,9 @@ pub fn default_config() -> ServerConfig:
         cluster_announce_ip: "",
         repl_port: 0,
         replicaof_host: "",
-        replicaof_port: 0
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false
     )
 
 # Per-connection session state (owned solely by that connection's green task).
@@ -1234,7 +1239,8 @@ fn serve_client_loop(
                 return 0
     return 0
 
-fn serve_tcp_client(fd: Int, ctx: ServerContext, read_timeout_ms: Int, write_timeout_ms: Int) -> Int:
+# Serve a single accepted plaintext TCP client connection until disconnect or shutdown.
+pub fn serve_tcp_client(fd: Int, ctx: ServerContext, read_timeout_ms: Int, write_timeout_ms: Int) -> Int:
     defer shutdown.leave()
     defer tcp.close(fd)
     addr := tcp.peer_address(fd)
@@ -1321,6 +1327,7 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
         cluster_secret = repl.secret_from_password(cfg.cluster_auth_pass)!
 
     engine := eng.new_engine_with_persistence(cfg.shards, cfg.max_memory, cfg.eviction, cfg.persistence)!
+    engine.schemas.set_enabled(cfg.protobuf_enabled)
     listener := tcp.listen(cfg.host, cfg.port) catch err:
         engine.shutdown_persistence()
         fail err
@@ -1408,6 +1415,13 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
         mport := cfg.metrics_port
         spawn scmds.run_metrics_server(mhost, mport, ctx)
 
+    if cfg.grpc_port > 0:
+        ghost := cfg.host
+        gport := cfg.grpc_port
+        gcert := cfg.tls_cert_file
+        gkey := cfg.tls_key_file
+        spawn grpc_srv.run_grpc_server(ghost, gport, gcert, gkey, ctx)
+
     spawn run_expiry_loop(engine)
     save_interval_ms := cfg.persistence.save_interval_secs * 1000
     if not cfg.persistence.data_dir.is_empty() and save_interval_ms > 0:
@@ -1417,8 +1431,10 @@ pub fn listen_and_serve(cfg: ServerConfig) -> Int!:
     enc_tag := if cfg.persistence.encryption_key != none: "aes-256-gcm" else: "off"
     tls_tag := if cfg.tls_port > 0: "{cfg.tls_port}" else: "off"
     met_tag := if cfg.metrics_port > 0: "{cfg.metrics_port}" else: "off"
+    grpc_tag := if cfg.grpc_port > 0: "{cfg.grpc_port}" else: "off"
+    proto_tag := if cfg.protobuf_enabled: "on" else: "off"
     cl_tag := if cfg.cluster_enabled: "bus={cluster_coord.bus_port} repl={active_repl_port}" elif active_repl_port > 0: "repl={active_repl_port}" else: "off"
-    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory} aof={aof_tag} encryption={enc_tag} tls={tls_tag} metrics={met_tag} cluster={cl_tag}")
+    print("ember (pith) listening on {cfg.host}:{cfg.port} shards={cfg.shards} maxmemory={cfg.max_memory} aof={aof_tag} encryption={enc_tag} tls={tls_tag} metrics={met_tag} grpc={grpc_tag} protobuf={proto_tag} cluster={cl_tag}")
 
     mut failures := 0
     while not shutdown.requested():

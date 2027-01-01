@@ -16,6 +16,7 @@ import hll as hll
 import keyspace as ks
 import persist_format as pf
 import persistence as persist
+import proto_store as pstore
 import resp as resp
 import slots as slots
 import std.bytes as bytes
@@ -23,6 +24,7 @@ import std.fs as fs
 import std.rand as rand
 import std.time as time
 import sys as sys
+import vector as vec
 import zset as zs
 from bitmap import BitOpKind
 from blocking import BlockingBroker, WatchTracker
@@ -31,11 +33,13 @@ from crypto_store import EncryptionKey
 from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, SetOutcome
 from persist_format import AofRecord, FrameCodec, SnapEntry
 from persistence import FsyncPolicy, PersistenceConfig
+from proto_store import ProtoFieldVal, SchemaRegistry
 from std.bytes import ByteBuffer
+from vector import VectorHit, VectorInfo
 from zset import ScoredMember
 
-# Total number of commands implemented in Phases 1–5.
-pub COMMAND_COUNT := 164
+# Total number of commands implemented in Phases 1–6.
+pub COMMAND_COUNT := 183
 
 # Flush threshold for waking the per-shard background AOF writer (64 KiB).
 AOF_WAKE_BYTES := 65536
@@ -100,6 +104,8 @@ pub struct Engine:
     pub frozen blocking: BlockingBroker
     # Optimistic-concurrency key version tracker for `WATCH`/`EXEC`.
     pub frozen watches: WatchTracker
+    # Protobuf schema registry (`PROTO.*`, enabled via `--protobuf`).
+    pub frozen schemas: SchemaRegistry
     guard persist_mu:
         mut lock_fd: Int
         mut master_key: EncryptionKey?
@@ -279,6 +285,7 @@ fn make_restore_record(dst: Bytes, snap_entry: SnapEntry) -> AofRecord?:
 
 fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKey?) -> Bool!:
     snap_id := pf.generate_snapshot_id()!
+    schema_descs := if shard.id == 0: engine.schemas.all_descriptors() else: []
     mut entries: List[SnapEntry] := []
     mut do_aof := false
     locked shard.mu:
@@ -291,6 +298,10 @@ fn snapshot_and_checkpoint_shard(engine: Engine, shard: Shard, key: EncryptionKe
             if not raw_cp.is_empty():
                 pf.stage_raw_record(shard.log.aof_pending, raw_cp)
                 shard.latest_seq.fetch_add(1)
+            for pair in schema_descs:
+                raw_reg := pf.encode_aof_record(AofRecord.ProtoRegister(pair.0, pair.1)) catch bytes.empty()
+                if not raw_reg.is_empty():
+                    pf.stage_raw_record(shard.log.tail_staged, raw_reg)
 
     if do_aof:
         # Flush the T0 checkpoint into the live AOF before replacing the snapshot on disk.
@@ -362,12 +373,18 @@ fn recover_shard_task(
     data_dir: String,
     shard: Shard,
     append_only: Bool,
-    key: EncryptionKey?
+    key: EncryptionKey?,
+    schemas: SchemaRegistry
 ) -> RecoveredShard:
     prep_res := persist.prepare_shard_recovery(data_dir, shard.id, key)
     if prep_res.is_err:
         return RecoveredShard(fd: -1, codec: pf.plain_codec(), err: "shard {shard.id} recovery failed: {prep_res.err}")
     prep := prep_res.ok
+    if not prep.stale:
+        for rec, i in prep.records:
+            if i >= prep.start:
+                if let AofRecord.ProtoRegister(sname, sdesc) = rec:
+                    schemas.register(sname, sdesc) catch []
     locked shard.mu:
         persist.apply_prepared_recovery(prep, shard.store)
     if append_only:
@@ -430,12 +447,13 @@ pub fn new_engine_with_persistence(
         )
         list.push(shard)
 
+    schemas := pstore.new_schema_registry(false)
     if has_dir:
         data_dir := pcfg.data_dir
         mut rec_tasks: List[Task[RecoveredShard]] := []
         for shard in list:
             k_copy := clone_opt_key(pcfg.encryption_key)!
-            t := spawn recover_shard_task(data_dir, shard, append_only, k_copy)
+            t := spawn recover_shard_task(data_dir, shard, append_only, k_copy, schemas)
             rec_tasks.push(t)
         for t in rec_tasks:
             rec := await t
@@ -480,6 +498,7 @@ pub fn new_engine_with_persistence(
         repl_notify: Channel[Int](max(64, count * 4)),
         blocking: blocking.new_blocking_broker(),
         watches: blocking.new_watch_tracker(),
+        schemas: schemas,
         lock_fd: lock_fd,
         master_key: owned_key,
         last_save_unix: 0,
@@ -506,6 +525,7 @@ pub fn new_engine(shard_count: Int, max_memory: Int, eviction: EvictionPolicy) -
         repl_notify: Channel[Int](64),
         blocking: blocking.new_blocking_broker(),
         watches: blocking.new_watch_tracker(),
+        schemas: pstore.new_schema_registry(false),
         lock_fd: -1,
         master_key: none,
         last_save_unix: 0,
@@ -655,6 +675,8 @@ impl Engine:
     # Apply one replicated raw `AofRecord` payload directly to shard `sid` on a replica.
     pub fn apply_replicated_record(sid: Int, raw: Bytes) -> Bool!:
         rec := pf.decode_aof_record(raw)!
+        if let AofRecord.ProtoRegister(sname, sdesc) = rec:
+            self.schemas.register(sname, sdesc) catch []
         shard := self.shards[sid]
         mut pending_len := -1
         locked shard.mu:
@@ -1581,6 +1603,64 @@ impl Engine:
         resp.write_array_header(out, 2)
         resp.write_bulk_str(out, next_cursor.to_string())
         write_bytes_array(out, collected)
+
+    fn exec_proto_scan(
+        cursor: Int,
+        count: Int,
+        pattern: Bytes?,
+        type_filter: String?,
+        find_field: String?,
+        find_val: String,
+        out: ByteBuffer
+    ):
+        mut sh_idx := bit_shr(cursor, 32)
+        mut offset := bit_and(cursor, 4294967295)
+        if sh_idx < 0 or sh_idx >= self.shard_count:
+            resp.write_array_header(out, 2)
+            resp.write_bulk_str(out, "0")
+            resp.write_array_header(out, 0)
+            return
+        mut collected: List[Bytes] := []
+        mut next_cursor := 0
+        while sh_idx < self.shard_count and collected.len() < count:
+            shard := self.shards[sh_idx]
+            mut next_off := 0
+            mut batch: List[(Bytes, String, Bytes)] := []
+            want := if find_field != none: max(count * 4, 64) else: count - collected.len()
+            locked shard.mu:
+                (no, b) := shard.store.proto_scan_entries(offset, want, pattern, type_filter)
+                next_off = no
+                batch = b
+            for item in batch:
+                (k, tname, data) := item
+                if let fpath = find_field:
+                    fres := self.schemas.get_field(tname, data, fpath)
+                    if fres.is_ok and pstore.field_val_to_string(fres.ok) == find_val:
+                        collected.push(k)
+                        if collected.len() >= count:
+                            break
+                else:
+                    collected.push(k)
+            if next_off > 0:
+                next_cursor = bit_or(bit_shl(sh_idx, 32), next_off)
+                break
+            sh_idx += 1
+            offset = 0
+            if sh_idx < self.shard_count and collected.len() >= count:
+                next_cursor = bit_shl(sh_idx, 32)
+                break
+        resp.write_array_header(out, 2)
+        resp.write_bulk_str(out, next_cursor.to_string())
+        write_bytes_array(out, collected)
+
+    fn proto_exp_ms(exp: SetExpire) -> Int:
+        return match exp:
+            SetExpire.None => -1
+            SetExpire.KeepTtl => -1
+            SetExpire.Ex(s) => s * 1000
+            SetExpire.Px(ms) => ms
+            SetExpire.ExAt(ts) => max(1, ts * 1000 - time.now())
+            SetExpire.PxAt(ts) => max(1, ts - time.now())
 
     # Execute a parsed `Command` and serialize its RESP3 reply into `out`.
     # Returns `false` when the client sent `QUIT` (caller flushes and closes).
@@ -2690,6 +2770,322 @@ impl Engine:
                 resp.write_array_header(out, 2)
                 resp.write_bulk_str(out, secs.to_string())
                 resp.write_bulk_str(out, usec.to_string())
+            # Vector Similarity Search (Phase 6)
+            Command.VAdd(key, elem, v, metric, quant, conn, ef_add) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                mut pending_len := 0
+                locked shard.mu:
+                    res = shard.store.vadd(key, elem, v, metric, quant, conn, ef_add)
+                    if res.is_ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                            AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
+                        )
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, if res.ok: 1 else: 0)
+            Command.VAddBatch(key, elems, vecs, metric, quant, conn, ef_add) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                mut pending_len := 0
+                locked shard.mu:
+                    res = shard.store.vadd_batch(key, elems, vecs, metric, quant, conn, ef_add)
+                    if res.is_ok and shard.log.active:
+                        for el, idx in elems:
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                                AofRecord.VAdd(key, el, vecs[idx], metric, quant, conn, ef_add)
+                            )
+                if res.is_ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
+                write_int_result(out, res)
+            Command.VSim(key, query, count, ef_search, with_scores) =>
+                shard := self.shard_for(key)
+                mut res: List[VectorHit]! := []
+                locked shard.mu:
+                    res = shard.store.vsim(key, query, count, ef_search)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    hits := res.ok
+                    resp.write_array_header(out, if with_scores: hits.len() * 2 else: hits.len())
+                    for h in hits:
+                        resp.write_bulk(out, h.element)
+                        if with_scores:
+                            resp.write_bulk_str(out, hv.format_float(h.distance))
+            Command.VRem(key, elem) =>
+                shard := self.shard_for(key)
+                mut res: Bool! := false
+                mut pending_len := 0
+                locked shard.mu:
+                    res = shard.store.vrem(key, elem)
+                    if res.is_ok and res.ok and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.VRem(key, elem))
+                if res.is_ok and res.ok and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_integer(out, if res.ok: 1 else: 0)
+            Command.VGet(key, elem) =>
+                shard := self.shard_for(key)
+                mut res: List[Float]?! := none
+                locked shard.mu:
+                    res = shard.store.vget(key, elem)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif let v = res.ok:
+                    resp.write_array_header(out, v.len())
+                    for f in v:
+                        resp.write_bulk_str(out, hv.format_float(f))
+                else:
+                    resp.write_null(out)
+            Command.VCard(key) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.vcard(key)
+                write_int_result(out, res)
+            Command.VDim(key) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.vdim(key)
+                write_int_result(out, res)
+            Command.VInfo(key) =>
+                shard := self.shard_for(key)
+                mut res: VectorInfo?! := none
+                locked shard.mu:
+                    res = shard.store.vinfo(key)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif let info = res.ok:
+                    resp.write_array_header(out, 12)
+                    resp.write_bulk_str(out, "dim")
+                    resp.write_integer(out, info.dim)
+                    resp.write_bulk_str(out, "count")
+                    resp.write_integer(out, info.count)
+                    resp.write_bulk_str(out, "metric")
+                    resp.write_bulk_str(out, vec.metric_name(info.metric))
+                    resp.write_bulk_str(out, "quantization")
+                    resp.write_bulk_str(out, vec.quantization_name(info.quantization))
+                    resp.write_bulk_str(out, "connectivity")
+                    resp.write_integer(out, info.connectivity)
+                    resp.write_bulk_str(out, "expansion_add")
+                    resp.write_integer(out, info.expansion_add)
+                else:
+                    resp.write_null(out)
+            # Protobuf Values (Phase 6)
+            Command.ProtoRegister(name, desc) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    res := self.schemas.register(name, desc)
+                    if res.is_err:
+                        resp.write_error(out, "ERR {res.err}")
+                    else:
+                        if self.has_write_hooks() and not self.shards.is_empty():
+                            sh0 := self.shards[0]
+                            mut plen := 0
+                            locked sh0.mu:
+                                if sh0.log.active:
+                                    plen = log_shard_write(sh0.log, sh0.latest_seq, sh0.repl_offset, AofRecord.ProtoRegister(name, desc))
+                            self.notify_write(sh0, plen)
+                        resp.write_array_header(out, res.ok.len())
+                        for tn in res.ok:
+                            resp.write_bulk_str(out, tn)
+            Command.ProtoSchemas =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    names := self.schemas.schema_names()
+                    resp.write_array_header(out, names.len())
+                    for n in names:
+                        resp.write_bulk_str(out, n)
+            Command.ProtoDescribe(name) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    if let types = self.schemas.describe(name):
+                        resp.write_array_header(out, types.len())
+                        for tn in types:
+                            resp.write_bulk_str(out, tn)
+                    else:
+                        resp.write_error(out, "ERR schema '{name}' not found")
+            Command.ProtoSet(key, tname, data, exp, cond) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    vres := self.schemas.validate(tname, data)
+                    if vres.is_err:
+                        resp.write_error(out, "ERR {vres.err}")
+                    else:
+                        shard := self.shard_for(key)
+                        mut res: SetOutcome! := SetOutcome.Ok(none)
+                        mut wrote := false
+                        mut pending_len := 0
+                        locked shard.mu:
+                            res = shard.store.proto_set(key, tname, data, exp, cond)
+                            if res.is_ok:
+                                match res.ok:
+                                    SetOutcome.Ok(_) =>
+                                        wrote = true
+                                        if shard.log.active:
+                                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                                                AofRecord.ProtoSet(key, tname, data, self.proto_exp_ms(exp))
+                                            )
+                                    _ => wrote = false
+                        if wrote and self.has_write_hooks():
+                            self.notify_write(shard, pending_len)
+                        if res.is_err:
+                            resp.write_error(out, res.err)
+                        else:
+                            match res.ok:
+                                SetOutcome.Ok(_) => resp.write_ok(out)
+                                SetOutcome.Blocked(_) => resp.write_null(out)
+                                SetOutcome.OutOfMemory => resp.write_error(out, ks.OOM_ERR)
+            Command.ProtoGet(key) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    shard := self.shard_for(key)
+                    mut res: (String, Bytes)?! := none
+                    locked shard.mu:
+                        res = shard.store.proto_get(key)
+                    if res.is_err:
+                        resp.write_error(out, res.err)
+                    elif let pair = res.ok:
+                        (tname, data) := pair
+                        resp.write_array_header(out, 2)
+                        resp.write_bulk_str(out, tname)
+                        resp.write_bulk(out, data)
+                    else:
+                        resp.write_null(out)
+            Command.ProtoType(key) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    shard := self.shard_for(key)
+                    mut res: String?! := none
+                    locked shard.mu:
+                        res = shard.store.proto_type(key)
+                    if res.is_err:
+                        resp.write_error(out, res.err)
+                    elif let tname = res.ok:
+                        resp.write_bulk_str(out, tname)
+                    else:
+                        resp.write_null(out)
+            Command.ProtoGetField(key, fpath) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    shard := self.shard_for(key)
+                    mut res: (String, Bytes)?! := none
+                    locked shard.mu:
+                        res = shard.store.proto_get(key)
+                    if res.is_err:
+                        resp.write_error(out, res.err)
+                    elif let pair = res.ok:
+                        (tname, data) := pair
+                        fres := self.schemas.get_field(tname, data, fpath)
+                        if fres.is_err:
+                            resp.write_error(out, "ERR {fres.err}")
+                        else:
+                            match fres.ok:
+                                ProtoFieldVal.IntVal(n) => resp.write_integer(out, n)
+                                ProtoFieldVal.FloatVal(f) => resp.write_bulk_str(out, hv.format_float(f))
+                                ProtoFieldVal.BoolVal(b) => resp.write_bulk_str(out, if b: "true" else: "false")
+                                ProtoFieldVal.StringVal(s) => resp.write_bulk_str(out, s)
+                                ProtoFieldVal.BytesVal(b) => resp.write_bulk(out, b)
+                                ProtoFieldVal.NullVal => resp.write_null(out)
+                    else:
+                        resp.write_null(out)
+            Command.ProtoSetField(key, fpath, fval) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    shard := self.shard_for(key)
+                    mut cur: (String, Bytes)?! := none
+                    locked shard.mu:
+                        cur = shard.store.proto_get(key)
+                    if cur.is_err:
+                        resp.write_error(out, cur.err)
+                    elif let pair = cur.ok:
+                        (tname, data) := pair
+                        upd := self.schemas.set_field(tname, data, fpath, fval)
+                        if upd.is_err:
+                            resp.write_error(out, "ERR {upd.err}")
+                        else:
+                            new_bytes := upd.ok
+                            mut ures: Bool! := false
+                            mut pending_len := 0
+                            locked shard.mu:
+                                ures = shard.store.proto_update_data(key, new_bytes)
+                                if ures.is_ok and ures.ok and shard.log.active:
+                                    rem := shard.store.pttl(key)
+                                    exp_ms := if rem > 0: rem else: -1
+                                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                                        AofRecord.ProtoSet(key, tname, new_bytes, exp_ms)
+                                    )
+                            if ures.is_ok and ures.ok and self.has_write_hooks():
+                                self.notify_write(shard, pending_len)
+                            if ures.is_err:
+                                resp.write_error(out, ures.err)
+                            elif ures.ok:
+                                resp.write_ok(out)
+                            else:
+                                resp.write_error(out, "ERR no such key")
+                    else:
+                        resp.write_error(out, "ERR no such key")
+            Command.ProtoDelField(key, fpath) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    shard := self.shard_for(key)
+                    mut cur: (String, Bytes)?! := none
+                    locked shard.mu:
+                        cur = shard.store.proto_get(key)
+                    if cur.is_err:
+                        resp.write_error(out, cur.err)
+                    elif let pair = cur.ok:
+                        (tname, data) := pair
+                        upd := self.schemas.del_field(tname, data, fpath)
+                        if upd.is_err:
+                            resp.write_error(out, "ERR {upd.err}")
+                        else:
+                            new_bytes := upd.ok
+                            mut ures: Bool! := false
+                            mut pending_len := 0
+                            locked shard.mu:
+                                ures = shard.store.proto_update_data(key, new_bytes)
+                                if ures.is_ok and ures.ok and shard.log.active:
+                                    rem := shard.store.pttl(key)
+                                    exp_ms := if rem > 0: rem else: -1
+                                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                                        AofRecord.ProtoSet(key, tname, new_bytes, exp_ms)
+                                    )
+                            if ures.is_ok and ures.ok and self.has_write_hooks():
+                                self.notify_write(shard, pending_len)
+                            if ures.is_err:
+                                resp.write_error(out, ures.err)
+                            elif ures.ok:
+                                resp.write_integer(out, 1)
+                            else:
+                                resp.write_integer(out, 0)
+                    else:
+                        resp.write_integer(out, 0)
+            Command.ProtoScan(cursor, count, pattern, type_filter) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    self.exec_proto_scan(cursor, count, pattern, type_filter, none, "", out)
+            Command.ProtoFind(cursor, fpath, fval, count, pattern, type_filter) =>
+                if not self.schemas.is_enabled():
+                    resp.write_error(out, "ERR protobuf support is not enabled (start with --protobuf)")
+                else:
+                    self.exec_proto_scan(cursor, count, pattern, type_filter, fpath, fval, out)
             Command.Quit =>
                 resp.write_ok(out)
                 return false

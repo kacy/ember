@@ -1,0 +1,685 @@
+# Protobuf Schema Registry and dynamic wire reflection (`PROTO.*` commands).
+#
+# Decodes real `protoc`-compiled `google.protobuf.FileDescriptorSet` binaries
+# using `std.protobuf`, caches flattened message descriptors by full name,
+# validates serialized payloads at write time (`PROTO.SET`), and supports
+# dot-separated field paths (`PROTO.GETFIELD`, `PROTO.SETFIELD`, `PROTO.DELFIELD`,
+# `PROTO.FIND`) with zero external dependencies.
+
+import hash_val as hv
+import std.bytes as bytes
+import std.protobuf as pb
+from std.protobuf import Reader, Writer
+
+# Limits matching Rust Ember's `crates/ember-core/src/schema.rs`.
+pub MAX_DESCRIPTOR_BYTES := 10485760
+pub MAX_TOTAL_DESCRIPTOR_BYTES := 134217728
+pub MAX_PROTO_VALUE_BYTES := 67108864
+pub MAX_FIELD_PATH_DEPTH := 16
+pub MAX_SCHEMAS := 1024
+
+# Google `FieldDescriptorProto.Type` constants.
+FTYPE_DOUBLE := 1
+FTYPE_FLOAT := 2
+FTYPE_INT64 := 3
+FTYPE_UINT64 := 4
+FTYPE_INT32 := 5
+FTYPE_FIXED64 := 6
+FTYPE_FIXED32 := 7
+FTYPE_BOOL := 8
+FTYPE_STRING := 9
+FTYPE_MESSAGE := 11
+FTYPE_BYTES := 12
+FTYPE_UINT32 := 13
+FTYPE_ENUM := 14
+FTYPE_SFIXED32 := 15
+FTYPE_SFIXED64 := 16
+FTYPE_SINT32 := 17
+FTYPE_SINT64 := 18
+
+# Protobuf wire type constants.
+WIRE_VARINT := 0
+WIRE_I64 := 1
+WIRE_LEN := 2
+WIRE_I32 := 5
+
+# Field label `LABEL_REPEATED`.
+LABEL_REPEATED := 3
+
+# Decoded scalar value returned by `SchemaRegistry.get_field`.
+pub enum ProtoFieldVal:
+    IntVal(Int)
+    FloatVal(Float)
+    BoolVal(Bool)
+    StringVal(String)
+    BytesVal(Bytes)
+    NullVal
+
+# Metadata for one field inside a protobuf message descriptor.
+struct FieldDef:
+    name: String
+    number: Int
+    label: Int
+    field_type: Int
+    type_name: String
+
+# Metadata for one protobuf message type.
+struct MessageDef:
+    full_name: String
+    fields_by_name: Map[String, FieldDef]
+    fields_by_num: Map[Int, FieldDef]
+
+# One registered schema bundle (`PROTO.REGISTER`).
+struct RegisteredSchema:
+    descriptor_bytes: Bytes
+    message_types: List[String]
+
+fn expected_wire_type(ftype: Int) -> Int:
+    if ftype == FTYPE_DOUBLE or ftype == FTYPE_FIXED64 or ftype == FTYPE_SFIXED64:
+        return WIRE_I64
+    if ftype == FTYPE_FLOAT or ftype == FTYPE_FIXED32 or ftype == FTYPE_SFIXED32:
+        return WIRE_I32
+    if ftype == FTYPE_STRING or ftype == FTYPE_BYTES or ftype == FTYPE_MESSAGE:
+        return WIRE_LEN
+    return WIRE_VARINT
+
+fn strip_leading_dot(s: String) -> String:
+    if let rest = s.strip_prefix("."):
+        return rest
+    return s
+
+fn decode_field_desc(raw: Bytes) -> FieldDef!:
+    r := pb.reader(raw)
+    mut name := ""
+    mut number := 0
+    mut label := 1
+    mut ftype := 0
+    mut type_name := ""
+    while not r.at_end():
+        tag := r.read_tag() catch err:
+            fail "invalid field descriptor: {err.message}"
+        if tag.field == 1 and tag.wire == WIRE_LEN:
+            name = r.read_string() catch err:
+                fail err.message
+        elif tag.field == 3 and tag.wire == WIRE_VARINT:
+            number = r.read_int32() catch err:
+                fail err.message
+        elif tag.field == 4 and tag.wire == WIRE_VARINT:
+            label = r.read_enum() catch err:
+                fail err.message
+        elif tag.field == 5 and tag.wire == WIRE_VARINT:
+            ftype = r.read_enum() catch err:
+                fail err.message
+        elif tag.field == 6 and tag.wire == WIRE_LEN:
+            tname := r.read_string() catch err:
+                fail err.message
+            type_name = strip_leading_dot(tname)
+        else:
+            r.skip(tag.wire) catch err:
+                fail err.message
+    return FieldDef(name: name, number: number, label: label, field_type: ftype, type_name: type_name)
+
+fn decode_message_desc(raw: Bytes, prefix: String, out: List[MessageDef], depth: Int) -> Bool!:
+    if depth > 32:
+        fail "descriptor nesting too deep"
+    r := pb.reader(raw)
+    mut name := ""
+    mut fields: List[FieldDef] := []
+    mut nested_raws: List[Bytes] := []
+    while not r.at_end():
+        tag := r.read_tag() catch err:
+            fail "invalid message descriptor: {err.message}"
+        if tag.field == 1 and tag.wire == WIRE_LEN:
+            name = r.read_string() catch err:
+                fail err.message
+        elif tag.field == 2 and tag.wire == WIRE_LEN:
+            fb := r.read_message() catch err:
+                fail err.message
+            fields.push(decode_field_desc(fb)!)
+        elif tag.field == 3 and tag.wire == WIRE_LEN:
+            nb := r.read_message() catch err:
+                fail err.message
+            nested_raws.push(nb)
+        else:
+            r.skip(tag.wire) catch err:
+                fail err.message
+    if name.is_empty():
+        fail "message descriptor missing name"
+    full := if prefix.is_empty(): name else: "{prefix}.{name}"
+    mut by_name: Map[String, FieldDef] := {}
+    mut by_num: Map[Int, FieldDef] := {}
+    for f in fields:
+        if not f.name.is_empty() and f.number > 0:
+            by_name[f.name] = f
+            by_num[f.number] = f
+    out.push(MessageDef(full_name: full, fields_by_name: by_name, fields_by_num: by_num))
+    for nb in nested_raws:
+        decode_message_desc(nb, full, out, depth + 1)!
+    return true
+
+fn decode_file_desc(raw: Bytes, out: List[MessageDef]) -> Bool!:
+    r := pb.reader(raw)
+    mut pkg := ""
+    mut msg_raws: List[Bytes] := []
+    while not r.at_end():
+        tag := r.read_tag() catch err:
+            fail "invalid file descriptor: {err.message}"
+        if tag.field == 2 and tag.wire == WIRE_LEN:
+            pkg = r.read_string() catch err:
+                fail err.message
+        elif tag.field == 4 and tag.wire == WIRE_LEN:
+            mb := r.read_message() catch err:
+                fail err.message
+            msg_raws.push(mb)
+        else:
+            r.skip(tag.wire) catch err:
+                fail err.message
+    for mb in msg_raws:
+        decode_message_desc(mb, pkg, out, 0)!
+    return true
+
+fn decode_file_descriptor_set(raw: Bytes) -> List[MessageDef]!:
+    r := pb.reader(raw)
+    mut msgs: List[MessageDef] := []
+    while not r.at_end():
+        tag := r.read_tag() catch err:
+            fail "invalid FileDescriptorSet: {err.message}"
+        if tag.field == 1 and tag.wire == WIRE_LEN:
+            fb := r.read_message() catch err:
+                fail err.message
+            decode_file_desc(fb, msgs)!
+        else:
+            r.skip(tag.wire) catch err:
+                fail "invalid FileDescriptorSet field: {err.message}"
+    return msgs
+
+fn validate_wire_bytes(
+    msgs: Map[String, MessageDef],
+    type_name: String,
+    data: Bytes,
+    depth: Int
+) -> Bool!:
+    if depth > pb.MAX_NESTING_DEPTH:
+        fail "protobuf nesting exceeds maximum depth"
+    def_opt := msgs.get(type_name)
+    if def_opt == none:
+        fail "unknown message type: {type_name}"
+    mdef := def_opt.value()
+    r := pb.reader(data)
+    while not r.at_end():
+        tag := r.read_tag() catch err:
+            fail "validation failed: {err.message}"
+        if let fdef = mdef.fields_by_num.get(tag.field):
+            exp := expected_wire_type(fdef.field_type)
+            if tag.wire != exp and not (fdef.label == LABEL_REPEATED and tag.wire == WIRE_LEN):
+                fail "validation failed: field '{fdef.name}' has mismatched wire type {tag.wire}"
+            if fdef.field_type == FTYPE_STRING:
+                r.read_string() catch err:
+                    fail "validation failed: invalid UTF-8 in string field '{fdef.name}': {err.message}"
+            elif fdef.field_type == FTYPE_MESSAGE:
+                sub := r.read_message() catch err:
+                    fail "validation failed: {err.message}"
+                if not fdef.type_name.is_empty() and msgs.contains_key(fdef.type_name):
+                    validate_wire_bytes(msgs, fdef.type_name, sub, depth + 1)!
+            else:
+                r.skip(tag.wire) catch err:
+                    fail "validation failed: {err.message}"
+        else:
+            r.skip(tag.wire) catch err:
+                fail "validation failed: {err.message}"
+    return true
+
+fn default_scalar_val(fdef: FieldDef) -> ProtoFieldVal:
+    ft := fdef.field_type
+    if ft == FTYPE_STRING:
+        return ProtoFieldVal.StringVal("")
+    if ft == FTYPE_BYTES:
+        return ProtoFieldVal.BytesVal(bytes.empty())
+    if ft == FTYPE_BOOL:
+        return ProtoFieldVal.BoolVal(false)
+    if ft == FTYPE_FLOAT or ft == FTYPE_DOUBLE:
+        return ProtoFieldVal.FloatVal(0.0)
+    return ProtoFieldVal.IntVal(0)
+
+fn read_scalar_field(r: Reader, fdef: FieldDef) -> ProtoFieldVal!:
+    ft := fdef.field_type
+    if ft == FTYPE_STRING:
+        s := r.read_string() catch err:
+            fail err.message
+        return ProtoFieldVal.StringVal(s)
+    if ft == FTYPE_BYTES:
+        b := r.read_bytes() catch err:
+            fail err.message
+        return ProtoFieldVal.BytesVal(b)
+    if ft == FTYPE_BOOL:
+        b := r.read_bool() catch err:
+            fail err.message
+        return ProtoFieldVal.BoolVal(b)
+    if ft == FTYPE_DOUBLE:
+        v := r.read_double() catch err:
+            fail err.message
+        return ProtoFieldVal.FloatVal(v)
+    if ft == FTYPE_FLOAT:
+        v := r.read_float() catch err:
+            fail err.message
+        return ProtoFieldVal.FloatVal(v)
+    if ft == FTYPE_SINT32:
+        v := r.read_sint32() catch err:
+            fail err.message
+        return ProtoFieldVal.IntVal(v)
+    if ft == FTYPE_SINT64:
+        v := r.read_sint64() catch err:
+            fail err.message
+        return ProtoFieldVal.IntVal(v)
+    if ft == FTYPE_FIXED32 or ft == FTYPE_SFIXED32:
+        v := r.read_fixed32() catch err:
+            fail err.message
+        return ProtoFieldVal.IntVal(v)
+    if ft == FTYPE_FIXED64 or ft == FTYPE_SFIXED64:
+        v := r.read_fixed64() catch err:
+            fail err.message
+        return ProtoFieldVal.IntVal(v)
+    v := r.read_int64() catch err:
+        fail err.message
+    return ProtoFieldVal.IntVal(v)
+
+fn write_scalar_field(w: Writer, fdef: FieldDef, raw_val: String) -> Bool!:
+    ft := fdef.field_type
+    num := fdef.number
+    if ft == FTYPE_STRING:
+        w.put_string(num, raw_val)
+        return true
+    if ft == FTYPE_BYTES:
+        w.put_bytes_field(num, bytes.from_string_utf8(raw_val))
+        return true
+    if ft == FTYPE_BOOL:
+        low := raw_val.to_lower()
+        if low == "true" or low == "1":
+            w.put_bool(num, true)
+            return true
+        if low == "false" or low == "0":
+            w.put_bool(num, false)
+            return true
+        fail "invalid bool value '{raw_val}' for field '{fdef.name}'"
+    if ft == FTYPE_DOUBLE:
+        v := parse_float(raw_val) catch:
+            fail "invalid double value '{raw_val}' for field '{fdef.name}'"
+        w.put_double(num, v)
+        return true
+    if ft == FTYPE_FLOAT:
+        v := parse_float(raw_val) catch:
+            fail "invalid float value '{raw_val}' for field '{fdef.name}'"
+        w.put_float(num, v)
+        return true
+    iv := parse_int(raw_val) catch:
+        fail "invalid integer value '{raw_val}' for field '{fdef.name}'"
+    if ft == FTYPE_SINT32:
+        w.put_sint32(num, iv)
+    elif ft == FTYPE_SINT64:
+        w.put_sint64(num, iv)
+    elif ft == FTYPE_FIXED32 or ft == FTYPE_SFIXED32:
+        w.put_fixed32_field(num, iv)
+    elif ft == FTYPE_FIXED64 or ft == FTYPE_SFIXED64:
+        w.put_fixed64_field(num, iv)
+    else:
+        w.put_int64(num, iv)
+    return true
+
+fn get_field_recursive(
+    msgs: Map[String, MessageDef],
+    type_name: String,
+    data: Bytes,
+    parts: List[String],
+    idx: Int
+) -> ProtoFieldVal!:
+    mdef_opt := msgs.get(type_name)
+    if mdef_opt == none:
+        fail "unknown message type: {type_name}"
+    mdef := mdef_opt.value()
+    seg := parts[idx]
+    fdef_opt := mdef.fields_by_name.get(seg)
+    if fdef_opt == none:
+        fail "field not found: {seg}"
+    fdef := fdef_opt.value()
+    is_leaf := idx == parts.len() - 1
+    if is_leaf:
+        if fdef.label == LABEL_REPEATED or fdef.field_type == FTYPE_MESSAGE:
+            fail "cannot read non-scalar field '{seg}' with PROTO.GETFIELD"
+        mut found := default_scalar_val(fdef)
+        r := pb.reader(data)
+        while not r.at_end():
+            tag := r.read_tag() catch err:
+                fail err.message
+            if tag.field == fdef.number:
+                found = read_scalar_field(r, fdef)!
+            else:
+                r.skip(tag.wire) catch err:
+                    fail err.message
+        return found
+
+    if fdef.field_type != FTYPE_MESSAGE:
+        fail "field '{seg}' is not a message"
+    mut sub_bytes := bytes.empty()
+    r := pb.reader(data)
+    while not r.at_end():
+        tag := r.read_tag() catch err:
+            fail err.message
+        if tag.field == fdef.number and tag.wire == WIRE_LEN:
+            sub_bytes = r.read_message() catch err:
+                fail err.message
+        else:
+            r.skip(tag.wire) catch err:
+                fail err.message
+    return get_field_recursive(msgs, fdef.type_name, sub_bytes, parts, idx + 1)!
+
+fn rewrite_field_recursive(
+    msgs: Map[String, MessageDef],
+    type_name: String,
+    data: Bytes,
+    parts: List[String],
+    idx: Int,
+    new_val: String?
+) -> Bytes!:
+    mdef_opt := msgs.get(type_name)
+    if mdef_opt == none:
+        fail "unknown message type: {type_name}"
+    mdef := mdef_opt.value()
+    seg := parts[idx]
+    fdef_opt := mdef.fields_by_name.get(seg)
+    if fdef_opt == none:
+        fail "field not found: {seg}"
+    fdef := fdef_opt.value()
+    is_leaf := idx == parts.len() - 1
+    if is_leaf and (fdef.label == LABEL_REPEATED or (fdef.field_type == FTYPE_MESSAGE and new_val != none)):
+        fail "cannot mutate non-scalar field '{seg}' with PROTO.SETFIELD"
+    if not is_leaf and fdef.field_type != FTYPE_MESSAGE:
+        fail "field '{seg}' is not a message"
+
+    w := pb.writer_with_capacity(data.len() + 32)
+    defer w.free()
+    mut sub_existing := bytes.empty()
+    r := pb.reader(data)
+    while not r.at_end():
+        field_start := r.pos
+        tag := r.read_tag() catch err:
+            fail err.message
+        if tag.field == fdef.number:
+            if not is_leaf and tag.wire == WIRE_LEN:
+                sub_existing = r.read_message() catch err:
+                    fail err.message
+            else:
+                r.skip(tag.wire) catch err:
+                    fail err.message
+        else:
+            r.skip(tag.wire) catch err:
+                fail err.message
+            raw_field := data.slice(field_start, r.pos)
+            w.put_bytes(raw_field) catch err:
+                fail err.message
+
+    if is_leaf:
+        if let v = new_val:
+            write_scalar_field(w, fdef, v)!
+    else:
+        updated_sub := rewrite_field_recursive(msgs, fdef.type_name, sub_existing, parts, idx + 1, new_val)!
+        if not updated_sub.is_empty():
+            w.write_message(fdef.number, updated_sub) catch err:
+                fail err.message
+    return w.take_bytes()
+
+# Convert a `ProtoFieldVal` to its string form for `PROTO.FIND` equality matching.
+pub fn field_val_to_string(v: ProtoFieldVal) -> String:
+    return match v:
+        ProtoFieldVal.IntVal(n) => n.to_string()
+        ProtoFieldVal.FloatVal(f) => hv.format_float(f)
+        ProtoFieldVal.BoolVal(b) => if b: "true" else: "false"
+        ProtoFieldVal.StringVal(s) => s
+        ProtoFieldVal.BytesVal(b) => bytes.to_string_lossy(b)
+        ProtoFieldVal.NullVal => ""
+
+fn clone_field_def(f: FieldDef) -> FieldDef:
+    return FieldDef(
+        name: f.name,
+        number: f.number,
+        label: f.label,
+        field_type: f.field_type,
+        type_name: f.type_name
+    )
+
+# Thread-safe Protobuf schema registry shared across all server connections.
+pub struct SchemaRegistry:
+    frozen enabled_flag: AtomicInt
+    guard mu:
+        schemas: Map[String, RegisteredSchema]
+        messages: Map[String, MessageDef]
+        mut total_descriptor_bytes: Int
+
+# Create a new `SchemaRegistry` (`enabled = true` when `--protobuf` is active).
+pub fn new_schema_registry(enabled: Bool) -> SchemaRegistry:
+    return SchemaRegistry(
+        enabled_flag: AtomicInt(if enabled: 1 else: 0),
+        schemas: {},
+        messages: {},
+        total_descriptor_bytes: 0
+    )
+
+impl SchemaRegistry:
+    # Return true when `--protobuf` commands are enabled on this server.
+    pub fn is_enabled() -> Bool:
+        return self.enabled_flag.load() != 0
+
+    # Enable or disable `PROTO.*` commands on this registry.
+    pub fn set_enabled(on: Bool):
+        self.enabled_flag.store(if on: 1 else: 0)
+    # Register a compiled `FileDescriptorSet` under `name`, returning all defined message type names.
+    pub fn register(name: String, descriptor_bytes: Bytes) -> List[String]!:
+        if descriptor_bytes.len() > MAX_DESCRIPTOR_BYTES:
+            fail "descriptor too large: {descriptor_bytes.len()} bytes (max {MAX_DESCRIPTOR_BYTES})"
+        parsed := decode_file_descriptor_set(descriptor_bytes)!
+        if parsed.is_empty():
+            fail "invalid descriptor: no message types found"
+        mut type_names: List[String] := []
+        for m in parsed:
+            type_names.push(m.full_name)
+
+        locked self.mu:
+            if self.schemas.contains_key(name):
+                fail "schema already registered: {name}"
+            if self.schemas.len() >= MAX_SCHEMAS:
+                fail "schema limit reached: {self.schemas.len()} (max {MAX_SCHEMAS})"
+            if self.total_descriptor_bytes + descriptor_bytes.len() > MAX_TOTAL_DESCRIPTOR_BYTES:
+                fail "total schema descriptors exceed {MAX_TOTAL_DESCRIPTOR_BYTES} bytes"
+            for m in parsed:
+                mut by_name: Map[String, FieldDef] := {}
+                mut by_num: Map[Int, FieldDef] := {}
+                for k, f in m.fields_by_name:
+                    cf := clone_field_def(f)
+                    by_name[k] = cf
+                    by_num[cf.number] = cf
+                self.messages[m.full_name] = MessageDef(
+                    full_name: m.full_name,
+                    fields_by_name: by_name,
+                    fields_by_num: by_num
+                )
+            mut stored_names: List[String] := []
+            for tn in type_names:
+                stored_names.push(tn)
+            self.schemas[name] = RegisteredSchema(
+                descriptor_bytes: descriptor_bytes,
+                message_types: stored_names
+            )
+            self.total_descriptor_bytes += descriptor_bytes.len()
+        return type_names
+
+    # Return sorted names of all registered schemas (`PROTO.SCHEMAS`).
+    pub fn schema_names() -> List[String]:
+        mut out: List[String] := []
+        locked self.mu:
+            for k in self.schemas.keys():
+                out.push(k)
+        return out.sort()
+
+    # Export all registered `(name, descriptor_bytes)` pairs (for AOF checkpoint preservation).
+    pub fn all_descriptors() -> List[(String, Bytes)]:
+        mut out: List[(String, Bytes)] := []
+        locked self.mu:
+            for k, s in self.schemas:
+                out.push((k, s.descriptor_bytes))
+        return out
+
+    # Return message type names defined in schema `name`, or `none` if unknown (`PROTO.DESCRIBE`).
+    pub fn describe(name: String) -> List[String]?:
+        locked self.mu:
+            if let s = self.schemas.get(name):
+                mut out: List[String] := []
+                for tn in s.message_types:
+                    out.push(tn)
+                return out
+        return none
+
+    # Validate that `data` is a well-formed wire encoding of registered `type_name`.
+    pub fn validate(type_name: String, data: Bytes) -> Bool!:
+        if data.len() > MAX_PROTO_VALUE_BYTES:
+            fail "proto value too large: {data.len()} bytes (max {MAX_PROTO_VALUE_BYTES})"
+        locked self.mu:
+            return validate_wire_bytes(self.messages, type_name, data, 0)!
+
+    # Read a scalar field at dot-separated `field_path` from `data` (`PROTO.GETFIELD`).
+    pub fn get_field(type_name: String, data: Bytes, field_path: String) -> ProtoFieldVal!:
+        parts := field_path.split_exact(".")
+        if parts.is_empty() or parts.len() > MAX_FIELD_PATH_DEPTH:
+            fail "invalid field path '{field_path}'"
+        for p in parts:
+            if p.is_empty():
+                fail "invalid field path '{field_path}'"
+        locked self.mu:
+            return get_field_recursive(self.messages, type_name, data, parts, 0)!
+
+    # Update a scalar field at `field_path` to `new_val` and return re-encoded bytes (`PROTO.SETFIELD`).
+    pub fn set_field(type_name: String, data: Bytes, field_path: String, new_val: String) -> Bytes!:
+        parts := field_path.split_exact(".")
+        if parts.is_empty() or parts.len() > MAX_FIELD_PATH_DEPTH:
+            fail "invalid field path '{field_path}'"
+        for p in parts:
+            if p.is_empty():
+                fail "invalid field path '{field_path}'"
+        locked self.mu:
+            return rewrite_field_recursive(self.messages, type_name, data, parts, 0, new_val)!
+
+    # Clear/remove a field at `field_path` and return re-encoded bytes (`PROTO.DELFIELD`).
+    pub fn del_field(type_name: String, data: Bytes, field_path: String) -> Bytes!:
+        parts := field_path.split_exact(".")
+        if parts.is_empty() or parts.len() > MAX_FIELD_PATH_DEPTH:
+            fail "invalid field path '{field_path}'"
+        for p in parts:
+            if p.is_empty():
+                fail "invalid field path '{field_path}'"
+        locked self.mu:
+            return rewrite_field_recursive(self.messages, type_name, data, parts, 0, none)!
+
+# Helper to build a minimal binary `FileDescriptorSet` for tests.
+fn test_make_descriptor() -> Bytes!:
+    # FieldDescriptorProto helper
+    fw1 := pb.writer()
+    fw1.put_string(1, "name")
+    fw1.put_int32(3, 1)
+    fw1.put_enum(4, 1)
+    fw1.put_enum(5, FTYPE_STRING)
+    f1 := fw1.take_bytes()
+    fw1.free()
+
+    fw2 := pb.writer()
+    fw2.put_string(1, "age")
+    fw2.put_int32(3, 2)
+    fw2.put_enum(4, 1)
+    fw2.put_enum(5, FTYPE_INT64)
+    f2 := fw2.take_bytes()
+    fw2.free()
+
+    fw3 := pb.writer()
+    fw3.put_string(1, "city")
+    fw3.put_int32(3, 1)
+    fw3.put_enum(4, 1)
+    fw3.put_enum(5, FTYPE_STRING)
+    f3 := fw3.take_bytes()
+    fw3.free()
+
+    # Address message
+    addr_w := pb.writer()
+    addr_w.put_string(1, "Address")
+    addr_w.write_message(2, f3) catch err:
+        fail err.message
+    addr_msg := addr_w.take_bytes()
+    addr_w.free()
+
+    # User.addr field
+    fw4 := pb.writer()
+    fw4.put_string(1, "addr")
+    fw4.put_int32(3, 3)
+    fw4.put_enum(4, 1)
+    fw4.put_enum(5, FTYPE_MESSAGE)
+    fw4.put_string(6, ".acme.Address")
+    f4 := fw4.take_bytes()
+    fw4.free()
+
+    # User message
+    user_w := pb.writer()
+    user_w.put_string(1, "User")
+    user_w.write_message(2, f1) catch err:
+        fail err.message
+    user_w.write_message(2, f2) catch err:
+        fail err.message
+    user_w.write_message(2, f4) catch err:
+        fail err.message
+    user_msg := user_w.take_bytes()
+    user_w.free()
+
+    # FileDescriptorProto
+    file_w := pb.writer()
+    file_w.put_string(1, "user.proto")
+    file_w.put_string(2, "acme")
+    file_w.write_message(4, addr_msg) catch err:
+        fail err.message
+    file_w.write_message(4, user_msg) catch err:
+        fail err.message
+    file_bytes := file_w.take_bytes()
+    file_w.free()
+
+    # FileDescriptorSet
+    fds := pb.writer()
+    fds.write_message(1, file_bytes) catch err:
+        fail err.message
+    res := fds.take_bytes()
+    fds.free()
+    return res
+
+test "SchemaRegistry decodes FileDescriptorSet, validates wire bytes, and reflects nested fields":
+    reg := new_schema_registry(true)
+    desc := test_make_descriptor()!
+    types := reg.register("users/v1", desc)!
+    assert_eq(types.len(), 2)
+    assert_eq(reg.schema_names(), ["users/v1"])
+    assert_eq(reg.describe("users/v1").value().len(), 2)
+
+    aw := pb.writer()
+    aw.put_string(1, "Austin")
+    addr_b := aw.take_bytes()
+    aw.free()
+    uw := pb.writer()
+    uw.put_string(1, "ada")
+    uw.put_int64(2, 36)
+    uw.write_message(3, addr_b)!
+    user_b := uw.take_bytes()
+    uw.free()
+
+    assert(reg.validate("acme.User", user_b)!)
+    assert_eq(field_val_to_string(reg.get_field("acme.User", user_b, "name")!), "ada")
+    assert_eq(field_val_to_string(reg.get_field("acme.User", user_b, "age")!), "36")
+    assert_eq(field_val_to_string(reg.get_field("acme.User", user_b, "addr.city")!), "Austin")
+
+    updated := reg.set_field("acme.User", user_b, "addr.city", "Denver")!
+    assert_eq(field_val_to_string(reg.get_field("acme.User", updated, "addr.city")!), "Denver")
+    assert_eq(field_val_to_string(reg.get_field("acme.User", updated, "name")!), "ada")
+
+    cleared := reg.del_field("acme.User", updated, "age")!
+    assert_eq(field_val_to_string(reg.get_field("acme.User", cleared, "age")!), "0")

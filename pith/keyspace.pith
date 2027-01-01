@@ -17,6 +17,7 @@ import slots as slots
 import std.bytes as bytes
 import std.collections as collections
 import std.time as time
+import vector as vec
 import zset as zs
 from bitmap import BitOpKind
 from command import SetCondition, SetExpire
@@ -26,6 +27,7 @@ from list_val import ListValue
 from persist_format import AofRecord, SnapEntry, SnapValue
 from set_val import SetValue
 from std.bytes import ByteBuffer
+from vector import VectorHit, VectorInfo, VectorSet
 from zset import ScoreBound, ScoredMember, SortedSet, ZAddFlags
 
 # Sentinel meaning a key has no expiration deadline.
@@ -74,6 +76,8 @@ pub enum ValueKind:
     CompactZSet
     SortedSet
     HyperLogLog
+    Vector
+    Proto
 
 # Complex non-string value payload (only allocated for non-string keys).
 pub enum Collection:
@@ -82,6 +86,8 @@ pub enum Collection:
     Set(SetValue)
     SortedSet(SortedSet)
     HyperLogLog(HyperLogLog)
+    Vector(VectorSet)
+    Proto(String, Bytes)
 
 # Detached deep-copied snapshot of a key's value and TTL for cross-shard COPY/RENAME.
 pub struct KvSnapshot:
@@ -200,6 +206,8 @@ fn collection_mem(col: Collection?) -> Int:
             Collection.Set(x) => x.memory_usage()
             Collection.SortedSet(x) => x.memory_usage()
             Collection.HyperLogLog(x) => x.memory_usage()
+            Collection.Vector(x) => x.memory_usage()
+            Collection.Proto(tname, data) => 64 + tname.len() + data.len()
     return 0
 
 fn is_inline_data_kind(kind: ValueKind) -> Bool:
@@ -223,6 +231,8 @@ fn clone_collection(col: Collection?) -> Collection?:
             Collection.Set(x) => Collection.Set(x.clone())
             Collection.SortedSet(x) => Collection.SortedSet(x.clone())
             Collection.HyperLogLog(x) => Collection.HyperLogLog(x.clone())
+            Collection.Vector(x) => Collection.Vector(x.clone())
+            Collection.Proto(tname, data) => Collection.Proto(tname, data)
     return none
 
 fn entry_mem(key_len: Int, val_len: Int) -> Int:
@@ -2417,6 +2427,275 @@ impl Keyspace:
         return true
 
     # ===============================================================
+    # Vector Similarity Search (`VADD`, `VADD_BATCH`, `VSIM`, ...)
+    # ===============================================================
+
+    # Add or update one vector element in `key` (`VADD`). Returns `true` if newly added.
+    pub fn vadd(
+        key: Bytes,
+        elem: Bytes,
+        v: List[Float],
+        metric: Int,
+        quant: Int,
+        connectivity: Int,
+        expansion_add: Int
+    ) -> Bool!:
+        if v.is_empty() or v.len() > vec.MAX_VECTOR_DIMS:
+            fail "ERR invalid vector dimensionality: {v.len()}"
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) =>
+                        old_mem := vs.memory_usage()
+                        est_add := 96 + elem.len() + v.len() * 8
+                        if not self.enforce_memory(key, est_add):
+                            fail OOM_ERR
+                        added := vs.add(elem, v)!
+                        self.adjust_used(old_mem, vs.memory_usage())
+                        if self.track_lru:
+                            set_entry_access(entry, self.lru_now())
+                        return added
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), vec.VECTOR_BASE_OVERHEAD + 96 + elem.len() + v.len() * 8)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        vs := vec.new_vector_set(v.len(), metric, quant, connectivity, expansion_add)
+        added := vs.add(elem, v)!
+        access := if self.track_lru: self.lru_now() else: 0
+        entry := make_col_entry(ValueKind.Vector, Collection.Vector(vs), NO_EXPIRY, access)
+        self.entries[key] = entry
+        self.add_used(entry_mem(key.len(), vs.memory_usage()))
+        self.track_lru_add(key, entry)
+        return added
+
+    # Add or update a batch of vectors in `key` (`VADD_BATCH`). Returns newly added count.
+    pub fn vadd_batch(
+        key: Bytes,
+        elems: List[Bytes],
+        vecs: List[List[Float]],
+        metric: Int,
+        quant: Int,
+        connectivity: Int,
+        expansion_add: Int
+    ) -> Int!:
+        if elems.is_empty():
+            return 0
+        mut added := 0
+        for el, i in elems:
+            if self.vadd(key, el, vecs[i], metric, quant, connectivity, expansion_add)!:
+                added += 1
+        return added
+
+    # Search `key` for up to `count` nearest neighbors (`VSIM`).
+    pub fn vsim(key: Bytes, query: List[Float], count: Int, ef_search: Int) -> List[VectorHit]!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if self.track_lru:
+                set_entry_access(entry, self.lru_now())
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) => return vs.search(query, count, ef_search)!
+                    _ => fail WRONGTYPE_ERR
+        return []
+
+    # Remove `elem` from vector set `key` (`VREM`), auto-deleting the key if empty.
+    pub fn vrem(key: Bytes, elem: Bytes) -> Bool!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) =>
+                        old_mem := vs.memory_usage()
+                        removed := vs.remove(elem)
+                        if removed:
+                            if vs.is_empty():
+                                self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                            else:
+                                self.adjust_used(old_mem, vs.memory_usage())
+                        return removed
+                    _ => fail WRONGTYPE_ERR
+        return false
+
+    # Retrieve the stored vector for `elem` in `key` (`VGET`), or `none`.
+    pub fn vget(key: Bytes, elem: Bytes) -> List[Float]?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) => return vs.get(elem)
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # Cardinality of vector set `key` (`VCARD`).
+    pub fn vcard(key: Bytes) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) => return vs.len()
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Dimensionality of vector set `key` (`VDIM`), or `0` if absent.
+    pub fn vdim(key: Bytes) -> Int!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) => return vs.dim
+                    _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Metadata snapshot for vector set `key` (`VINFO`), or `none` if absent.
+    pub fn vinfo(key: Bytes) -> VectorInfo?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) => return vs.info()
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # ===============================================================
+    # Protobuf Values (`PROTO.SET`, `PROTO.GET`, `PROTO.TYPE`, ...)
+    # ===============================================================
+
+    # Store a validated protobuf payload at `key` (`PROTO.SET`) with optional expiry and NX/XX.
+    pub fn proto_set(key: Bytes, type_name: String, data: Bytes, exp: SetExpire, cond: SetCondition) -> SetOutcome!:
+        new_payload := 64 + type_name.len() + data.len()
+        if let existing = self.live_entry(key):
+            if cond == SetCondition.Nx:
+                return SetOutcome.Blocked(none)
+            old_payload := entry_payload_bytes(existing)
+            old_deadline := existing.expires_at_ms
+            deadline := resolve_expire(exp, old_deadline)
+            has_exp := deadline != NO_EXPIRY
+            had_exp := old_deadline != NO_EXPIRY
+            old_entry_size := entry_mem(key.len(), old_payload)
+            old_total := old_entry_size + (if had_exp: expiry_mem(key.len()) else: 0)
+            new_entry_size := entry_mem(key.len(), new_payload)
+            new_total := new_entry_size + (if has_exp: expiry_mem(key.len()) else: 0)
+            net := if new_total > old_total: new_total - old_total else: 0
+            if not self.enforce_memory(key, net):
+                return SetOutcome.OutOfMemory
+            existing.kind = ValueKind.Proto
+            existing.data = bytes.empty()
+            existing.collection = Collection.Proto(type_name, data)
+            existing.expires_at_ms = deadline
+            if self.track_lru:
+                set_entry_access(existing, self.lru_now())
+            self.adjust_used(old_entry_size, new_entry_size)
+            self.sync_expiring(key, had_exp, has_exp)
+            return SetOutcome.Ok(none)
+        if cond == SetCondition.Xx:
+            return SetOutcome.Blocked(none)
+        deadline := resolve_expire(exp, NO_EXPIRY)
+        has_exp := deadline != NO_EXPIRY
+        new_entry_size := entry_mem(key.len(), new_payload)
+        new_total := new_entry_size + (if has_exp: expiry_mem(key.len()) else: 0)
+        if not self.enforce_memory(key, new_total):
+            return SetOutcome.OutOfMemory
+        access := if self.track_lru: self.lru_now() else: 0
+        entry := make_col_entry(ValueKind.Proto, Collection.Proto(type_name, data), deadline, access)
+        self.entries[key] = entry
+        self.add_used(new_entry_size)
+        if has_exp:
+            self.track_expiring_add(key)
+        self.track_lru_add(key, entry)
+        return SetOutcome.Ok(none)
+
+    # Retrieve `(type_name, raw_bytes)` for protobuf `key` (`PROTO.GET`), or `none`.
+    pub fn proto_get(key: Bytes) -> (String, Bytes)?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Proto:
+                fail WRONGTYPE_ERR
+            if self.track_lru:
+                set_entry_access(entry, self.lru_now())
+            self.hits += 1
+            if let col = entry.collection:
+                match col:
+                    Collection.Proto(tname, data) => return (tname, data)
+                    _ => fail WRONGTYPE_ERR
+        self.misses += 1
+        return none
+
+    # Return message type name for protobuf `key` (`PROTO.TYPE`), or `none`.
+    pub fn proto_type(key: Bytes) -> String?!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Proto:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Proto(tname, _) => return tname
+                    _ => fail WRONGTYPE_ERR
+        return none
+
+    # Replace the raw bytes of an existing protobuf key while preserving its type and TTL.
+    pub fn proto_update_data(key: Bytes, new_data: Bytes) -> Bool!:
+        if let entry = self.live_entry(key):
+            if entry.kind != ValueKind.Proto:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Proto(tname, old_data) =>
+                        old_payload := 64 + tname.len() + old_data.len()
+                        new_payload := 64 + tname.len() + new_data.len()
+                        net := if new_payload > old_payload: new_payload - old_payload else: 0
+                        if not self.enforce_memory(key, net):
+                            fail OOM_ERR
+                        entry.collection = Collection.Proto(tname, new_data)
+                        self.adjust_used(old_payload, new_payload)
+                        if self.track_lru:
+                            set_entry_access(entry, self.lru_now())
+                        return true
+                    _ => fail WRONGTYPE_ERR
+        return false
+
+    # Incremental per-shard scan of protobuf keys matching optional `pattern` and `type_filter`.
+    pub fn proto_scan_entries(
+        offset: Int,
+        count: Int,
+        pattern: Bytes?,
+        type_filter: String?
+    ) -> (Int, List[(Bytes, String, Bytes)]):
+        target := if count <= 0: 10 else: count
+        all := self.entries.keys()
+        n := all.len()
+        if offset < 0 or offset >= n:
+            return (0, [])
+        now := now_ms()
+        mut pos := offset
+        mut out: List[(Bytes, String, Bytes)] := []
+        while pos < n and out.len() < target:
+            k := all[pos]
+            pos += 1
+            if let entry = self.entries.get(k):
+                if entry.kind == ValueKind.Proto and (entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms):
+                    if let col = entry.collection:
+                        match col:
+                            Collection.Proto(tname, data) =>
+                                mut ok := true
+                                if let tf = type_filter:
+                                    if tname != tf:
+                                        ok = false
+                                if ok:
+                                    if let pat = pattern:
+                                        ok = glob.glob_match(pat, k)
+                                if ok:
+                                    out.push((k, tname, data))
+                            _ => pos = pos
+        next_off := if pos >= n: 0 else: pos
+        return (next_off, out)
+
+    # ===============================================================
     # Whole-Key & Utility Operations
     # ===============================================================
 
@@ -2468,6 +2747,8 @@ impl Keyspace:
                 ValueKind.CompactZSet => "zset"
                 ValueKind.SortedSet => "zset"
                 ValueKind.HyperLogLog => "hyperloglog"
+                ValueKind.Vector => "vectorset"
+                ValueKind.Proto => "proto"
         return "none"
 
     # Redis `OBJECT ENCODING` name for `key`, or `none` if absent.
@@ -2496,6 +2777,8 @@ impl Keyspace:
                             Collection.HyperLogLog(h) => return h.encoding()
                             _ => return "sparse"
                     return "sparse"
+                ValueKind.Vector => "hnsw"
+                ValueKind.Proto => "protobuf"
         return none
 
     # Clone a key's full value and expiry as a detached `KvSnapshot` (for COPY/RENAME).
@@ -2790,6 +3073,20 @@ impl Keyspace:
                         Collection.HyperLogLog(h) =>
                             return SnapValue.HyperLogLog(h.to_dense_bytes())
                         _ => return none
+            ValueKind.Vector =>
+                if let col = entry.collection:
+                    match col:
+                        Collection.Vector(vs) =>
+                            if vs.is_empty():
+                                return none
+                            return SnapValue.Vector(vs.metric, vs.quantization, vs.connectivity, vs.expansion_add, vs.dim, vs.all_entries())
+                        _ => return none
+            ValueKind.Proto =>
+                if let col = entry.collection:
+                    match col:
+                        Collection.Proto(tname, data) =>
+                            return SnapValue.Proto(tname, data)
+                        _ => return none
         return none
 
     # Export a single live key as a `SnapEntry` (with Unix ms expiry or 0), or `none` if absent.
@@ -2857,6 +3154,12 @@ impl Keyspace:
                 h := hll.from_dense_bytes(regs) catch:
                     return
                 self.pfstore(entry.key, h) catch false
+            SnapValue.Proto(tname, data) =>
+                self.proto_set(entry.key, tname, data, SetExpire.None, SetCondition.Always) catch SetOutcome.OutOfMemory
+            SnapValue.Vector(metric, quant, conn, ef_add, _, elems) =>
+                for pair in elems:
+                    (el, v) := pair
+                    self.vadd(entry.key, el, v, metric, quant, conn, ef_add) catch false
         if deadline != NO_EXPIRY:
             if let e = self.entries.get(entry.key):
                 had := e.expires_at_ms != NO_EXPIRY
@@ -2959,6 +3262,15 @@ impl Keyspace:
                 h := hll.from_dense_bytes(regs) catch:
                     return
                 self.pfstore(key, h) catch false
+            AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add) =>
+                self.vadd(key, elem, v, metric, quant, conn, ef_add) catch false
+            AofRecord.VRem(key, elem) =>
+                self.vrem(key, elem) catch false
+            AofRecord.ProtoSet(key, tname, data, exp_ms) =>
+                exp := if exp_ms > 0: SetExpire.Px(exp_ms) else: SetExpire.None
+                self.proto_set(key, tname, data, exp, SetCondition.Always) catch SetOutcome.OutOfMemory
+            AofRecord.ProtoRegister(_, _) =>
+                self.len()
 
     # Count live keys in this keyspace that map to cluster hash `slot` (`CLUSTER COUNTKEYSINSLOT`).
     pub fn count_keys_in_slot(slot: Int) -> Int:
