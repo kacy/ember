@@ -116,6 +116,42 @@ impl Engine:
         locked shard.mu:
             return shard.store.incr_range(buf, ks_start, ks_end, delta)!
 
+    # Hot-path single-element LPUSH/RPUSH for `buf[ks..ke]`.
+    pub fn lpush_one_range(buf: Bytes, ks_start: Int, ks_end: Int, val: Bytes, left: Bool) -> Int!:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.list_push_one_range(buf, ks_start, ks_end, val, left)!
+
+    # Hot-path zero-alloc HGET for `buf[ks..ke]` / `buf[fs..fe]`.
+    # Returns `1` on hit (written to `out`), `0` on miss, `-1` on WRONGTYPE.
+    pub fn hget_into(buf: Bytes, ks_start: Int, ks_end: Int, fs: Int, fe: Int, out: ByteBuffer) -> Int:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.hget_into(buf, ks_start, ks_end, fs, fe, out)
+
+    # Hot-path single-field HSET for `buf[ks..ke]`, `buf[fs..fe]`, `buf[vs..ve]`.
+    pub fn hset_one_range(buf: Bytes, ks_start: Int, ks_end: Int, fs: Int, fe: Int, vs: Int, ve: Int) -> Int!:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.hset_one_range(buf, ks_start, ks_end, fs, fe, vs, ve)!
+
+    # Hot-path single-member SADD for `buf[ks..ke]`, `buf[ms..me]`.
+    pub fn sadd_one_range(buf: Bytes, ks_start: Int, ks_end: Int, ms: Int, me: Int) -> Int!:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.sadd_one_range(buf, ks_start, ks_end, ms, me)!
+
+    # Hot-path single-member ZADD for `buf[ks..ke]`, `score`, `buf[ms..me]`.
+    pub fn zadd_one_range(buf: Bytes, ks_start: Int, ks_end: Int, score: Float, ms: Int, me: Int) -> Int!:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        locked shard.mu:
+            return shard.store.zadd_one_range(buf, ks_start, ks_end, score, ms, me)!
+
     # Total key count across all shards.
     pub fn dbsize() -> Int:
         mut total := 0

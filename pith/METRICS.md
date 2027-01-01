@@ -1,6 +1,6 @@
-# Ember Rewrite Metrics (Rust vs Pith)
+# Ember Rewrite Metrics (Rust vs Pith vs Open-Source Competitors)
 
-Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ `29e76d3f`) against the Pith Phase 1 rewrite (`pith/`).
+Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ `29e76d3f`), Pith Ember (`pith/`), and the open-source competitors benchmarked in [bench/README.md](../bench/README.md) (**Redis 7.4.12** and **Dragonfly 2.2.1** with native `io_uring`).
 
 - **Machine:** AMD Ryzen 9 9950X (16 cores / 32 threads), Linux x86_64
 - **Rust toolchain:** `rustc` release profile (`target/release/ember-server`, `target/release/ember-cli` built from `29e76d3f`)
@@ -24,43 +24,31 @@ Local tracking file on branch `exp/pith-rewrite` comparing Rust Ember (`main` @ 
 | `tests/integration` | 15,366 | End-to-end integration test suite |
 | **Total Rust** | **128,146** | (`crates/*/src/**/*.rs` + `tests/integration/**/*.rs`) |
 
-### Phase 1 Apples-to-Apples Subsystem Comparison (Core RESP3 + Sharded String KV Server)
-
-| Subsystem | Rust Files | Rust LOC | Pith File(s) | Pith LOC | Reduction |
-|---|---|---:|---|---:|---:|
-| Hash slots & shard hash | `slots.rs` + `engine.rs::shard_index` | 148 | `pith/slots.pith` | 129 | 1.15× |
-| RESP3 parse + serialize + types | `parse.rs` + `serialize.rs` + `types.rs` + `error.rs` | 1,547 | `pith/resp.pith` | 479 | 3.23× |
-| Core command enum + parse | `command/{mod,parse/mod,parse/strings,parse/keys,parse/server}.rs` | 2,643 | `pith/command.pith` | 361 | 7.32× |
-| Keyspace (String + TTL + Memory + Expiry) | `time.rs` + `memory.rs` + `expiry.rs` + `keyspace/{mod,string,ttl,keys}.rs` | 4,465 | `pith/keyspace.pith` | 719 | 6.21× |
-| Sharded engine & routing | `engine.rs` + `shard/mod.rs` + `connection/{route,dispatch,response}.rs` | 4,771 | `pith/engine.pith` | 398 | 11.99× |
-| TCP server + connection loop + CLI | `server.rs` + `connection/{mod,execute}.rs` + `main.rs` | 4,941 | `pith/server.pith` + `pith/main.pith` | 522 | 9.47× |
-| **Phase 1 Total** | **26 Rust files** | **18,500** | **7 Pith files (incl. tests & docs)** | **2,608** | **7.09×** |
-
-### Phase 1 + Phase 2 Cumulative Comparison (94 Commands, All 6 Core Data Types)
+### Phase 1 + Phase 2 Cumulative Comparison (94 Commands, All 6 Core Data Types + Compact Listpack/BlockList Encodings)
 
 | Subsystem | Rust Equivalent Files | Rust LOC | Pith File(s) | Pith LOC | Reduction |
 |---|---|---:|---|---:|---:|
 | Hash slots & shard hash | `slots.rs` + `engine.rs::shard_index` | 148 | `pith/slots.pith` | 129 | 1.15× |
 | Glob matcher | `glob.rs` | 201 | `pith/glob.pith` | 116 | 1.73× |
 | RESP3 parse + serialize + types | `parse.rs` + `serialize.rs` + `types.rs` + `error.rs` | 1,547 | `pith/resp.pith` | 479 | 3.23× |
-| Data structures (`List`/`Hash`/`Set`/`ZSet`/`HLL`/`Bitmap`) | `types/{block_list,list,hash,set,sorted_set,hyperloglog}.rs` + `keyspace/bitmap.rs` | 4,995 | `pith/{list_val,hash_val,set_val,zset,hll,bitmap}.pith` | 1,562 | 3.20× |
+| Data structures (`List`/`Hash`/`Set`/`ZSet`/`HLL`/`Bitmap`) | `types/{block_list,list,hash,set,sorted_set,hyperloglog}.rs` + `keyspace/bitmap.rs` | 4,995 | `pith/{list_val,hash_val,set_val,zset,hll,bitmap}.pith` | 2,550 | 1.96× |
 | Command AST + parsers (94 cmds) | `command/{mod,parse/{mod,strings,keys,server,lists,hashes,sets,sorted_sets,hyperloglog}}.rs` | 3,320 | `pith/command.pith` | 1,079 | 3.08× |
-| Keyspace (all 6 types + TTL + memory + LRU + scan) | `time.rs` + `memory.rs` + `expiry.rs` + `keyspace/{mod,string,ttl,keys,list,hash,set,zset,hyperloglog,scan}.rs` | 9,967 | `pith/keyspace.pith` | 1,994 | 5.00× |
-| Sharded engine & cross-shard exec | `engine.rs` + `shard/mod.rs` + `connection/{route,dispatch,response}.rs` + `connection/exec/{mod,strings,lists,sets,sorted_sets,hyperloglog,keyspace,server}.rs` | 6,945 | `pith/engine.pith` | 1,338 | 5.19× |
-| TCP server + connection loop + CLI | `server.rs` + `connection/{mod,execute}.rs` + `main.rs` | 4,941 | `pith/server.pith` + `pith/main.pith` | 525 | 9.41× |
-| **Phase 1 + 2 Total (src)** | **53 Rust files** | **32,064** | **14 Pith files (incl. inline tests & docs)** | **7,222** | **4.44×** |
-| **With Rust unit test files** | + `keyspace/tests.rs` + `command/tests.rs` | **38,551** | **14 Pith files (tests inline)** | **7,222** | **5.34×** |
+| Keyspace (all 6 types + listpacks + TTL + memory + LRU + scan) | `time.rs` + `memory.rs` + `expiry.rs` + `keyspace/{mod,string,ttl,keys,list,hash,set,zset,hyperloglog,scan}.rs` | 9,967 | `pith/keyspace.pith` | 2,837 | 3.51× |
+| Sharded engine & cross-shard exec | `engine.rs` + `shard/mod.rs` + `connection/{route,dispatch,response}.rs` + `connection/exec/{mod,strings,lists,sets,sorted_sets,hyperloglog,keyspace,server}.rs` | 6,945 | `pith/engine.pith` | 1,374 | 5.05× |
+| TCP server + connection loop + wire fast paths + CLI | `server.rs` + `connection/{mod,execute}.rs` + `main.rs` | 4,941 | `pith/server.pith` + `pith/main.pith` | 643 | 7.68× |
+| **Phase 1 + 2 Total (src)** | **53 Rust files** | **32,064** | **14 Pith files (incl. inline tests & docs)** | **9,207** | **3.48×** |
+| **With Rust unit test files** | + `keyspace/tests.rs` + `command/tests.rs` | **38,551** | **14 Pith files (tests inline)** | **9,207** | **4.19×** |
 
-*(Additional file: `pith/bench_micro.pith` = 123 lines.)*
+*(Additional file: `pith/bench_micro.pith` = 123 lines. Phase 1 alone was 2,608 LOC vs 18,500 Rust LOC = 7.09× smaller; initial Phase 2 before compact listpack/BlockList optimization was 7,222 LOC.)*
 
 ---
 
 ## 2. Build & Binary Metrics
 
-| Metric | Rust `ember-server` (`--release`) | Pith Phase 1 (`--release`) | Pith Phase 2 (`--release`, 94 cmds) | Delta (P2 vs Rust) |
+| Metric | Rust `ember-server` (`--release`) | Pith Phase 1 (`--release`) | Pith Phase 2 (`--release`, 94 cmds + listpacks) | Delta (P2 vs Rust) |
 |---|---:|---:|---:|---:|
-| Release build time | 41.38 s | 0.74 s | **0.99 s** | **41.8× faster** |
-| Release binary size | 8.7 MB | 1.2 MB | **2.3 MB** | **3.78× smaller** |
+| Release build time | 41.38 s | 0.74 s | **1.21 s** | **34.2× faster** |
+| Release binary size | 8.7 MB | 1.2 MB | **2.4 MB** | **3.63× smaller** |
 
 ---
 
@@ -76,71 +64,97 @@ Measured with `PITH_CPU=native pith build --release pith/bench_micro.pith`, comp
 | `resp3_serialize/simple_ok` | 2.65 ns | **1.84 ns** | **1.44× faster** |
 | `resp3_serialize/bulk_64B` | 8.25 ns | **4.06 ns** | **2.03× faster** |
 | `keyspace_get/64B` | 12.2 ns | 13.33 ns | 0.92× |
-| `keyspace_get_into_resp/64B` *(lookup + RESP3 serialize)* | ~20.5 ns *(12.2 + 8.25)* | **13.11 ns** *(Phase 2, 6 types)* | **1.56× faster** |
+| `keyspace_get_into_resp/64B` *(lookup + RESP3 serialize)* | ~20.5 ns *(12.2 + 8.25)* | **13.11 ns** | **1.56× faster** |
 | `keyspace_set_overwrite/64B` | 20.4 ns | **10.77 ns** *(Phase 2)* / **9.79 ns** *(Phase 1)* | **1.89× faster** |
 
 ---
 
-## 4. End-to-End Throughput & Latency (`ember-cli benchmark`)
+## 4. Steady-State `memtier_benchmark` (vs Redis 7.4.12, Dragonfly 2.2.1 `io_uring`, Rust Ember v0.4.10)
 
-Measured sequentially (one server at a time) on `127.0.0.1:16379` using `./target/release/ember-cli benchmark -c 50 -d 64 --keyspace 100000 -t set,get` (`300k` ops at `P=1`, `600k` at `P=4`, `1.5M` at `P=16`, `2.0M` at `P=64`/`P=256`; verified `200,000/200,000` `keyspace_hits` and `0` misses).
+4 threads × 12 clients = 48 connections, 5s steady-state per workload, key range `1..1,000,000` (`redislabs/memtier_benchmark:latest`). Competitor rows are taken verbatim from `bench/README.md` (same Ryzen 9 9950X host); Pith Phase 2 (`--shards 16`) was run with the identical container and flags (100% hit rate across all GET/Mixed runs):
 
-### Default Shards (`--shards 16`, matching 16-core Ryzen 9 9950X)
-
-| Workload | Rust `ember-server` (`--shards 16`) | Pith `ember` (`--shards 16`) | Speedup |
-|---|---:|---:|---:|
-| `P=1` SET | 743k rps (`p50 53µs`, `p99 197µs`) | **987k rps** (`p50 42µs`, `p99 129µs`) | **1.33×** |
-| `P=1` GET | 790k rps (`p50 50µs`, `p99 149µs`) | **855k rps** (`p50 42µs`, `p99 117µs`) | **1.08×** |
-| `P=4` SET | **2.94M rps** (`p50 12µs`, `p99 31µs`) | 2.61M rps (`p50 13µs`, `p99 40µs`) | 0.89× |
-| `P=4` GET | 3.14M rps (`p50 12µs`, `p99 27µs`) | **3.34M rps** (`p50 11µs`, `p99 42µs`) | **1.06×** |
-| `P=16` SET | 5.27M rps (`p50 5µs`, `p99 15µs`) | **6.84M rps** (`p50 4µs`, `p99 16µs`) | **1.30×** |
-| `P=16` GET | 5.25M rps (`p50 5µs`, `p99 14µs`) | **7.34M rps** (`p50 4µs`, `p99 15µs`) | **1.40×** |
-| `P=64` SET | 6.95M rps (`p50 4µs`, `p99 13µs`) | **10.94M rps** (`p50 2µs`, `p99 9µs`) | **1.57×** |
-| `P=64` GET | 7.58M rps (`p50 3µs`, `p99 10µs`) | **11.43M rps** (`p50 2µs`, `p99 9µs`) | **1.51×** |
-| `P=256` SET | 7.25M rps (`p50 4µs`, `p99 9µs`) | **12.41M rps** (`p50 2µs`, `p99 7µs`) | **1.71×** |
-| `P=256` GET | 7.53M rps (`p50 3µs`, `p99 18µs`) | **13.24M rps** (`p50 2µs`, `p99 6µs`) | **1.76×** |
-
-### Peak-Tuned Shards (Rust Peak `--shards 8` vs Pith Peak `--shards 64`)
-
-Rust's actor-per-shard model peaks at `--shards 8` and degrades at `--shards 64` (`3.31M SET / 2.52M GET` at `P=256`) due to cross-thread channel wakeup overhead. Pith's compile-time-guarded striped mutexes (`Shard.mu`) have zero actor-thread wakeup cost and scale cleanly to `--shards 64`:
-
-| Workload | Rust Peak (`--shards 8`) | Pith Peak (`--shards 64`) | Peak Ratio |
-|---|---:|---:|---:|
-| `P=1` SET / GET | **1.00M** / **915k** (`p99 90µs / 89µs`) | 869k / 792k *(987k / 855k at 16sh)* | 0.98× / 0.93× |
-| `P=16` SET / GET | 6.69M / 5.65M (`p99 12µs / 15µs`) | **7.03M** / **7.12M** (`p99 13µs / 14µs`) | **1.05× / 1.26×** |
-| `P=64` SET / GET | 7.86M / 9.99M (`p99 8µs / 7µs`) | **13.13M** / **14.37M** (`p50 1µs`, `p99 10µs / 8µs`) | **1.67× / 1.44×** |
-| `P=256` SET / GET | *(7.25M / 7.53M at 16sh)* | **16.96M** / **18.43M** (`p50 1µs`, `p99 5µs / 5µs`) | **2.34× / 2.45×** |
-
-### Phase 2 Regression Check (`--shards 16`, all 6 data types & `WRONGTYPE` active)
-
-| Workload (`50c, 64B`) | Rust `ember-server` (`--shards 16`) | Pith Phase 2 (`--shards 16`) | Speedup |
-|---|---:|---:|---:|
-| `P=16` SET / GET | 5.27M / 5.25M rps | **7.57M** / **6.40M** rps | **1.44× / 1.22×** |
-| `P=64` SET / GET | 6.95M / 7.58M rps | **11.15M** / **11.37M** rps (`p50 2–3µs`, `p99 8–9µs`) | **1.60× / 1.50×** |
-| `P=256` SET / GET | 7.25M / 7.53M rps | **12.48M** / **12.56M** rps (`p50 2µs`, `p99 6–7µs`) | **1.72× / 1.67×** |
-
----
-
-## 5. Memory Footprint (`VmRSS`)
-
-Measured via `/proc/$PID/status` (`VmRSS`) on `--shards 16` after pre-populating **100,000 unique × 64B keys** (`DBSIZE = 100000`) with a single client:
-
-| Workload | Rust `ember-server` (`jemalloc`) | Pith Phase 1 (`glibc`) | Pith Phase 2 (all 6 types) | Delta (P2 vs Rust) |
+| Workload | Redis 7.4.12 (ops/s · p99) | Dragonfly 2.2.1 `io_uring` (ops/s · p99) | Rust Ember v0.4.10 (ops/s · p99) | **Pith Phase 2 `16sh` (ops/s · p99)** |
 |---|---:|---:|---:|---:|
-| Idle startup `VmRSS` | 15,512 KiB (15.1 MiB) | 4,732 KiB (4.6 MiB) | **8,364 KiB (8.2 MiB)** | **1.85× less idle RAM** |
-| Loaded `VmRSS` (100k × 64B keys) | 40,124 KiB (39.2 MiB) | 29,444 KiB (28.8 MiB) | **34,644 KiB (33.8 MiB)** | **13.7% less total RAM** |
-| Net delta for 100k keys (B/key) | 24,612 KiB (252 B/key) | 24,712 KiB (253 B/key) | 26,280 KiB (269 B/key) | +17 B/key *(2 extra words on `KvEntry` for `ValueKind` + `Collection?`)* |
+| `SET` (64B, P=16) | 2,631,339 · 0.46ms | 3,514,452 · 0.56ms | 3,858,329 · 0.48ms | **7,076,313 · 0.20ms** |
+| `GET` (64B, P=16) | 3,070,734 · 0.37ms | 3,872,402 · 0.50ms | 4,142,475 · 0.45ms | **7,596,249 · 0.20ms** |
+| `Mixed 1:10` (64B, P=16) | 2,835,394 · 0.39ms | 3,800,631 · 0.52ms | 4,092,826 · 0.45ms | **7,479,273 · 0.22ms** |
+| `Mixed 1:1` (64B, P=16) | 2,846,707 · 0.38ms | 3,420,445 · 0.88ms | 4,029,994 · 0.46ms | **7,248,409 · 0.20ms** |
+| `SET` (1KB, P=16) | 1,991,063 · 0.53ms | 2,350,309 · 1.01ms | 2,465,345 · 0.97ms | **4,393,093 · 0.31ms** |
+| `GET` (1KB, P=16) | 2,136,708 · 0.61ms | 2,590,597 · 0.90ms | 2,947,076 · 0.70ms | **4,539,297 · 0.31ms** |
+| `SET` (64B, P=1) | 514,594 · 0.18ms | 616,512 · 0.73ms | 689,381 · 0.62ms | **948,451 · 0.10ms** |
+| `GET` (64B, P=1) | 525,678 · 0.18ms | 624,000 · 0.73ms | 695,847 · 0.62ms | **878,963 · 0.10ms** |
 
 ---
 
-## 6. Safety & Verification Checklist
+## 5. End-to-End Throughput (`ember-cli benchmark`, 50 clients)
+
+### Pipeline Depth Sweep (`64B, 50c`)
+
+| Pipeline | Redis 7.4.12 (SET / GET) | Dragonfly 2.2.1 `io_uring` (SET / GET) | Rust Ember `32sh` (`16sh`) | Pith Phase 2 `16sh` | **Pith Phase 2 `64sh`** |
+|---|---:|---:|---:|---:|---:|
+| `P=1` | 499k / 517k | 727k / 743k | 869k / 879k (`743k / 790k`) | **987k** / 855k | 869k / 792k |
+| `P=4` | 1.36M / 1.41M | 2.03M / 2.16M | 2.44M / 2.52M (`2.94M / 3.14M`) | 2.61M / **3.34M** | — |
+| `P=16` | 2.21M / 2.43M | 4.26M / 4.88M | 4.72M / 4.97M (`5.27M / 5.25M`) | **7.53M / 7.69M** | **8.04M / 8.40M** |
+| `P=64` | 2.78M / 3.10M | 7.74M / 8.83M | 6.71M / 6.13M (`6.95M / 7.58M`) | 11.15M / 11.37M | **13.13M / 14.37M** |
+| `P=256` | 2.82M / 3.36M | 12.03M / 14.36M | 1.96M / 3.32M (`7.25M / 7.53M`) | 12.48M / 12.56M | **16.96M / 18.43M** |
+
+### Data Types (`64B, P=16, 1M req, 50c`)
+
+| Command | Redis 7.4.12 | Dragonfly 2.2.1 | Rust Ember | Pith Initial P2 (`16sh`) | **Pith Optimized P2 (`16sh`)** | **Pith Optimized P2 (`64sh`)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `SET` | 2,213,924 | 4,261,168 | 4,719,379 | 6,968,361 | **7,530,571** | **8,042,840** |
+| `GET` | 2,426,409 | 4,877,052 | 4,973,962 | 7,635,977 | **7,690,721** | **8,402,169** |
+| `LPUSH` | 1,225,017 | 4,501,339 | 4,695,745 | 4,120,418 | **5,542,548** | **5,887,499** |
+| `SADD` | 1,659,411 | 4,548,111 | 4,581,582 | 3,394,637 | **6,430,425** | **7,856,295** |
+| `ZADD` | 637,403 | 4,220,970 | 4,104,059 | 2,041,232 | **4,854,221** | **5,285,959** |
+| `HSET` | 1,770,383 | 4,673,647 | 4,478,821 | 3,866,234 | **6,216,204** | **7,946,056** |
+| `HGET` | 1,984,363 | 4,561,381 | 4,699,263 | 4,392,796 | **7,302,115** | **7,158,522** |
+
+### Payload Sizes & Eviction (`P=16, 50c`, `--shards 16`)
+
+| Workload | Redis 7.4.12 | Dragonfly 2.2.1 | Rust Ember (`bench/README.md`) | **Pith Optimized P2 (`16sh`)** |
+|---|---:|---:|---:|---:|
+| `3B` SET / GET | 2.42M / 2.79M | 4.68M / 4.90M | 4.74M / 5.06M | **8.43M / 8.71M** |
+| `256B` SET / GET | — | — | 4.72M / 4.47M | **7.63M / 7.07M** |
+| `1KB` SET / GET | 1.23M / 1.29M | 3.39M / 3.89M | 3.14M / 4.26M | **5.30M / 5.53M** |
+| `4KB` SET / GET | — | — | 1.31M / **2.59M** | **1.92M** / 2.42M |
+| `16KB` SET / GET | — | — | **390k / 832k** | 331k / 564k *(copy-on-slice `Bytes`)* |
+| `64KB` SET / GET | — | — | **81.3k / 98.8k** | 64.9k / 93.9k *(copy-on-slice `Bytes`)* |
+| `32MB allkeys-lru` (`256B, P=16`) | — | — | **4.65M** / 4.88M | 4.02M / **7.14M** |
+| `32MB allkeys-lru` (`256B, P=1`) | — | — | **874k** SET | 792k SET |
+
+---
+
+## 6. Memory Footprint (`INFO used_memory` & True OS `VmRSS`)
+
+Measured identically on `--shards 16` after pre-populating **100,000 items** per type (`64B` strings, `5-field` hashes, `100k-member` single sorted set):
+
+| Data Type (100k items) | Redis 7.4.12 (`INFO`) | Rust Ember (`INFO` / **OS `VmRSS`**) | Pith Initial P2 (`INFO` / **OS `VmRSS`**) | **Pith Optimized P2 (`INFO` / OS `VmRSS`)** | Total RSS (`Pith` vs `Rust`) |
+|---|---:|---:|---:|---:|---|
+| **String (64B)** | **157 B/key** | 193 B / 274 B *(40.6 MiB)* | 169 B / 283 B *(31.2 MiB)* | **249 B / 283 B *(31.4 MiB)*** | **22.7% less total RAM** |
+| **Hash (5 fields)** | **147 B/key** | 236 B / 388 B *(52.5 MiB)* | 540 B / 2,183 B *(213.1 MiB)* | **268 B / 295 B *(33.0 MiB)*** | **37.1% less total RAM** *(7.4× improvement)* |
+| **Sorted Set (100k)** | **97 B/member** | 140 B / 142 B *(29.0 MiB)* | 124 B / 526 B *(55.0 MiB)* | **156 B / 167 B *(20.8 MiB)*** | **28.3% less total RAM** *(3.2× improvement)* |
+
+---
+
+## 7. Honest Apples-to-Apples Caveats
+
+- **Feature asymmetry:** Pith Phase 2 (94 commands) does not yet carry per-request overhead for ACLs, `MULTI`/`EXEC`, AOF persistence append hooks, replication streaming, cluster slot ownership checks, `SLOWLOG`/`MONITOR`/keyspace notifications, or Prometheus metrics (Phases 3–6). Expect ~5–15% hot-path narrowing as those subsystems land.
+- **Unbuilt subsystems:** Persistence + AES-256-GCM AOF (Phase 3), Transactions/PubSub/TLS/ACLs (Phase 4), Replication/Cluster Raft/SWIM (Phase 5), Vector HNSW vs ChromaDB/pgvector/Qdrant + gRPC/Protobuf (Phase 6).
+- **Remaining Pith language/runtime gaps** (logged in `pith/personal/language-limitations.md`):
+  - `16KB`–`64KB` payloads trail Rust due to copy-on-slice `Bytes` and allocating `tcp_read_bytes` (`#9`, `#21`).
+  - Heavy `allkeys-lru` write eviction (`4.02M` vs `4.65M`) and promoted large-collection `HSCAN`/`HRANDFIELD`/`SSCAN`/`SRANDMEMBER` lack O(1) random-slot/cursor APIs on Pith's `Map` (`#7`, `#25`).
+  - `glibc malloc` vs `jemalloc` (`#18`) and inline-map compiler disqualifiers (`#12a`/`#12b`).
+  - `PITH_CHECK_COUNTS=1` emits 1 benign borrow-verifier false positive on `zset$SortedSet.score` (`#23`, confirmed 0 UAF under `PITH_QUARANTINE=1`).
+
+---
+
+## 8. Safety & Verification Checklist
 
 - [x] `pith fmt --check pith/*.pith` — clean (all 15 files)
 - [x] `pith check --json pith/main.pith` — 0 errors
 - [x] `pith lint --json pith/*.pith` — 0 warnings (`E300`–`E312` concurrency, lock-order, and cycle checks clean)
 - [x] `pith doc --check` (all 14 package files) — all `pub` items documented
-- [x] `pith test --json` — 22/22 unit & TCP integration tests pass across all 14 modules
-- [x] `PITH_CHECK_COUNTS=1 pith build` — `877 balanced, 0 unbalanced, 0 undecided`
-- [x] `PITH_QUARANTINE=1` test runs (`zset`, `hll`, `keyspace`, `engine`, `server`) — 0 UAFs
-- [x] `ember-cli` native RESP3 interop verified across all 7 Phase 1 + Phase 2 command families (`Strings/Bitmaps`, `Lists`, `Hashes`, `Sets`, `Sorted Sets`, `HyperLogLog`, `Key Utilities`) + `WRONGTYPE` errors
-- [ ] `PITH_INLINE_MAPS=trace` on `main.pith` — blocked by compiler findings `#12a`/`#12b` logged in `pith/personal/language-limitations.md` (worked around via mutable in-place `KvEntry`, which also beat immutable inline overwrite by 2.6× via single-probe mutation)
+- [x] `pith test --json` across all 14 modules — all unit & TCP integration tests pass (incl. `PITH_QUARANTINE=1`, 0 UAFs)
+- [x] `PITH_CHECK_COUNTS=1 pith build` — `947 balanced, 0 unbalanced, 0 undecided` *(1 benign borrow-verifier false positive on `zset$SortedSet.score`, logged as `#23`)*
+- [x] Live `ember-cli` RESP3 interop verified across compact `listpack` encodings, promotion to `hashtable`/`skiplist` past 32 items, wire fast paths (`LPUSH`/`RPUSH`/`HSET`/`HGET`/`SADD`/`ZADD`), and `WRONGTYPE` enforcement

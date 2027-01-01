@@ -20,8 +20,8 @@ from std.bytes import ByteBuffer
 # Initial socket read size (small for low P=1 allocation overhead, adapts up on pipelines).
 MIN_READ_CHUNK := 16384
 
-# Maximum socket read size when draining large pipelines.
-MAX_READ_CHUNK := 65536
+# Maximum socket read size when draining large pipelines or large bulk payloads (256 KiB).
+MAX_READ_CHUNK := 262144
 
 # Flush pipelined replies early once the output buffer exceeds 1 MiB.
 OUTPUT_FLUSH_BYTES := 1048576
@@ -63,7 +63,8 @@ fn to_upper(b: Int) -> Int:
     return b
 
 # Fast classification of hot commands without allocating a String:
-#   1=GET, 2=SET, 3=DEL, 4=INCR, 5=DECR, 6=PING, 7=DBSIZE, 0=general fallback
+#   1=GET, 2=SET, 3=DEL, 4=INCR, 5=DECR, 6=PING, 7=DBSIZE,
+#   8=LPUSH, 9=RPUSH, 10=HGET, 11=SADD, 12=HSET, 13=ZADD, 0=general fallback
 fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
     clen := e - s
     if clen == 3:
@@ -82,12 +83,32 @@ fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
         b1 := to_upper(bytes.get(buf, s + 1))
         b2 := to_upper(bytes.get(buf, s + 2))
         b3 := to_upper(bytes.get(buf, s + 3))
+        if b0 == 72 and b1 == 71 and b2 == 69 and b3 == 84:
+            return 10
+        if b0 == 72 and b1 == 83 and b2 == 69 and b3 == 84:
+            return 12
+        if b0 == 83 and b1 == 65 and b2 == 68 and b3 == 68:
+            return 11
+        if b0 == 90 and b1 == 65 and b2 == 68 and b3 == 68:
+            return 13
         if b0 == 73 and b1 == 78 and b2 == 67 and b3 == 82:
             return 4
         if b0 == 68 and b1 == 69 and b2 == 67 and b3 == 82:
             return 5
         if b0 == 80 and b1 == 73 and b2 == 78 and b3 == 71:
             return 6
+        return 0
+    if clen == 5:
+        b0 := to_upper(bytes.get(buf, s))
+        b1 := to_upper(bytes.get(buf, s + 1))
+        b2 := to_upper(bytes.get(buf, s + 2))
+        b3 := to_upper(bytes.get(buf, s + 3))
+        b4 := to_upper(bytes.get(buf, s + 4))
+        if b1 == 80 and b2 == 85 and b3 == 83 and b4 == 72:
+            if b0 == 76:
+                return 8
+            if b0 == 82:
+                return 9
         return 0
     if clen == 6:
         b0 := to_upper(bytes.get(buf, s))
@@ -99,6 +120,53 @@ fn classify_fast_cmd(buf: Bytes, s: Int, e: Int) -> Int:
         if b0 == 68 and b1 == 66 and b2 == 83 and b3 == 73 and b4 == 90 and b5 == 69:
             return 7
     return 0
+
+# Fast zero-alloc decimal/integer float parse for common ZADD scores (up to 15 digits).
+# Returns `(true, value)` on success, or `(false, 0.0)` to fall back to the general parser
+# (e.g. scientific notation, inf, flags like NX/XX/GT/LT/CH, or long decimals).
+fn parse_simple_float(buf: Bytes, start: Int, end: Int) -> (Bool, Float):
+    if start >= end or end - start > 18:
+        return (false, 0.0)
+    mut i := start
+    mut neg := false
+    first := bytes.get(buf, i)
+    if first == 45:
+        neg = true
+        i += 1
+    elif first == 43:
+        i += 1
+    if i >= end:
+        return (false, 0.0)
+    mut int_part := 0
+    mut frac_part := 0
+    mut frac_scale := 1.0
+    mut digits := 0
+    mut seen_dot := false
+    while i < end:
+        c := bytes.get(buf, i)
+        if c >= 48 and c <= 57:
+            digits += 1
+            if digits > 15:
+                return (false, 0.0)
+            d := c - 48
+            if not seen_dot:
+                int_part = int_part * 10 + d
+            else:
+                frac_part = frac_part * 10 + d
+                frac_scale = frac_scale * 10.0
+        elif c == 46 and not seen_dot:
+            seen_dot = true
+        else:
+            return (false, 0.0)
+        i += 1
+    if digits == 0:
+        return (false, 0.0)
+    if not seen_dot:
+        return (true, (if neg: 0 - int_part else: int_part).to_float())
+    mut val := int_part.to_float() + frac_part.to_float() / frac_scale
+    if neg:
+        val = 0.0 - val
+    return (true, val)
 
 # Fast non-negative decimal integer parse for RESP length headers; returns -1 if invalid.
 fn scan_small_len(buf: Bytes, start: Int, end: Int, max_val: Int) -> Int:
@@ -134,9 +202,9 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                     return -1
                 break
             argc := scan_small_len(buf, pos + 1, line_end, resp.MAX_ARRAY_ELEMENTS)
-            if argc >= 1 and argc <= 3:
+            if argc >= 1 and argc <= 4:
                 mut cur := line_end + 2
-                mut spans := Array[Int, 6](0)
+                mut spans := Array[Int, 8](0)
                 mut fast_ok := true
                 mut incomplete := false
                 for ai in 0..argc:
@@ -221,6 +289,49 @@ pub fn process_buffer(engine: Engine, buf: Bytes, n: Int, out: ByteBuffer) -> In
                         resp.write_integer(out, engine.dbsize())
                         pos = cur
                         continue
+                    if (kind == 8 or kind == 9) and argc == 3:
+                        val := buf.slice(spans[4], spans[5])
+                        res := engine.lpush_one_range(buf, spans[2], spans[3], val, kind == 8)
+                        if res.is_err:
+                            resp.write_error(out, res.err)
+                        else:
+                            resp.write_integer(out, res.ok)
+                        pos = cur
+                        continue
+                    if kind == 10 and argc == 3:
+                        rc := engine.hget_into(buf, spans[2], spans[3], spans[4], spans[5], out)
+                        if rc == 0:
+                            resp.write_null(out)
+                        elif rc < 0:
+                            resp.write_error(out, ks.WRONGTYPE_ERR)
+                        pos = cur
+                        continue
+                    if kind == 11 and argc == 3:
+                        res := engine.sadd_one_range(buf, spans[2], spans[3], spans[4], spans[5])
+                        if res.is_err:
+                            resp.write_error(out, res.err)
+                        else:
+                            resp.write_integer(out, res.ok)
+                        pos = cur
+                        continue
+                    if kind == 12 and argc == 4:
+                        res := engine.hset_one_range(buf, spans[2], spans[3], spans[4], spans[5], spans[6], spans[7])
+                        if res.is_err:
+                            resp.write_error(out, res.err)
+                        else:
+                            resp.write_integer(out, res.ok)
+                        pos = cur
+                        continue
+                    if kind == 13 and argc == 4:
+                        (ok_f, score) := parse_simple_float(buf, spans[4], spans[5])
+                        if ok_f:
+                            res := engine.zadd_one_range(buf, spans[2], spans[3], score, spans[6], spans[7])
+                            if res.is_err:
+                                resp.write_error(out, res.err)
+                            else:
+                                resp.write_integer(out, res.ok)
+                            pos = cur
+                            continue
 
         # General path: full RESP3 multibulk, inline protocol, and all Phase 1 commands.
         parsed := resp.parse_request_at(buf, pos, n)
@@ -270,9 +381,9 @@ fn serve_client_loop(fd: Int, engine: Engine, read_timeout_ms: Int, write_timeou
         clen := chunk.len()
         if clen == 0:
             return 0
-        # Grow read chunk when a pipeline fills it; drop back down on small P=1 requests.
+        # Grow read chunk when a pipeline or large bulk fills it; drop back down on small P=1 requests.
         if clen == chunk_size and chunk_size < MAX_READ_CHUNK:
-            chunk_size = MAX_READ_CHUNK
+            chunk_size = min(chunk_size * 4, MAX_READ_CHUNK)
         elif clen < MIN_READ_CHUNK / 2 and chunk_size > MIN_READ_CHUNK:
             chunk_size = MIN_READ_CHUNK
 
@@ -284,9 +395,8 @@ fn serve_client_loop(fd: Int, engine: Engine, read_timeout_ms: Int, write_timeou
                 flush_out(fd, out_buf, write_timeout_ms)
                 return 0
             in_buf.write(chunk) catch 0
-            work = in_buf.bytes()
+            work = in_buf.take_bytes()
             wlen = work.len()
-            in_buf.clear()
 
         consumed := process_buffer(engine, work, wlen, out_buf)
         if not flush_out(fd, out_buf, write_timeout_ms):
@@ -355,6 +465,11 @@ test "process_buffer handles pipelined hot path, general commands, partial frame
         "*2\r\n$3\r\nGET\r\n$1\r\na\r\n" +
         "*2\r\n$3\r\nGET\r\n$4\r\nmiss\r\n" +
         "ECHO hi\r\n" +
+        "*3\r\n$5\r\nLPUSH\r\n$1\r\nl\r\n$2\r\nv1\r\n" +
+        "*4\r\n$4\r\nHSET\r\n$1\r\nh\r\n$2\r\nf1\r\n$3\r\nval\r\n" +
+        "*3\r\n$4\r\nHGET\r\n$1\r\nh\r\n$2\r\nf1\r\n" +
+        "*3\r\n$4\r\nSADD\r\n$1\r\ns\r\n$2\r\nm1\r\n" +
+        "*4\r\n$4\r\nZADD\r\n$1\r\nz\r\n$4\r\n1.50\r\n$2\r\nz1\r\n" +
         "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$2\r\nxy\r\n"
     )
     # Feed a truncated prefix first to verify partial-frame handling.
@@ -364,7 +479,10 @@ test "process_buffer handles pipelined hot path, general commands, partial frame
     rest := wire.slice(used1, wire.len())
     used2 := process_buffer(engine, rest, rest.len(), out)
     assert_eq(used2, rest.len())
-    assert_eq(out.string(), "+PONG\r\n+OK\r\n:101\r\n$3\r\n101\r\n_\r\n$2\r\nhi\r\n+OK\r\n")
+    assert_eq(
+        out.string(),
+        "+PONG\r\n+OK\r\n:101\r\n$3\r\n101\r\n_\r\n$2\r\nhi\r\n:1\r\n:1\r\n$3\r\nval\r\n:1\r\n:1\r\n+OK\r\n"
+    )
     out.clear()
     quit_res := process_buffer(engine, bytes.from_string_utf8("QUIT\r\n"), 6, out)
     assert_eq(quit_res, -2)

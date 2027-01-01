@@ -1,27 +1,224 @@
 # Unordered set collection backing Redis Set keys (`SADD`, `SREM`, `SPOP`, etc.).
 #
-# Pairs a dense swap-remove member list with an O(1) index map so membership,
-# insertion, removal, `SPOP`, `SRANDMEMBER`, and `SSCAN` are all O(1) per item.
+# Dual representation:
+# - Small sets (<= 32 members) live in a single flat packed `Bytes` buffer stored
+#   directly on `KvEntry.data` (`ValueKind.CompactSet`):
+#     [count: u16 LE]([member_len: u32 LE][member bytes])*
+#   This avoids per-set struct, Map, List, and per-member Bytes heap allocations.
+# - Larger sets auto-promote to `SetValue` backed by a single `Map[Bytes, Int]`.
 
 import glob as glob
+import hash_val as hv
 import std.bytes as bytes
 import std.rand as rand
 
-# Per-member overhead estimate for a Set entry.
-pub SET_MEMBER_OVERHEAD := 48
+# Maximum member count kept in compact packed encoding before promoting to `SetValue`.
+pub SET_COMPACT_MAX_MEMBERS := 32
 
-# Base memory overhead for a SetValue.
-pub SET_BASE_OVERHEAD := 64
+# Maximum member length encodable in the 4-byte compact length header.
+pub SET_COMPACT_MAX_MEMBER_LEN := 2147483647
 
-# Redis Set data structure.
+# Per-member overhead estimate for a promoted set entry (calibrated to OS VmRSS).
+pub SET_MEMBER_OVERHEAD := 96
+
+# Base memory overhead for a promoted `SetValue`.
+pub SET_BASE_OVERHEAD := 320
+
+# Number of members stored in a compact packed set buffer.
+pub fn packed_len(buf: Bytes) -> Int:
+    if buf.len() < 2:
+        return 0
+    return bytes.read_word(buf, 0, 2)
+
+# Locate `mbuf[ms..me]` inside packed set `buf`, returning `(entry_start, entry_end)` or `(-1, -1)`.
+pub fn packed_find(buf: Bytes, mbuf: Bytes, ms: Int, me: Int) -> (Int, Int):
+    blen := buf.len()
+    if blen < 2:
+        return (-1, -1)
+    want := me - ms
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 4 > blen:
+            return (-1, -1)
+        mlen := bytes.read_word(buf, pos, 4)
+        m_start := pos + 4
+        m_end := m_start + mlen
+        if m_end > blen:
+            return (-1, -1)
+        if mlen == want and hv.range_eq(buf, m_start, mbuf, ms, mlen):
+            return (pos, m_end)
+        pos = m_end
+    return (-1, -1)
+
+# Return true when `member` is present in packed set `buf`.
+pub fn packed_contains(buf: Bytes, member: Bytes) -> Bool:
+    (es, _) := packed_find(buf, member, 0, member.len())
+    return es >= 0
+
+# Create a 1-member packed set from wire span `mbuf[ms..me]`.
+pub fn packed_new_one(mbuf: Bytes, ms: Int, me: Int) -> Bytes:
+    mlen := me - ms
+    out := bytes.buffer_with_capacity(6 + mlen)
+    out.write_word(1, 2)
+    out.write_word(mlen, 4)
+    if mlen > 0:
+        out.write_range(mbuf, ms, mlen)
+    return out.take_bytes()
+
+# Add `mbuf[ms..me]` to packed set `buf`.
+# Returns `(new_buf, status)`:
+#   1  = newly added in compact form
+#   0  = already present
+#   -1 = needs promotion to `SetValue`
+pub fn packed_add_range(buf: Bytes, mbuf: Bytes, ms: Int, me: Int) -> (Bytes, Int):
+    mlen := me - ms
+    if mlen > SET_COMPACT_MAX_MEMBER_LEN:
+        return (buf, -1)
+    blen := buf.len()
+    if blen < 2:
+        return (packed_new_one(mbuf, ms, me), 1)
+    (es, _) := packed_find(buf, mbuf, ms, me)
+    if es >= 0:
+        return (buf, 0)
+    count := bytes.read_word(buf, 0, 2)
+    if count >= SET_COMPACT_MAX_MEMBERS:
+        return (buf, -1)
+    out := bytes.buffer_with_capacity(blen + 4 + mlen)
+    out.write_word(count + 1, 2)
+    if blen > 2:
+        out.write_range(buf, 2, blen - 2)
+    out.write_word(mlen, 4)
+    if mlen > 0:
+        out.write_range(mbuf, ms, mlen)
+    return (out.take_bytes(), 1)
+
+# Remove `member` from packed set `buf`. Returns `(new_buf, removed)`.
+pub fn packed_remove(buf: Bytes, member: Bytes) -> (Bytes, Bool):
+    blen := buf.len()
+    if blen < 2:
+        return (buf, false)
+    (es, ee) := packed_find(buf, member, 0, member.len())
+    if es < 0:
+        return (buf, false)
+    count := bytes.read_word(buf, 0, 2)
+    if count <= 1:
+        return (bytes.empty(), true)
+    out := bytes.buffer_with_capacity(blen - (ee - es))
+    out.write_word(count - 1, 2)
+    if es > 2:
+        out.write_range(buf, 2, es - 2)
+    if ee < blen:
+        out.write_range(buf, ee, blen - ee)
+    return (out.take_bytes(), true)
+
+# Return all members stored in packed set `buf`.
+pub fn packed_members(buf: Bytes) -> List[Bytes]:
+    mut out: List[Bytes] := []
+    blen := buf.len()
+    if blen < 2:
+        return out
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 4 > blen:
+            break
+        mlen := bytes.read_word(buf, pos, 4)
+        m_start := pos + 4
+        m_end := m_start + mlen
+        if m_end > blen:
+            break
+        out.push(buf.slice(m_start, m_end))
+        pos = m_end
+    return out
+
+# Pop up to `count` random members from packed set `buf`. Returns `(new_buf, popped)`.
+pub fn packed_pop_random(buf: Bytes, count: Int) -> (Bytes, List[Bytes]):
+    if count <= 0 or buf.len() < 2:
+        return (buf, [])
+    mut members := packed_members(buf)
+    mut popped: List[Bytes] := []
+    want := min(count, members.len())
+    for _ in 0..want:
+        idx := rand.int(0, members.len() - 1)
+        m := members[idx]
+        last := members.len() - 1
+        if idx < last:
+            members[idx] = members[last]
+        members.pop()
+        popped.push(m)
+    if members.is_empty():
+        return (bytes.empty(), popped)
+    mut total := 2
+    for m in members:
+        total += 4 + m.len()
+    out := bytes.buffer_with_capacity(total)
+    out.write_word(members.len(), 2)
+    for m in members:
+        out.write_word(m.len(), 4)
+        if m.len() > 0:
+            out.write(m) catch 0
+    return (out.take_bytes(), popped)
+
+# Sample random members from packed set `buf`.
+pub fn packed_rand_members(buf: Bytes, count: Int) -> List[Bytes]:
+    return sample_members(packed_members(buf), count)
+
+# Cursor-based SSCAN over a compact packed set.
+pub fn packed_scan(buf: Bytes, cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+    return scan_members(packed_members(buf), cursor, count, pattern)
+
+# Promote a compact packed set into a full `SetValue`.
+pub fn packed_to_set(buf: Bytes) -> SetValue:
+    s := new_set()
+    for m in packed_members(buf):
+        s.add(m)
+    return s
+
+fn sample_members(members: List[Bytes], count: Int) -> List[Bytes]:
+    n := members.len()
+    if n == 0 or count == 0:
+        return []
+    mut out: List[Bytes] := []
+    if count < 0:
+        reps := 0 - count
+        for _ in 0..reps:
+            out.push(members[rand.int(0, n - 1)])
+        return out
+    want := min(count, n)
+    if want == n:
+        return members.copy()
+    mut picked: Set[Int] := {}
+    while out.len() < want:
+        idx := rand.int(0, n - 1)
+        if not picked.contains(idx):
+            picked.add(idx)
+            out.push(members[idx])
+    return out
+
+fn scan_members(members: List[Bytes], cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+    target := if count <= 0: 10 else: count
+    n := members.len()
+    mut pos := if cursor <= 0 or cursor > n: n else: cursor
+    mut out: List[Bytes] := []
+    while pos > 0 and out.len() < target:
+        pos -= 1
+        m := members[pos]
+        mut ok := true
+        if let pat = pattern:
+            ok = glob.glob_match(pat, m)
+        if ok:
+            out.push(m)
+    return (pos, out)
+
+# Promoted Redis Set data structure backed by a single `Map[Bytes, Int]`.
 pub struct SetValue:
-    members: List[Bytes]
-    pos: Map[Bytes, Int]
+    members: Map[Bytes, Int]
     mut payload_bytes: Int
 
-# Create a new empty `SetValue`.
+# Create a new empty promoted `SetValue`.
 pub fn new_set() -> SetValue:
-    return SetValue(members: [], pos: {}, payload_bytes: 0)
+    return SetValue(members: {}, payload_bytes: 0)
 
 impl SetValue:
     # Number of members in the set.
@@ -38,92 +235,81 @@ impl SetValue:
 
     # Add `member`. Returns true if it was newly inserted.
     pub fn add(member: Bytes) -> Bool:
-        if self.pos.contains_key(member):
+        if self.members.contains_key(member):
             return false
-        idx := self.members.len()
-        self.members.push(member)
-        self.pos[member] = idx
+        self.members[member] = 1
         self.payload_bytes += member.len()
         return true
 
+    # Zero-slice membership check for `mbuf[ms..me]`.
+    pub fn contains_range(mbuf: Bytes, ms: Int, me: Int) -> Bool:
+        return self.members.contains_key(mbuf.slice(ms, me))
+
     # Remove `member`. Returns true if it existed.
     pub fn remove(member: Bytes) -> Bool:
-        if let idx = self.pos.pop(member):
-            last := self.members.len() - 1
-            if idx < last:
-                moved := self.members[last]
-                self.members[idx] = moved
-                self.pos[moved] = idx
-            self.members.pop()
+        if self.members.pop(member) != none:
             self.payload_bytes -= member.len()
             return true
         return false
 
     # Return true if `member` is present in the set.
     pub fn contains(member: Bytes) -> Bool:
-        return self.pos.contains_key(member)
+        return self.members.contains_key(member)
 
     # Return a copy of all members.
     pub fn all_members() -> List[Bytes]:
-        return self.members.copy()
+        return self.members.keys()
 
     # Pop up to `count` random members from the set.
     pub fn pop_random(count: Int) -> List[Bytes]:
-        mut out: List[Bytes] := []
         if count <= 0 or self.members.is_empty():
-            return out
-        want := min(count, self.members.len())
-        for _ in 0..want:
-            idx := rand.int(0, self.members.len() - 1)
-            m := self.members[idx]
+            return []
+        picked := self.rand_members(count)
+        for m in picked:
             self.remove(m)
-            out.push(m)
-        return out
+        return picked
 
     # Sample random members (`count > 0` distinct, `count < 0` with replacement).
     pub fn rand_members(count: Int) -> List[Bytes]:
-        n := self.members.len()
-        if n == 0 or count == 0:
-            return []
-        mut out: List[Bytes] := []
-        if count < 0:
-            reps := 0 - count
-            for _ in 0..reps:
-                out.push(self.members[rand.int(0, n - 1)])
-            return out
-        want := min(count, n)
-        if want == n:
-            return self.members.copy()
-        mut picked: Set[Int] := {}
-        while out.len() < want:
-            idx := rand.int(0, n - 1)
-            if not picked.contains(idx):
-                picked.add(idx)
-                out.push(self.members[idx])
-        return out
+        return sample_members(self.members.keys(), count)
 
     # Cursor-based SSCAN returning `(next_cursor, members)`.
     pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
-        target := if count <= 0: 10 else: count
-        n := self.members.len()
-        mut pos := if cursor <= 0 or cursor > n: n else: cursor
-        mut out: List[Bytes] := []
-        while pos > 0 and out.len() < target:
-            pos -= 1
-            m := self.members[pos]
-            mut ok := true
-            if let pat = pattern:
-                ok = glob.glob_match(pat, m)
-            if ok:
-                out.push(m)
-        return (pos, out)
+        return scan_members(self.members.keys(), cursor, count, pattern)
 
     # Deep-copy this set (for COPY command).
     pub fn clone() -> SetValue:
         copy := new_set()
-        for m in self.members:
+        for m, _ in self.members:
             copy.add(m)
         return copy
+
+test "packed set supports add, dedup, remove, pop_random, scan, and promotion":
+    a := bytes.from_string_utf8("a")
+    b := bytes.from_string_utf8("b")
+    c := bytes.from_string_utf8("c")
+    mut p := packed_new_one(a, 0, a.len())
+    assert_eq(packed_len(p), 1)
+    (p1, s1) := packed_add_range(p, a, 0, a.len())
+    assert_eq(s1, 0)
+    (p2, s2) := packed_add_range(p1, b, 0, b.len())
+    assert_eq(s2, 1)
+    (p3, s3) := packed_add_range(p2, c, 0, c.len())
+    assert_eq(s3, 1)
+    p = p3
+    assert_eq(packed_len(p), 3)
+    assert(packed_contains(p, b))
+    (cur, batch) := packed_scan(p, 0, 10, bytes.from_string_utf8("[ab]"))
+    assert_eq(cur, 0)
+    assert_eq(batch.len(), 2)
+    promoted := packed_to_set(p)
+    assert_eq(promoted.len(), 3)
+    (p4, popped) := packed_pop_random(p, 2)
+    assert_eq(popped.len(), 2)
+    assert_eq(packed_len(p4), 1)
+    (p5, rem) := packed_remove(p4, packed_members(p4)[0])
+    assert(rem)
+    assert(p5.is_empty())
 
 test "set supports add, rem, membership, pop_random, rand_members, and scan":
     s := new_set()
