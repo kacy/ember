@@ -120,7 +120,7 @@ cd ember
 make release
 ```
 
-This compiles both `./bin/ember-server` and `./bin/ember-cli` in about 5 to 8 seconds with LLVM optimizations (`PITH_CPU=native` by default; pass `PITH_CPU=generic` for portable binaries).
+This compiles both `./bin/ember-server` and `./bin/ember-cli` in about 5 to 8 seconds with LLVM optimizations (`PITH_CPU=native` by default; pass `PITH_CPU=baseline` for portable binaries). Release builds require LLVM 19+ (`clang-19` / `llvm-19` on Debian/Ubuntu, `brew install llvm` on Apple silicon).
 
 ## Quickstart
 

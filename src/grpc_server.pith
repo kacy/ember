@@ -7,6 +7,7 @@
 # and `SlowLog` used by RESP3.
 
 import acl as acl
+import bitmap as bitmap
 import cluster as cluster
 import command as command
 import engine as eng
@@ -19,8 +20,10 @@ import server_cmds as scmds
 import std.bytes as bytes
 import std.net.grpc as grpc
 import std.protobuf as pb
+import std.rand as rand
 import std.time as time
 import vector as vec
+from bitmap import BitOpKind
 from command import Command, SetCondition, SetExpire
 from keyspace import EvictionPolicy
 from pubsub import PubSubEvent
@@ -68,6 +71,8 @@ PR_HSCAN := 31
 PR_ZSCAN := 32
 PR_SSCAN := 33
 PR_TIME := 34
+PR_LMPOP := 35
+PR_ZMPOP := 36
 
 # `ErrorKind` enum values matching `ember.proto`.
 ERR_KIND_WRONG_TYPE := 1
@@ -83,6 +88,14 @@ fn classify_err(msg: String) -> (Int, Int):
         return (grpc.GRPC_FAILED_PRECONDITION, ERR_KIND_WRONG_TYPE)
     if msg.starts_with("OOM"):
         return (grpc.GRPC_RESOURCE_EXHAUSTED, ERR_KIND_OOM)
+    if msg.starts_with("NOAUTH") or msg.starts_with("WRONGPASS"):
+        return (grpc.GRPC_UNAUTHENTICATED, ERR_KIND_INVALID_ARG)
+    if msg.starts_with("NOPERM"):
+        return (grpc.GRPC_PERMISSION_DENIED, ERR_KIND_INVALID_ARG)
+    if msg.starts_with("CLUSTERDOWN") or msg.starts_with("TRYAGAIN") or msg.starts_with("LOADING"):
+        return (grpc.GRPC_UNAVAILABLE, ERR_KIND_INTERNAL)
+    if msg.contains("no such key"):
+        return (grpc.GRPC_NOT_FOUND, ERR_KIND_INVALID_ARG)
     if msg.starts_with("ERR"):
         return (grpc.GRPC_INVALID_ARGUMENT, ERR_KIND_INVALID_ARG)
     return (grpc.GRPC_INTERNAL, ERR_KIND_INTERNAL)
@@ -251,6 +264,26 @@ fn enc_zrange_resp(items: List[(Bytes, Float)]) -> Bytes:
     defer w.free()
     for pair in items:
         w.put_bytes_field(1, enc_score_member(pair.0, pair.1))
+    return w.take_bytes()
+
+fn enc_lmpop_resp(key_opt: Bytes?, elems: List[Bytes]) -> Bytes:
+    w := pb.writer_with_capacity(32 + elems.len() * 16)
+    defer w.free()
+    if let k = key_opt:
+        w.put_bool(1, true)
+        w.put_bytes_field(2, k)
+        for el in elems:
+            w.put_bytes_field(3, el)
+    return w.take_bytes()
+
+fn enc_zmpop_resp(key_opt: Bytes?, items: List[(Bytes, Float)]) -> Bytes:
+    w := pb.writer_with_capacity(32 + items.len() * 24)
+    defer w.free()
+    if let k = key_opt:
+        w.put_bool(1, true)
+        w.put_bytes_field(2, k)
+        for pair in items:
+            w.put_bytes_field(3, enc_score_member(pair.0, pair.1))
     return w.take_bytes()
 
 fn enc_zscan_resp(cursor: Int, items: List[(Bytes, Float)]) -> Bytes:
@@ -1096,6 +1129,13 @@ fn dispatch_key_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byt
                     fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
         (nxt, ks_out) := frame_as_scan_pair(exec_frame(ctx, Command.Scan(cursor, count, pat))!)!
         return (PR_SCAN, enc_scan_resp(nxt, ks_out))
+    if method == "Expiretime" or method == "Pexpiretime":
+        rem := frame_as_int(exec_frame(ctx, Command.PTtl(dec_key1(raw)!))!)!
+        if rem < 0:
+            return (PR_INT, enc_int_resp(rem))
+        abs_ms := time.now() + rem
+        val := if method == "Pexpiretime": abs_ms else: abs_ms / 1000
+        return (PR_INT, enc_int_resp(val))
     return none
 
 fn dispatch_list_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
@@ -1123,9 +1163,115 @@ fn dispatch_list_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, By
         (k, s, e, _) := dec_key_range(raw)!
         exec_frame(ctx, Command.LTrim(k, s, e))!
         return (PR_STATUS, enc_status_resp("OK"))
+    if method == "LInsert":
+        r := pb.reader(raw)
+        mut k := bytes.empty()
+        mut before := false
+        mut pivot := bytes.empty()
+        mut val := bytes.empty()
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                k = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                before = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_LEN:
+                pivot = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 4 and t.wire == pb.WIRE_LEN:
+                val = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.LInsert(k, before, pivot, val))!)!))
     if method == "LRem":
         (k, cnt, v) := dec_key_i64_bytes(raw)!
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.LRem(k, cnt, v))!)!))
+    if method == "LPos":
+        r := pb.reader(raw)
+        mut k := bytes.empty()
+        mut elem := bytes.empty()
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                k = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_LEN:
+                elem = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        fr := exec_frame(ctx, Command.LPos(k, elem, 1, none, 0))!
+        match fr:
+            Frame.Null => return (PR_OPT_INT, enc_opt_int_resp(none))
+            Frame.Integer(n) => return (PR_OPT_INT, enc_opt_int_resp(n))
+            _ => fail grpc_err(grpc.GRPC_INTERNAL, "unexpected LPOS reply")
+    if method == "LMove":
+        r := pb.reader(raw)
+        mut src := bytes.empty()
+        mut dst := bytes.empty()
+        mut src_left := false
+        mut dst_left := false
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                src = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_LEN:
+                dst = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_VARINT:
+                src_left = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 4 and t.wire == pb.WIRE_VARINT:
+                dst_left = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        fr := exec_frame(ctx, Command.LMove(src, dst, src_left, dst_left))!
+        return (PR_GET, enc_get_resp(frame_as_opt_bytes(fr)!))
+    if method == "Lmpop":
+        r := pb.reader(raw)
+        mut keys: List[Bytes] := []
+        mut left := false
+        mut cnt := 1
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                item := r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+                keys.push(item)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                left = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_VARINT:
+                c := r.read_uint32() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+                if c > 0:
+                    cnt = c
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        for k in keys:
+            cmd := if left: Command.LPop(k, cnt) else: Command.RPop(k, cnt)
+            fr := exec_frame(ctx, cmd)!
+            match fr:
+                Frame.Null => continue
+                Frame.Bulk(b) => return (PR_LMPOP, enc_lmpop_resp(k, [b]))
+                Frame.Array(xs) =>
+                    if not xs.is_empty():
+                        return (PR_LMPOP, enc_lmpop_resp(k, frame_as_bytes_list(fr)!))
+                _ => continue
+        return (PR_LMPOP, enc_lmpop_resp(none, []))
     return none
 
 fn dispatch_hash_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
@@ -1177,6 +1323,36 @@ fn dispatch_hash_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, By
         (k, cur, pat, cnt) := dec_key_scan(raw)!
         (nxt, flat) := frame_as_scan_pair(exec_frame(ctx, Command.HScan(k, cur, cnt, pat))!)!
         return (PR_HSCAN, enc_hscan_resp(nxt, flat))
+    if method == "Hrandfield":
+        r := pb.reader(raw)
+        mut k := bytes.empty()
+        mut has_count := false
+        mut cnt := 1
+        mut with_vals := false
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                k = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                has_count = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_VARINT:
+                cnt = r.read_int32() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 4 and t.wire == pb.WIRE_VARINT:
+                with_vals = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        cnt_opt: Int? := if has_count: cnt else: none
+        fr := exec_frame(ctx, Command.HRandField(k, cnt_opt, with_vals))!
+        match fr:
+            Frame.Null => return (PR_ARRAY, enc_array_resp([]))
+            Frame.Bulk(b) => return (PR_ARRAY, enc_array_resp([b]))
+            _ => return (PR_ARRAY, enc_array_resp(frame_as_bytes_list(fr)!))
     return none
 
 fn dispatch_set_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
@@ -1209,6 +1385,56 @@ fn dispatch_set_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byt
         return (PR_KEYS, enc_keys_resp(frame_as_bytes_list(exec_frame(ctx, Command.SInter(dec_keys1(raw)!))!)!))
     if method == "SDiff":
         return (PR_KEYS, enc_keys_resp(frame_as_bytes_list(exec_frame(ctx, Command.SDiff(dec_keys1(raw)!))!)!))
+    if method == "SUnionStore" or method == "SInterStore" or method == "SDiffStore":
+        (dest, ks_l) := dec_key_vals(raw)!
+        cmd := if method == "SUnionStore": Command.SUnion(ks_l) elif method == "SInterStore": Command.SInter(ks_l) else: Command.SDiff(ks_l)
+        members := frame_as_bytes_list(exec_frame(ctx, cmd)!)!
+        exec_frame(ctx, Command.Del([dest]))!
+        if not members.is_empty():
+            exec_frame(ctx, Command.SAdd(dest, members))!
+        return (PR_INT, enc_int_resp(members.len()))
+    if method == "Smove":
+        r := pb.reader(raw)
+        mut src := bytes.empty()
+        mut dst := bytes.empty()
+        mut mem := bytes.empty()
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                src = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_LEN:
+                dst = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_LEN:
+                mem = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.SMove(src, dst, mem))!)! != 0))
+    if method == "Sintercard":
+        r := pb.reader(raw)
+        mut ks_l: List[Bytes] := []
+        mut lim := 0
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                item := r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+                ks_l.push(item)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                lim = r.read_uint64() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        mut n := frame_as_bytes_list(exec_frame(ctx, Command.SInter(ks_l))!)!.len()
+        if lim > 0 and n > lim:
+            n = lim
+        return (PR_INT, enc_int_resp(n))
     if method == "SPop":
         (k, cnt) := dec_key_i64(raw)!
         c := if cnt <= 0: 1 else: cnt
@@ -1222,6 +1448,35 @@ fn dispatch_set_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byt
         (nxt, ms) := frame_as_scan_pair(exec_frame(ctx, Command.SScan(k, cur, cnt, pat))!)!
         return (PR_SSCAN, enc_scan_resp(nxt, ms))
     return none
+
+fn cmp_bytes_lex(a: Bytes, b: Bytes) -> Int:
+    lim := min(a.len(), b.len())
+    for i in 0..lim:
+        ba := bytes.get(a, i)
+        bb := bytes.get(b, i)
+        if ba < bb:
+            return -1
+        if ba > bb:
+            return 1
+    if a.len() < b.len():
+        return -1
+    if a.len() > b.len():
+        return 1
+    return 0
+
+fn sort_scored_pairs(items: List[(Bytes, Float)]):
+    # Insertion sort keeps gRPC multi-key sorted set replies ordered by (score, member).
+    for i in 1..items.len():
+        cur := items[i]
+        mut j := i
+        while j > 0:
+            prev := items[j - 1]
+            if prev.1 > cur.1 or (prev.1 == cur.1 and cmp_bytes_lex(prev.0, cur.0) > 0):
+                items[j] = prev
+                j -= 1
+            else:
+                break
+        items[j] = cur
 
 fn dispatch_zset_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Bytes)?!GrpcError:
     if method == "ZAdd":
@@ -1249,6 +1504,192 @@ fn dispatch_zset_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, By
         (k, s, e, ws) := dec_key_range(raw)!
         fr := exec_frame(ctx, Command.ZRange(k, s, e, method == "ZRevRange", ws))!
         return (PR_ZRANGE, enc_zrange_resp(frame_as_scored_list(fr, ws)!))
+    if method == "ZRangeByScore" or method == "ZRevRangeByScore":
+        rev := method == "ZRevRangeByScore"
+        r := pb.reader(raw)
+        mut k := bytes.empty()
+        mut f2 := if rev: "+inf" else: "-inf"
+        mut f3 := if rev: "-inf" else: "+inf"
+        mut offset := 0
+        mut count := -1
+        mut ws := false
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                k = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_LEN:
+                f2 = r.read_string() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_LEN:
+                f3 = r.read_string() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 4 and t.wire == pb.WIRE_VARINT:
+                offset = r.read_int64() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 5 and t.wire == pb.WIRE_VARINT:
+                count = r.read_int64() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 6 and t.wire == pb.WIRE_VARINT:
+                ws = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        min_b := parse_score_bound_str(if rev: f3 else: f2)!
+        max_b := parse_score_bound_str(if rev: f2 else: f3)!
+        if not rev:
+            fr := exec_frame(ctx, Command.ZRangeByScore(k, min_b, max_b, ws, offset, count))!
+            return (PR_ZRANGE, enc_zrange_resp(frame_as_scored_list(fr, ws)!))
+        fr := exec_frame(ctx, Command.ZRangeByScore(k, min_b, max_b, true, 0, -1))!
+        all_items := frame_as_scored_list(fr, true)!
+        all_items.reverse()
+        mut out_items: List[(Bytes, Float)] := []
+        start_i := if offset > 0: offset else: 0
+        mut i := start_i
+        while i < all_items.len():
+            if count >= 0 and out_items.len() >= count:
+                break
+            pair := all_items[i]
+            out_items.push((pair.0, if ws: pair.1 else: 0.0))
+            i += 1
+        return (PR_ZRANGE, enc_zrange_resp(out_items))
+    if method == "ZDiff" or method == "ZInter" or method == "ZUnion":
+        r := pb.reader(raw)
+        mut ks_l: List[Bytes] := []
+        mut ws := false
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                item := r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+                ks_l.push(item)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                ws = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        if ks_l.is_empty():
+            return (PR_ZRANGE, enc_zrange_resp([]))
+        mut acc: Map[Bytes, Float] := {}
+        first_fr := exec_frame(ctx, Command.ZRange(ks_l[0], 0, -1, false, true))!
+        for pair in frame_as_scored_list(first_fr, true)!:
+            acc[pair.0] = pair.1
+        for ki in 1..ks_l.len():
+            fr := exec_frame(ctx, Command.ZRange(ks_l[ki], 0, -1, false, true))!
+            items := frame_as_scored_list(fr, true)!
+            if method == "ZDiff":
+                for pair in items:
+                    acc.remove(pair.0)
+            elif method == "ZUnion":
+                for pair in items:
+                    if let cur = acc.get(pair.0):
+                        acc[pair.0] = cur + pair.1
+                    else:
+                        acc[pair.0] = pair.1
+            else:
+                mut next_acc: Map[Bytes, Float] := {}
+                for pair in items:
+                    if let cur = acc.get(pair.0):
+                        next_acc[pair.0] = cur + pair.1
+                acc = next_acc
+        mut out_items: List[(Bytes, Float)] := []
+        for mem, sc in acc:
+            out_items.push((mem, sc))
+        sort_scored_pairs(out_items)
+        if not ws:
+            for idx in 0..out_items.len():
+                out_items[idx] = (out_items[idx].0, 0.0)
+        return (PR_ZRANGE, enc_zrange_resp(out_items))
+    if method == "Zmpop":
+        r := pb.reader(raw)
+        mut ks_l: List[Bytes] := []
+        mut is_min := false
+        mut cnt := 1
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                item := r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+                ks_l.push(item)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                is_min = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_VARINT:
+                c := r.read_uint32() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+                if c > 0:
+                    cnt = c
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        for k in ks_l:
+            fr := exec_frame(ctx, Command.ZPop(k, cnt, not is_min))!
+            popped := frame_as_scored_list(fr, true)!
+            if not popped.is_empty():
+                return (PR_ZMPOP, enc_zmpop_resp(k, popped))
+        return (PR_ZMPOP, enc_zmpop_resp(none, []))
+    if method == "Zrandmember":
+        r := pb.reader(raw)
+        mut k := bytes.empty()
+        mut has_count := false
+        mut cnt := 1
+        mut ws := false
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                k = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                has_count = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_VARINT:
+                cnt = r.read_int32() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 4 and t.wire == pb.WIRE_VARINT:
+                ws = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        fr := exec_frame(ctx, Command.ZRange(k, 0, -1, false, true))!
+        flat := frame_as_bytes_list(fr)!
+        n_items := flat.len() / 2
+        if n_items == 0 or (has_count and cnt == 0):
+            return (PR_ARRAY, enc_array_resp([]))
+        mut out: List[Bytes] := []
+        if not has_count:
+            pick := rand.int(0, n_items - 1)
+            out.push(flat[pick * 2])
+            if ws:
+                out.push(flat[pick * 2 + 1])
+        elif cnt < 0:
+            total := -cnt
+            for _ in 0..total:
+                pick := rand.int(0, n_items - 1)
+                out.push(flat[pick * 2])
+                if ws:
+                    out.push(flat[pick * 2 + 1])
+        else:
+            want := min(cnt, n_items)
+            mut idxs: List[Int] := []
+            for i in 0..n_items:
+                idxs.push(i)
+            for i in 0..want:
+                j := rand.int(i, n_items - 1)
+                tmp := idxs[i]
+                idxs[i] = idxs[j]
+                idxs[j] = tmp
+                pick := idxs[i]
+                out.push(flat[pick * 2])
+                if ws:
+                    out.push(flat[pick * 2 + 1])
+        return (PR_ARRAY, enc_array_resp(out))
     if method == "ZCount":
         r := pb.reader(raw)
         mut k := bytes.empty()
@@ -1334,6 +1775,94 @@ fn dispatch_bitmap_and_vector_rpc(ctx: ServerContext, method: String, raw: Bytes
                 r.skip(t.wire) catch err:
                     fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.SetBit(k, off, bv))!)!))
+    if method == "Bitcount":
+        r := pb.reader(raw)
+        mut k := bytes.empty()
+        mut has_range := false
+        mut start := 0
+        mut end := -1
+        mut unit := "BYTE"
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                k = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                has_range = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_VARINT:
+                start = r.read_int64() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 4 and t.wire == pb.WIRE_VARINT:
+                end = r.read_int64() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 5 and t.wire == pb.WIRE_LEN:
+                unit = r.read_string() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        is_bit := unit.to_upper() == "BIT"
+        return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.BitCount(k, has_range, start, end, is_bit))!)!))
+    if method == "Bitpos":
+        r := pb.reader(raw)
+        mut k := bytes.empty()
+        mut bit := 0
+        mut has_range := false
+        mut start := 0
+        mut end := -1
+        mut unit := "BYTE"
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                k = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_VARINT:
+                bit = r.read_uint32() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_VARINT:
+                has_range = r.read_bool() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 4 and t.wire == pb.WIRE_VARINT:
+                start = r.read_int64() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 5 and t.wire == pb.WIRE_VARINT:
+                end = r.read_int64() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 6 and t.wire == pb.WIRE_LEN:
+                unit = r.read_string() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        is_bit := unit.to_upper() == "BIT"
+        return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.BitPos(k, bit, has_range, start, end, is_bit, has_range))!)!))
+    if method == "Bitop":
+        r := pb.reader(raw)
+        mut op_s := ""
+        mut dest := bytes.empty()
+        mut ks_l: List[Bytes] := []
+        while not r.at_end():
+            t := r.read_tag() catch err:
+                fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            if t.field == 1 and t.wire == pb.WIRE_LEN:
+                op_s = r.read_string() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 2 and t.wire == pb.WIRE_LEN:
+                dest = r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+            elif t.field == 3 and t.wire == pb.WIRE_LEN:
+                item := r.read_bytes() catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+                ks_l.push(item)
+            else:
+                r.skip(t.wire) catch err:
+                    fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
+        up := op_s.to_upper()
+        kind := if up == "AND": BitOpKind.And elif up == "OR": BitOpKind.Or elif up == "XOR": BitOpKind.Xor elif up == "NOT": BitOpKind.Not else: fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, "invalid BITOP '{op_s}'")
+        return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.BitOp(kind, dest, ks_l))!)!))
     if method == "VAdd":
         return handle_vadd(ctx, raw)!
     if method == "VAddBatch":
@@ -1537,10 +2066,16 @@ fn pipeline_field_method(fnum: Int) -> String:
         80 => "LIndex"
         81 => "LSet"
         82 => "LTrim"
+        83 => "LInsert"
         84 => "LRem"
+        85 => "LPos"
+        86 => "LMove"
         87 => "SUnion"
         88 => "SInter"
         89 => "SDiff"
+        90 => "SUnionStore"
+        91 => "SInterStore"
+        92 => "SDiffStore"
         93 => "SRandMember"
         94 => "SPop"
         95 => "SMisMember"
@@ -1549,18 +2084,34 @@ fn pipeline_field_method(fnum: Int) -> String:
         98 => "ZRevRange"
         99 => "ZCount"
         100 => "ZIncrBy"
+        101 => "ZRangeByScore"
+        102 => "ZRevRangeByScore"
         103 => "ZPopMin"
         104 => "ZPopMax"
+        105 => "ZDiff"
+        106 => "ZInter"
+        107 => "ZUnion"
         108 => "ZScan"
         109 => "SScan"
         110 => "Time"
         111 => "LastSave"
+        112 => "Expiretime"
+        113 => "Pexpiretime"
         114 => "Expireat"
         115 => "Pexpireat"
         116 => "Getset"
         117 => "Msetnx"
         118 => "Getbit"
         119 => "Setbit"
+        120 => "Bitcount"
+        121 => "Bitpos"
+        122 => "Bitop"
+        123 => "Smove"
+        124 => "Sintercard"
+        125 => "Lmpop"
+        126 => "Zmpop"
+        127 => "Hrandfield"
+        128 => "Zrandmember"
         _ => ""
 
 # ===============================================================

@@ -3,19 +3,21 @@ FROM debian:trixie-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
+    clang-19 \
     curl \
+    llvm-19 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://pithlang.org/install.sh | sh
-ENV PATH="/root/.pith/bin:${PATH}"
+ENV PATH="/root/.pith/bin:/usr/lib/llvm-19/bin:${PATH}"
 
 WORKDIR /usr/src/ember
 COPY pith.toml ./
 COPY src ./src
 
 RUN mkdir -p bin && \
-    PITH_CPU=generic pith build --release src/main.pith -o bin/ember-server && \
-    PITH_CPU=generic pith build --release src/cli_main.pith -o bin/ember-cli
+    PITH_CPU=baseline pith build --release src/main.pith -o bin/ember-server && \
+    PITH_CPU=baseline pith build --release src/cli_main.pith -o bin/ember-cli
 
 # ---
 

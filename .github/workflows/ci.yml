@@ -30,7 +30,7 @@ jobs:
         run: pith doc --check src/*.pith
       - name: verify zero unsafe
         run: |
-          if grep -rnE '(^|[^a-zA-Z0-9_])unsafe([^a-zA-Z0-9_]|$)' src/*.pith | grep -v '^[[:space:]]*#'; then
+          if grep -rnE '(^|[^a-zA-Z0-9_])unsafe([^a-zA-Z0-9_]|$)' src/*.pith | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#'; then
             echo "error: unsafe block found in src/" >&2
             exit 1
           fi
@@ -59,12 +59,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: install pith
+      - name: install pith and llvm 19
         run: |
           curl -fsSL https://pithlang.org/install.sh | sh
           echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 llvm-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
       - name: build release
-        run: PITH_CPU=generic make release
+        run: PITH_CPU=baseline make release
       - name: smoke test binaries
         run: |
           ./bin/ember-server --version
@@ -160,10 +163,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: install pith
+      - name: install pith and llvm 19
         run: |
           curl -fsSL https://pithlang.org/install.sh | sh
           echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 llvm-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
       - uses: arduino/setup-protoc@v3
         with:
           version: '28.x'
@@ -181,7 +187,7 @@ jobs:
           cache: npm
           cache-dependency-path: clients/ember-ts/package-lock.json
       - name: build ember-server
-        run: PITH_CPU=generic make release
+        run: PITH_CPU=baseline make release
       - name: install python client and example dependencies
         run: pip install -e "./clients/ember-py[dev]" numpy
       - name: install and build ts client

@@ -40,10 +40,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: install pith
+      - name: install pith and llvm 19
         run: |
           curl -fsSL https://pithlang.org/install.sh | sh
           echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 llvm-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
 
       - name: resolve base and head refs
         id: refs

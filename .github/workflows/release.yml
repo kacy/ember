@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             artifact: ember-server-linux-amd64
             artifact_suffix: linux-amd64
           - os: ubuntu-24.04-arm
@@ -36,15 +36,34 @@ jobs:
             artifact_suffix: darwin-arm64
     steps:
       - uses: actions/checkout@v4
-      - name: install pith
+      - name: install pith and llvm 19
         run: |
           curl -fsSL https://pithlang.org/install.sh | sh
           echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+          case "$(uname -s)-$(uname -m)" in
+            Darwin-x86_64)
+              name=LLVM-19.1.7-macOS-X64
+              curl -fsSL --retry 3 -o llvm.tar.xz \
+                "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/$name.tar.xz"
+              tar -xJf llvm.tar.xz -C "$RUNNER_TEMP" $name/bin/clang $name/bin/clang-19 $name/bin/opt $name/bin/llc
+              rm llvm.tar.xz
+              echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+              ;;
+            Darwin-*)
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+              echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+              ;;
+            *)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends clang-19 llvm-19
+              echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+              ;;
+          esac
       - name: build
         run: |
           mkdir -p dist
-          PITH_CPU=generic pith build --release src/main.pith -o "dist/${{ matrix.artifact }}"
-          PITH_CPU=generic pith build --release src/cli_main.pith -o "dist/ember-cli-${{ matrix.artifact_suffix }}"
+          PITH_CPU=baseline pith build --release src/main.pith -o "dist/${{ matrix.artifact }}"
+          PITH_CPU=baseline pith build --release src/cli_main.pith -o "dist/ember-cli-${{ matrix.artifact_suffix }}"
       - name: upload artifact
         uses: actions/upload-artifact@v4
         with:
