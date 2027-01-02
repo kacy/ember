@@ -22,12 +22,13 @@ Ember is a low-latency, memory-safe cache written in [Pith](https://pithlang.org
 - Strings: `GET`, `SET` (`NX`/`XX`/`EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL`/`IFEQ`/`IFNE`/`GET`), `MGET`, `MSET`, `MSETNX`, `INCR`/`DECR`, `INCRBY`/`DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `GETRANGE`/`SUBSTR`, `SETRANGE`, `GETSET`, `GETDEL`, `GETEX`, `SETNX`, `SETEX`, `PSETEX`
 - Lists: `LPUSH`, `LPUSHX`, `RPUSH`, `RPUSHX`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LINSERT`, `LREM`, `LPOS`, `LMOVE`, `LMPOP`, `BLPOP`, `BRPOP`, `BLMOVE`
 - Sorted sets: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZLEXCOUNT`, `ZREMRANGEBYRANK`/`SCORE`/`LEX`, `ZINCRBY`, `ZCOUNT`, `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `BZPOPMAX`, `ZCARD`, `ZSCAN`, `ZUNION`, `ZINTER`, `ZDIFF`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZMPOP`, `ZRANDMEMBER`
+- Geospatial: `GEOADD` (`NX`/`XX`/`CH`), `GEOPOS`, `GEODIST`, `GEOHASH`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS`/`GEORADIUS_RO`, `GEORADIUSBYMEMBER`/`GEORADIUSBYMEMBER_RO`
 - Hashes: `HSET`, `HSETNX`, `HMSET`, `HGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HKEYS`, `HVALS`, `HMGET`, `HSCAN`, `HRANDFIELD`, and Redis 7.4/8.0 per-field TTLs (`HEXPIRE`/`HPEXPIRE`/`HEXPIREAT`/`HPEXPIREAT`, `HTTL`/`HPTTL`, `HEXPIRETIME`/`HPEXPIRETIME`, `HPERSIST`, `HSETEX`, `HGETEX`, `HGETDEL`)
 - Sets: `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SCARD`, `SMISMEMBER`, `SUNION`, `SINTER`, `SDIFF`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SRANDMEMBER`, `SPOP`, `SSCAN`, `SMOVE`, `SINTERCARD`
 - Bitmaps: `GETBIT`, `SETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`
 - HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE` (14-bit precision, compact sparse representation auto-promoting to a 12 KiB packed dense array, single-shard and cross-shard support)
 - Keys, CAS, and lifecycle: `DEL`, `DELEX` (`IFEQ`/`IFNE`), `UNLINK`, `EXISTS`, `EXPIRE`/`PEXPIRE`/`EXPIREAT`/`PEXPIREAT` (`NX`/`XX`/`GT`/`LT`), `EXPIRETIME`, `PEXPIRETIME`, `TTL`, `PTTL`, `PERSIST`, `RATELIMIT` (atomic GCRA), `TYPE`, `SCAN`, `KEYS`, `RENAME`, `RENAMENX`, `COPY`, `TOUCH`, `RANDOMKEY`, `SORT`, `OBJECT ENCODING`/`REFCOUNT`, `WAIT`
-- Transactions and pub/sub: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB`
+- Transactions and pub/sub: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`, `PUBSUB` (`CHANNELS`, `NUMSUB`, `NUMPAT`, `SHARDCHANNELS`, `SHARDNUMSUB`)
 - Server and ACLs: `HELLO` (`2`/`3`, `AUTH`, `SETNAME`), `PING`, `ECHO`, `INFO` (7 sections), `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `MEMORY USAGE`, `BGSAVE`, `BGREWRITEAOF`, `AUTH`, `QUIT`, `CONFIG GET`/`SET`/`REWRITE`, `SLOWLOG`, `CLIENT ID`/`SETNAME`/`GETNAME`/`LIST`/`KILL`, `TIME`, `LASTSAVE`, `ROLE`, `MONITOR`, `COMMAND`, and `ACL` (`SETUSER`, `GETUSER`, `DELUSER`, `LIST`, `WHOAMI`, `CAT`, `USERS`, `LOG`, `SAVE`, `LOAD`)
 
 ### Engine, durability, and security
@@ -76,7 +77,6 @@ See [docs/compatibility.md](docs/compatibility.md) for the full command support 
 - `RENAME`, `RENAMENX`, and `COPY` require source and destination keys to hash to the same shard. Use `{tag}` hash tags to co-locate related keys.
 - Transactions (`MULTI`/`EXEC`) are atomic within a single shard. Cross-shard transactions execute in order without global rollback, matching Redis Cluster.
 - HyperLogLog keys (`PFADD`, `PFCOUNT`, `PFMERGE`) are stored as a first-class type (`TYPE` returns `hyperloglog` instead of `string`), so string commands like `GET` return `WRONGTYPE` on HyperLogLog keys.
-- Geo commands (`GEOADD`, `GEOSEARCH`, etc.) are not implemented yet.
 - `redis-cli` connects on port `6379` (RESP3). Enable the typed gRPC API on port `6380` with `--grpc-port 6380` (or `EMBER_GRPC_PORT=6380`); it switches to TLS automatically whenever `--tls-port` is configured.
 
 ## Install
@@ -479,7 +479,7 @@ src/                  31 production modules (~30.0k LOC, 0 unsafe) + 9 integrati
   keyspace.pith       sharded keyspace, parallel-deadline TTLs, GCRA RATELIMIT, WATCH versions
   slab.pith           direct-append ValueSlab inline arena (tcache pages, 63-bit handles)
   resp.pith           zero-copy RESP3/RESP2 parser and serializer
-  command.pith        command decoder and command registry (215 top-level commands)
+  command.pith        command decoder and command registry (228 top-level commands)
   grpc_server.pith    native HTTP/2 gRPC server (130 RPCs, bidirectional Pipeline)
   vector.pith         pure-Pith SIMD HNSW index (F32/F16/Q8 packed pages, filtered search)
   vector_filter.pith  JSON metadata attribute parser and flat-AST FILTER evaluator

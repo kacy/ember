@@ -400,6 +400,10 @@ fn enc_subscribe_event(ev: PubSubEvent) -> Bytes:
             w.put_bytes_field(2, ch)
             w.put_bytes_field(3, payload)
             w.put_bytes_field(4, pat)
+        PubSubEvent.SMessage(ch, payload) =>
+            w.put_string(1, "smessage")
+            w.put_bytes_field(2, ch)
+            w.put_bytes_field(3, payload)
     return w.take_bytes()
 
 fn enc_pipeline_resp(id: Int, field_num: Int, payload: Bytes) -> Bytes:

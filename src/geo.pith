@@ -1,0 +1,289 @@
+# Geospatial encoding, distance math, and 9-box neighbor indexing for Redis GEO*.
+#
+# Stores coordinates in standard SortedSet keys as exact 52-bit interleaved
+# Web Mercator geohash integers (26 bits longitude, 26 bits latitude), matching
+# Redis bit-for-bit so `GEOADD` keys interoperate with `ZREM`, `ZCARD`, `ZSCORE`,
+# persistence, replication, `COPY`, `RENAME`, and `DUMP`/`RESTORE` with zero
+# extra storage types.
+
+import std.collections as collections
+import std.math as math
+
+# Web Mercator coordinate bounds matching Redis EPSG:900913 constants.
+pub GEO_LON_MIN := -180.0
+pub GEO_LON_MAX := 180.0
+pub GEO_LAT_MIN := -85.05112878
+pub GEO_LAT_MAX := 85.05112878
+
+# Bit depth per axis (26 lat + 26 lon = 52-bit integer exact in IEEE-754 f64).
+pub GEO_STEP_MAX := 26
+
+# Earth mean radius in meters (matches Redis `EARTH_RADIUS_IN_METERS`).
+pub EARTH_RADIUS_M := 6372797.560856
+
+# Distance unit codes matching Redis `M`, `KM`, `FT`, `MI`.
+pub UNIT_M := 0
+pub UNIT_KM := 1
+pub UNIT_FT := 2
+pub UNIT_MI := 3
+
+# Sort order codes for `GEOSEARCH` / `GEORADIUS`.
+pub SORT_NONE := 0
+pub SORT_ASC := 1
+pub SORT_DESC := 2
+
+# One matched geospatial entry returned by `GEOSEARCH` / `GEORADIUS`.
+pub struct GeoMatch:
+    pub member: Bytes
+    pub dist_m: Float
+    pub score: Float
+    pub lon: Float
+    pub lat: Float
+
+# Parsed query parameters shared by `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS*`, and `GEORADIUSBYMEMBER*`.
+pub struct GeoSearchQuery:
+    pub src: Bytes
+    pub store_dst: Bytes?
+    pub store_dist: Bool
+    pub from_member: Bytes?
+    pub from_lon: Float
+    pub from_lat: Float
+    pub is_box: Bool
+    pub p1: Float
+    pub p2: Float
+    pub unit: Int
+    pub sort: Int
+    pub count: Int
+    pub count_any: Bool
+    pub with_coord: Bool
+    pub with_dist: Bool
+    pub with_hash: Bool
+    pub cmd_name: String
+
+# Return the maximum enclosing distance in meters for a circle (`p1 = radius_m`)
+# or axis-aligned box (`p1 = width_m`, `p2 = height_m`).
+pub fn enclosing_radius_m(is_box: Bool, p1_m: Float, p2_m: Float) -> Float:
+    if not is_box:
+        return p1_m
+    return math.hypot(p1_m * 0.5, p2_m * 0.5)
+
+# Base32 geohash alphabet (standard Gustavo Niemeyer / Redis table).
+GEOHASH_ALPHABET := "0123456789bcdefghjkmnpqrstuvwxyz"
+
+# Return true when `(lon, lat)` are finite and within valid Web Mercator bounds.
+pub fn is_valid_coords(lon: Float, lat: Float) -> Bool:
+    if not lon.is_finite() or not lat.is_finite():
+        return false
+    return lon >= GEO_LON_MIN and lon <= GEO_LON_MAX and lat >= GEO_LAT_MIN and lat <= GEO_LAT_MAX
+
+# Return meters per unit for `UNIT_M` / `UNIT_KM` / `UNIT_FT` / `UNIT_MI`.
+pub fn unit_to_meters(unit: Int) -> Float:
+    if unit == UNIT_KM:
+        return 1000.0
+    if unit == UNIT_FT:
+        return 0.3048
+    if unit == UNIT_MI:
+        return 1609.34
+    return 1.0
+
+# Convert a distance in meters into `unit`.
+pub fn meters_to_unit(meters: Float, unit: Int) -> Float:
+    return meters / unit_to_meters(unit)
+
+# Interleave `step`-bit `(lat_i, lon_i)` with `lat` in even bits and `lon` in odd bits.
+fn interleave_bits(lat_i: Int, lon_i: Int, step: Int) -> Int:
+    mut out := 0
+    for i in 0..step:
+        lb := bit_and(bit_shr(lat_i, i), 1)
+        xb := bit_and(bit_shr(lon_i, i), 1)
+        out = bit_or(out, bit_shl(lb, i * 2))
+        out = bit_or(out, bit_shl(xb, i * 2 + 1))
+    return out
+
+# Deinterleave a 52-bit geohash integer back into `(lat_i, lon_i)`.
+fn deinterleave_52(bits: Int) -> (Int, Int):
+    mut lat_i := 0
+    mut lon_i := 0
+    for i in 0..26:
+        lb := bit_and(bit_shr(bits, i * 2), 1)
+        xb := bit_and(bit_shr(bits, i * 2 + 1), 1)
+        lat_i = bit_or(lat_i, bit_shl(lb, i))
+        lon_i = bit_or(lon_i, bit_shl(xb, i))
+    return (lat_i, lon_i)
+
+fn encode_axis_bits(lon: Float, lat: Float, step: Int, lat_min: Float, lat_max: Float) -> (Int, Int):
+    scale := bit_shl(1, step).to_float()
+    max_idx := bit_shl(1, step) - 1
+    lat_off := (lat - lat_min) / (lat_max - lat_min)
+    lon_off := (lon - GEO_LON_MIN) / (GEO_LON_MAX - GEO_LON_MIN)
+    lat_i := clamp(floor(lat_off * scale).to_int(), 0, max_idx)
+    lon_i := clamp(floor(lon_off * scale).to_int(), 0, max_idx)
+    return (lat_i, lon_i)
+
+# Encode `(lon, lat)` into Redis's exact 52-bit geohash integer stored as an f64 score.
+pub fn encode_score(lon: Float, lat: Float) -> Float:
+    (lat_i, lon_i) := encode_axis_bits(lon, lat, GEO_STEP_MAX, GEO_LAT_MIN, GEO_LAT_MAX)
+    return interleave_bits(lat_i, lon_i, GEO_STEP_MAX).to_float()
+
+# Decode a 52-bit geohash sorted-set score back into `(lon, lat)` cell midpoint.
+pub fn decode_score(score: Float) -> (Float, Float):
+    bits := score.to_int()
+    (lat_i, lon_i) := deinterleave_52(bits)
+    scale := bit_shl(1, GEO_STEP_MAX).to_float()
+    lat_span := GEO_LAT_MAX - GEO_LAT_MIN
+    lon_span := GEO_LON_MAX - GEO_LON_MIN
+    lat_lo := GEO_LAT_MIN + (lat_i.to_float() / scale) * lat_span
+    lat_hi := GEO_LAT_MIN + ((lat_i + 1).to_float() / scale) * lat_span
+    lon_lo := GEO_LON_MIN + (lon_i.to_float() / scale) * lon_span
+    lon_hi := GEO_LON_MIN + ((lon_i + 1).to_float() / scale) * lon_span
+    return ((lon_lo + lon_hi) * 0.5, (lat_lo + lat_hi) * 0.5)
+
+# Encode a stored 52-bit Web Mercator geohash score into Redis's 11-char base32 `GEOHASH`.
+pub fn encode_geohash_string(score: Float) -> String:
+    (lon, lat) := decode_score(score)
+    (lat_i, lon_i) := encode_axis_bits(lon, lat, GEO_STEP_MAX, -90.0, 90.0)
+    bits := interleave_bits(lat_i, lon_i, GEO_STEP_MAX)
+    mut out := ""
+    for i in 0..10:
+        shift := 52 - (i + 1) * 5
+        idx := bit_and(bit_shr(bits, shift), 31)
+        out = "{out}{GEOHASH_ALPHABET.substring(idx, idx + 1)}"
+    return "{out}0"
+
+# Compute great-circle Haversine distance in meters between `(lon1, lat1)` and `(lon2, lat2)`.
+pub fn distance_meters(lon1: Float, lat1: Float, lon2: Float, lat2: Float) -> Float:
+    lat1r := math.radians(lat1)
+    lat2r := math.radians(lat2)
+    u := math.sin((lat2r - lat1r) * 0.5)
+    v := math.sin(math.radians(lon2 - lon1) * 0.5)
+    mut a := u * u + math.cos(lat1r) * math.cos(lat2r) * v * v
+    if a < 0.0:
+        a = 0.0
+    elif a > 1.0:
+        a = 1.0
+    return 2.0 * EARTH_RADIUS_M * math.asin(math.sqrt(a))
+
+# Return `(inside, dist_m)` for a point `(lon, lat)` against a circle or axis-aligned box
+# centered at `(center_lon, center_lat)`.
+# When `is_box` is false, `p1` is `radius_m`. When `is_box` is true, `p1` is `width_m` and `p2` is `height_m`.
+pub fn match_shape(
+    center_lon: Float,
+    center_lat: Float,
+    lon: Float,
+    lat: Float,
+    is_box: Bool,
+    p1: Float,
+    p2: Float
+) -> (Bool, Float):
+    if not is_box:
+        d := distance_meters(center_lon, center_lat, lon, lat)
+        return (d <= p1, d)
+    lat_dist := distance_meters(center_lon, center_lat, center_lon, lat)
+    if lat_dist > p2 * 0.5:
+        return (false, 0.0)
+    lon_dist := distance_meters(center_lon, center_lat, lon, center_lat)
+    if lon_dist > p1 * 0.5:
+        return (false, 0.0)
+    return (true, distance_meters(center_lon, center_lat, lon, lat))
+
+# Compute merged 52-bit score intervals `[lo, hi]` covering all points within `max_dist_m`
+# of `(center_lon, center_lat)` using the center geohash cell plus its 8 neighbors.
+pub fn search_score_ranges(center_lon: Float, center_lat: Float, max_dist_m: Float) -> List[(Float, Float)]:
+    full_max := bit_shl(1, 52).to_float()
+    if max_dist_m <= 0.0:
+        return [(0.0, full_max)]
+    # Pad search radius slightly to absorb spherical-to-Mercator latitude distortion.
+    eff_m := max_dist_m * 1.05
+    dlat := (eff_m / EARTH_RADIUS_M) * (180.0 / math.PI())
+    cos_lat := math.cos(math.radians(center_lat))
+    if dlat >= 40.0 or cos_lat < 0.001:
+        return [(0.0, full_max)]
+    dlon := dlat / cos_lat
+    if dlon >= 90.0:
+        return [(0.0, full_max)]
+
+    # Pick the finest bit-depth step whose cell spans at least `(dlon, dlat)` in both axes.
+    lat_span := GEO_LAT_MAX - GEO_LAT_MIN
+    lon_span := GEO_LON_MAX - GEO_LON_MIN
+    mut step := 1
+    for s in 1..=GEO_STEP_MAX:
+        cells := bit_shl(1, s).to_float()
+        if (lat_span / cells) >= dlat and (lon_span / cells) >= dlon:
+            step = s
+        else:
+            break
+
+    (lat_i, lon_i) := encode_axis_bits(center_lon, center_lat, step, GEO_LAT_MIN, GEO_LAT_MAX)
+    grid := bit_shl(1, step)
+    shift := (GEO_STEP_MAX - step) * 2
+    mut raw: List[(Int, Int)] := []
+    for dy in -1..=1:
+        ny := lat_i + dy
+        if ny < 0 or ny >= grid:
+            continue
+        for dx in -1..=1:
+            nx := (lon_i + dx + grid) % grid
+            prefix := interleave_bits(ny, nx, step)
+            lo := bit_shl(prefix, shift)
+            hi := bit_shl(prefix + 1, shift) - 1
+            raw.push((lo, hi))
+    if raw.is_empty():
+        return [(0.0, full_max)]
+    ordered := collections.sorted_by(raw, fn(a: (Int, Int), b: (Int, Int)) -> Bool:
+        (alo, _) := a
+        (blo, _) := b
+        return alo < blo
+    )
+    mut merged: List[(Float, Float)] := []
+    (mut cur_lo, mut cur_hi) := ordered[0]
+    for i in 1..ordered.len():
+        (nlo, nhi) := ordered[i]
+        if nlo <= cur_hi + 1:
+            if nhi > cur_hi:
+                cur_hi = nhi
+        else:
+            merged.push((cur_lo.to_float(), cur_hi.to_float()))
+            cur_lo = nlo
+            cur_hi = nhi
+    merged.push((cur_lo.to_float(), cur_hi.to_float()))
+    return merged
+
+# Sort `matches` by distance (`SORT_ASC` / `SORT_DESC`), breaking ties lexicographically.
+pub fn sort_matches(matches: List[GeoMatch], order: Int) -> List[GeoMatch]:
+    if order == SORT_NONE or matches.len() <= 1:
+        return matches
+    asc := order == SORT_ASC
+    return collections.sorted_by(matches, fn(a: GeoMatch, b: GeoMatch) -> Bool:
+        if a.dist_m < b.dist_m:
+            return asc
+        if a.dist_m > b.dist_m:
+            return not asc
+        return a.score < b.score
+    )
+
+test "geo matches Redis 52-bit geohash, GEOHASH string, Haversine distance, and 9-box search":
+    # Official Redis Sicily coordinates: Palermo and Catania.
+    p_score := encode_score(13.361389, 38.115556)
+    c_score := encode_score(15.087269, 37.502669)
+    assert_eq(p_score.to_int(), 3479099956230698)
+    assert_eq(c_score.to_int(), 3479447370796909)
+    assert_eq(encode_geohash_string(p_score), "sqc8b49rny0")
+    assert_eq(encode_geohash_string(c_score), "sqdtr74hyu0")
+
+    (plon, plat) := decode_score(p_score)
+    (clon, clat) := decode_score(c_score)
+    d := distance_meters(plon, plat, clon, clat)
+    assert_eq(fmt_float(d, 4), "166274.1516")
+    assert_eq(fmt_float(meters_to_unit(d, UNIT_KM), 4), "166.2742")
+
+    # 9-box ranges around (15, 37) with 200 km radius must contain both Palermo and Catania scores.
+    ranges := search_score_ranges(15.0, 37.0, 200000.0)
+    mut hit_p := false
+    mut hit_c := false
+    for r in ranges:
+        (lo, hi) := r
+        if p_score >= lo and p_score <= hi:
+            hit_p = true
+        if c_score >= lo and c_score <= hi:
+            hit_c = true
+    assert(hit_p and hit_c)

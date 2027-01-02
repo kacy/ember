@@ -188,6 +188,44 @@ test "pubsub: exact and pattern subscribe, publish counts, dedup, and unsubscrib
     h.assert_ok(sub, ["SET", "after_unsub", "works"])!
     assert_eq(h.req_str(sub, ["GET", "after_unsub"])!, "works")
 
+test "sharded pubsub (Redis 7): SSUBSCRIBE, SPUBLISH, SUNSUBSCRIBE, PUBSUB SHARDCHANNELS/SHARDNUMSUB, isolation, and RESET":
+    srv := h.start_default()!
+    defer srv.stop()
+    sub := srv.connect()!
+    defer sub.close()
+    pub_c := srv.connect()!
+    defer pub_c.close()
+
+    # Subscribe to two shard channels and verify acks.
+    r1 := h.req_str_list(sub, ["SSUBSCRIBE", "shard:a"])!
+    assert_eq(r1, ["ssubscribe", "shard:a", "1"])
+    r2 := h.req_str_list(sub, ["SSUBSCRIBE", "shard:b"])!
+    assert_eq(r2, ["ssubscribe", "shard:b", "2"])
+
+    # PUBSUB SHARDCHANNELS and SHARDNUMSUB reflect active shard subscriptions.
+    assert_eq(h.req_str_list(pub_c, ["PUBSUB", "SHARDCHANNELS", "shard:a"])!, ["shard:a"])
+    assert_eq(h.req_str_list(pub_c, ["PUBSUB", "SHARDNUMSUB", "shard:a", "shard:missing"])!, ["shard:a", "1", "shard:missing", "0"])
+
+    # Regular PUBLISH does not cross-deliver to sharded subscribers; SPUBLISH delivers smessage.
+    assert_eq(h.req_int(pub_c, ["PUBLISH", "shard:a", "ignored"])!, 0)
+    assert_eq(h.req_int(pub_c, ["SPUBLISH", "shard:a", "payload1"])!, 1)
+    ev := sub.read_frame()!
+    match ev:
+        Frame.Array(xs) =>
+            assert_eq(xs.len(), 3)
+            assert_eq(xs[0], Frame.Bulk(bytes.from_string_utf8("smessage")))
+            assert_eq(xs[1], Frame.Bulk(bytes.from_string_utf8("shard:a")))
+            assert_eq(xs[2], Frame.Bulk(bytes.from_string_utf8("payload1")))
+        _ => assert(false)
+
+    # SUNSUBSCRIBE one channel, then RESET exits Pub/Sub mode cleanly back to normal commands.
+    un := h.req_str_list(sub, ["SUNSUBSCRIBE", "shard:a"])!
+    assert_eq(un, ["sunsubscribe", "shard:a", "1"])
+    assert_eq(h.req_str(sub, ["RESET"])!, "RESET")
+    assert_eq(h.req_int(pub_c, ["SPUBLISH", "shard:b", "gone"])!, 0)
+    h.assert_ok(sub, ["SET", "after_sreset", "ok"])!
+    assert_eq(h.req_str(sub, ["GET", "after_sreset"])!, "ok")
+
 fn gen_test_certs(dir: String) -> Bool:
     # Generate CA + server cert (SAN=IP:127.0.0.1,DNS:localhost) + client cert via openssl.
     script := (

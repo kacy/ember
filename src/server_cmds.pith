@@ -154,6 +154,9 @@ pub fn exec_admin_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool
         Command.Publish(channel, payload) =>
             delivered := ctx.pubsub.publish(channel, payload)
             resp.write_integer(out, delivered)
+        Command.SPublish(channel, payload) =>
+            delivered := ctx.pubsub.spublish(channel, payload)
+            resp.write_integer(out, delivered)
         Command.PubSubChannels(pattern) =>
             chs := ctx.pubsub.active_channels(pattern)
             resp.write_array_header(out, chs.len())
@@ -168,6 +171,18 @@ pub fn exec_admin_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool
                 resp.write_integer(out, cnt)
         Command.PubSubNumPat =>
             resp.write_integer(out, ctx.pubsub.numpat())
+        Command.PubSubShardChannels(pattern) =>
+            chs := ctx.pubsub.active_shard_channels(pattern)
+            resp.write_array_header(out, chs.len())
+            for ch in chs:
+                resp.write_bulk(out, ch)
+        Command.PubSubShardNumSub(channels) =>
+            pairs := ctx.pubsub.shard_numsub(channels)
+            resp.write_array_header(out, pairs.len() * 2)
+            for pair in pairs:
+                (ch, cnt) := pair
+                resp.write_bulk(out, ch)
+                resp.write_integer(out, cnt)
         Command.SlowLogGet(count_opt) =>
             entries := ctx.slowlog.get_entries(count_opt.unwrap_or(10))
             resp.write_array_header(out, entries.len())

@@ -11,6 +11,7 @@ import bitmap as bitmap
 import blocking as blocking
 import command as command
 import crypto_store as crypto
+import geo as geo
 import hash_val as hv
 import hll as hll
 import keyspace as ks
@@ -32,6 +33,7 @@ from bitmap import BitOpKind
 from blocking import BlockingBroker, WatchTracker
 from command import Command, ExpireCondition, SetCondition, SetExpire
 from crypto_store import EncryptionKey
+from geo import GeoMatch, GeoSearchQuery
 from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, RateLimitResult, SetOutcome
 from persist_format import AofRecord, FrameCodec, SnapEntry
 from persistence import FsyncPolicy, PersistenceConfig
@@ -43,7 +45,7 @@ from vector_filter import FilterProgram
 from zset import LexBound, ScoreBound, ScoredMember
 
 # Total number of top-level commands supported by Ember.
-pub COMMAND_COUNT := 215
+pub COMMAND_COUNT := 228
 
 # Server version reported in `INFO server` and `HELLO`.
 pub EMBER_SERVER_VERSION := "0.5.0"
@@ -2394,6 +2396,174 @@ impl Engine:
             else:
                 resp.write_null(out)
 
+    fn exec_geopos(key: Bytes, members: List[Bytes], out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: List[Float?]! := []
+        locked shard.mu:
+            res = shard.store.zmscore(key, members)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        resp.write_array_header(out, res.ok.len())
+        for item in res.ok:
+            if let sc = item:
+                (lon, lat) := geo.decode_score(sc)
+                resp.write_array_header(out, 2)
+                resp.write_bulk_str(out, lon.to_string())
+                resp.write_bulk_str(out, lat.to_string())
+            else:
+                resp.write_null(out)
+
+    fn exec_geodist(key: Bytes, m1: Bytes, m2: Bytes, unit: Int, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: List[Float?]! := []
+        locked shard.mu:
+            res = shard.store.zmscore(key, [m1, m2])
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        if res.ok.len() < 2 or res.ok[0] == none or res.ok[1] == none:
+            resp.write_null(out)
+            return
+        (lon1, lat1) := geo.decode_score(res.ok[0].value())
+        (lon2, lat2) := geo.decode_score(res.ok[1].value())
+        d := geo.meters_to_unit(geo.distance_meters(lon1, lat1, lon2, lat2), unit)
+        resp.write_bulk_str(out, fmt_float(d, 4))
+
+    fn exec_geohash(key: Bytes, members: List[Bytes], out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: List[Float?]! := []
+        locked shard.mu:
+            res = shard.store.zmscore(key, members)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        resp.write_array_header(out, res.ok.len())
+        for item in res.ok:
+            if let sc = item:
+                resp.write_bulk_str(out, geo.encode_geohash_string(sc))
+            else:
+                resp.write_null(out)
+
+    fn exec_geosearch(q: GeoSearchQuery, out: ByteBuffer):
+        src_shard := self.shard_for(q.src)
+        mut err_msg := ""
+        mut empty_src := false
+        mut center_lon := q.from_lon
+        mut center_lat := q.from_lat
+        mut matches: List[GeoMatch] := []
+        unit_m := geo.unit_to_meters(q.unit)
+        p1_m := q.p1 * unit_m
+        p2_m := q.p2 * unit_m
+        max_dist_m := geo.enclosing_radius_m(q.is_box, p1_m, p2_m)
+
+        locked src_shard.mu:
+            card_res := src_shard.store.zcard(q.src)
+            if card_res.is_err:
+                err_msg = card_res.err
+            elif card_res.ok == 0:
+                empty_src = true
+            else:
+                if let mem = q.from_member:
+                    sc_res := src_shard.store.zscore(q.src, mem)
+                    if sc_res.is_err:
+                        err_msg = sc_res.err
+                    elif let sc = sc_res.ok:
+                        (clon, clat) := geo.decode_score(sc)
+                        center_lon = clon
+                        center_lat = clat
+                    else:
+                        err_msg = "ERR could not decode requested zset member"
+                if err_msg.is_empty():
+                    ranges := geo.search_score_ranges(center_lon, center_lat, max_dist_m)
+                    early_stop := q.count > 0 and q.count_any and q.sort == geo.SORT_NONE
+                    for rng in ranges:
+                        (lo, hi) := rng
+                        cands := src_shard.store.zrangebyscore(
+                            q.src,
+                            ScoreBound.Inclusive(lo),
+                            ScoreBound.Inclusive(hi),
+                            false,
+                            0,
+                            -1
+                        )
+                        if cands.is_err:
+                            err_msg = cands.err
+                            break
+                        for sm in cands.ok:
+                            (mlon, mlat) := geo.decode_score(sm.score)
+                            (inside, dist_m) := geo.match_shape(center_lon, center_lat, mlon, mlat, q.is_box, p1_m, p2_m)
+                            if inside:
+                                matches.push(
+                                    GeoMatch(member: sm.member, dist_m: dist_m, score: sm.score, lon: mlon, lat: mlat)
+                                )
+                                if early_stop and matches.len() >= q.count:
+                                    break
+                        if early_stop and matches.len() >= q.count:
+                            break
+        if not err_msg.is_empty():
+            resp.write_error(out, err_msg)
+            return
+
+        if not empty_src and not matches.is_empty():
+            matches = geo.sort_matches(matches, q.sort)
+            if q.count > 0 and matches.len() > q.count:
+                matches = matches.slice(0, q.count)
+
+        if let dst = q.store_dst:
+            dst_shard := self.shard_for(dst)
+            mut stored: Int! := 0
+            mut pending_len := 0
+            mut members: List[Bytes] := []
+            mut scores: List[Float] := []
+            for m in matches:
+                members.push(m.member)
+                scores.push(if q.store_dist: geo.meters_to_unit(m.dist_m, q.unit) else: m.score)
+            locked dst_shard.mu:
+                dst_shard.store.del(dst)
+                if not members.is_empty():
+                    stored = dst_shard.store.zadd(dst, members, scores, zs.default_zadd_flags())
+                if dst_shard.log.active:
+                    pending_len = log_shard_write(
+                        dst_shard.log,
+                        dst_shard.latest_seq,
+                        dst_shard.repl_offset,
+                        AofRecord.Del(dst)
+                    )
+                    if not members.is_empty() and stored.is_ok:
+                        pending_len = log_shard_write(
+                            dst_shard.log,
+                            dst_shard.latest_seq,
+                            dst_shard.repl_offset,
+                            AofRecord.ZAdd(dst, scores, members)
+                        )
+            if self.has_write_hooks():
+                self.notify_write(dst_shard, pending_len)
+            if stored.is_err:
+                resp.write_error(out, stored.err)
+            else:
+                resp.write_integer(out, members.len())
+            return
+
+        has_extra := q.with_dist or q.with_hash or q.with_coord
+        resp.write_array_header(out, matches.len())
+        if not has_extra:
+            for m in matches:
+                resp.write_bulk(out, m.member)
+            return
+        extra_len := 1 + (if q.with_dist: 1 else: 0) + (if q.with_hash: 1 else: 0) + (if q.with_coord: 1 else: 0)
+        for m in matches:
+            resp.write_array_header(out, extra_len)
+            resp.write_bulk(out, m.member)
+            if q.with_dist:
+                resp.write_bulk_str(out, fmt_float(geo.meters_to_unit(m.dist_m, q.unit), 4))
+            if q.with_hash:
+                resp.write_integer(out, m.score.to_int())
+            if q.with_coord:
+                resp.write_array_header(out, 2)
+                resp.write_bulk_str(out, m.lon.to_string())
+                resp.write_bulk_str(out, m.lat.to_string())
+
     fn exec_pfcount(keys: List[Bytes], out: ByteBuffer):
         if keys.len() == 1:
             shard := self.shard_for(keys[0])
@@ -3522,8 +3692,8 @@ impl Engine:
                     resp.write_array_header(out, 2)
                     resp.write_bulk_str(out, nxt.to_string())
                     write_bytes_array(out, items)
-            # Sorted Sets
-            Command.ZAdd(key, members, scores, flags) =>
+            # Sorted Sets & Geospatial
+            Command.ZAdd(key, members, scores, flags) | Command.GeoAdd(key, members, scores, flags) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
                 mut logged := false
@@ -3733,6 +3903,15 @@ impl Engine:
                     resp.write_array_header(out, 2)
                     resp.write_bulk_str(out, nxt.to_string())
                     write_scored_array(out, items, true)
+            # Geospatial
+            Command.GeoPos(key, members) =>
+                self.exec_geopos(key, members, out)
+            Command.GeoDist(key, m1, m2, unit) =>
+                self.exec_geodist(key, m1, m2, unit, out)
+            Command.GeoHash(key, members) =>
+                self.exec_geohash(key, members, out)
+            Command.GeoSearch(q) =>
+                self.exec_geosearch(q, out)
             # HyperLogLog
             Command.PfAdd(key, elems) =>
                 shard := self.shard_for(key)

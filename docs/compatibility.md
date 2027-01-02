@@ -2,7 +2,7 @@
 
 Ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. Clients that speak RESP2 also work out of the box.
 
-Ember supports 215 top-level commands (193 Redis and drop-in commands, 11 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`).
+Ember supports 228 top-level commands (206 Redis and drop-in commands, 11 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`).
 
 Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
@@ -183,6 +183,21 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | `ZMPOP` | ✓ | |
 | `ZRANGESTORE` | ✗ | Not implemented |
 
+## Geospatial
+
+| Command | Status | Notes |
+|---------|--------|-------|
+| `GEOADD` | ✓ | `NX`, `XX`, `CH` flags; stores 52-bit geohash scores in a sorted set |
+| `GEOPOS` | ✓ | |
+| `GEODIST` | ✓ | `M`, `KM`, `FT`, `MI` units |
+| `GEOHASH` | ✓ | 11-character base32 geohash strings |
+| `GEOSEARCH` | ✓ | `FROMMEMBER`, `FROMLONLAT`, `BYRADIUS`, `BYBOX`, `ASC`/`DESC`, `COUNT [ANY]`, `WITHCOORD`, `WITHDIST`, `WITHHASH` |
+| `GEOSEARCHSTORE` | ✓ | Cross-shard supported; optional `STOREDIST` |
+| `GEORADIUS` | ✓ | Legacy radius search with optional `STORE`/`STOREDIST` |
+| `GEORADIUS_RO` | ✓ | Read-only variant of `GEORADIUS` |
+| `GEORADIUSBYMEMBER` | ✓ | Legacy member radius search with optional `STORE`/`STOREDIST` |
+| `GEORADIUSBYMEMBER_RO` | ✓ | Read-only variant of `GEORADIUSBYMEMBER` |
+
 ## Bitmaps
 
 | Command | Status | Notes |
@@ -217,11 +232,11 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `PUBSUB CHANNELS` | ✓ | Optional pattern filter |
 | `PUBSUB NUMSUB` | ✓ | |
 | `PUBSUB NUMPAT` | ✓ | |
-| `PUBSUB SHARDCHANNELS` | ✗ | Not implemented |
-| `PUBSUB SHARDNUMSUB` | ✗ | Not implemented |
-| `SSUBSCRIBE` | ✗ | Not implemented |
-| `SUNSUBSCRIBE` | ✗ | Not implemented |
-| `SPUBLISH` | ✗ | Not implemented |
+| `PUBSUB SHARDCHANNELS` | ✓ | Optional pattern filter (Redis 7 sharded Pub/Sub) |
+| `PUBSUB SHARDNUMSUB` | ✓ | Subscriber counts per shard channel |
+| `SSUBSCRIBE` | ✓ | Sharded channel subscription; enforces slot routing in cluster mode |
+| `SUNSUBSCRIBE` | ✓ | Sharded channel unsubscription |
+| `SPUBLISH` | ✓ | Publishes to sharded subscribers (`smessage`); enforces slot routing in cluster mode |
 
 ## Server and connection
 

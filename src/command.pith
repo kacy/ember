@@ -6,12 +6,14 @@
 
 import acl as acl
 import bitmap as bitmap
+import geo as geo
 import resp as resp
 import slots as slots
 import std.bytes as bytes
 import vector as vec
 import zset as zs
 from bitmap import BitOpKind
+from geo import GeoSearchQuery
 from resp import Frame
 from zset import LexBound, ScoreBound, ZAddFlags
 
@@ -192,6 +194,12 @@ pub enum Command:
     ZRandMember(Bytes, Int?, Bool)
     ZAlgebra(Int, Bytes?, List[Bytes], List[Float], Int, Bool)
     ZScan(Bytes, Int, Int, Bytes?)
+    # Geospatial (backed by 52-bit geohash scores in SortedSet)
+    GeoAdd(Bytes, List[Bytes], List[Float], ZAddFlags)
+    GeoPos(Bytes, List[Bytes])
+    GeoDist(Bytes, Bytes, Bytes, Int)
+    GeoHash(Bytes, List[Bytes])
+    GeoSearch(GeoSearchQuery)
     # HyperLogLog
     PfAdd(Bytes, List[Bytes])
     PfCount(List[Bytes])
@@ -202,9 +210,14 @@ pub enum Command:
     PSubscribe(List[Bytes])
     PUnsubscribe(List[Bytes])
     Publish(Bytes, Bytes)
+    SSubscribe(List[Bytes])
+    SUnsubscribe(List[Bytes])
+    SPublish(Bytes, Bytes)
     PubSubChannels(Bytes?)
     PubSubNumSub(List[Bytes])
     PubSubNumPat
+    PubSubShardChannels(Bytes?)
+    PubSubShardNumSub(List[Bytes])
     # Transactions
     Multi
     Exec
@@ -568,6 +581,14 @@ fn parse_pubsub_cmd(items: List[Frame]) -> Command!:
         if argc != 2:
             fail wrong_arity("pubsub|numpat")
         return Command.PubSubNumPat
+    if sub == "SHARDCHANNELS":
+        if argc == 2:
+            return Command.PubSubShardChannels(none)
+        if argc == 3:
+            return Command.PubSubShardChannels(frame_bytes(items[2])!)
+        fail wrong_arity("pubsub|shardchannels")
+    if sub == "SHARDNUMSUB":
+        return Command.PubSubShardNumSub(collect_bytes(items, 2)!)
     fail "ERR unknown PUBSUB subcommand '{sub}'"
 
 fn parse_slowlog_cmd(items: List[Frame]) -> Command!:
@@ -1625,6 +1646,320 @@ fn parse_set_command(name: String, items: List[Frame]) -> Command?!:
         return Command.SScan(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cnt, pat)
     return none
 
+fn parse_geo_unit(frame: Frame) -> Int!:
+    kw := frame_keyword(frame)!
+    if kw == "M":
+        return geo.UNIT_M
+    if kw == "KM":
+        return geo.UNIT_KM
+    if kw == "FT":
+        return geo.UNIT_FT
+    if kw == "MI":
+        return geo.UNIT_MI
+    fail "ERR unsupported unit provided. please use M, KM, FT, MI"
+
+fn parse_geo_coords(lon_f: Frame, lat_f: Frame) -> (Float, Float)!:
+    lon := parse_f64_arg(lon_f)!
+    lat := parse_f64_arg(lat_f)!
+    if not geo.is_valid_coords(lon, lat):
+        fail "ERR invalid longitude,latitude pair {lon},{lat}"
+    return (lon, lat)
+
+fn parse_geoadd(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 5:
+        fail wrong_arity("geoadd")
+    key := frame_bytes(items[1])!
+    mut nx := false
+    mut xx := false
+    mut ch := false
+    mut i := 2
+    while i < argc:
+        kw := frame_keyword(items[i]) catch ""
+        if kw == "NX":
+            nx = true
+            i += 1
+        elif kw == "XX":
+            xx = true
+            i += 1
+        elif kw == "CH":
+            ch = true
+            i += 1
+        else:
+            break
+    if nx and xx:
+        fail "ERR XX and NX options at the same time are not compatible"
+    rem := argc - i
+    if rem < 3 or rem % 3 != 0:
+        fail "ERR syntax error"
+    mut members: List[Bytes] := []
+    mut scores: List[Float] := []
+    while i < argc:
+        (lon, lat) := parse_geo_coords(items[i], items[i + 1])!
+        scores.push(geo.encode_score(lon, lat))
+        members.push(frame_bytes(items[i + 2])!)
+        i += 3
+    return Command.GeoAdd(key, members, scores, ZAddFlags(nx: nx, xx: xx, gt: false, lt: false, ch: ch))
+
+fn parse_geosearch(items: List[Frame], is_store: Bool) -> Command!:
+    cname := if is_store: "geosearchstore" else: "geosearch"
+    argc := items.len()
+    min_args := if is_store: 6 else: 5
+    if argc < min_args:
+        fail wrong_arity(cname)
+    mut store_dst: Bytes? := none
+    mut src := bytes.empty()
+    mut i := 2
+    if is_store:
+        store_dst = frame_bytes(items[1])!
+        src = frame_bytes(items[2])!
+        i = 3
+    else:
+        src = frame_bytes(items[1])!
+        i = 2
+    mut has_from := false
+    mut from_member: Bytes? := none
+    mut from_lon := 0.0
+    mut from_lat := 0.0
+    mut has_by := false
+    mut is_box := false
+    mut p1 := 0.0
+    mut p2 := 0.0
+    mut unit := geo.UNIT_M
+    mut sort := geo.SORT_NONE
+    mut count := 0
+    mut count_any := false
+    mut with_coord := false
+    mut with_dist := false
+    mut with_hash := false
+    mut store_dist := false
+    while i < argc:
+        kw := frame_keyword(items[i])!
+        if kw == "FROMMEMBER":
+            if has_from or i + 1 >= argc:
+                fail "ERR syntax error"
+            from_member = frame_bytes(items[i + 1])!
+            has_from = true
+            i += 2
+        elif kw == "FROMLONLAT":
+            if has_from or i + 2 >= argc:
+                fail "ERR syntax error"
+            (lon, lat) := parse_geo_coords(items[i + 1], items[i + 2])!
+            from_lon = lon
+            from_lat = lat
+            has_from = true
+            i += 3
+        elif kw == "BYRADIUS":
+            if has_by or i + 2 >= argc:
+                fail "ERR syntax error"
+            r := parse_f64_arg(items[i + 1])!
+            if not r.is_finite() or r < 0.0:
+                fail "ERR radius cannot be negative"
+            unit = parse_geo_unit(items[i + 2])!
+            is_box = false
+            p1 = r
+            has_by = true
+            i += 3
+        elif kw == "BYBOX":
+            if has_by or i + 3 >= argc:
+                fail "ERR syntax error"
+            w := parse_f64_arg(items[i + 1])!
+            ht := parse_f64_arg(items[i + 2])!
+            if not w.is_finite() or not ht.is_finite() or w < 0.0 or ht < 0.0:
+                fail "ERR height or width cannot be negative"
+            unit = parse_geo_unit(items[i + 3])!
+            is_box = true
+            p1 = w
+            p2 = ht
+            has_by = true
+            i += 4
+        elif kw == "ASC":
+            if sort != geo.SORT_NONE:
+                fail "ERR syntax error"
+            sort = geo.SORT_ASC
+            i += 1
+        elif kw == "DESC":
+            if sort != geo.SORT_NONE:
+                fail "ERR syntax error"
+            sort = geo.SORT_DESC
+            i += 1
+        elif kw == "COUNT":
+            if count > 0 or i + 1 >= argc:
+                fail "ERR syntax error"
+            c := parse_i64_arg(items[i + 1])!
+            if c <= 0:
+                fail "ERR COUNT must be > 0"
+            count = c
+            i += 2
+            if i < argc and (frame_keyword(items[i]) catch "") == "ANY":
+                count_any = true
+                i += 1
+        elif not is_store and kw == "WITHCOORD":
+            with_coord = true
+            i += 1
+        elif not is_store and kw == "WITHDIST":
+            with_dist = true
+            i += 1
+        elif not is_store and kw == "WITHHASH":
+            with_hash = true
+            i += 1
+        elif is_store and kw == "STOREDIST":
+            store_dist = true
+            i += 1
+        else:
+            fail "ERR syntax error"
+    if not has_from or not has_by:
+        fail "ERR exactly one of FROMMEMBER or FROMLONLAT and one of BYRADIUS or BYBOX can be specified"
+    return Command.GeoSearch(
+        GeoSearchQuery(
+            src: src,
+            store_dst: store_dst,
+            store_dist: store_dist,
+            from_member: from_member,
+            from_lon: from_lon,
+            from_lat: from_lat,
+            is_box: is_box,
+            p1: p1,
+            p2: p2,
+            unit: unit,
+            sort: sort,
+            count: count,
+            count_any: count_any,
+            with_coord: with_coord,
+            with_dist: with_dist,
+            with_hash: with_hash,
+            cmd_name: cname
+        )
+    )
+
+fn parse_georadius(items: List[Frame], by_member: Bool, read_only: Bool, cname: String) -> Command!:
+    argc := items.len()
+    min_args := if by_member: 5 else: 6
+    if argc < min_args:
+        fail wrong_arity(cname)
+    src := frame_bytes(items[1])!
+    mut from_member: Bytes? := none
+    mut from_lon := 0.0
+    mut from_lat := 0.0
+    mut r_idx := 4
+    if by_member:
+        from_member = frame_bytes(items[2])!
+        r_idx = 3
+    else:
+        (lon, lat) := parse_geo_coords(items[2], items[3])!
+        from_lon = lon
+        from_lat = lat
+        r_idx = 4
+    r := parse_f64_arg(items[r_idx])!
+    if not r.is_finite() or r < 0.0:
+        fail "ERR radius cannot be negative"
+    unit := parse_geo_unit(items[r_idx + 1])!
+    mut i := r_idx + 2
+    mut sort := geo.SORT_NONE
+    mut count := 0
+    mut count_any := false
+    mut with_coord := false
+    mut with_dist := false
+    mut with_hash := false
+    mut store_dst: Bytes? := none
+    mut store_dist := false
+    while i < argc:
+        kw := frame_keyword(items[i])!
+        if kw == "WITHCOORD":
+            with_coord = true
+            i += 1
+        elif kw == "WITHDIST":
+            with_dist = true
+            i += 1
+        elif kw == "WITHHASH":
+            with_hash = true
+            i += 1
+        elif kw == "ASC":
+            sort = geo.SORT_ASC
+            i += 1
+        elif kw == "DESC":
+            sort = geo.SORT_DESC
+            i += 1
+        elif kw == "COUNT":
+            if i + 1 >= argc:
+                fail "ERR syntax error"
+            c := parse_i64_arg(items[i + 1])!
+            if c <= 0:
+                fail "ERR COUNT must be > 0"
+            count = c
+            i += 2
+            if i < argc and (frame_keyword(items[i]) catch "") == "ANY":
+                count_any = true
+                i += 1
+        elif not read_only and kw == "STORE":
+            if i + 1 >= argc:
+                fail "ERR syntax error"
+            store_dst = frame_bytes(items[i + 1])!
+            store_dist = false
+            i += 2
+        elif not read_only and kw == "STOREDIST":
+            if i + 1 >= argc:
+                fail "ERR syntax error"
+            store_dst = frame_bytes(items[i + 1])!
+            store_dist = true
+            i += 2
+        else:
+            fail "ERR syntax error"
+    if store_dst != none and (with_coord or with_dist or with_hash):
+        fail "ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORDS options"
+    return Command.GeoSearch(
+        GeoSearchQuery(
+            src: src,
+            store_dst: store_dst,
+            store_dist: store_dist,
+            from_member: from_member,
+            from_lon: from_lon,
+            from_lat: from_lat,
+            is_box: false,
+            p1: r,
+            p2: 0.0,
+            unit: unit,
+            sort: sort,
+            count: count,
+            count_any: count_any,
+            with_coord: with_coord,
+            with_dist: with_dist,
+            with_hash: with_hash,
+            cmd_name: cname
+        )
+    )
+
+fn parse_geo_command(name: String, items: List[Frame]) -> Command?!:
+    argc := items.len()
+    if name == "GEOADD":
+        return parse_geoadd(items)!
+    if name == "GEOPOS":
+        if argc < 2:
+            fail wrong_arity("geopos")
+        return Command.GeoPos(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "GEODIST":
+        if argc != 4 and argc != 5:
+            fail wrong_arity("geodist")
+        unit := if argc == 5: parse_geo_unit(items[4])! else: geo.UNIT_M
+        return Command.GeoDist(frame_bytes(items[1])!, frame_bytes(items[2])!, frame_bytes(items[3])!, unit)
+    if name == "GEOHASH":
+        if argc < 2:
+            fail wrong_arity("geohash")
+        return Command.GeoHash(frame_bytes(items[1])!, collect_bytes(items, 2)!)
+    if name == "GEOSEARCH":
+        return parse_geosearch(items, false)!
+    if name == "GEOSEARCHSTORE":
+        return parse_geosearch(items, true)!
+    if name == "GEORADIUS":
+        return parse_georadius(items, false, false, "georadius")!
+    if name == "GEORADIUS_RO":
+        return parse_georadius(items, false, true, "georadius_ro")!
+    if name == "GEORADIUSBYMEMBER":
+        return parse_georadius(items, true, false, "georadiusbymember")!
+    if name == "GEORADIUSBYMEMBER_RO":
+        return parse_georadius(items, true, true, "georadiusbymember_ro")!
+    return none
+
 fn parse_zset_command(name: String, items: List[Frame]) -> Command?!:
     argc := items.len()
     if name == "ZADD":
@@ -2575,6 +2910,16 @@ fn parse_server_command(name: String, items: List[Frame]) -> Command?!:
         if argc != 3:
             fail wrong_arity("publish")
         return Command.Publish(frame_bytes(items[1])!, frame_bytes(items[2])!)
+    if name == "SSUBSCRIBE":
+        if argc < 2:
+            fail wrong_arity("ssubscribe")
+        return Command.SSubscribe(collect_bytes(items, 1)!)
+    if name == "SUNSUBSCRIBE":
+        return Command.SUnsubscribe(collect_bytes(items, 1)!)
+    if name == "SPUBLISH":
+        if argc != 3:
+            fail wrong_arity("spublish")
+        return Command.SPublish(frame_bytes(items[1])!, frame_bytes(items[2])!)
     if name == "PUBSUB":
         return parse_pubsub_cmd(items)!
     if name == "AUTH":
@@ -2704,6 +3049,8 @@ pub fn parse_command(frame: Frame) -> Command!:
     if let cmd = parse_set_command(name, items)!:
         return cmd
     if let cmd = parse_zset_command(name, items)!:
+        return cmd
+    if let cmd = parse_geo_command(name, items)!:
         return cmd
     if let cmd = parse_server_command(name, items)!:
         return cmd
@@ -2886,6 +3233,13 @@ pub fn command_meta(cmd: Command) -> (String, Int):
         Command.BZPopMin(_, _) => ("bzpopmin", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_SLOW)
         Command.BZPopMax(_, _) => ("bzpopmax", acl.CAT_WRITE + acl.CAT_SORTEDSET + acl.CAT_SLOW)
         Command.ZScan(_, _, _, _) => ("zscan", acl.CAT_READ + acl.CAT_SORTEDSET + acl.CAT_SLOW)
+        Command.GeoAdd(_, _, _, _) => ("geoadd", acl.CAT_WRITE + acl.CAT_GEO + acl.CAT_SLOW)
+        Command.GeoPos(_, _) => ("geopos", acl.CAT_READ + acl.CAT_GEO + acl.CAT_SLOW)
+        Command.GeoDist(_, _, _, _) => ("geodist", acl.CAT_READ + acl.CAT_GEO + acl.CAT_SLOW)
+        Command.GeoHash(_, _) => ("geohash", acl.CAT_READ + acl.CAT_GEO + acl.CAT_SLOW)
+        Command.GeoSearch(q) =>
+            rw := if q.store_dst != none: acl.CAT_WRITE else: acl.CAT_READ
+            return (q.cmd_name, rw + acl.CAT_GEO + acl.CAT_SLOW)
         Command.PfAdd(_, _) => ("pfadd", acl.CAT_WRITE + acl.CAT_HYPERLOGLOG + acl.CAT_FAST)
         Command.PfCount(_) => ("pfcount", acl.CAT_READ + acl.CAT_HYPERLOGLOG + acl.CAT_SLOW)
         Command.PfMerge(_, _) => ("pfmerge", acl.CAT_WRITE + acl.CAT_HYPERLOGLOG + acl.CAT_SLOW)
@@ -2894,9 +3248,14 @@ pub fn command_meta(cmd: Command) -> (String, Int):
         Command.PSubscribe(_) => ("psubscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
         Command.PUnsubscribe(_) => ("punsubscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
         Command.Publish(_, _) => ("publish", acl.CAT_PUBSUB + acl.CAT_FAST)
+        Command.SSubscribe(_) => ("ssubscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.SUnsubscribe(_) => ("sunsubscribe", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.SPublish(_, _) => ("spublish", acl.CAT_PUBSUB + acl.CAT_FAST)
         Command.PubSubChannels(_) => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
         Command.PubSubNumSub(_) => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
         Command.PubSubNumPat => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.PubSubShardChannels(_) => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
+        Command.PubSubShardNumSub(_) => ("pubsub", acl.CAT_PUBSUB + acl.CAT_SLOW)
         Command.Multi => ("multi", acl.CAT_TRANSACTION + acl.CAT_FAST)
         Command.Exec => ("exec", acl.CAT_TRANSACTION + acl.CAT_SLOW)
         Command.Discard => ("discard", acl.CAT_TRANSACTION + acl.CAT_FAST)
@@ -3123,6 +3482,14 @@ pub fn command_keys(cmd: Command) -> List[Bytes]:
         Command.BZPopMin(ks, _) => ks
         Command.BZPopMax(ks, _) => ks
         Command.ZScan(k, _, _, _) => [k]
+        Command.GeoAdd(k, _, _, _) => [k]
+        Command.GeoPos(k, _) => [k]
+        Command.GeoDist(k, _, _, _) => [k]
+        Command.GeoHash(k, _) => [k]
+        Command.GeoSearch(q) =>
+            if let dst = q.store_dst:
+                return [q.src, dst]
+            return [q.src]
         Command.PfAdd(k, _) => [k]
         Command.PfCount(ks) => ks
         Command.PfMerge(dst, srcs) =>
@@ -3157,6 +3524,8 @@ pub fn command_channels(cmd: Command) -> (List[Bytes], Bool):
     return match cmd:
         Command.Subscribe(chs) => (chs, false)
         Command.Publish(ch, _) => ([ch], false)
+        Command.SSubscribe(chs) => (chs, false)
+        Command.SPublish(ch, _) => ([ch], false)
         Command.PSubscribe(pats) => (pats, true)
         _ => ([], false)
 
@@ -3166,7 +3535,9 @@ pub fn all_command_names() -> List[String]:
         "acl", "append", "asking", "auth", "bgrewriteaof", "bgsave", "bitcount", "bitop", "bitpos",
         "blmove", "blpop", "brpop", "bzpopmax", "bzpopmin", "client", "cluster", "command", "config",
         "copy", "dbsize", "decr", "decrby", "del", "delex", "discard", "dump", "echo", "exec",
-        "exists", "expire", "expireat", "expiretime", "flushall", "flushdb", "get", "getbit",
+        "exists", "expire", "expireat", "expiretime", "flushall", "flushdb", "geoadd", "geodist",
+        "geohash", "geopos", "georadius", "georadius_ro", "georadiusbymember",
+        "georadiusbymember_ro", "geosearch", "geosearchstore", "get", "getbit",
         "getdel", "getex", "getrange", "getset", "hdel", "hello", "hexists", "hexpire", "hexpireat",
         "hexpiretime", "hget", "hgetall", "hgetdel", "hgetex", "hincrby", "hincrbyfloat", "hkeys",
         "hlen", "hmget", "hmset", "hpersist", "hpexpire", "hpexpireat", "hpexpiretime", "hpttl",
@@ -3182,8 +3553,8 @@ pub fn all_command_names() -> List[String]:
         "role", "rpop", "rpush", "rpushx", "sadd", "save", "scan", "scard", "sdiff", "sdiffstore",
         "select", "set", "setbit", "setex", "setnx", "setrange", "sinter", "sintercard",
         "sinterstore", "sismember", "slaveof", "slowlog", "smembers", "smismember", "smove", "sort",
-        "spop", "srandmember", "srem", "sscan", "strlen", "subscribe", "substr", "sunion",
-        "sunionstore", "time", "touch", "ttl", "type", "unlink", "unsubscribe", "unwatch", "vadd",
+        "spop", "spublish", "srandmember", "srem", "sscan", "ssubscribe", "strlen", "subscribe",
+        "substr", "sunion", "sunionstore", "sunsubscribe", "time", "touch", "ttl", "type", "unlink", "unsubscribe", "unwatch", "vadd",
         "vadd_batch", "vcard", "vdim", "vget", "vgetattr", "vinfo", "vrem", "vsetattr", "vsim",
         "vsim_multi", "wait", "watch", "zadd", "zcard", "zcount", "zdiff", "zdiffstore", "zincrby",
         "zinter", "zinterstore", "zlexcount", "zmpop", "zmscore", "zpopmax", "zpopmin",
@@ -3232,7 +3603,7 @@ test "parse_command decodes SET, ZADD, BITOP, and rejects bad options":
         Frame.Bulk(bytes.from_string_utf8("b"))
     ])).is_err)
     cmds := all_command_names()
-    assert_eq(cmds.len(), 215)
+    assert_eq(cmds.len(), 228)
     mut seen_cmds: Set[String] := {}
     for cn in cmds:
         assert(not seen_cmds.contains(cn))

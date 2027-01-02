@@ -332,8 +332,8 @@ test "hash per-field TTL (Redis 7.4/8.0): HEXPIRE*, HTTL*, HPERSIST, HSETEX, HGE
     c := srv.connect()!
     defer c.close()
 
-    # Command registry reflects all 215 top-level commands.
-    assert_eq(h.req_int(c, ["COMMAND", "COUNT"])!, 215)
+    # Command registry reflects all 228 top-level commands.
+    assert_eq(h.req_int(c, ["COMMAND", "COUNT"])!, 228)
 
     # Missing key returns -2 per field for HEXPIRE/HTTL/HPERSIST and nulls for HGETEX/HGETDEL.
     assert_eq(frame_int_list(c.send_str(["HEXPIRE", "missing_h", "10", "FIELDS", "2", "a", "b"])!), [-2, -2])
@@ -451,3 +451,130 @@ test "hash per-field TTL (Redis 7.4/8.0): HEXPIRE*, HTTL*, HPERSIST, HSETEX, HGE
     h.assert_err(c, ["HEXPIRE", k1_copy, "10", "FIELDS", "2", "f1"])!
     h.assert_err(c, ["HSETEX", "hbad", "FNX", "FXX", "FIELDS", "1", "a", "1"])!
     h.assert_err(c, ["HSETEX", "hbad", "EX", "0", "FIELDS", "1", "a", "1"])!
+
+test "geospatial: GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH/STORE (radius & box), GEORADIUS*, and ZSET interop":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Official Redis Sicily coordinates + NX/XX/CH options + validation errors.
+    assert_eq(
+        h.req_int(c, [
+            "GEOADD", "sicily",
+            "13.361389", "38.115556", "Palermo",
+            "15.087269", "37.502669", "Catania",
+            "13.583333", "37.316667", "Agrigento"
+        ])!,
+        3
+    )
+    assert_eq(h.req_int(c, ["GEOADD", "sicily", "NX", "13.0", "38.0", "Palermo"])!, 0)
+    assert_eq(h.req_int(c, ["GEOADD", "sicily", "XX", "14.0", "38.0", "Missing"])!, 0)
+    assert_eq(h.req_int(c, ["GEOADD", "sicily", "CH", "15.087269", "37.502669", "Catania"])!, 0)
+    h.assert_err(c, ["GEOADD", "sicily", "181.0", "10.0", "bad"])!
+    h.assert_err(c, ["GEOADD", "sicily", "10.0", "86.0", "bad"])!
+
+    # Interoperability with SortedSet commands (ZCARD, ZSCORE, ZREM).
+    assert_eq(h.req_int(c, ["ZCARD", "sicily"])!, 3)
+    assert_eq(h.req_str(c, ["ZSCORE", "sicily", "Palermo"])!, "3479099956230698")
+
+    # GEOHASH matches exact 11-char Redis base32 strings, null for missing.
+    assert_eq(
+        frame_opt_str_list(c.send_str(["GEOHASH", "sicily", "Palermo", "Catania", "None"])!),
+        ["sqc8b49rny0", "sqdtr74hyu0", none]
+    )
+
+    # GEODIST across M, KM, MI, FT, and null on missing member.
+    assert_eq(h.req_str(c, ["GEODIST", "sicily", "Palermo", "Catania"])!, "166274.1516")
+    assert_eq(h.req_str(c, ["GEODIST", "sicily", "Palermo", "Catania", "km"])!, "166.2742")
+    assert_eq(h.req_str(c, ["GEODIST", "sicily", "Palermo", "Catania", "mi"])!, "103.3182")
+    h.assert_null(c, ["GEODIST", "sicily", "Palermo", "Missing"])!
+
+    # GEOPOS returns [lon, lat] arrays and null for absent members.
+    pos := c.send_str(["GEOPOS", "sicily", "Palermo", "Missing"])!
+    match pos:
+        Frame.Array(xs) =>
+            assert_eq(xs.len(), 2)
+            match xs[0]:
+                Frame.Array(pair) =>
+                    assert_eq(pair.len(), 2)
+                _ => assert(false)
+            assert_eq(xs[1], Frame.Null)
+        _ => assert(false)
+
+    # GEOSEARCH FROMLONLAT BYRADIUS ASC/DESC + COUNT + WITHDIST WITHHASH WITHCOORD.
+    assert_eq(
+        h.req_str_list(c, ["GEOSEARCH", "sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "ASC"])!,
+        ["Catania", "Agrigento", "Palermo"]
+    )
+    assert_eq(
+        h.req_str_list(c, ["GEOSEARCH", "sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "DESC", "COUNT", "2"])!,
+        ["Palermo", "Agrigento"]
+    )
+    # GEOSEARCH FROMMEMBER BYBOX.
+    assert_eq(
+        h.req_str_list(c, ["GEOSEARCH", "sicily", "FROMMEMBER", "Palermo", "BYBOX", "400", "400", "km", "ASC"])!,
+        ["Palermo", "Agrigento", "Catania"]
+    )
+    with_all := c.send_str([
+        "GEOSEARCH", "sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "10", "km",
+        "WITHDIST", "WITHHASH", "WITHCOORD"
+    ])!
+    match with_all:
+        Frame.Array(rows) =>
+            assert_eq(rows.len(), 1)
+            match rows[0]:
+                Frame.Array(cols) =>
+                    assert_eq(cols.len(), 4)
+                    assert_eq(cols[0], Frame.Bulk(bytes.from_string_utf8("Palermo")))
+                    assert_eq(cols[1], Frame.Bulk(bytes.from_string_utf8("0.0000")))
+                    assert_eq(cols[2], Frame.Integer(3479099956230698))
+                    match cols[3]:
+                        Frame.Array(cc) => assert_eq(cc.len(), 2)
+                        _ => assert(false)
+                _ => assert(false)
+        _ => assert(false)
+
+    # GEOSEARCHSTORE (both geohash score and STOREDIST) across shards.
+    assert_eq(
+        h.req_int(c, [
+            "GEOSEARCHSTORE", "near_hash", "sicily",
+            "FROMMEMBER", "Catania", "BYRADIUS", "200", "km", "ASC", "COUNT", "2"
+        ])!,
+        2
+    )
+    assert_eq(h.req_str(c, ["ZSCORE", "near_hash", "Catania"])!, "3479447370796909")
+    assert_eq(
+        h.req_int(c, [
+            "GEOSEARCHSTORE", "near_dist", "sicily",
+            "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC", "STOREDIST"
+        ])!,
+        3
+    )
+    assert_eq(h.req_str_list(c, ["ZRANGE", "near_dist", "0", "-1"])!, ["Palermo", "Agrigento", "Catania"])
+
+    # Legacy GEORADIUS / GEORADIUS_RO / GEORADIUSBYMEMBER / GEORADIUSBYMEMBER_RO.
+    assert_eq(
+        h.req_str_list(c, ["GEORADIUS", "sicily", "15", "37", "150", "km", "ASC"])!,
+        ["Catania", "Agrigento"]
+    )
+    assert_eq(
+        h.req_str_list(c, ["GEORADIUS_RO", "sicily", "15", "37", "150", "km", "ASC"])!,
+        ["Catania", "Agrigento"]
+    )
+    assert_eq(
+        h.req_str_list(c, ["GEORADIUSBYMEMBER_RO", "sicily", "Palermo", "100", "km", "ASC"])!,
+        ["Palermo", "Agrigento"]
+    )
+    assert_eq(
+        h.req_int(c, ["GEORADIUSBYMEMBER", "sicily", "Palermo", "100", "km", "STOREDIST", "legacy_out"])!,
+        2
+    )
+    assert_eq(h.req_int(c, ["ZCARD", "legacy_out"])!, 2)
+
+    # Error handling: _RO rejects STORE, missing FROMMEMBER errors, WRONGTYPE on string key.
+    h.assert_err(c, ["GEORADIUS_RO", "sicily", "15", "37", "100", "km", "STORE", "bad"])!
+    h.assert_err(c, ["GEOSEARCH", "sicily", "FROMMEMBER", "Ghost", "BYRADIUS", "10", "km"])!
+    h.assert_ok(c, ["SET", "notgeo", "v"])!
+    assert(h.assert_err(c, ["GEOPOS", "notgeo", "Palermo"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["GEOSEARCH", "notgeo", "FROMLONLAT", "15", "37", "BYRADIUS", "10", "km"])!.starts_with("WRONGTYPE"))
