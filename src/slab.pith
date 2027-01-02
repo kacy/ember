@@ -1,0 +1,702 @@
+# Compact paged byte-arena (`ValueSlab`) for inline values (Strings and compact
+# packed Hash, Set, and SortedSet buffers up to 4,095 bytes).
+#
+# Storing inline values directly in immutable <= 64 KiB `Bytes` pages indexed by
+# a single 63-bit integer handle in `Map[Bytes, Int]` eliminates both the
+# per-key `KvEntry` struct allocation and per-value `Bytes` heap header.
+#
+# Recently written values wait in a small bounded staging map so repeated hot
+# overwrites run in O(1) without rewriting sealed pages. Once staging reaches
+# its cap, all staged entries flush into a contiguous page:
+#   [klen: u16 LE][key bytes][tag_vlen: u16 LE][val bytes]
+# where `tag_vlen = (kind << 12) | vlen`.
+#
+# Handle layout in `index: Map[Bytes, Int]` (63-bit non-negative Int):
+#   bits  0..11 (12): vlen       (0..4095)
+#   bits 12..27 (16): voff       (value byte offset inside page, 0..65535)
+#   bits 28..47 (20): page_id    (index into `pages`, up to 1M pages = 64 GiB/shard)
+#   bits 48..49 ( 2): kind       (0=String, 1=CompactHash, 2=CompactSet, 3=CompactZSet)
+#   bits 50..61 (12): access_sec (rolling 4096s approximate LRU clock)
+#   bit      62 ( 1): has_expiry (1 if key is tracked in Keyspace's expiry table)
+
+import resp as resp
+import std.bytes as bytes
+from std.bytes import ByteBuffer
+
+# Inline value kind tags stored inside slab handles and page headers.
+pub SLAB_KIND_STRING := 0
+pub SLAB_KIND_HASH := 1
+pub SLAB_KIND_SET := 2
+pub SLAB_KIND_ZSET := 3
+
+# Maximum key and payload lengths stored in the slab (12-bit length fields).
+pub SLAB_MAX_KEY_LEN := 4095
+pub SLAB_MAX_VAL_LEN := 4095
+
+# Target sealed page size (48 KiB; strictly below 65,535 so `voff` fits in 16 bits).
+pub SLAB_PAGE_TARGET := 49152
+
+# Maximum keys buffered in staging maps before flushing to a sealed page.
+pub SLAB_STAGING_STR_MAX := 256
+pub SLAB_STAGING_OTHER_MAX := 128
+
+# Calibrated per-key overhead estimate for slab-resident entries (Map slot + page header).
+pub SLAB_ENTRY_OVERHEAD := 60
+
+# Bit masks and shifts for the 63-bit slab handle.
+VLEN_MASK := 4095
+VOFF_SHIFT := 12
+VOFF_MASK := 65535
+PAGE_SHIFT := 28
+PAGE_MASK := 1048575
+KIND_SHIFT := 48
+KIND_MASK := 3
+ACCESS_SHIFT := 50
+ACCESS_MASK := 4095
+EXPIRY_BIT := 4611686018427387904
+
+# Compaction threshold: reclaim sparse pages once dead bytes exceed 128 KiB and 50% of live bytes.
+COMPACT_MIN_DEAD := 131072
+
+# Pack slab fields into a non-negative 63-bit handle.
+pub fn pack_handle(vlen: Int, voff: Int, pid: Int, kind: Int, access_sec: Int, has_exp: Bool) -> Int:
+    mut h := bit_and(vlen, VLEN_MASK)
+    h = bit_or(h, bit_shl(bit_and(voff, VOFF_MASK), VOFF_SHIFT))
+    h = bit_or(h, bit_shl(bit_and(pid, PAGE_MASK), PAGE_SHIFT))
+    h = bit_or(h, bit_shl(bit_and(kind, KIND_MASK), KIND_SHIFT))
+    h = bit_or(h, bit_shl(bit_and(access_sec, ACCESS_MASK), ACCESS_SHIFT))
+    if has_exp:
+        h = bit_or(h, EXPIRY_BIT)
+    return h
+
+# Extract value byte length from a slab handle.
+pub fn handle_vlen(h: Int) -> Int:
+    return bit_and(h, VLEN_MASK)
+
+# Extract value byte offset inside its page from a slab handle.
+pub fn handle_voff(h: Int) -> Int:
+    return bit_and(bit_shr(h, VOFF_SHIFT), VOFF_MASK)
+
+# Extract page index from a slab handle.
+pub fn handle_page(h: Int) -> Int:
+    return bit_and(bit_shr(h, PAGE_SHIFT), PAGE_MASK)
+
+# Extract `SLAB_KIND_*` tag from a slab handle.
+pub fn handle_kind(h: Int) -> Int:
+    return bit_and(bit_shr(h, KIND_SHIFT), KIND_MASK)
+
+# Extract 12-bit rolling LRU access clock (seconds) from a slab handle.
+pub fn handle_access(h: Int) -> Int:
+    return bit_and(bit_shr(h, ACCESS_SHIFT), ACCESS_MASK)
+
+# Return true when the slab handle's expiry flag bit is set.
+pub fn handle_has_expiry(h: Int) -> Bool:
+    return bit_and(h, EXPIRY_BIT) != 0
+
+# Return a copy of handle `h` with an updated 12-bit access clock.
+pub fn handle_with_access(h: Int, access_sec: Int) -> Int:
+    cleared := bit_and(h, bit_not(bit_shl(ACCESS_MASK, ACCESS_SHIFT)))
+    return bit_or(cleared, bit_shl(bit_and(access_sec, ACCESS_MASK), ACCESS_SHIFT))
+
+# Return a copy of handle `h` with an updated expiry flag bit.
+pub fn handle_with_expiry(h: Int, has_exp: Bool) -> Int:
+    if has_exp:
+        return bit_or(h, EXPIRY_BIT)
+    return bit_and(h, bit_not(EXPIRY_BIT))
+
+fn pack_other_meta(kind: Int, access_sec: Int, has_exp: Bool) -> Int:
+    mut m := bit_and(kind, 3)
+    m = bit_or(m, bit_shl(bit_and(access_sec, ACCESS_MASK), 2))
+    if has_exp:
+        m = bit_or(m, 16384)
+    return m
+
+fn meta_kind(m: Int) -> Int:
+    return bit_and(m, 3)
+
+fn meta_access(m: Int) -> Int:
+    return bit_and(bit_shr(m, 2), ACCESS_MASK)
+
+fn meta_has_expiry(m: Int) -> Bool:
+    return bit_and(m, 16384) != 0
+
+fn meta_with_access(m: Int, access_sec: Int) -> Int:
+    cleared := bit_and(m, bit_not(bit_shl(ACCESS_MASK, 2)))
+    return bit_or(cleared, bit_shl(bit_and(access_sec, ACCESS_MASK), 2))
+
+fn meta_with_expiry(m: Int, has_exp: Bool) -> Int:
+    if has_exp:
+        return bit_or(m, 16384)
+    return bit_and(m, bit_not(16384))
+
+# Zero-copy view of a slab-stored value: `buf[start..end]`, kind tag, access clock, and expiry flag.
+pub struct SlabSlice:
+    pub buf: Bytes
+    pub start: Int
+    pub end: Int
+    pub kind: Int
+    pub access_sec: Int
+    pub has_expiry: Bool
+
+# Outcome of inserting or replacing a value in the slab.
+pub struct SlabPutResult:
+    pub existed: Bool
+    pub old_kind: Int
+    pub old_len: Int
+    pub had_expiry: Bool
+
+# Outcome of removing a value from the slab.
+pub struct SlabRemoveResult:
+    pub removed: Bool
+    pub old_kind: Int
+    pub old_len: Int
+    pub had_expiry: Bool
+
+# Paged inline value arena owned by a single shard's `Keyspace`.
+pub struct ValueSlab:
+    pub index: Map[Bytes, Int]
+    pub pages: List[Bytes]
+    page_live: List[Int]
+    page_total: List[Int]
+    free_pages: List[Int]
+    pub staging_str: Map[Bytes, Bytes]
+    staging_str_lru: Map[Bytes, Int]
+    pub staging_other_val: Map[Bytes, Bytes]
+    staging_other_meta: Map[Bytes, Int]
+    mut live_bytes: Int
+    mut dead_bytes: Int
+    mut compact_cursor: Int
+
+# Create an empty `ValueSlab`.
+pub fn new_slab() -> ValueSlab:
+    return ValueSlab(
+        index: {},
+        pages: [],
+        page_live: [],
+        page_total: [],
+        free_pages: [],
+        staging_str: {},
+        staging_str_lru: {},
+        staging_other_val: {},
+        staging_other_meta: {},
+        live_bytes: 0,
+        dead_bytes: 0,
+        compact_cursor: 0
+    )
+
+# Return true when `(key_len, val_len)` fits in the slab.
+pub fn can_store(key_len: Int, val_len: Int) -> Bool:
+    return key_len <= SLAB_MAX_KEY_LEN and val_len <= SLAB_MAX_VAL_LEN
+
+impl ValueSlab:
+    # Total number of keys currently held in the slab (sealed + staged).
+    pub fn len() -> Int:
+        return self.index.len() + self.staging_str.len() + self.staging_other_val.len()
+
+    # True when the slab holds zero keys.
+    pub fn is_empty() -> Bool:
+        return self.index.is_empty() and self.staging_str.is_empty() and self.staging_other_val.is_empty()
+
+    # True when `key` is stored anywhere in the slab.
+    pub fn contains(key: Bytes) -> Bool:
+        if not self.index.is_empty() and self.index.contains_key(key):
+            return true
+        if not self.staging_str.is_empty() and self.staging_str.contains_key(key):
+            return true
+        if not self.staging_other_val.is_empty() and self.staging_other_val.contains_key(key):
+            return true
+        return false
+
+    fn alloc_page_slot(page_bytes: Bytes, live_b: Int) -> Int:
+        total_b := page_bytes.len()
+        if let pid = self.free_pages.pop():
+            self.pages[pid] = page_bytes
+            self.page_live[pid] = live_b
+            self.page_total[pid] = total_b
+            return pid
+        pid := self.pages.len()
+        self.pages.push(page_bytes)
+        self.page_live.push(live_b)
+        self.page_total.push(total_b)
+        return pid
+
+    fn release_handle(key_len: Int, h: Int):
+        pid := handle_page(h)
+        rec_bytes := 4 + key_len + handle_vlen(h)
+        self.page_live[pid] -= rec_bytes
+        if rec_bytes >= self.live_bytes:
+            self.live_bytes = 0
+        else:
+            self.live_bytes -= rec_bytes
+        if self.page_live[pid] <= 0:
+            prev_dead := self.page_total[pid] - (self.page_live[pid] + rec_bytes)
+            if prev_dead > 0:
+                if prev_dead >= self.dead_bytes:
+                    self.dead_bytes = 0
+                else:
+                    self.dead_bytes -= prev_dead
+            self.pages[pid] = bytes.empty()
+            self.page_live[pid] = 0
+            self.page_total[pid] = 0
+            self.free_pages.push(pid)
+        else:
+            self.dead_bytes += rec_bytes
+            if self.dead_bytes >= COMPACT_MIN_DEAD and self.dead_bytes * 2 > self.live_bytes:
+                self.compact_sparse()
+
+    # Seal a list of `(key, val, kind, access, has_exp)` records into one or more <= 48 KiB pages.
+    fn seal_batch(keys: List[Bytes], vals: List[Bytes], kinds: List[Int], accs: List[Int], exps: List[Bool]):
+        n := keys.len()
+        if n == 0:
+            return
+        mut i := 0
+        while i < n:
+            mut chunk_bytes := 0
+            mut j := i
+            while j < n:
+                rec := 4 + keys[j].len() + vals[j].len()
+                if j > i and chunk_bytes + rec > SLAB_PAGE_TARGET:
+                    break
+                chunk_bytes += rec
+                j += 1
+            buf := bytes.buffer_with_capacity(chunk_bytes)
+            mut voffs: List[Int] := []
+            for p in i..j:
+                k := keys[p]
+                v := vals[p]
+                buf.write_word(k.len(), 2)
+                if k.len() > 0:
+                    buf.write(k) catch 0
+                buf.write_word(bit_or(bit_shl(kinds[p], 12), v.len()), 2)
+                voffs.push(buf.len())
+                if v.len() > 0:
+                    buf.write(v) catch 0
+            pg := buf.take_bytes()
+            pid := self.alloc_page_slot(pg, pg.len())
+            self.live_bytes += pg.len()
+            for p in i..j:
+                k := keys[p]
+                vlen := vals[p].len()
+                voff := voffs[p - i]
+                self.index[k] = pack_handle(vlen, voff, pid, kinds[p], accs[p], exps[p])
+            i = j
+
+    # Flush all staged plain strings into immutable sealed page(s).
+    pub fn flush_staging_str(default_sec: Int):
+        if self.staging_str.is_empty():
+            return
+        mut keys: List[Bytes] := []
+        mut vals: List[Bytes] := []
+        mut kinds: List[Int] := []
+        mut accs: List[Int] := []
+        mut exps: List[Bool] := []
+        has_lru := not self.staging_str_lru.is_empty()
+        for k, v in self.staging_str:
+            keys.push(k)
+            vals.push(v)
+            kinds.push(SLAB_KIND_STRING)
+            acc := if has_lru: self.staging_str_lru.get(k).unwrap_or(default_sec) else: default_sec
+            accs.push(acc)
+            exps.push(false)
+        self.staging_str.clear()
+        self.staging_str_lru.clear()
+        self.seal_batch(keys, vals, kinds, accs, exps)
+
+    # Flush all staged compact/expiring entries into immutable sealed page(s).
+    pub fn flush_staging_other():
+        if self.staging_other_val.is_empty():
+            return
+        mut keys: List[Bytes] := []
+        mut vals: List[Bytes] := []
+        mut kinds: List[Int] := []
+        mut accs: List[Int] := []
+        mut exps: List[Bool] := []
+        for k, v in self.staging_other_val:
+            m := self.staging_other_meta.get(k).unwrap_or(0)
+            keys.push(k)
+            vals.push(v)
+            kinds.push(meta_kind(m))
+            accs.push(meta_access(m))
+            exps.push(meta_has_expiry(m))
+        self.staging_other_val.clear()
+        self.staging_other_meta.clear()
+        self.seal_batch(keys, vals, kinds, accs, exps)
+
+    # Incremental compaction: gather live records from sparse (<50% live) pages
+    # into a single dense page and free the old sparse pages.
+    pub fn compact_sparse():
+        np := self.pages.len()
+        if np == 0:
+            return
+        mut collected_pids: List[Int] := []
+        mut keys: List[Bytes] := []
+        mut vals: List[Bytes] := []
+        mut kinds: List[Int] := []
+        mut accs: List[Int] := []
+        mut exps: List[Bool] := []
+        mut acc_bytes := 0
+        mut scanned := 0
+        mut cur := self.compact_cursor % np
+        while scanned < np and collected_pids.len() < 8 and acc_bytes < SLAB_PAGE_TARGET:
+            tot := self.page_total[cur]
+            live := self.page_live[cur]
+            if tot > 0 and live * 2 < tot:
+                pg := self.pages[cur]
+                plen := pg.len()
+                mut pos := 0
+                while pos + 4 <= plen:
+                    klen := bytes.read_word(pg, pos, 2)
+                    kstart := pos + 2
+                    kend := kstart + klen
+                    if kend + 2 > plen:
+                        break
+                    tv := bytes.read_word(pg, kend, 2)
+                    kind := bit_and(bit_shr(tv, 12), 3)
+                    vlen := bit_and(tv, VLEN_MASK)
+                    voff := kend + 2
+                    vend := voff + vlen
+                    if vend > plen:
+                        break
+                    kslice := pg.slice(kstart, kend)
+                    if let cur_h = self.index.get(kslice):
+                        if handle_page(cur_h) == cur and handle_voff(cur_h) == voff:
+                            keys.push(kslice)
+                            vals.push(pg.slice(voff, vend))
+                            kinds.push(kind)
+                            accs.push(handle_access(cur_h))
+                            exps.push(handle_has_expiry(cur_h))
+                            acc_bytes += 4 + klen + vlen
+                    pos = vend
+                collected_pids.push(cur)
+            cur += 1
+            if cur >= np:
+                cur = 0
+            scanned += 1
+        self.compact_cursor = cur
+        if collected_pids.is_empty():
+            return
+        for pid in collected_pids:
+            dead_in_page := self.page_total[pid] - self.page_live[pid]
+            if dead_in_page > 0:
+                if dead_in_page >= self.dead_bytes:
+                    self.dead_bytes = 0
+                else:
+                    self.dead_bytes -= dead_in_page
+            if self.page_live[pid] >= self.live_bytes:
+                self.live_bytes = 0
+            else:
+                self.live_bytes -= self.page_live[pid]
+            self.pages[pid] = bytes.empty()
+            self.page_live[pid] = 0
+            self.page_total[pid] = 0
+            self.free_pages.push(pid)
+        self.seal_batch(keys, vals, kinds, accs, exps)
+
+    # Zero-copy lookup returning a `SlabSlice` pointing into either a sealed page
+    # or a staging map, or `none` if absent.
+    pub fn get_slice(key: Bytes) -> SlabSlice?:
+        if not self.index.is_empty():
+            if let h = self.index.get(key):
+                pid := handle_page(h)
+                voff := handle_voff(h)
+                vlen := handle_vlen(h)
+                return SlabSlice(
+                    buf: self.pages[pid],
+                    start: voff,
+                    end: voff + vlen,
+                    kind: handle_kind(h),
+                    access_sec: handle_access(h),
+                    has_expiry: handle_has_expiry(h)
+                )
+        if not self.staging_str.is_empty():
+            if let v = self.staging_str.get(key):
+                acc := if not self.staging_str_lru.is_empty(): self.staging_str_lru.get(key).unwrap_or(0) else: 0
+                return SlabSlice(
+                    buf: v,
+                    start: 0,
+                    end: v.len(),
+                    kind: SLAB_KIND_STRING,
+                    access_sec: acc,
+                    has_expiry: false
+                )
+        if not self.staging_other_val.is_empty():
+            if let v = self.staging_other_val.get(key):
+                m := self.staging_other_meta.get(key).unwrap_or(0)
+                return SlabSlice(
+                    buf: v,
+                    start: 0,
+                    end: v.len(),
+                    kind: meta_kind(m),
+                    access_sec: meta_access(m),
+                    has_expiry: meta_has_expiry(m)
+                )
+        return none
+
+    # Hot-path zero-alloc GET for `buf[ks..ke]`.
+    # Returns:
+    #   1  = hit non-expiring string (bulk string already written to `out`)
+    #   2  = hit expiring entry (caller verifies TTL via Keyspace expiry table)
+    #   0  = not found in slab
+    #  -1  = WRONGTYPE (in slab, non-expiring, not a string)
+    pub fn get_str_into(buf: Bytes, ks: Int, ke: Int, out: ByteBuffer, track_lru: Bool, now_sec: Int) -> Int:
+        if not self.index.is_empty():
+            if let h = self.index.get(buf.slice(ks, ke)):
+                if handle_has_expiry(h):
+                    return 2
+                if handle_kind(h) != SLAB_KIND_STRING:
+                    return -1
+                pid := handle_page(h)
+                voff := handle_voff(h)
+                vlen := handle_vlen(h)
+                resp.write_bulk_range(out, self.pages[pid], voff, voff + vlen)
+                if track_lru:
+                    sec12 := bit_and(now_sec, ACCESS_MASK)
+                    if handle_access(h) != sec12:
+                        self.index[buf.slice(ks, ke)] = handle_with_access(h, sec12)
+                return 1
+        if not self.staging_str.is_empty():
+            if let v = self.staging_str.get(buf.slice(ks, ke)):
+                resp.write_bulk(out, v)
+                if track_lru:
+                    sec12 := bit_and(now_sec, ACCESS_MASK)
+                    if self.staging_str_lru.get(buf.slice(ks, ke)).unwrap_or(-1) != sec12:
+                        self.staging_str_lru[buf.slice(ks, ke)] = sec12
+                return 1
+        if not self.staging_other_val.is_empty():
+            if let v = self.staging_other_val.get(buf.slice(ks, ke)):
+                m := self.staging_other_meta.get(buf.slice(ks, ke)).unwrap_or(0)
+                if meta_has_expiry(m):
+                    return 2
+                if meta_kind(m) != SLAB_KIND_STRING:
+                    return -1
+                resp.write_bulk(out, v)
+                if track_lru:
+                    sec12 := bit_and(now_sec, ACCESS_MASK)
+                    if meta_access(m) != sec12:
+                        self.staging_other_meta[buf.slice(ks, ke)] = meta_with_access(m, sec12)
+                return 1
+        return 0
+
+    # Hot-path non-expiring string upsert returning a packed integer (zero struct allocation):
+    #   -1                          = newly inserted (did not exist in slab)
+    #   >= 0 (old_len | exp_bit)    = replaced existing slab entry (`exp_bit = 65536`)
+    pub fn put_string_fast_code(buf: Bytes, ks: Int, ke: Int, val: Bytes, track_lru: Bool, now_sec: Int) -> Int:
+        klen := ke - ks
+        mut existed := false
+        mut old_len := 0
+        mut had_exp := false
+        if not self.index.is_empty():
+            if let h = self.index.pop(buf.slice(ks, ke)):
+                existed = true
+                old_len = handle_vlen(h)
+                had_exp = handle_has_expiry(h)
+                self.release_handle(klen, h)
+        if not existed and not self.staging_other_val.is_empty():
+            if let ov = self.staging_other_val.pop(buf.slice(ks, ke)):
+                om := self.staging_other_meta.pop(buf.slice(ks, ke)).unwrap_or(0)
+                existed = true
+                old_len = ov.len()
+                had_exp = meta_has_expiry(om)
+        if not existed:
+            if let ov = self.staging_str.replace(buf.slice(ks, ke), val):
+                if track_lru:
+                    self.staging_str_lru[buf.slice(ks, ke)] = bit_and(now_sec, ACCESS_MASK)
+                return ov.len()
+        else:
+            self.staging_str[buf.slice(ks, ke)] = val
+        if track_lru:
+            self.staging_str_lru[buf.slice(ks, ke)] = bit_and(now_sec, ACCESS_MASK)
+        if self.staging_str.len() >= SLAB_STAGING_STR_MAX:
+            self.flush_staging_str(now_sec)
+        if not existed:
+            return -1
+        return if had_exp: bit_or(old_len, 65536) else: old_len
+
+    # Hot-path non-expiring string upsert for `buf[ks..ke]` -> `val`.
+    # Removes any prior slab entry for `key` and returns its previous metadata.
+    pub fn put_string_fast(buf: Bytes, ks: Int, ke: Int, val: Bytes, track_lru: Bool, now_sec: Int) -> SlabPutResult:
+        rc := self.put_string_fast_code(buf, ks, ke, val, track_lru, now_sec)
+        if rc < 0:
+            return SlabPutResult(existed: false, old_kind: SLAB_KIND_STRING, old_len: 0, had_expiry: false)
+        return SlabPutResult(
+            existed: true,
+            old_kind: SLAB_KIND_STRING,
+            old_len: bit_and(rc, 65535),
+            had_expiry: bit_and(rc, 65536) != 0
+        )
+
+    # Insert or overwrite any inline kind (`SLAB_KIND_*`) with explicit LRU clock and expiry flag.
+    pub fn put_inline(key: Bytes, kind: Int, val: Bytes, access_sec: Int, has_exp: Bool, track_lru: Bool) -> SlabPutResult:
+        if kind == SLAB_KIND_STRING and not has_exp:
+            return self.put_string_fast(key, 0, key.len(), val, track_lru, access_sec)
+        rem := self.remove(key)
+        self.staging_other_val[key] = val
+        self.staging_other_meta[key] = pack_other_meta(kind, access_sec, has_exp)
+        if self.staging_other_val.len() >= SLAB_STAGING_OTHER_MAX:
+            self.flush_staging_other()
+        return SlabPutResult(
+            existed: rem.removed,
+            old_kind: rem.old_kind,
+            old_len: rem.old_len,
+            had_expiry: rem.had_expiry
+        )
+
+    # Remove `buf[ks..ke]` from whichever slab structure currently holds it.
+    pub fn remove_range(buf: Bytes, ks: Int, ke: Int) -> SlabRemoveResult:
+        klen := ke - ks
+        if not self.index.is_empty():
+            if let h = self.index.pop(buf.slice(ks, ke)):
+                old_kind := handle_kind(h)
+                old_len := handle_vlen(h)
+                had_exp := handle_has_expiry(h)
+                self.release_handle(klen, h)
+                return SlabRemoveResult(removed: true, old_kind: old_kind, old_len: old_len, had_expiry: had_exp)
+        if not self.staging_str.is_empty():
+            if let ov = self.staging_str.pop(buf.slice(ks, ke)):
+                if not self.staging_str_lru.is_empty():
+                    self.staging_str_lru.remove(buf.slice(ks, ke))
+                return SlabRemoveResult(removed: true, old_kind: SLAB_KIND_STRING, old_len: ov.len(), had_expiry: false)
+        if not self.staging_other_val.is_empty():
+            if let ov = self.staging_other_val.pop(buf.slice(ks, ke)):
+                om := self.staging_other_meta.pop(buf.slice(ks, ke)).unwrap_or(0)
+                return SlabRemoveResult(
+                    removed: true,
+                    old_kind: meta_kind(om),
+                    old_len: ov.len(),
+                    had_expiry: meta_has_expiry(om)
+                )
+        return SlabRemoveResult(removed: false, old_kind: SLAB_KIND_STRING, old_len: 0, had_expiry: false)
+
+    # Remove `key` from the slab.
+    pub fn remove(key: Bytes) -> SlabRemoveResult:
+        return self.remove_range(key, 0, key.len())
+
+    # Update the 12-bit LRU access clock for `key` if it lives in the slab.
+    pub fn touch(key: Bytes, now_sec: Int) -> Bool:
+        sec12 := bit_and(now_sec, ACCESS_MASK)
+        if not self.index.is_empty():
+            if let h = self.index.get(key):
+                if handle_access(h) != sec12:
+                    self.index[key] = handle_with_access(h, sec12)
+                return true
+        if not self.staging_str.is_empty() and self.staging_str.contains_key(key):
+            if self.staging_str_lru.get(key).unwrap_or(-1) != sec12:
+                self.staging_str_lru[key] = sec12
+            return true
+        if not self.staging_other_val.is_empty() and self.staging_other_val.contains_key(key):
+            m := self.staging_other_meta.get(key).unwrap_or(0)
+            if meta_access(m) != sec12:
+                self.staging_other_meta[key] = meta_with_access(m, sec12)
+            return true
+        return false
+
+    # Toggle the `has_expiry` flag bit on an existing slab entry.
+    pub fn set_expiry_flag(key: Bytes, has_exp: Bool) -> Bool:
+        if not self.index.is_empty():
+            if let h = self.index.get(key):
+                self.index[key] = handle_with_expiry(h, has_exp)
+                return true
+        if not self.staging_str.is_empty():
+            if let v = self.staging_str.get(key):
+                if not has_exp:
+                    return true
+                # Move from non-expiring staging_str into staging_other so expiry flag is tracked.
+                self.staging_str.remove(key)
+                acc := self.staging_str_lru.pop(key).unwrap_or(0)
+                self.staging_other_val[key] = v
+                self.staging_other_meta[key] = pack_other_meta(SLAB_KIND_STRING, acc, true)
+                if self.staging_other_val.len() >= SLAB_STAGING_OTHER_MAX:
+                    self.flush_staging_other()
+                return true
+        if not self.staging_other_val.is_empty() and self.staging_other_val.contains_key(key):
+            m := self.staging_other_meta.get(key).unwrap_or(0)
+            self.staging_other_meta[key] = meta_with_expiry(m, has_exp)
+            return true
+        return false
+
+    # Pick one random `(key, access_sec, has_expiry)` sample from the slab, or `none` if empty.
+    pub fn random_candidate(pick: Int) -> (Bytes, Int, Bool)?:
+        n_idx := self.index.len()
+        n_str := self.staging_str.len()
+        n_oth := self.staging_other_val.len()
+        total := n_idx + n_str + n_oth
+        if total == 0:
+            return none
+        r := pick % total
+        if r < n_idx:
+            if let k = self.index.random_key():
+                if let h = self.index.get(k):
+                    return (k, handle_access(h), handle_has_expiry(h))
+        elif r < n_idx + n_str:
+            if let k = self.staging_str.random_key():
+                acc := self.staging_str_lru.get(k).unwrap_or(0)
+                return (k, acc, false)
+        else:
+            if let k = self.staging_other_val.random_key():
+                m := self.staging_other_meta.get(k).unwrap_or(0)
+                return (k, meta_access(m), meta_has_expiry(m))
+        return none
+
+    # Pick one random key from the slab, or `none` if empty.
+    pub fn random_key(pick: Int) -> Bytes?:
+        if let cand = self.random_candidate(pick):
+            return cand.0
+        return none
+
+    # Clear all pages, handles, and staging buffers.
+    pub fn clear():
+        self.index.clear()
+        self.pages.clear()
+        self.page_live.clear()
+        self.page_total.clear()
+        self.free_pages.clear()
+        self.staging_str.clear()
+        self.staging_str_lru.clear()
+        self.staging_other_val.clear()
+        self.staging_other_meta.clear()
+        self.live_bytes = 0
+        self.dead_bytes = 0
+        self.compact_cursor = 0
+
+test "ValueSlab packs, reads, updates, deletes, and compacts sparse pages cleanly":
+    s := new_slab()
+    out := bytes.buffer_with_capacity(128)
+    defer out.free()
+    val := bytes.from_string_utf8("payload-value-0123456789abcdef")
+
+    # Insert > SLAB_STAGING_STR_MAX keys to force page sealing.
+    for i in 0..600:
+        k := bytes.from_string_utf8("k:{i}")
+        r := s.put_string_fast(k, 0, k.len(), val, true, 100 + (i % 50))
+        assert(not r.existed)
+    assert_eq(s.len(), 600)
+    assert(s.pages.len() >= 1)
+
+    # Verify zero-alloc read from sealed page.
+    k0 := bytes.from_string_utf8("k:0")
+    out.clear()
+    assert_eq(s.get_str_into(k0, 0, k0.len(), out, true, 200), 1)
+    assert_eq(out.string(), "$30\r\npayload-value-0123456789abcdef\r\n")
+
+    # Verify expiry flag toggle and non-string kinds.
+    assert(s.set_expiry_flag(k0, true))
+    assert_eq(s.get_str_into(k0, 0, k0.len(), out, false, 200), 2)
+    sl0 := s.get_slice(k0).value()
+    assert(sl0.has_expiry)
+    assert(bytes.eq_range(sl0.buf, sl0.start, val, 0, val.len()))
+
+    hk := bytes.from_string_utf8("h:1")
+    s.put_inline(hk, SLAB_KIND_HASH, bytes.from_string_utf8("packed-hash"), 55, false, true)
+    assert_eq(s.get_str_into(hk, 0, hk.len(), out, false, 55), -1)
+
+    # Delete 80% of sealed keys and compact sparse pages; remaining keys stay intact.
+    for i in 0..480:
+        k := bytes.from_string_utf8("k:{i}")
+        rr := s.remove(k)
+        assert(rr.removed)
+    s.compact_sparse()
+    assert_eq(s.len(), 121)
+    for i in 480..600:
+        k := bytes.from_string_utf8("k:{i}")
+        sl := s.get_slice(k).value()
+        assert(bytes.eq_range(sl.buf, sl.start, val, 0, val.len()))

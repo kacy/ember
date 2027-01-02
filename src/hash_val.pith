@@ -1,25 +1,28 @@
 # Hash collection backing Redis Hash keys (`HSET`, `HGET`, `HDEL`, `HSCAN`, etc.).
 #
 # Dual representation for Redis hash keys:
-# - Small hashes (<= 32 fields) stay packed in a single flat `Bytes` buffer on
-#   `KvEntry.data` (`ValueKind.CompactHash`):
-#     [count: u16 LE]([field_len: u16 LE][field bytes][val_len: u32 LE][val bytes])*
+# - Small hashes (<= 32 fields) stay packed in a single flat `Bytes` buffer stored
+#   inline in the shard's `ValueSlab` (`ValueKind.CompactHash`):
+#     [count: u16 LE]([flen: clen][field bytes][vlen: clen][val bytes])*
+#   where `clen` is 1 byte for lengths < 255 and `0xFF + u32 LE` for >= 255.
 #   This avoids per-hash struct, Map, and per-field allocations on the common
-#   small-object case and lets `HGET` scan without allocating.
+#   small-object case and lets `HGET` scan directly inside a sealed slab page
+#   with zero allocations.
 # - Larger hashes promote to `HashValue` backed by a Swiss-table `Map[Bytes, Bytes]`.
 
 import glob as glob
 import resp as resp
 import std.bytes as bytes
 import std.rand as rand
+from std.bytes import ByteBuffer
 
 # Maximum field count kept in compact packed encoding before promoting to `HashValue`.
 pub HASH_COMPACT_MAX_FIELDS := 32
 
-# Maximum field name length encodable in the 2-byte compact length header.
+# Maximum field name length encodable in the compact header.
 pub HASH_COMPACT_MAX_FIELD_LEN := 65535
 
-# Maximum field value length encodable in the 4-byte compact length header.
+# Maximum field value length encodable in the compact header.
 pub HASH_COMPACT_MAX_VAL_LEN := 2147483647
 
 # Per-field overhead estimate for a promoted hash-table entry (calibrated to OS VmRSS).
@@ -27,6 +30,26 @@ pub HASH_FIELD_OVERHEAD := 128
 
 # Base memory overhead for a promoted `HashValue` (`Map` + struct wrapper).
 pub HASH_BASE_OVERHEAD := 384
+
+fn write_clen(out: ByteBuffer, n: Int):
+    if n < 255:
+        out.write_word(n, 1)
+    else:
+        out.write_word(255, 1)
+        out.write_word(n, 4)
+
+fn clen_bytes(n: Int) -> Int:
+    return if n < 255: 1 else: 5
+
+fn read_clen(buf: Bytes, pos: Int, limit: Int) -> (Int, Int):
+    if pos >= limit:
+        return (-1, pos)
+    b := bytes.get(buf, pos)
+    if b < 255:
+        return (b, pos + 1)
+    if pos + 5 > limit:
+        return (-1, pos)
+    return (bytes.read_word(buf, pos + 1, 4), pos + 5)
 
 # Compare `a[a_off .. a_off + n]` against `b[b_off .. b_off + n]` via `std.bytes.eq_range` (`memcmp`).
 pub fn range_eq(a: Bytes, a_off: Int, b: Bytes, b_off: Int, n: Int) -> Bool:
@@ -48,38 +71,44 @@ pub fn is_finite(x: Float) -> Bool:
 pub fn packed_can_fit(flen: Int, vlen: Int) -> Bool:
     return flen <= HASH_COMPACT_MAX_FIELD_LEN and vlen <= HASH_COMPACT_MAX_VAL_LEN
 
+# Number of fields stored in a compact packed hash slice `buf[bstart..bend]`.
+pub fn packed_len_in(buf: Bytes, bstart: Int, bend: Int) -> Int:
+    if bend - bstart < 2:
+        return 0
+    return bytes.read_word(buf, bstart, 2)
+
 # Number of fields stored in a compact packed hash buffer.
 pub fn packed_len(buf: Bytes) -> Int:
-    if buf.len() < 2:
-        return 0
-    return bytes.read_word(buf, 0, 2)
+    return packed_len_in(buf, 0, buf.len())
 
-# Find `fbuf[fs..fe]` inside packed hash `buf`.
-# Returns `(val_start, val_end)` on hit, or `(-1, -1)` on miss (zero allocations).
-pub fn packed_find_val(buf: Bytes, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
-    blen := buf.len()
-    if blen < 2:
+# Find `fbuf[fs..fe]` inside packed hash slice `buf[bstart..bend]`.
+# Returns `(val_start, val_end)` (offsets into `buf`) on hit, or `(-1, -1)` on miss.
+pub fn packed_find_val_in(buf: Bytes, bstart: Int, bend: Int, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
+    if bend - bstart < 2:
         return (-1, -1)
     want_len := fe - fs
-    count := bytes.read_word(buf, 0, 2)
-    mut pos := 2
+    count := bytes.read_word(buf, bstart, 2)
+    mut pos := bstart + 2
     for _ in 0..count:
-        if pos + 2 > blen:
+        (flen, f_start) := read_clen(buf, pos, bend)
+        if flen < 0:
             return (-1, -1)
-        flen := bytes.read_word(buf, pos, 2)
-        f_start := pos + 2
         vlen_off := f_start + flen
-        if vlen_off + 4 > blen:
+        (vlen, v_start) := read_clen(buf, vlen_off, bend)
+        if vlen < 0:
             return (-1, -1)
-        vlen := bytes.read_word(buf, vlen_off, 4)
-        v_start := vlen_off + 4
         v_end := v_start + vlen
-        if v_end > blen:
+        if v_end > bend:
             return (-1, -1)
         if flen == want_len and range_eq(buf, f_start, fbuf, fs, flen):
             return (v_start, v_end)
         pos = v_end
     return (-1, -1)
+
+# Find `fbuf[fs..fe]` inside packed hash `buf`.
+# Returns `(val_start, val_end)` on hit, or `(-1, -1)` on miss (zero allocations).
+pub fn packed_find_val(buf: Bytes, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
+    return packed_find_val_in(buf, 0, buf.len(), fbuf, fs, fe)
 
 # Locate the full entry span `(entry_start, entry_end)` of `fbuf[fs..fe]` in `buf`, or `(-1, -1)`.
 fn packed_find_entry(buf: Bytes, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
@@ -90,15 +119,14 @@ fn packed_find_entry(buf: Bytes, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 2 > blen:
+        (flen, f_start) := read_clen(buf, pos, blen)
+        if flen < 0:
             return (-1, -1)
-        flen := bytes.read_word(buf, pos, 2)
-        f_start := pos + 2
         vlen_off := f_start + flen
-        if vlen_off + 4 > blen:
+        (vlen, v_start) := read_clen(buf, vlen_off, blen)
+        if vlen < 0:
             return (-1, -1)
-        vlen := bytes.read_word(buf, vlen_off, 4)
-        v_end := vlen_off + 4 + vlen
+        v_end := v_start + vlen
         if v_end > blen:
             return (-1, -1)
         if flen == want_len and range_eq(buf, f_start, fbuf, fs, flen):
@@ -108,26 +136,26 @@ fn packed_find_entry(buf: Bytes, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
 
 # Retrieve `field` from packed hash `buf`, or `none`.
 pub fn packed_get(buf: Bytes, field: Bytes) -> Bytes?:
-    (vs, ve) := packed_find_val(buf, field, 0, field.len())
+    (vs, ve) := packed_find_val_in(buf, 0, buf.len(), field, 0, field.len())
     if vs < 0:
         return none
     return buf.slice(vs, ve)
 
 # Return true when `field` exists in packed hash `buf`.
 pub fn packed_exists(buf: Bytes, field: Bytes) -> Bool:
-    (vs, _) := packed_find_val(buf, field, 0, field.len())
+    (vs, _) := packed_find_val_in(buf, 0, buf.len(), field, 0, field.len())
     return vs >= 0
 
 # Create a 1-field packed hash from wire spans `fbuf[fs..fe]` and `vbuf[vs..ve]`.
 pub fn packed_new_one(fbuf: Bytes, fs: Int, fe: Int, vbuf: Bytes, vs: Int, ve: Int) -> Bytes:
     flen := fe - fs
     vlen := ve - vs
-    out := bytes.buffer_with_capacity(8 + flen + vlen)
+    out := bytes.buffer_with_capacity(2 + clen_bytes(flen) + flen + clen_bytes(vlen) + vlen)
     out.write_word(1, 2)
-    out.write_word(flen, 2)
+    write_clen(out, flen)
     if flen > 0:
         out.write_range(fbuf, fs, flen)
-    out.write_word(vlen, 4)
+    write_clen(out, vlen)
     if vlen > 0:
         out.write_range(vbuf, vs, vlen)
     return out.take_bytes()
@@ -153,15 +181,16 @@ pub fn packed_set_range(
     blen := buf.len()
     if blen < 2:
         return (packed_new_one(fbuf, fs, fe, vbuf, vs, ve), 1)
+    entry_sz := clen_bytes(flen) + flen + clen_bytes(vlen) + vlen
     (es, ee) := packed_find_entry(buf, fbuf, fs, fe)
     if es >= 0:
-        new_len := blen - (ee - es) + 6 + flen + vlen
+        new_len := blen - (ee - es) + entry_sz
         out := bytes.buffer_with_capacity(new_len)
         out.write_range(buf, 0, es)
-        out.write_word(flen, 2)
+        write_clen(out, flen)
         if flen > 0:
             out.write_range(fbuf, fs, flen)
-        out.write_word(vlen, 4)
+        write_clen(out, vlen)
         if vlen > 0:
             out.write_range(vbuf, vs, vlen)
         if ee < blen:
@@ -170,14 +199,14 @@ pub fn packed_set_range(
     count := bytes.read_word(buf, 0, 2)
     if count >= HASH_COMPACT_MAX_FIELDS:
         return (buf, -1)
-    out := bytes.buffer_with_capacity(blen + 6 + flen + vlen)
+    out := bytes.buffer_with_capacity(blen + entry_sz)
     out.write_word(count + 1, 2)
     if blen > 2:
         out.write_range(buf, 2, blen - 2)
-    out.write_word(flen, 2)
+    write_clen(out, flen)
     if flen > 0:
         out.write_range(fbuf, fs, flen)
-    out.write_word(vlen, 4)
+    write_clen(out, vlen)
     if vlen > 0:
         out.write_range(vbuf, vs, vlen)
     return (out.take_bytes(), 1)
@@ -212,15 +241,14 @@ pub fn packed_keys(buf: Bytes) -> List[Bytes]:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 2 > blen:
+        (flen, f_start) := read_clen(buf, pos, blen)
+        if flen < 0:
             break
-        flen := bytes.read_word(buf, pos, 2)
-        f_start := pos + 2
         vlen_off := f_start + flen
-        if vlen_off + 4 > blen:
+        (vlen, v_start) := read_clen(buf, vlen_off, blen)
+        if vlen < 0:
             break
-        vlen := bytes.read_word(buf, vlen_off, 4)
-        v_end := vlen_off + 4 + vlen
+        v_end := v_start + vlen
         if v_end > blen:
             break
         out.push(buf.slice(f_start, vlen_off))
@@ -236,14 +264,13 @@ pub fn packed_vals(buf: Bytes) -> List[Bytes]:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 2 > blen:
+        (flen, f_start) := read_clen(buf, pos, blen)
+        if flen < 0:
             break
-        flen := bytes.read_word(buf, pos, 2)
-        vlen_off := pos + 2 + flen
-        if vlen_off + 4 > blen:
+        vlen_off := f_start + flen
+        (vlen, v_start) := read_clen(buf, vlen_off, blen)
+        if vlen < 0:
             break
-        vlen := bytes.read_word(buf, vlen_off, 4)
-        v_start := vlen_off + 4
         v_end := v_start + vlen
         if v_end > blen:
             break
@@ -260,15 +287,13 @@ pub fn packed_pairs(buf: Bytes) -> List[Bytes]:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 2 > blen:
+        (flen, f_start) := read_clen(buf, pos, blen)
+        if flen < 0:
             break
-        flen := bytes.read_word(buf, pos, 2)
-        f_start := pos + 2
         vlen_off := f_start + flen
-        if vlen_off + 4 > blen:
+        (vlen, v_start) := read_clen(buf, vlen_off, blen)
+        if vlen < 0:
             break
-        vlen := bytes.read_word(buf, vlen_off, 4)
-        v_start := vlen_off + 4
         v_end := v_start + vlen
         if v_end > blen:
             break
@@ -313,15 +338,13 @@ pub fn packed_to_hash(buf: Bytes) -> HashValue:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 2 > blen:
+        (flen, f_start) := read_clen(buf, pos, blen)
+        if flen < 0:
             break
-        flen := bytes.read_word(buf, pos, 2)
-        f_start := pos + 2
         vlen_off := f_start + flen
-        if vlen_off + 4 > blen:
+        (vlen, v_start) := read_clen(buf, vlen_off, blen)
+        if vlen < 0:
             break
-        vlen := bytes.read_word(buf, vlen_off, 4)
-        v_start := vlen_off + 4
         v_end := v_start + vlen
         if v_end > blen:
             break
@@ -519,6 +542,12 @@ test "packed hash supports upsert, overwrite, delete, scan, rand, and promotion"
     p = p3
     assert(bytes.eq(packed_get(p, f1).value(), v1b))
     assert(bytes.eq(packed_get(p, f2).value(), v2))
+    # Verify > 255 byte value uses 5-byte compact length cleanly.
+    long_v := bytes.from_string_utf8("x".repeat(300))
+    f3 := bytes.from_string_utf8("long")
+    (p_long, st_long) := packed_set_range(p, f3, 0, f3.len(), long_v, 0, long_v.len())
+    assert_eq(st_long, 1)
+    assert(bytes.eq(packed_get(p_long, f3).value(), long_v))
     (cur, pairs) := packed_scan(p, 0, 10, none)
     assert_eq(cur, 0)
     assert_eq(pairs.len(), 4)

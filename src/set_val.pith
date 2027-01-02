@@ -2,19 +2,21 @@
 #
 # Dual representation:
 # - Small sets (<= 32 members) live in a single flat packed `Bytes` buffer stored
-#   directly on `KvEntry.data` (`ValueKind.CompactSet`):
-#     [count: u16 LE]([member_len: u32 LE][member bytes])*
+#   inline in the shard's `ValueSlab` (`ValueKind.CompactSet`):
+#     [count: u16 LE]([mlen: clen][member bytes])*
+#   where `clen` is 1 byte for lengths < 255 and `0xFF + u32 LE` for >= 255.
 #   This avoids per-set struct, Map, List, and per-member Bytes heap allocations.
 # - Larger sets auto-promote to `SetValue` backed by a single `Map[Bytes, Int]`.
 
 import glob as glob
 import std.bytes as bytes
 import std.rand as rand
+from std.bytes import ByteBuffer
 
 # Maximum member count kept in compact packed encoding before promoting to `SetValue`.
 pub SET_COMPACT_MAX_MEMBERS := 32
 
-# Maximum member length encodable in the 4-byte compact length header.
+# Maximum member length encodable in the compact header.
 pub SET_COMPACT_MAX_MEMBER_LEN := 2147483647
 
 # Per-member overhead estimate for a promoted set entry (calibrated to OS VmRSS).
@@ -22,6 +24,26 @@ pub SET_MEMBER_OVERHEAD := 96
 
 # Base memory overhead for a promoted `SetValue`.
 pub SET_BASE_OVERHEAD := 320
+
+fn write_clen(out: ByteBuffer, n: Int):
+    if n < 255:
+        out.write_word(n, 1)
+    else:
+        out.write_word(255, 1)
+        out.write_word(n, 4)
+
+fn clen_bytes(n: Int) -> Int:
+    return if n < 255: 1 else: 5
+
+fn read_clen(buf: Bytes, pos: Int, limit: Int) -> (Int, Int):
+    if pos >= limit:
+        return (-1, pos)
+    b := bytes.get(buf, pos)
+    if b < 255:
+        return (b, pos + 1)
+    if pos + 5 > limit:
+        return (-1, pos)
+    return (bytes.read_word(buf, pos + 1, 4), pos + 5)
 
 # Number of members stored in a compact packed set buffer.
 pub fn packed_len(buf: Bytes) -> Int:
@@ -38,10 +60,9 @@ pub fn packed_find(buf: Bytes, mbuf: Bytes, ms: Int, me: Int) -> (Int, Int):
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 4 > blen:
+        (mlen, m_start) := read_clen(buf, pos, blen)
+        if mlen < 0:
             return (-1, -1)
-        mlen := bytes.read_word(buf, pos, 4)
-        m_start := pos + 4
         m_end := m_start + mlen
         if m_end > blen:
             return (-1, -1)
@@ -58,9 +79,9 @@ pub fn packed_contains(buf: Bytes, member: Bytes) -> Bool:
 # Create a 1-member packed set from wire span `mbuf[ms..me]`.
 pub fn packed_new_one(mbuf: Bytes, ms: Int, me: Int) -> Bytes:
     mlen := me - ms
-    out := bytes.buffer_with_capacity(6 + mlen)
+    out := bytes.buffer_with_capacity(2 + clen_bytes(mlen) + mlen)
     out.write_word(1, 2)
-    out.write_word(mlen, 4)
+    write_clen(out, mlen)
     if mlen > 0:
         out.write_range(mbuf, ms, mlen)
     return out.take_bytes()
@@ -83,11 +104,11 @@ pub fn packed_add_range(buf: Bytes, mbuf: Bytes, ms: Int, me: Int) -> (Bytes, In
     count := bytes.read_word(buf, 0, 2)
     if count >= SET_COMPACT_MAX_MEMBERS:
         return (buf, -1)
-    out := bytes.buffer_with_capacity(blen + 4 + mlen)
+    out := bytes.buffer_with_capacity(blen + clen_bytes(mlen) + mlen)
     out.write_word(count + 1, 2)
     if blen > 2:
         out.write_range(buf, 2, blen - 2)
-    out.write_word(mlen, 4)
+    write_clen(out, mlen)
     if mlen > 0:
         out.write_range(mbuf, ms, mlen)
     return (out.take_bytes(), 1)
@@ -120,10 +141,9 @@ pub fn packed_members(buf: Bytes) -> List[Bytes]:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 4 > blen:
+        (mlen, m_start) := read_clen(buf, pos, blen)
+        if mlen < 0:
             break
-        mlen := bytes.read_word(buf, pos, 4)
-        m_start := pos + 4
         m_end := m_start + mlen
         if m_end > blen:
             break
@@ -150,11 +170,11 @@ pub fn packed_pop_random(buf: Bytes, count: Int) -> (Bytes, List[Bytes]):
         return (bytes.empty(), popped)
     mut total := 2
     for m in members:
-        total += 4 + m.len()
+        total += clen_bytes(m.len()) + m.len()
     out := bytes.buffer_with_capacity(total)
     out.write_word(members.len(), 2)
     for m in members:
-        out.write_word(m.len(), 4)
+        write_clen(out, m.len())
         if m.len() > 0:
             out.write(m) catch 0
     return (out.take_bytes(), popped)
