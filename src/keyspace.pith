@@ -27,7 +27,7 @@ import vector as vec
 import vector_filter as vf
 import zset as zs
 from bitmap import BitOpKind
-from command import SetCondition, SetExpire
+from command import ExpireCondition, SetCondition, SetExpire
 from hash_val import HashValue
 from hll import HyperLogLog
 from list_val import ListValue
@@ -116,6 +116,14 @@ pub enum SetOutcome:
     Ok(Bytes?)
     Blocked(Bytes?)
     OutOfMemory
+
+# Result of an atomic GCRA rate-limit check (`RATELIMIT`).
+pub struct RateLimitResult:
+    pub allowed: Bool
+    pub limit: Int
+    pub remaining: Int
+    pub retry_after_ms: Int
+    pub reset_after_ms: Int
 
 # Snapshot of per-shard operational statistics.
 pub struct KeyspaceStats:
@@ -796,15 +804,30 @@ impl Keyspace:
             SetOutcome.Ok(_) => 0
             _ => 1
 
-    # Full Redis SET with optional expiry, NX/XX condition, KEEPTTL, and GET old value.
+    # Full Redis SET with optional expiry, NX/XX/IFEQ/IFNE condition, KEEPTTL, and GET old value.
     pub fn set(key: Bytes, val: Bytes, exp: SetExpire, cond: SetCondition, return_old: Bool) -> SetOutcome!:
         if let existing = self.live_inline(key):
             if return_old and existing.kind != ValueKind.String:
                 fail WRONGTYPE_ERR
             old_data := if return_old: view_bytes(existing) else: bytes.empty()
             old_deadline := existing.deadline_ms
-            if cond == SetCondition.Nx:
-                return SetOutcome.Blocked(if return_old: old_data else: none)
+            match cond:
+                SetCondition.Nx =>
+                    return SetOutcome.Blocked(if return_old: old_data else: none)
+                SetCondition.IfEq(expected) =>
+                    if existing.kind != ValueKind.String:
+                        fail WRONGTYPE_ERR
+                    cur_len := existing.end - existing.start
+                    if cur_len != expected.len() or not bytes.eq_range(existing.buf, existing.start, expected, 0, cur_len):
+                        return SetOutcome.Blocked(if return_old: old_data else: none)
+                SetCondition.IfNe(expected) =>
+                    if existing.kind != ValueKind.String:
+                        fail WRONGTYPE_ERR
+                    cur_len := existing.end - existing.start
+                    if cur_len == expected.len() and bytes.eq_range(existing.buf, existing.start, expected, 0, cur_len):
+                        return SetOutcome.Blocked(if return_old: old_data else: none)
+                _ =>
+                    self.hits = self.hits
             deadline := resolve_expire(exp, old_deadline)
             has_exp := deadline != NO_EXPIRY
             had_exp := old_deadline != NO_EXPIRY
@@ -817,8 +840,11 @@ impl Keyspace:
                 return SetOutcome.OutOfMemory
             self.store_inline(key, ValueKind.String, val, deadline)
             return SetOutcome.Ok(if return_old: old_data else: none)
-        if cond == SetCondition.Xx:
-            return SetOutcome.Blocked(none)
+        match cond:
+            SetCondition.Xx | SetCondition.IfEq(_) =>
+                return SetOutcome.Blocked(none)
+            _ =>
+                self.hits = self.hits
         deadline := resolve_expire(exp, NO_EXPIRY)
         has_exp := deadline != NO_EXPIRY
         new_entry_size := inline_store_mem(key.len(), val.len())
@@ -827,6 +853,94 @@ impl Keyspace:
             return SetOutcome.OutOfMemory
         self.store_inline(key, ValueKind.String, val, deadline)
         return SetOutcome.Ok(none)
+
+    # Conditional compare-and-delete (`DELEX key [IFEQ val | IFNE val]`).
+    # Returns `true` if deleted, `false` if missing or condition did not match.
+    pub fn delex(key: Bytes, cond: SetCondition) -> Bool!:
+        if cond == SetCondition.Always:
+            return self.del(key)
+        if let v = self.live_inline(key):
+            if v.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            cur_len := v.end - v.start
+            matched := match cond:
+                SetCondition.IfEq(expected) => cur_len == expected.len() and bytes.eq_range(v.buf, v.start, expected, 0, cur_len)
+                SetCondition.IfNe(expected) => cur_len != expected.len() or not bytes.eq_range(v.buf, v.start, expected, 0, cur_len)
+                _ => true
+            if not matched:
+                return false
+            if v.in_slab:
+                self.remove_slab_key(key, false)
+            elif let entry = v.entry:
+                self.remove_entry(key, entry, cur_len, entry.expires_at_ms != NO_EXPIRY)
+            return true
+        return false
+
+    # Atomic GCRA (Generic Cell Rate Algorithm) rate limiter for `key`.
+    # Stores theoretical arrival time (Unix microseconds) as an auto-expiring string.
+    # Returns `(RateLimitResult, new_tat_bytes, expire_wall_ms)` when state was updated.
+    pub fn ratelimit_gcra(
+        key: Bytes,
+        max_burst: Int,
+        count: Int,
+        period_secs: Int,
+        quantity: Int
+    ) -> (RateLimitResult, Bytes, Int)!:
+        limit := max_burst + 1
+        period_us := period_secs * 1000000
+        emission_us := max(1, period_us / count)
+        delay_var_us := emission_us * limit
+        cost_us := emission_us * quantity
+        now_wall_ms := time.now()
+        now_us := now_wall_ms * 1000
+
+        mut stored_tat := now_us
+        mut old_entry_mem := 0
+        mut had_exp := false
+        if let v = self.live_inline(key):
+            if v.kind != ValueKind.String:
+                fail WRONGTYPE_ERR
+            parsed := resp.parse_i64_bytes(v.buf, v.start, v.end) catch:
+                fail "ERR rate limit state is not a valid integer"
+            stored_tat = parsed
+            old_entry_mem = if v.in_slab: slab_entry_mem(key.len(), v.end - v.start) else: entry_mem(key.len(), v.end - v.start)
+            had_exp = v.deadline_ms != NO_EXPIRY
+
+        base_tat := if stored_tat > now_us: stored_tat else: now_us
+        new_tat := base_tat + cost_us
+        allow_at := new_tat - delay_var_us
+        if allow_at > now_us:
+            retry_ms := max(1, (allow_at - now_us + 999) / 1000)
+            reset_ms := max(0, (base_tat - now_us + 999) / 1000)
+            diff := delay_var_us - (base_tat - now_us)
+            rem := if diff > 0: diff / emission_us else: 0
+            res := RateLimitResult(
+                allowed: false,
+                limit: limit,
+                remaining: rem,
+                retry_after_ms: retry_ms,
+                reset_after_ms: reset_ms
+            )
+            return (res, bytes.empty(), 0)
+
+        reset_us := new_tat - now_us
+        reset_ms := max(1, (reset_us + 999) / 1000)
+        rem := max(0, (delay_var_us - reset_us) / emission_us)
+        tat_bytes := bytes.from_string_utf8(new_tat.to_string())
+        new_total := inline_store_mem(key.len(), tat_bytes.len()) + expiry_mem(key.len())
+        old_total := old_entry_mem + (if had_exp: expiry_mem(key.len()) else: 0)
+        net := if new_total > old_total: new_total - old_total else: 0
+        if not self.enforce_memory(key, net):
+            fail OOM_ERR
+        self.store_inline(key, ValueKind.String, tat_bytes, deadline_from_rel_ms(reset_ms))
+        res := RateLimitResult(
+            allowed: true,
+            limit: limit,
+            remaining: rem,
+            retry_after_ms: 0,
+            reset_after_ms: reset_ms
+        )
+        return (res, tat_bytes, now_wall_ms + reset_ms)
 
     # Atomically retrieve and delete string `key`.
     pub fn getdel(key: Bytes) -> Bytes?!:
@@ -3406,10 +3520,27 @@ impl Keyspace:
                         return k
         return none
 
-    # Set a monotonic expiration deadline on an existing key. Non-positive or past
-    # deadlines delete the key immediately (matching Redis EXPIRE/PEXPIRE).
-    pub fn set_expiry_deadline(key: Bytes, deadline_ms: Int, delete_now: Bool) -> Bool:
+    # Set a monotonic expiration deadline on an existing key subject to `cond`
+    # (`NX`, `XX`, `GT`, `LT`, or `Always`). Non-positive or past deadlines delete
+    # the key immediately when the condition allows the update.
+    pub fn set_expiry_deadline_cond(key: Bytes, deadline_ms: Int, delete_now: Bool, cond: ExpireCondition) -> Bool:
         if let v = self.live_inline(key):
+            cur_dl := v.deadline_ms
+            match cond:
+                ExpireCondition.Nx =>
+                    if cur_dl != NO_EXPIRY:
+                        return false
+                ExpireCondition.Xx =>
+                    if cur_dl == NO_EXPIRY:
+                        return false
+                ExpireCondition.Gt =>
+                    if cur_dl == NO_EXPIRY or delete_now or deadline_ms <= cur_dl:
+                        return false
+                ExpireCondition.Lt =>
+                    if cur_dl != NO_EXPIRY and not delete_now and deadline_ms >= cur_dl:
+                        return false
+                ExpireCondition.Always =>
+                    self.hits = self.hits
             now := now_ms()
             if delete_now or deadline_ms <= now:
                 if v.in_slab:
@@ -3425,6 +3556,11 @@ impl Keyspace:
                 self.track_expiring_set(key, deadline_ms)
             return true
         return false
+
+    # Set a monotonic expiration deadline on an existing key. Non-positive or past
+    # deadlines delete the key immediately (matching Redis EXPIRE/PEXPIRE).
+    pub fn set_expiry_deadline(key: Bytes, deadline_ms: Int, delete_now: Bool) -> Bool:
+        return self.set_expiry_deadline_cond(key, deadline_ms, delete_now, ExpireCondition.Always)
 
     # Remaining TTL in milliseconds (`-2` missing, `-1` no expiry, `>= 0` ms).
     pub fn pttl(key: Bytes) -> Int:

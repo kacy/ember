@@ -327,3 +327,85 @@ test "observability and clients: CLIENT ID/NAME/LIST/KILL, SLOWLOG, CONFIG GET/S
         assert(line.contains("SET") and line.contains("mon:k") and line.contains("mon:v"))
     else:
         assert(false)
+
+test "HELLO 2/3 handshake, SET IFEQ/IFNE, DELEX, conditional EXPIRE NX/XX/GT/LT, and atomic RATELIMIT":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # HELLO 2 and HELLO 3 with SETNAME and NOPROTO rejection.
+    h2 := h.req_str_list(c, ["HELLO", "2", "SETNAME", "resp2-cli"])!
+    assert_eq(h2.len(), 14)
+    assert_eq(h2[0], "server")
+    assert_eq(h2[1], "ember")
+    assert_eq(h2[4], "proto")
+    assert_eq(h2[5], "2")
+    assert_eq(h.req_str(c, ["CLIENT", "GETNAME"])!, "resp2-cli")
+
+    h3 := h.req_str_list(c, ["HELLO", "3", "SETNAME", "resp3-cli"])!
+    assert_eq(h3.len(), 14)
+    assert_eq(h3[5], "3")
+    assert_eq(h.req_str(c, ["CLIENT", "GETNAME"])!, "resp3-cli")
+    assert(h.assert_err(c, ["HELLO", "9"])!.starts_with("NOPROTO"))
+
+    # SET IFEQ / IFNE compare-and-swap (+ GET + WRONGTYPE + mutual exclusion).
+    h.assert_null(c, ["SET", "lock:1", "tok2", "IFEQ", "tok1"])!
+    h.assert_ok(c, ["SET", "lock:1", "tok1", "IFNE", "tok1"])!
+    assert_eq(h.req_str(c, ["GET", "lock:1"])!, "tok1")
+    h.assert_null(c, ["SET", "lock:1", "tok2", "IFEQ", "wrong"])!
+    assert_eq(h.req_str(c, ["SET", "lock:1", "tok2", "IFEQ", "tok1", "GET"])!, "tok1")
+    assert_eq(h.req_str(c, ["GET", "lock:1"])!, "tok2")
+    h.assert_null(c, ["SET", "lock:1", "tok3", "IFNE", "tok2"])!
+    h.assert_ok(c, ["SET", "lock:1", "tok3", "IFNE", "tok1"])!
+    assert_eq(h.req_str(c, ["GET", "lock:1"])!, "tok3")
+    h.assert_err(c, ["SET", "lock:1", "x", "NX", "IFEQ", "tok3"])!
+
+    # DELEX compare-and-delete.
+    assert_eq(h.req_int(c, ["DELEX", "lock:1", "IFEQ", "wrong"])!, 0)
+    assert_eq(h.req_int(c, ["DELEX", "lock:1", "IFNE", "tok3"])!, 0)
+    assert_eq(h.req_int(c, ["DELEX", "lock:1", "IFEQ", "tok3"])!, 1)
+    h.assert_null(c, ["GET", "lock:1"])!
+    h.assert_ok(c, ["SET", "lock:2", "alpha"])!
+    assert_eq(h.req_int(c, ["DELEX", "lock:2", "IFNE", "beta"])!, 1)
+    assert_eq(h.req_int(c, ["DELEX", "lock:2"])!, 0)
+
+    # WRONGTYPE on non-string with IFEQ/DELEX.
+    assert_eq(h.req_int(c, ["LPUSH", "cas:list", "x"])!, 1)
+    assert(h.assert_err(c, ["SET", "cas:list", "v", "IFEQ", "x"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["DELEX", "cas:list", "IFEQ", "x"])!.starts_with("WRONGTYPE"))
+
+    # EXPIRE / PEXPIRE NX | XX | GT | LT (Redis 7 semantics: no expiry = +infinity).
+    h.assert_ok(c, ["SET", "exp:k", "v"])!
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "100", "XX"])!, 0)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "100", "GT"])!, 0)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "100", "LT"])!, 1)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "50", "NX"])!, 0)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "50", "GT"])!, 0)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "200", "GT"])!, 1)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "300", "LT"])!, 0)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "60", "LT"])!, 1)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "120", "XX"])!, 1)
+    h.assert_err(c, ["EXPIRE", "exp:k", "10", "NX", "XX"])!
+    h.assert_err(c, ["EXPIRE", "exp:k", "10", "GT", "LT"])!
+
+    # Atomic GCRA RATELIMIT: max_burst=2 (limit=3), 10 req per 1 sec (100ms refill).
+    r1 := h.req_str_list(c, ["RATELIMIT", "rl:user1", "2", "10", "1"])!
+    assert_eq(r1[0], "1")
+    assert_eq(r1[1], "3")
+    assert_eq(r1[2], "2")
+    assert_eq(r1[3], "0")
+    r2 := h.req_str_list(c, ["RATELIMIT", "rl:user1", "2", "10", "1"])!
+    assert_eq(r2[0], "1")
+    assert_eq(r2[2], "1")
+    r3 := h.req_str_list(c, ["RATELIMIT", "rl:user1", "2", "10", "1"])!
+    assert_eq(r3[0], "1")
+    assert_eq(r3[2], "0")
+    r4 := h.req_str_list(c, ["RATELIMIT", "rl:user1", "2", "10", "1"])!
+    assert_eq(r4[0], "0")
+    assert_eq(r4[1], "3")
+    assert(parse_int(r4[3])! > 0)
+    # Wait > 120ms for 1 token to refill, then request succeeds again.
+    time.delay(130)
+    r5 := h.req_str_list(c, ["RATELIMIT", "rl:user1", "2", "10", "1"])!
+    assert_eq(r5[0], "1")

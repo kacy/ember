@@ -125,6 +125,7 @@ struct ConnState:
     is_tls: Bool
     kill_flag: AtomicInt
     mut name: String
+    mut resp_version: Int
     mut username: String
     mut authenticated: Bool
     mut fast_all_allowed: Bool
@@ -147,6 +148,7 @@ fn new_conn_state(ctx: ServerContext, id: Int, addr: String, is_tls: Bool, kill_
         is_tls: is_tls,
         kill_flag: kill_flag,
         name: "",
+        resp_version: 2,
         username: "default",
         authenticated: auth_ok,
         fast_all_allowed: fast_all,
@@ -441,7 +443,7 @@ fn exec_blocking_zpop(
 # Check ACL authorization for `cmd` on `conn`; writes error and returns `false` on denial.
 fn check_conn_acl(ctx: ServerContext, conn: ConnState, cmd: Command, context: String, out: ByteBuffer) -> Bool:
     match cmd:
-        Command.Auth(_, _) | Command.Quit =>
+        Command.Auth(_, _) | Command.Hello(_, _, _, _) | Command.Quit =>
             return true
         Command.AclWhoAmI =>
             if not conn.authenticated:
@@ -522,6 +524,52 @@ fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx:
                 conn.asking = conn.asking
 
     match cmd:
+        Command.Hello(proto_opt, user_opt, pass_opt, name_opt) =>
+            if let proto = proto_opt:
+                if proto != 2 and proto != 3:
+                    resp.write_error(out, "NOPROTO unsupported protocol version")
+                    return true
+            if let u = user_opt:
+                pw := pass_opt.unwrap_or("")
+                (ok, fast_all, ep) := ctx.acl.authenticate(u, pw)
+                if ok:
+                    conn.username = u
+                    conn.authenticated = true
+                    conn.fast_all_allowed = fast_all
+                    conn.acl_epoch = ep
+                    ctx.clients.set_user(conn.id, u)
+                else:
+                    cinfo := scmds.format_client_info(conn.id, conn.addr, conn.name, u)
+                    ctx.acl.record_denial("auth", if in_tx: "multi" else: "toplevel", "HELLO", u, cinfo)
+                    resp.write_error(out, "WRONGPASS invalid username-password pair or user is disabled.")
+                    return true
+            if not conn.authenticated:
+                resp.write_error(out, "NOAUTH Authentication required.")
+                return true
+            if let proto = proto_opt:
+                conn.resp_version = proto
+            if let cname = name_opt:
+                conn.name = cname
+                ctx.clients.set_name(conn.id, cname)
+            if conn.resp_version == 3:
+                resp.write_map_header(out, 7)
+            else:
+                resp.write_array_header(out, 14)
+            resp.write_bulk_str(out, "server")
+            resp.write_bulk_str(out, "ember")
+            resp.write_bulk_str(out, "version")
+            resp.write_bulk_str(out, eng.EMBER_SERVER_VERSION)
+            resp.write_bulk_str(out, "proto")
+            resp.write_integer(out, conn.resp_version)
+            resp.write_bulk_str(out, "id")
+            resp.write_integer(out, conn.id)
+            resp.write_bulk_str(out, "mode")
+            resp.write_bulk_str(out, if ctx.cluster_enabled: "cluster" else: "standalone")
+            resp.write_bulk_str(out, "role")
+            resp.write_bulk_str(out, if ctx.repl.is_replica(): "replica" else: "master")
+            resp.write_bulk_str(out, "modules")
+            resp.write_array_header(out, 0)
+            return true
         Command.Auth(user_opt, password) =>
             uname := user_opt.unwrap_or("default")
             (ok, fast_all, ep) := ctx.acl.authenticate(uname, password)

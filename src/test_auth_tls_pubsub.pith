@@ -62,10 +62,15 @@ test "auth and ACL: requirepass, user switching, read-only & key/channel rules, 
 
     # Unauthenticated commands rejected with NOAUTH; wrong password fails
     assert(h.assert_err(c, ["SET", "k", "v"])!.starts_with("NOAUTH"))
+    assert(h.assert_err(c, ["HELLO", "3"])!.starts_with("NOAUTH"))
+    assert(h.assert_err(c, ["HELLO", "3", "AUTH", "default", "wrong"])!.starts_with("WRONGPASS"))
     assert(h.assert_err(c, ["AUTH", "wrong"])!.starts_with("WRONGPASS"))
 
-    # Valid password authenticates default user
-    h.assert_ok(c, ["AUTH", "supersecret"])!
+    # Valid password authenticates default user via HELLO 3 AUTH ... SETNAME ...
+    h3 := h.req_str_list(c, ["HELLO", "3", "AUTH", "default", "supersecret", "SETNAME", "admin-conn"])!
+    assert_eq(h3[1], "ember")
+    assert_eq(h3[5], "3")
+    assert_eq(h.req_str(c, ["CLIENT", "GETNAME"])!, "admin-conn")
     assert_eq(h.req_str(c, ["ACL", "WHOAMI"])!, "default")
     h.assert_ok(c, ["SET", "user:1", "alice"])!
     h.assert_ok(c, ["SET", "secret:1", "hidden"])!

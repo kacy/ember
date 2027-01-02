@@ -29,9 +29,9 @@ import vector_filter as vf
 import zset as zs
 from bitmap import BitOpKind
 from blocking import BlockingBroker, WatchTracker
-from command import Command, SetCondition, SetExpire
+from command import Command, ExpireCondition, SetCondition, SetExpire
 from crypto_store import EncryptionKey
-from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, SetOutcome
+from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, RateLimitResult, SetOutcome
 from persist_format import AofRecord, FrameCodec, SnapEntry
 from persistence import FsyncPolicy, PersistenceConfig
 from proto_store import ProtoFieldVal, SchemaRegistry
@@ -42,7 +42,10 @@ from vector_filter import FilterProgram
 from zset import ScoredMember
 
 # Total number of top-level commands registered in `COMMAND_TABLE`.
-pub COMMAND_COUNT := 186
+pub COMMAND_COUNT := 189
+
+# Server version reported in `INFO server` and `HELLO`.
+pub EMBER_SERVER_VERSION := "0.5.0"
 
 # Returned by `PROTO.*` commands when `--protobuf` was not passed at startup.
 PROTO_DISABLED_ERR := "ERR protobuf support is not enabled (start with --protobuf)"
@@ -1268,7 +1271,7 @@ impl Engine:
         mut lines: List[String] := []
         if sec == "ALL" or sec == "DEFAULT" or sec == "SERVER":
             lines.push("# Server")
-            lines.push("ember_version:0.2.0-pith")
+            lines.push("ember_version:{EMBER_SERVER_VERSION}")
             lines.push("ember_shards:{self.shard_count}")
             lines.push("uptime_in_seconds:{uptime_secs}")
             lines.push("")
@@ -1772,14 +1775,21 @@ impl Engine:
             SetOutcome.OutOfMemory =>
                 resp.write_error(out, ks.OOM_ERR)
 
-    # Apply a monotonic deadline to `key` and log either `Del` (if already expired)
-    # or `PexpireAt` (using `explicit_unix_ms` when >= 0, or `now + remaining`).
-    fn exec_expire(key: Bytes, dl: Int, expired_now: Bool, explicit_unix_ms: Int, out: ByteBuffer):
+    # Apply a conditional monotonic deadline to `key` and log either `Del` (if
+    # already expired) or `PexpireAt` (using `explicit_unix_ms` when >= 0, or `now + remaining`).
+    fn exec_expire(
+        key: Bytes,
+        dl: Int,
+        expired_now: Bool,
+        explicit_unix_ms: Int,
+        cond: ExpireCondition,
+        out: ByteBuffer
+    ):
         shard := self.shard_for(key)
         mut ok := false
         mut pending_len := 0
         locked shard.mu:
-            ok = shard.store.set_expiry_deadline(key, dl, expired_now)
+            ok = shard.store.set_expiry_deadline_cond(key, dl, expired_now, cond)
             if ok and shard.log.active:
                 rem_ms := shard.store.pttl(key)
                 aof_ts := if explicit_unix_ms >= 0: explicit_unix_ms else: time.now() + max(0, rem_ms)
@@ -1788,6 +1798,53 @@ impl Engine:
         if ok and self.has_write_hooks():
             self.notify_write(shard, pending_len)
         resp.write_integer(out, if ok: 1 else: 0)
+
+    fn exec_delex(key: Bytes, cond: SetCondition, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Bool! := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.delex(key, cond)
+            if res.is_ok and res.ok and shard.log.active:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Del(key))
+        if res.is_ok and res.ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        write_bool_int_result(out, res)
+
+    fn exec_ratelimit(key: Bytes, max_burst: Int, count: Int, period_secs: Int, quantity: Int, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: (RateLimitResult, Bytes, Int)! := (
+            RateLimitResult(allowed: false, limit: 0, remaining: 0, retry_after_ms: 0, reset_after_ms: 0),
+            bytes.empty(),
+            0
+        )
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.ratelimit_gcra(key, max_burst, count, period_secs, quantity)
+            if res.is_ok:
+                (rl, tat_b, exp_wall_ms) := res.ok
+                if rl.allowed:
+                    wrote = true
+                    if shard.log.active:
+                        pending_len = log_shard_write(
+                            shard.log,
+                            shard.latest_seq,
+                            shard.repl_offset,
+                            AofRecord.SetExpireAt(key, tat_b, exp_wall_ms)
+                        )
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        (rl, _, _) := res.ok
+        resp.write_array_header(out, 5)
+        resp.write_integer(out, if rl.allowed: 1 else: 0)
+        resp.write_integer(out, rl.limit)
+        resp.write_integer(out, rl.remaining)
+        resp.write_integer(out, rl.retry_after_ms)
+        resp.write_integer(out, rl.reset_after_ms)
 
     fn exec_sort(
         key: Bytes,
@@ -2425,6 +2482,8 @@ impl Engine:
                 for key in keys:
                     removed += self.del_range(key, 0, key.len())
                 resp.write_integer(out, removed)
+            Command.DelEx(key, cond) =>
+                self.exec_delex(key, cond, out)
             Command.Exists(keys) =>
                 mut found := 0
                 for key in keys:
@@ -2433,18 +2492,20 @@ impl Engine:
                         if shard.store.exists(key):
                             found += 1
                 resp.write_integer(out, found)
-            Command.Expire(key, secs) =>
+            Command.Expire(key, secs, cond) =>
                 dl := if secs <= 0: 0 elif secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_rel_ms(secs * 1000)
-                self.exec_expire(key, dl, secs <= 0, -1, out)
-            Command.PExpire(key, ms) =>
+                self.exec_expire(key, dl, secs <= 0, -1, cond, out)
+            Command.PExpire(key, ms, cond) =>
                 dl := if ms <= 0: 0 else: ks.deadline_from_rel_ms(ms)
-                self.exec_expire(key, dl, ms <= 0, -1, out)
-            Command.ExpireAt(key, unix_secs) =>
+                self.exec_expire(key, dl, ms <= 0, -1, cond, out)
+            Command.ExpireAt(key, unix_secs, cond) =>
                 dl := if unix_secs <= 0: 0 elif unix_secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_unix_ms(unix_secs * 1000)
-                self.exec_expire(key, dl, unix_secs <= 0, unix_secs * 1000, out)
-            Command.PExpireAt(key, unix_ms) =>
+                self.exec_expire(key, dl, unix_secs <= 0, unix_secs * 1000, cond, out)
+            Command.PExpireAt(key, unix_ms, cond) =>
                 dl := if unix_ms <= 0: 0 else: ks.deadline_from_unix_ms(unix_ms)
-                self.exec_expire(key, dl, unix_ms <= 0, unix_ms, out)
+                self.exec_expire(key, dl, unix_ms <= 0, unix_ms, cond, out)
+            Command.RateLimit(key, max_burst, count, period_secs, quantity) =>
+                self.exec_ratelimit(key, max_burst, count, period_secs, quantity, out)
             Command.Ttl(key) =>
                 shard := self.shard_for(key)
                 mut rem := -2

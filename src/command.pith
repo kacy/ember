@@ -15,11 +15,21 @@ from bitmap import BitOpKind
 from resp import Frame
 from zset import ScoreBound, ZAddFlags
 
-# Condition controlling whether SET creates or overwrites a key.
+# Condition controlling whether SET / DELEX creates, updates, or deletes a key.
 pub enum SetCondition:
     Always
     Nx
     Xx
+    IfEq(Bytes)
+    IfNe(Bytes)
+
+# Condition controlling whether EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT updates TTL.
+pub enum ExpireCondition:
+    Always
+    Nx
+    Xx
+    Gt
+    Lt
 
 # Expiration option carried by SET / GETEX.
 pub enum SetExpire:
@@ -34,6 +44,7 @@ pub enum SetExpire:
 # Sorted Sets, HyperLogLogs, and Keyspace/Server utilities.
 pub enum Command:
     # Connection & Server
+    Hello(Int?, String?, String?, String?)
     Ping(Bytes?)
     Echo(Bytes)
     DbSize
@@ -70,12 +81,14 @@ pub enum Command:
     BitOp(BitOpKind, Bytes, List[Bytes])
     # Whole-key & TTL
     Del(List[Bytes])
+    DelEx(Bytes, SetCondition)
     Unlink(List[Bytes])
     Exists(List[Bytes])
-    Expire(Bytes, Int)
-    PExpire(Bytes, Int)
-    ExpireAt(Bytes, Int)
-    PExpireAt(Bytes, Int)
+    Expire(Bytes, Int, ExpireCondition)
+    PExpire(Bytes, Int, ExpireCondition)
+    ExpireAt(Bytes, Int, ExpireCondition)
+    PExpireAt(Bytes, Int, ExpireCondition)
+    RateLimit(Bytes, Int, Int, Int, Int)
     Ttl(Bytes)
     PTtl(Bytes)
     Persist(Bytes)
@@ -566,6 +579,32 @@ fn parse_scan_opts(items: List[Frame], start: Int) -> (Int, Bytes?)!:
             fail "ERR syntax error"
     return (count, pattern)
 
+fn parse_hello(items: List[Frame]) -> Command!:
+    if items.len() == 1:
+        return Command.Hello(none, none, none, none)
+    proto := parse_i64_arg(items[1]) catch:
+        fail "ERR Protocol version is not an integer or out of range"
+    mut auth_user: String? := none
+    mut auth_pass: String? := none
+    mut client_name: String? := none
+    mut i := 2
+    while i < items.len():
+        kw := frame_keyword(items[i])!
+        if kw == "AUTH":
+            if i + 2 >= items.len():
+                fail "ERR Syntax error in HELLO option 'AUTH'"
+            auth_user = frame_text(items[i + 1])!
+            auth_pass = frame_text(items[i + 2])!
+            i += 3
+        elif kw == "SETNAME":
+            if i + 1 >= items.len():
+                fail "ERR Syntax error in HELLO option 'SETNAME'"
+            client_name = frame_text(items[i + 1])!
+            i += 2
+        else:
+            fail "ERR Syntax error in HELLO option '{kw}'"
+    return Command.Hello(proto, auth_user, auth_pass, client_name)
+
 fn parse_set(items: List[Frame]) -> Command!:
     if items.len() < 3:
         fail wrong_arity("set")
@@ -575,16 +614,33 @@ fn parse_set(items: List[Frame]) -> Command!:
     mut has_expire := false
     mut nx := false
     mut xx := false
+    mut has_cond := false
+    mut cond := SetCondition.Always
     mut get_old := false
     mut i := 3
     while i < items.len():
         kw := frame_keyword(items[i])!
         if kw == "NX":
             nx = true
+            if has_cond and not xx:
+                fail "ERR syntax error"
+            has_cond = true
+            cond = SetCondition.Nx
             i += 1
         elif kw == "XX":
             xx = true
+            if has_cond and not nx:
+                fail "ERR syntax error"
+            has_cond = true
+            cond = SetCondition.Xx
             i += 1
+        elif kw == "IFEQ" or kw == "IFNE":
+            if has_cond or i + 1 >= items.len():
+                fail "ERR syntax error"
+            expected := frame_bytes(items[i + 1])!
+            has_cond = true
+            cond = if kw == "IFEQ": SetCondition.IfEq(expected) else: SetCondition.IfNe(expected)
+            i += 2
         elif kw == "GET":
             get_old = true
             i += 1
@@ -609,8 +665,75 @@ fn parse_set(items: List[Frame]) -> Command!:
             fail "ERR syntax error"
     if nx and xx:
         fail "ERR XX and NX options at the same time are not compatible"
-    cond := if nx: SetCondition.Nx elif xx: SetCondition.Xx else: SetCondition.Always
     return Command.Set(key, val, expire, cond, get_old)
+
+fn parse_delex(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc == 2:
+        return Command.DelEx(frame_bytes(items[1])!, SetCondition.Always)
+    if argc == 4:
+        kw := frame_keyword(items[2])!
+        if kw == "IFEQ":
+            return Command.DelEx(frame_bytes(items[1])!, SetCondition.IfEq(frame_bytes(items[3])!))
+        if kw == "IFNE":
+            return Command.DelEx(frame_bytes(items[1])!, SetCondition.IfNe(frame_bytes(items[3])!))
+        fail "ERR syntax error"
+    fail wrong_arity("delex")
+
+fn parse_expire_cond(items: List[Frame], cmd_name: String) -> ExpireCondition!:
+    argc := items.len()
+    if argc < 3:
+        fail wrong_arity(cmd_name)
+    if argc == 3:
+        return ExpireCondition.Always
+    mut nx := false
+    mut xx := false
+    mut gt := false
+    mut lt := false
+    for i in 3..argc:
+        kw := frame_keyword(items[i])!
+        if kw == "NX":
+            nx = true
+        elif kw == "XX":
+            xx = true
+        elif kw == "GT":
+            gt = true
+        elif kw == "LT":
+            lt = true
+        else:
+            fail "ERR Unsupported option {kw}"
+    if nx and (xx or gt or lt):
+        fail "ERR NX and XX, GT or LT options at the same time are not compatible"
+    if gt and lt:
+        fail "ERR GT and LT options at the same time are not compatible"
+    if nx:
+        return ExpireCondition.Nx
+    if gt:
+        return ExpireCondition.Gt
+    if lt:
+        return ExpireCondition.Lt
+    if xx:
+        return ExpireCondition.Xx
+    return ExpireCondition.Always
+
+fn parse_ratelimit(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc != 5 and argc != 6:
+        fail wrong_arity("ratelimit")
+    key := frame_bytes(items[1])!
+    max_burst := parse_i64_arg(items[2])!
+    count := parse_i64_arg(items[3])!
+    period := parse_i64_arg(items[4])!
+    quantity := if argc == 6: parse_i64_arg(items[5])! else: 1
+    if max_burst < 0:
+        fail "ERR max_burst must be non-negative"
+    if count <= 0:
+        fail "ERR count_per_period must be positive"
+    if period <= 0:
+        fail "ERR period_secs must be positive"
+    if quantity <= 0:
+        fail "ERR quantity must be positive"
+    return Command.RateLimit(key, max_burst, count, period, quantity)
 
 fn parse_getex(items: List[Frame]) -> Command!:
     if items.len() < 2:
@@ -1764,6 +1887,8 @@ fn parse_keyspace_command(name: String, items: List[Frame]) -> Command?!:
         if argc < 2:
             fail wrong_arity("del")
         return Command.Del(collect_bytes(items, 1)!)
+    if name == "DELEX":
+        return parse_delex(items)!
     if name == "UNLINK":
         if argc < 2:
             fail wrong_arity("unlink")
@@ -1773,21 +1898,19 @@ fn parse_keyspace_command(name: String, items: List[Frame]) -> Command?!:
             fail wrong_arity("exists")
         return Command.Exists(collect_bytes(items, 1)!)
     if name == "EXPIRE":
-        if argc != 3:
-            fail wrong_arity("expire")
-        return Command.Expire(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+        cond := parse_expire_cond(items, "expire")!
+        return Command.Expire(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cond)
     if name == "PEXPIRE":
-        if argc != 3:
-            fail wrong_arity("pexpire")
-        return Command.PExpire(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+        cond := parse_expire_cond(items, "pexpire")!
+        return Command.PExpire(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cond)
     if name == "EXPIREAT":
-        if argc != 3:
-            fail wrong_arity("expireat")
-        return Command.ExpireAt(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+        cond := parse_expire_cond(items, "expireat")!
+        return Command.ExpireAt(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cond)
     if name == "PEXPIREAT":
-        if argc != 3:
-            fail wrong_arity("pexpireat")
-        return Command.PExpireAt(frame_bytes(items[1])!, parse_i64_arg(items[2])!)
+        cond := parse_expire_cond(items, "pexpireat")!
+        return Command.PExpireAt(frame_bytes(items[1])!, parse_i64_arg(items[2])!, cond)
+    if name == "RATELIMIT":
+        return parse_ratelimit(items)!
     if name == "TTL":
         if argc != 2:
             fail wrong_arity("ttl")
@@ -1856,6 +1979,8 @@ fn parse_keyspace_command(name: String, items: List[Frame]) -> Command?!:
 
 fn parse_server_command(name: String, items: List[Frame]) -> Command?!:
     argc := items.len()
+    if name == "HELLO":
+        return parse_hello(items)!
     if name == "PING":
         if argc == 1:
             return Command.Ping(none)
@@ -2074,6 +2199,7 @@ pub fn frame_args_for_log(frame: Frame) -> List[String]:
 # Return `(lowercase_name, acl_category_bitmask)` for `cmd`.
 pub fn command_meta(cmd: Command) -> (String, Int):
     return match cmd:
+        Command.Hello(_, _, _, _) => ("hello", acl.CAT_CONNECTION + acl.CAT_FAST)
         Command.Ping(_) => ("ping", acl.CAT_CONNECTION + acl.CAT_FAST)
         Command.Echo(_) => ("echo", acl.CAT_CONNECTION + acl.CAT_FAST)
         Command.Quit => ("quit", acl.CAT_CONNECTION + acl.CAT_FAST)
@@ -2110,12 +2236,14 @@ pub fn command_meta(cmd: Command) -> (String, Int):
         Command.BitPos(_, _, _, _, _, _, _) => ("bitpos", acl.CAT_READ + acl.CAT_STRING + acl.CAT_SLOW)
         Command.BitOp(_, _, _) => ("bitop", acl.CAT_WRITE + acl.CAT_STRING + acl.CAT_SLOW)
         Command.Del(_) => ("del", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_SLOW)
+        Command.DelEx(_, _) => ("delex", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
         Command.Unlink(_) => ("unlink", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
         Command.Exists(_) => ("exists", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
-        Command.Expire(_, _) => ("expire", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
-        Command.PExpire(_, _) => ("pexpire", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
-        Command.ExpireAt(_, _) => ("expireat", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
-        Command.PExpireAt(_, _) => ("pexpireat", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.Expire(_, _, _) => ("expire", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.PExpire(_, _, _) => ("pexpire", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.ExpireAt(_, _, _) => ("expireat", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.PExpireAt(_, _, _) => ("pexpireat", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
+        Command.RateLimit(_, _, _, _, _) => ("ratelimit", acl.CAT_WRITE + acl.CAT_FAST)
         Command.Ttl(_) => ("ttl", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
         Command.PTtl(_) => ("pttl", acl.CAT_KEYSPACE + acl.CAT_READ + acl.CAT_FAST)
         Command.Persist(_) => ("persist", acl.CAT_KEYSPACE + acl.CAT_WRITE + acl.CAT_FAST)
@@ -2302,12 +2430,14 @@ pub fn command_keys(cmd: Command) -> List[Bytes]:
             out.extend(srcs)
             return out
         Command.Del(ks) => ks
+        Command.DelEx(k, _) => [k]
         Command.Unlink(ks) => ks
         Command.Exists(ks) => ks
-        Command.Expire(k, _) => [k]
-        Command.PExpire(k, _) => [k]
-        Command.ExpireAt(k, _) => [k]
-        Command.PExpireAt(k, _) => [k]
+        Command.Expire(k, _, _) => [k]
+        Command.PExpire(k, _, _) => [k]
+        Command.ExpireAt(k, _, _) => [k]
+        Command.PExpireAt(k, _, _) => [k]
+        Command.RateLimit(k, _, _, _, _) => [k]
         Command.Ttl(k) => [k]
         Command.PTtl(k) => [k]
         Command.Persist(k) => [k]
