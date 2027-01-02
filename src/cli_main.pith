@@ -122,7 +122,7 @@ fn open_client(opts: CliConnOpts, timeout_ms: Int = 10000) -> EmberClient!:
     return c
 
 fn print_help():
-    print("ember-cli (Pith) — interactive client, doctor, watch, cluster & benchmark tool")
+    print("ember-cli (Pith): interactive client, doctor, watch, cluster & benchmark tool")
     print("")
     print("USAGE:")
     print("    ember-cli [OPTIONS] [SUBCOMMAND | COMMAND ...]")
@@ -202,7 +202,7 @@ fn run_doctor(opts: CliConnOpts) -> Int:
     max_mem := imap.get("maxmemory").unwrap_or("0")
     aof := imap.get("aof_enabled").unwrap_or("0")
 
-    print("Ember Doctor — {opts.host}:{opts.port}")
+    print("Ember Doctor ({opts.host}:{opts.port})")
     print("  status:      OK (ping {ping_us} us)")
     print("  version:     {ver} (uptime {uptime}s)")
     print("  clients:     {clients}")

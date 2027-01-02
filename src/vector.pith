@@ -38,8 +38,18 @@ pub QUANT_I8 := 2
 # Maximum allowed vector dimensionality (65,536).
 pub MAX_VECTOR_DIMS := 65536
 
-# Maximum HNSW M / EF parameter.
+# Maximum HNSW M / EF_CONSTRUCTION parameter.
 pub MAX_HNSW_PARAM := 1024
+
+# Maximum search-time EF parameter accepted from clients.
+pub MAX_EF_SEARCH := 65536
+
+# Maximum finite magnitude representable in IEEE-754 single precision (f32).
+F32_MAX_ABS := 3.4028234663852886e38
+
+# Return true when `v` is finite and fits inside IEEE-754 f32 without overflowing to +/-Inf.
+pub fn is_valid_f32(v: Float) -> Bool:
+    return v.is_finite() and math.abs_float(v) <= F32_MAX_ABS
 
 # Exact linear scan threshold before using HNSW graph navigation.
 EXACT_SCAN_THRESHOLD := 128
@@ -168,6 +178,8 @@ fn encode_f16_bytes(vec: List[Float]) -> (Bytes, Float):
 # Quantize `vec` into unsigned 8-bit bytes (`dim` bytes) and return `(bytes, vmin, scale, qsum, norm)`.
 fn encode_q8_bytes(vec: List[Float]) -> (Bytes, Float, Float, Float, Float):
     dim := vec.len()
+    if dim == 0:
+        return (bytes.empty(), 0.0, 0.0, 0.0, 0.0)
     mut vmin := vec[0]
     mut vmax := vec[0]
     for v in vec:
@@ -626,12 +638,12 @@ impl VectorSet:
     # Set or clear JSON attributes on an existing `element` (`VSETATTR`).
     # Returns `true` if `element` exists, `false` otherwise.
     pub fn set_attrs(element: Bytes, raw_json: Bytes) -> Bool!:
+        parsed := vf.parse_attrs_json(raw_json)!
         if let id = self.name_to_id.get(element):
             node := self.nodes[id]
             had := node.attrs_raw != none
             if let old_r = node.attrs_raw:
                 self.mem_bytes = max(VECTOR_BASE_OVERHEAD, self.mem_bytes - (64 + old_r.len()))
-            parsed := vf.parse_attrs_json(raw_json)!
             if parsed.is_empty():
                 node.attrs_raw = none
                 node.attrs = none
@@ -680,7 +692,9 @@ impl VectorSet:
         mut live_offs: List[Int] := []
         for nid, i in self.vec_pending_ids:
             node := self.nodes[nid]
-            if node.alive and node.page_id == -1:
+            # Check `node.page_off == i` so an id updated or reused within the same
+            # pending batch does not flush stale vector bytes into `vec_pages`.
+            if node.alive and node.page_id == -1 and node.page_off == i:
                 live_ids.push(nid)
                 live_offs.push(buf.len())
                 buf.write(self.vec_pending_data[i]) catch 0
@@ -926,6 +940,9 @@ impl VectorSet:
     pub fn add_with_attrs(element: Bytes, vec: List[Float], attrs_raw: Bytes?) -> Bool!:
         if vec.len() != self.dim:
             fail "ERR dimension mismatch: expected {self.dim}, got {vec.len()}"
+        for v in vec:
+            if not is_valid_f32(v):
+                fail "ERR vector elements must be finite f32 values"
         mut parsed_attrs: Map[String, AttrVal]? := none
         mut stored_attrs_raw: Bytes? := none
         if let raw = attrs_raw:
@@ -970,42 +987,29 @@ impl VectorSet:
         p_idx := self.vec_pending_data.len()
         self.vec_pending_data.push(raw_vec)
 
+        new_node := HnswNode(
+            alive: true,
+            element: element,
+            page_id: -1,
+            page_off: p_idx,
+            q_min: q_min,
+            q_scale: q_scale,
+            q_sum: q_sum,
+            q_norm: q_norm,
+            level: lvl,
+            neighbors0: [],
+            upper: upper_opt,
+            attrs_raw: stored_attrs_raw,
+            attrs: parsed_attrs
+        )
         mut id := 0
         if let reused = self.free_ids.pop():
             id = reused
-            self.nodes[id] = HnswNode(
-                alive: true,
-                element: element,
-                page_id: -1,
-                page_off: p_idx,
-                q_min: q_min,
-                q_scale: q_scale,
-                q_sum: q_sum,
-                q_norm: q_norm,
-                level: lvl,
-                neighbors0: [],
-                upper: upper_opt,
-                attrs_raw: stored_attrs_raw,
-                attrs: parsed_attrs
-            )
+            self.nodes[id] = new_node
             self.visit_marks[id] = 0
         else:
             id = self.nodes.len()
-            self.nodes.push(HnswNode(
-                alive: true,
-                element: element,
-                page_id: -1,
-                page_off: p_idx,
-                q_min: q_min,
-                q_scale: q_scale,
-                q_sum: q_sum,
-                q_norm: q_norm,
-                level: lvl,
-                neighbors0: [],
-                upper: upper_opt,
-                attrs_raw: stored_attrs_raw,
-                attrs: parsed_attrs
-            ))
+            self.nodes.push(new_node)
             self.visit_marks.push(0)
         self.vec_pending_ids.push(id)
         if self.vec_pending_ids.len() >= VEC_PAGE_BATCH:
@@ -1096,6 +1100,17 @@ impl VectorSet:
             node.attrs = none
             self.free_ids.push(id)
             self.live_count -= 1
+            if self.live_count == 0:
+                self.nodes.clear()
+                self.vec_pages.clear()
+                self.vec_pending_ids.clear()
+                self.vec_pending_data.clear()
+                self.free_ids.clear()
+                self.visit_marks.clear()
+                self.entry_id = -1
+                self.max_level = -1
+                self.mem_bytes = VECTOR_BASE_OVERHEAD
+                return true
             vec_mem := self.dim * quantization_bytes_per_dim(self.quantization)
             est := 128 + element.len() + vec_mem + (node.level + 1) * self.connectivity * 12 + attr_mem
             self.mem_bytes = max(VECTOR_BASE_OVERHEAD, self.mem_bytes - est)
@@ -1118,8 +1133,12 @@ impl VectorSet:
     ) -> List[VectorHit]!:
         if query.len() != self.dim:
             fail "ERR dimension mismatch: expected {self.dim}, got {query.len()}"
+        for qv in query:
+            if not is_valid_f32(qv):
+                fail "ERR query vector must contain finite f32 values"
         if count <= 0 or self.live_count == 0 or self.entry_id < 0:
             return []
+        want := min(count, self.live_count)
 
         qs := self.make_query_state(query)
         defer free_query_state(qs)
@@ -1137,7 +1156,7 @@ impl VectorSet:
             mut out: List[VectorHit] := []
             for pair in ordered:
                 out.push(VectorHit(element: self.nodes[pair.1].element, distance: pair.0))
-                if out.len() >= count:
+                if out.len() >= want:
                     break
             return out
 
@@ -1146,9 +1165,10 @@ impl VectorSet:
         while l > 0:
             cur = self.greedy_layer(qs, cur, l)
             l -= 1
-        ef := max(count, if ef_search > 0: ef_search else: max(self.expansion_add, count * 2))
+        req_ef := if ef_search > 0: min(ef_search, MAX_EF_SEARCH) else: max(self.expansion_add, min(want * 2, MAX_EF_SEARCH))
+        ef := max(want, req_ef)
         if let prog = filter_prog:
-            self.search_layer_filtered(qs, cur, count, ef, prog)
+            self.search_layer_filtered(qs, cur, want, ef, prog)
         else:
             self.search_layer_raw(qs, cur, ef, 0)
         mut found_d: List[Float] := []
@@ -1157,7 +1177,7 @@ impl VectorSet:
         mut out: List[VectorHit] := []
         for fid, i in found_id:
             out.push(VectorHit(element: self.nodes[fid].element, distance: found_d[i]))
-            if out.len() >= count:
+            if out.len() >= want:
                 break
         return out
 
@@ -1216,6 +1236,35 @@ test "VectorSet supports F32, F16, and Q8 quantization, HNSW search, attributes,
         # VGET dequantization sanity check.
         got := big.get(bytes.from_string_utf8("v:100")).value()
         assert(math.abs_float(got[0] - 100.0) < 1.5)
-        # VSETATTR / VGETATTR update check.
+        # VSETATTR / VGETATTR update check and atomic memory accounting on invalid JSON.
         assert(big.set_attrs(bytes.from_string_utf8("v:101"), bytes.from_string_utf8("\{\"tier\":\"vip\",\"idx\":101\}"))!)
         assert(big.get_attrs(bytes.from_string_utf8("v:101")) != none)
+        mem_before := big.memory_usage()
+        assert(big.set_attrs(bytes.from_string_utf8("v:101"), bytes.from_string_utf8("\{invalid")).is_err)
+        assert_eq(big.memory_usage(), mem_before)
+        # Huge COUNT must clamp cleanly without integer overflow.
+        clamped := big.search([100.0, 50.0, 1.0, 0.0, 25.0, -10.0, 2.0, 0.5], 5000000000000000000, 64)!
+        assert_eq(clamped.len(), 180)
+
+    # Regression: repeated in-place updates within a single 64-vector pending batch flush cleanly.
+    churn := new_vector_set(4, METRIC_L2, QUANT_F32, 8, 32)
+    for k in 0..80:
+        ek := bytes.from_string_utf8("slot:{k % 8}")
+        fk := k.to_float()
+        churn.add(ek, [fk, 0.0, 0.0, 0.0])!
+    assert_eq(churn.len(), 8)
+    for s in 0..8:
+        got_v := churn.get(bytes.from_string_utf8("slot:{s}")).value()
+        expected := (72 + s).to_float()
+        assert(math.abs_float(got_v[0] - expected) < 0.01)
+
+    # Constant, zero, and out-of-range f32 vectors across quantizations.
+    for quant in [QUANT_F32, QUANT_F16, QUANT_I8]:
+        edge := new_vector_set(3, METRIC_COSINE, quant, 8, 32)
+        assert(edge.add(bytes.from_string_utf8("const"), [5.0, 5.0, 5.0])!)
+        assert(edge.add(bytes.from_string_utf8("zero"), [0.0, 0.0, 0.0])!)
+        assert(edge.add(bytes.from_string_utf8("overflow"), [1.0e40, 0.0, 0.0]).is_err)
+        ch := edge.search([5.0, 5.0, 5.0], 2, 0)!
+        assert_eq(ch.len(), 2)
+        assert(bytes.eq(ch[0].element, bytes.from_string_utf8("const")))
+        assert(ch[0].distance < 0.001)

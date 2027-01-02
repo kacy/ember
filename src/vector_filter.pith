@@ -15,10 +15,36 @@ import std.bytes as bytes
 import std.json as json
 import std.math as math
 
-# Hard bounds against pathological or adversarial filter strings.
+# Hard bounds against pathological or adversarial attributes and filter strings.
+pub MAX_ATTRS_BYTES := 65536
+pub MAX_ATTRS_FIELDS := 128
+pub MAX_ATTR_KEY_LEN := 256
 MAX_FILTER_LEN := 4096
 MAX_FILTER_TOKENS := 256
 MAX_FILTER_DEPTH := 32
+
+# ASCII byte constants used by the filter lexer.
+CH_SPACE := 32
+CH_TAB := 9
+CH_LF := 10
+CH_CR := 13
+CH_BANG := 33
+CH_DQUOTE := 34
+CH_AMP := 38
+CH_SQUOTE := 39
+CH_LPAREN := 40
+CH_RPAREN := 41
+CH_PLUS := 43
+CH_COMMA := 44
+CH_MINUS := 45
+CH_DOT := 46
+CH_LT := 60
+CH_EQ := 61
+CH_GT := 62
+CH_LBRACKET := 91
+CH_BSLASH := 92
+CH_RBRACKET := 93
+CH_PIPE := 124
 
 # Scalar attribute value stored on a vector node.
 pub enum AttrVal:
@@ -59,8 +85,15 @@ fn collect_json_fields(handle: Int, prefix: String, out: Map[String, AttrVal], d
     keys := json.object_keys(handle)
     for k in keys:
         full_k := if prefix.is_empty(): k else: "{prefix}.{k}"
+        if full_k.len() > MAX_ATTR_KEY_LEN:
+            fail "ERR JSON attribute key exceeds maximum length ({MAX_ATTR_KEY_LEN})"
         val_h := json.object_get(handle, k)
         t := json.type_of(val_h)
+        if t == "object":
+            collect_json_fields(val_h, full_k, out, depth + 1)!
+            continue
+        if not out.contains_key(full_k) and out.len() >= MAX_ATTRS_FIELDS:
+            fail "ERR JSON attributes exceed maximum field count ({MAX_ATTRS_FIELDS})"
         if t == "string":
             out[full_k] = AttrVal.Str(json.get_string(val_h))
         elif t == "int":
@@ -74,14 +107,14 @@ fn collect_json_fields(handle: Int, prefix: String, out: Map[String, AttrVal], d
             out[full_k] = AttrVal.Bool(json.get_bool(val_h))
         elif t == "null":
             out[full_k] = AttrVal.Null
-        elif t == "object":
-            collect_json_fields(val_h, full_k, out, depth + 1)!
     return true
 
 # Parse a JSON object into a flat attribute map. Empty input or `{}` returns `{}`.
 pub fn parse_attrs_json(raw: Bytes) -> Map[String, AttrVal]!:
     if raw.is_empty():
         return {}
+    if raw.len() > MAX_ATTRS_BYTES:
+        fail "ERR JSON attributes exceed maximum size ({MAX_ATTRS_BYTES} bytes)"
     scope := json.open_scope()
     defer json.close_scope(scope)
     root := json.parse_bytes_required(raw) catch err:
@@ -128,6 +161,62 @@ fn is_ident_cont(b: Int) -> Bool:
 fn is_digit(b: Int) -> Bool:
     return b >= 48 and b <= 57
 
+fn lex_string(raw: Bytes, start: Int, n: Int) -> (String, Int)!:
+    quote := bytes.get(raw, start)
+    mut i := start + 1
+    buf := bytes.buffer_with_capacity(32)
+    defer buf.free()
+    mut closed := false
+    while i < n:
+        ch := bytes.get(raw, i)
+        if ch == quote:
+            i += 1
+            closed = true
+            break
+        if ch == CH_BSLASH and i + 1 < n:
+            nxt := bytes.get(raw, i + 1)
+            if nxt == 110:
+                buf.write_byte(CH_LF) catch 0
+            elif nxt == 114:
+                buf.write_byte(CH_CR) catch 0
+            elif nxt == 116:
+                buf.write_byte(CH_TAB) catch 0
+            else:
+                buf.write_byte(nxt) catch 0
+            i += 2
+        else:
+            buf.write_byte(ch) catch 0
+            i += 1
+    if not closed:
+        fail "ERR FILTER syntax error: unterminated string literal"
+    s := bytes.to_string_utf8(buf.take_bytes()) catch:
+        fail "ERR FILTER syntax error: invalid UTF-8 string"
+    return (s, i)
+
+fn lex_number(raw: Bytes, start: Int, n: Int) -> (Float, Int)!:
+    mut i := start
+    if bytes.get(raw, i) == CH_MINUS:
+        i += 1
+    while i < n and is_digit(bytes.get(raw, i)):
+        i += 1
+    if i < n and bytes.get(raw, i) == CH_DOT:
+        i += 1
+        while i < n and is_digit(bytes.get(raw, i)):
+            i += 1
+    if i < n and (bytes.get(raw, i) == 101 or bytes.get(raw, i) == 69):
+        i += 1
+        if i < n and (bytes.get(raw, i) == CH_PLUS or bytes.get(raw, i) == CH_MINUS):
+            i += 1
+        while i < n and is_digit(bytes.get(raw, i)):
+            i += 1
+    num_s := bytes.substring_utf8(raw, start, i) catch:
+        fail "ERR FILTER syntax error: invalid number"
+    fv := parse_float(num_s) catch:
+        fail "ERR FILTER syntax error: invalid number '{num_s}'"
+    if not fv.is_finite():
+        fail "ERR FILTER syntax error: non-finite number '{num_s}'"
+    return (fv, i)
+
 fn tokenize_filter(expr: String) -> List[TokKind]!:
     if expr.len() > MAX_FILTER_LEN:
         fail "ERR FILTER expression exceeds maximum length ({MAX_FILTER_LEN})"
@@ -139,123 +228,74 @@ fn tokenize_filter(expr: String) -> List[TokKind]!:
         if toks.len() >= MAX_FILTER_TOKENS:
             fail "ERR FILTER expression exceeds maximum token count ({MAX_FILTER_TOKENS})"
         b := bytes.get(raw, i)
-        # Skip whitespace.
-        if b == 32 or b == 9 or b == 10 or b == 13:
+        if b == CH_SPACE or b == CH_TAB or b == CH_LF or b == CH_CR:
             i += 1
             continue
-        if b == 40:
+        if b == CH_LPAREN:
             toks.push(TokKind.LParen)
             i += 1
             continue
-        if b == 41:
+        if b == CH_RPAREN:
             toks.push(TokKind.RParen)
             i += 1
             continue
-        if b == 91:
+        if b == CH_LBRACKET:
             toks.push(TokKind.LBracket)
             i += 1
             continue
-        if b == 93:
+        if b == CH_RBRACKET:
             toks.push(TokKind.RBracket)
             i += 1
             continue
-        if b == 44:
+        if b == CH_COMMA:
             toks.push(TokKind.Comma)
             i += 1
             continue
-        if b == 61 and i + 1 < n and bytes.get(raw, i + 1) == 61:
+        if b == CH_EQ and i + 1 < n and bytes.get(raw, i + 1) == CH_EQ:
             toks.push(TokKind.Eq)
             i += 2
             continue
-        if b == 33:
-            if i + 1 < n and bytes.get(raw, i + 1) == 61:
+        if b == CH_BANG:
+            if i + 1 < n and bytes.get(raw, i + 1) == CH_EQ:
                 toks.push(TokKind.Ne)
                 i += 2
             else:
                 toks.push(TokKind.Not)
                 i += 1
             continue
-        if b == 60:
-            if i + 1 < n and bytes.get(raw, i + 1) == 61:
+        if b == CH_LT:
+            if i + 1 < n and bytes.get(raw, i + 1) == CH_EQ:
                 toks.push(TokKind.Le)
                 i += 2
             else:
                 toks.push(TokKind.Lt)
                 i += 1
             continue
-        if b == 62:
-            if i + 1 < n and bytes.get(raw, i + 1) == 61:
+        if b == CH_GT:
+            if i + 1 < n and bytes.get(raw, i + 1) == CH_EQ:
                 toks.push(TokKind.Ge)
                 i += 2
             else:
                 toks.push(TokKind.Gt)
                 i += 1
             continue
-        if b == 38 and i + 1 < n and bytes.get(raw, i + 1) == 38:
+        if b == CH_AMP and i + 1 < n and bytes.get(raw, i + 1) == CH_AMP:
             toks.push(TokKind.And)
             i += 2
             continue
-        if b == 124 and i + 1 < n and bytes.get(raw, i + 1) == 124:
+        if b == CH_PIPE and i + 1 < n and bytes.get(raw, i + 1) == CH_PIPE:
             toks.push(TokKind.Or)
             i += 2
             continue
-        # Quoted string literal ('...' or "...").
-        if b == 34 or b == 39:
-            quote := b
-            i += 1
-            buf := bytes.buffer_with_capacity(32)
-            defer buf.free()
-            mut closed := false
-            while i < n:
-                ch := bytes.get(raw, i)
-                if ch == quote:
-                    i += 1
-                    closed = true
-                    break
-                if ch == 92 and i + 1 < n:
-                    nxt := bytes.get(raw, i + 1)
-                    if nxt == 110:
-                        buf.write_byte(10) catch 0
-                    elif nxt == 114:
-                        buf.write_byte(13) catch 0
-                    elif nxt == 116:
-                        buf.write_byte(9) catch 0
-                    else:
-                        buf.write_byte(nxt) catch 0
-                    i += 2
-                else:
-                    buf.write_byte(ch) catch 0
-                    i += 1
-            if not closed:
-                fail "ERR FILTER syntax error: unterminated string literal"
-            s := bytes.to_string_utf8(buf.take_bytes()) catch:
-                fail "ERR FILTER syntax error: invalid UTF-8 string"
+        if b == CH_DQUOTE or b == CH_SQUOTE:
+            (s, next_i) := lex_string(raw, i, n)!
             toks.push(TokKind.Str(s))
+            i = next_i
             continue
-        # Numeric literal (optional leading '-' followed by digit).
-        if is_digit(b) or (b == 45 and i + 1 < n and is_digit(bytes.get(raw, i + 1))):
-            start := i
-            if b == 45:
-                i += 1
-            while i < n and is_digit(bytes.get(raw, i)):
-                i += 1
-            if i < n and bytes.get(raw, i) == 46:
-                i += 1
-                while i < n and is_digit(bytes.get(raw, i)):
-                    i += 1
-            if i < n and (bytes.get(raw, i) == 101 or bytes.get(raw, i) == 69):
-                i += 1
-                if i < n and (bytes.get(raw, i) == 43 or bytes.get(raw, i) == 45):
-                    i += 1
-                while i < n and is_digit(bytes.get(raw, i)):
-                    i += 1
-            num_s := bytes.substring_utf8(raw, start, i) catch:
-                fail "ERR FILTER syntax error: invalid number"
-            fv := parse_float(num_s) catch:
-                fail "ERR FILTER syntax error: invalid number '{num_s}'"
-            if not fv.is_finite():
-                fail "ERR FILTER syntax error: non-finite number '{num_s}'"
+        if is_digit(b) or (b == CH_MINUS and i + 1 < n and is_digit(bytes.get(raw, i + 1))):
+            (fv, next_i) := lex_number(raw, i, n)!
             toks.push(TokKind.Num(fv))
+            i = next_i
             continue
         # Identifier or keyword (strip optional leading `.` from field names).
         if is_ident_start(b):
@@ -337,6 +377,8 @@ impl FilterParser:
         return left
 
     fn parse_unary(depth: Int) -> Int!:
+        if depth > MAX_FILTER_DEPTH:
+            fail "ERR FILTER expression exceeds maximum nesting depth"
         if self.peek() == TokKind.Not:
             self.advance()
             child := self.parse_unary(depth + 1)!
@@ -419,56 +461,33 @@ fn attr_eq(a: AttrVal, b: AttrVal) -> Bool:
                 AttrVal.Null => return true
                 _ => return false
 
+fn compare_ordered(lhs: AttrVal, rhs: AttrVal) -> Int?:
+    match lhs:
+        AttrVal.Num(a) =>
+            match rhs:
+                AttrVal.Num(b) => return if a < b: -1 elif a > b: 1 else: 0
+                _ => return none
+        AttrVal.Str(a) =>
+            match rhs:
+                AttrVal.Str(b) => return if a < b: -1 elif a > b: 1 else: 0
+                _ => return none
+        _ => return none
+
 fn eval_cmp(lhs_opt: AttrVal?, op: FilterOp, rhs: AttrVal) -> Bool:
     if let lhs = lhs_opt:
         match op:
             FilterOp.Eq => return attr_eq(lhs, rhs)
             FilterOp.Ne => return not attr_eq(lhs, rhs)
-            FilterOp.Lt =>
-                match lhs:
-                    AttrVal.Num(a) =>
-                        match rhs:
-                            AttrVal.Num(b) => return a < b
-                            _ => return false
-                    AttrVal.Str(a) =>
-                        match rhs:
-                            AttrVal.Str(b) => return a < b
-                            _ => return false
-                    _ => return false
-            FilterOp.Le =>
-                match lhs:
-                    AttrVal.Num(a) =>
-                        match rhs:
-                            AttrVal.Num(b) => return a <= b
-                            _ => return false
-                    AttrVal.Str(a) =>
-                        match rhs:
-                            AttrVal.Str(b) => return a <= b
-                            _ => return false
-                    _ => return false
-            FilterOp.Gt =>
-                match lhs:
-                    AttrVal.Num(a) =>
-                        match rhs:
-                            AttrVal.Num(b) => return a > b
-                            _ => return false
-                    AttrVal.Str(a) =>
-                        match rhs:
-                            AttrVal.Str(b) => return a > b
-                            _ => return false
-                    _ => return false
-            FilterOp.Ge =>
-                match lhs:
-                    AttrVal.Num(a) =>
-                        match rhs:
-                            AttrVal.Num(b) => return a >= b
-                            _ => return false
-                    AttrVal.Str(a) =>
-                        match rhs:
-                            AttrVal.Str(b) => return a >= b
-                            _ => return false
-                    _ => return false
-    # Missing field matches `== null` and `!= <non-null>`.
+            _ =>
+                if let ord = compare_ordered(lhs, rhs):
+                    return match op:
+                        FilterOp.Lt => ord < 0
+                        FilterOp.Le => ord <= 0
+                        FilterOp.Gt => ord > 0
+                        FilterOp.Ge => ord >= 0
+                        _ => false
+                return false
+    # Missing field behaves like `null`: matches `== null` and `!= <non-null>`.
     match op:
         FilterOp.Eq =>
             match rhs:
@@ -486,13 +505,13 @@ fn eval_node(nodes: List[FilterNode], idx: Int, attrs_opt: Map[String, AttrVal]?
             lhs := if let m = attrs_opt: m.get(field) else: none
             return eval_cmp(lhs, op, rhs)
         FilterNode.InList(field, negated, items) =>
+            # Treat a missing attribute identically to `AttrVal.Null` so `.missing in [null]` matches `.missing == null`.
+            lhs := if let m = attrs_opt: m.get(field).unwrap_or(AttrVal.Null) else: AttrVal.Null
             mut found := false
-            if let m = attrs_opt:
-                if let lhs = m.get(field):
-                    for it in items:
-                        if attr_eq(lhs, it):
-                            found = true
-                            break
+            for it in items:
+                if attr_eq(lhs, it):
+                    found = true
+                    break
             return if negated: not found else: found
         FilterNode.And(l, r) =>
             return eval_node(nodes, l, attrs_opt) and eval_node(nodes, r, attrs_opt)
@@ -519,5 +538,23 @@ test "vector filter parses JSON attributes and evaluates boolean, numeric, strin
     p5 := parse_filter(".missing == null")!
     assert(p5.matches(attrs))
     assert(p5.matches(none))
+    # Missing field consistency in IN / NOT IN lists.
+    p6 := parse_filter(".missing in [null, \"x\"]")!
+    assert(p6.matches(attrs))
+    assert(p6.matches(none))
+    p7 := parse_filter(".missing not in [\"x\", \"y\"]")!
+    assert(p7.matches(attrs))
     assert(parse_filter(".price ==").is_err)
     assert(parse_attrs_json(bytes.from_string_utf8("[1,2,3]")).is_err)
+    # Depth bound on chained unary negation.
+    assert(parse_filter("not ".repeat(35) + ".price == 1").is_err)
+    # JSON attribute size, key length, and field count caps.
+    big_val := "a".repeat(MAX_ATTRS_BYTES + 16)
+    assert(parse_attrs_json(bytes.from_string_utf8("\{\"k\":\"{big_val}\"\}")).is_err)
+    long_k := "k".repeat(MAX_ATTR_KEY_LEN + 1)
+    assert(parse_attrs_json(bytes.from_string_utf8("\{\"{long_k}\":1\}")).is_err)
+    mut parts: List[String] := []
+    for i in 0..(MAX_ATTRS_FIELDS + 1):
+        parts.push("\"f{i}\":{i}")
+    too_many := "\{" + parts.join(",") + "\}"
+    assert(parse_attrs_json(bytes.from_string_utf8(too_many)).is_err)

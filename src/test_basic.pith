@@ -348,6 +348,9 @@ test "HELLO 2/3 handshake, SET IFEQ/IFNE, DELEX, conditional EXPIRE NX/XX/GT/LT,
     assert_eq(h3[5], "3")
     assert_eq(h.req_str(c, ["CLIENT", "GETNAME"])!, "resp3-cli")
     assert(h.assert_err(c, ["HELLO", "9"])!.starts_with("NOPROTO"))
+    # HELLO SETNAME enforces the same character/length rules as CLIENT SETNAME.
+    h.assert_err(c, ["HELLO", "3", "SETNAME", "bad name"])!
+    h.assert_err(c, ["HELLO", "3", "SETNAME", "bad\nname"])!
 
     # SET IFEQ / IFNE compare-and-swap (+ GET + WRONGTYPE + mutual exclusion).
     h.assert_null(c, ["SET", "lock:1", "tok2", "IFEQ", "tok1"])!
@@ -388,6 +391,13 @@ test "HELLO 2/3 handshake, SET IFEQ/IFNE, DELEX, conditional EXPIRE NX/XX/GT/LT,
     assert_eq(h.req_int(c, ["EXPIRE", "exp:k", "120", "XX"])!, 1)
     h.assert_err(c, ["EXPIRE", "exp:k", "10", "NX", "XX"])!
     h.assert_err(c, ["EXPIRE", "exp:k", "10", "GT", "LT"])!
+    # Combined XX LT must not set an expiry on a persistent key, then enforces LT once an expiry exists.
+    h.assert_ok(c, ["SET", "exp:xxlt", "v"])!
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:xxlt", "100", "XX", "LT"])!, 0)
+    assert_eq(h.req_int(c, ["TTL", "exp:xxlt"])!, -1)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:xxlt", "100", "LT"])!, 1)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:xxlt", "200", "XX", "LT"])!, 0)
+    assert_eq(h.req_int(c, ["EXPIRE", "exp:xxlt", "50", "XX", "LT"])!, 1)
 
     # Atomic GCRA RATELIMIT: max_burst=2 (limit=3), 10 req per 1 sec (100ms refill).
     r1 := h.req_str_list(c, ["RATELIMIT", "rl:user1", "2", "10", "1"])!
@@ -409,3 +419,16 @@ test "HELLO 2/3 handshake, SET IFEQ/IFNE, DELEX, conditional EXPIRE NX/XX/GT/LT,
     time.delay(130)
     r5 := h.req_str_list(c, ["RATELIMIT", "rl:user1", "2", "10", "1"])!
     assert_eq(r5[0], "1")
+    # Overflowing RATELIMIT parameters and corrupted state fail cleanly instead of trapping.
+    h.assert_err(c, ["RATELIMIT", "rl:bad", "9223372036854775807", "1", "1"])!
+    h.assert_err(c, ["RATELIMIT", "rl:bad", "10", "1", "9999999999999"])!
+    h.assert_err(c, ["RATELIMIT", "rl:bad", "10", "1", "1000", "9223372036854775807"])!
+    h.assert_ok(c, ["SET", "rl:corrupt", "9223372036854775807"])!
+    h.assert_err(c, ["RATELIMIT", "rl:corrupt", "5", "10", "1"])!
+    # Extreme negative sample counts on HRANDFIELD / SRANDMEMBER are rejected safely.
+    assert_eq(h.req_int(c, ["HSET", "hr:k", "f1", "v1"])!, 1)
+    h.assert_err(c, ["HRANDFIELD", "hr:k", "-9223372036854775808"])!
+    h.assert_err(c, ["HRANDFIELD", "hr:k", "-1000000000"])!
+    assert_eq(h.req_int(c, ["SADD", "sr:k", "m1"])!, 1)
+    h.assert_err(c, ["SRANDMEMBER", "sr:k", "-9223372036854775808"])!
+    h.assert_err(c, ["SRANDMEMBER", "sr:k", "-1000000000"])!

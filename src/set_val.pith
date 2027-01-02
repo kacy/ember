@@ -194,13 +194,16 @@ pub fn packed_to_set(buf: Bytes) -> SetValue:
         s.add(m)
     return s
 
+# Maximum sample count accepted when sampling with replacement.
+MAX_SAMPLE_WITH_REPLACEMENT := 524288
+
 fn sample_members(members: List[Bytes], count: Int) -> List[Bytes]:
     n := members.len()
     if n == 0 or count == 0:
         return []
     mut out: List[Bytes] := []
     if count < 0:
-        reps := 0 - count
+        reps := if count <= (0 - MAX_SAMPLE_WITH_REPLACEMENT): MAX_SAMPLE_WITH_REPLACEMENT else: 0 - count
         for _ in 0..reps:
             out.push(members[rand.int(0, n - 1)])
         return out
@@ -259,7 +262,7 @@ impl SetValue:
         self.payload_bytes += member.len()
         return true
 
-    # Zero-slice membership check for `mbuf[ms..me]`.
+    # Membership check for wire span `mbuf[ms..me]`.
     pub fn contains_range(mbuf: Bytes, ms: Int, me: Int) -> Bool:
         return self.members.contains_key(mbuf.slice(ms, me))
 
@@ -297,7 +300,7 @@ impl SetValue:
             return []
         if count > 0:
             return self.members.sample_keys(count)
-        reps := 0 - count
+        reps := if count <= (0 - MAX_SAMPLE_WITH_REPLACEMENT): MAX_SAMPLE_WITH_REPLACEMENT else: 0 - count
         mut out: List[Bytes] := []
         for _ in 0..reps:
             if let m = self.members.random_key():
@@ -345,6 +348,12 @@ test "packed set supports add, dedup, remove, pop_random, scan, and promotion":
     p = p3
     assert_eq(packed_len(p), 3)
     assert(packed_contains(p, b))
+    # Verify exact 1-byte / 5-byte compact length boundaries (0, 254, 255, 256 bytes).
+    for sz in [0, 254, 255, 256]:
+        bm := bytes.from_string_utf8("m".repeat(sz))
+        (pb, sb) := packed_add_range(p, bm, 0, bm.len())
+        assert_eq(sb, 1)
+        assert(packed_contains(pb, bm))
     (cur, batch) := packed_scan(p, 0, 10, bytes.from_string_utf8("[ab]"))
     assert_eq(cur, 0)
     assert_eq(batch.len(), 2)

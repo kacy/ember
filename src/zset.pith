@@ -463,6 +463,7 @@ struct ZBlock:
     mut spans: List[Int]
     mut packed: Bytes
     mut pending: List[Bytes]
+    mut packable_pending: Int
 
 fn pack_span(off: Int, mlen: Int) -> Int:
     return bit_or(bit_shl(off, SPAN_OFF_SHIFT), bit_and(mlen, SPAN_LEN_MASK))
@@ -497,44 +498,7 @@ fn block_cmp_entry(blk: ZBlock, idx: Int, score: Float, member: Bytes) -> Int:
     m := blk.pending[0 - sp - 1]
     return bytes.cmp_range(m, 0, m.len(), member, 0, member.len())
 
-fn block_compact(blk: ZBlock):
-    n := blk.spans.len()
-    mut total := 0
-    for sp in blk.spans:
-        if sp >= 0:
-            total += bit_and(sp, SPAN_LEN_MASK)
-        else:
-            ml := blk.pending[0 - sp - 1].len()
-            if ml <= SPAN_LEN_MASK:
-                total += ml
-    out := bytes.buffer_with_capacity(total)
-    mut keep_pending: List[Bytes] := []
-    mut off := 0
-    for i in 0..n:
-        sp := blk.spans[i]
-        if sp >= 0:
-            so := bit_shr(sp, SPAN_OFF_SHIFT)
-            sl := bit_and(sp, SPAN_LEN_MASK)
-            out.write_range(blk.packed, so, sl)
-            blk.spans[i] = pack_span(off, sl)
-            off += sl
-        else:
-            m := blk.pending[0 - sp - 1]
-            ml := m.len()
-            if ml <= SPAN_LEN_MASK:
-                if ml > 0:
-                    out.write(m) catch 0
-                blk.spans[i] = pack_span(off, ml)
-                off += ml
-            else:
-                pidx := keep_pending.len()
-                keep_pending.push(m)
-                blk.spans[i] = 0 - pidx - 1
-    blk.packed = out.take_bytes()
-    blk.pending = keep_pending
-
-fn block_build_slice(src: ZBlock, start: Int, end: Int) -> ZBlock:
-    mut scores: List[Float] := []
+fn pack_block_entries(src: ZBlock, start: Int, end: Int) -> (List[Int], Bytes, List[Bytes]):
     mut spans: List[Int] := []
     mut keep_pending: List[Bytes] := []
     mut total := 0
@@ -549,7 +513,6 @@ fn block_build_slice(src: ZBlock, start: Int, end: Int) -> ZBlock:
     out := bytes.buffer_with_capacity(total)
     mut off := 0
     for i in start..end:
-        scores.push(src.scores[i])
         sp := src.spans[i]
         if sp >= 0:
             so := bit_shr(sp, SPAN_OFF_SHIFT)
@@ -569,7 +532,21 @@ fn block_build_slice(src: ZBlock, start: Int, end: Int) -> ZBlock:
                 pidx := keep_pending.len()
                 keep_pending.push(m)
                 spans.push(0 - pidx - 1)
-    return ZBlock(scores: scores, spans: spans, packed: out.take_bytes(), pending: keep_pending)
+    return (spans, out.take_bytes(), keep_pending)
+
+fn block_compact(blk: ZBlock):
+    (spans, packed, keep_pending) := pack_block_entries(blk, 0, blk.spans.len())
+    blk.spans = spans
+    blk.packed = packed
+    blk.pending = keep_pending
+    blk.packable_pending = 0
+
+fn block_build_slice(src: ZBlock, start: Int, end: Int) -> ZBlock:
+    mut scores: List[Float] := []
+    for i in start..end:
+        scores.push(src.scores[i])
+    (spans, packed, keep_pending) := pack_block_entries(src, start, end)
+    return ZBlock(scores: scores, spans: spans, packed: packed, pending: keep_pending, packable_pending: 0)
 
 fn block_lower_bound(blk: ZBlock, score: Float, member: Bytes) -> Int:
     mut lo := 0
@@ -672,7 +649,8 @@ impl SortedSet:
                 scores: [score],
                 spans: [pack_span(0, member.len())],
                 packed: if member.len() <= SPAN_LEN_MASK: member else: bytes.empty(),
-                pending: if member.len() <= SPAN_LEN_MASK: [] else: [member]
+                pending: if member.len() <= SPAN_LEN_MASK: [] else: [member],
+                packable_pending: 0
             ))
             if member.len() > SPAN_LEN_MASK:
                 self.blocks[0].spans[0] = -1
@@ -683,6 +661,8 @@ impl SortedSet:
         pos := block_lower_bound(blk, score, member)
         pidx := blk.pending.len()
         blk.pending.push(member)
+        if member.len() <= SPAN_LEN_MASK:
+            blk.packable_pending += 1
         span := 0 - pidx - 1
         if pos == blk.scores.len():
             blk.scores.push(score)
@@ -698,7 +678,7 @@ impl SortedSet:
             right := block_build_slice(blk, half, n)
             self.blocks[bi] = left
             self.blocks.insert(bi + 1, right)
-        elif blk.pending.len() >= ZBLOCK_PENDING_MAX:
+        elif blk.packable_pending >= ZBLOCK_PENDING_MAX:
             block_compact(blk)
 
     fn delete_ordered(member: Bytes, score: Float) -> Bool:
@@ -1087,3 +1067,12 @@ test "sorted set maintains exact rank, score order, tie-breaking, pop, block spl
     assert(bytes.eq(rev3[2].member, bytes.from_string_utf8("m2")))
     assert(big.remove(bytes.from_string_utf8("m300")))
     assert_eq(big.len(), 599)
+    # Verify compact zset 1-byte / 5-byte length boundary (0, 254, 255, 256 bytes).
+    mut zp := packed_new_one(1.0, bytes.from_string_utf8("init"), 0, 4)
+    for sz, i in [0, 254, 255, 256]:
+        bm := bytes.from_string_utf8("z".repeat(sz))
+        (zp2, st) := packed_add_range(zp, (i + 2).to_float(), bm, 0, bm.len(), f)
+        assert_eq(st, 1)
+        zp = zp2
+        assert_eq(packed_score(zp, bm).value(), (i + 2).to_float())
+    assert_eq(packed_len(zp), 5)
