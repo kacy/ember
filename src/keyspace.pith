@@ -524,7 +524,7 @@ impl Keyspace:
     fn store_inline(key: Bytes, kind: ValueKind, data: Bytes, deadline: Int):
         has_exp := deadline != NO_EXPIRY
         access := if self.track_lru: self.lru_now() else: 0
-        if sl.can_store(key.len(), data.len()):
+        if self.slab.can_accept(key.len(), data.len()):
             mut old_mem := 0
             mut had_exp := false
             if not self.entries.is_empty():
@@ -592,7 +592,7 @@ impl Keyspace:
                 break
             pick := self.next_rand(cur_tot)
             if pick < cur_slab:
-                if let cand = self.slab.random_candidate(pick):
+                if let cand = self.slab.random_candidate():
                     (ck, acc12, has_exp) := cand
                     if bytes.eq(ck, protected):
                         continue
@@ -735,7 +735,7 @@ impl Keyspace:
     pub fn set_raw_range(buf: Bytes, ks: Int, ke: Int, vs: Int, ve: Int) -> Int:
         klen := ke - ks
         vlen := ve - vs
-        if sl.can_store(klen, vlen):
+        if self.slab.can_accept(klen, vlen):
             if self.limit_bytes > 0:
                 key := buf.slice(ks, ke)
                 new_size := slab_entry_mem(klen, vlen)
@@ -777,7 +777,7 @@ impl Keyspace:
     pub fn set_raw(buf: Bytes, ks: Int, ke: Int, val: Bytes) -> Int:
         klen := ke - ks
         vlen := val.len()
-        if sl.can_store(klen, vlen):
+        if self.slab.can_accept(klen, vlen):
             if self.limit_bytes > 0:
                 key := buf.slice(ks, ke)
                 new_size := slab_entry_mem(klen, vlen)
@@ -897,12 +897,22 @@ impl Keyspace:
         period_secs: Int,
         quantity: Int
     ) -> (RateLimitResult, Bytes, Int)!:
+        # Cap all intermediate microsecond arithmetic so crafted arguments never trap on i64 overflow.
+        max_delta_us := 315360000000000
+        if max_burst < 0 or max_burst >= INT64_MAX:
+            fail "ERR max_burst is out of range"
+        if count <= 0 or period_secs <= 0 or period_secs > 315360000 or quantity <= 0:
+            fail "ERR rate limit parameters out of range"
         limit := max_burst + 1
         period_us := period_secs * 1000000
         emission_us := max(1, period_us / count)
+        if limit > max_delta_us / emission_us or quantity > max_delta_us / emission_us:
+            fail "ERR rate limit parameters overflow"
         delay_var_us := emission_us * limit
         cost_us := emission_us * quantity
         now_wall_ms := time.now()
+        if now_wall_ms > (INT64_MAX - max_delta_us) / 1000:
+            fail "ERR clock overflow"
         now_us := now_wall_ms * 1000
 
         mut stored_tat := now_us
@@ -918,6 +928,8 @@ impl Keyspace:
             had_exp = v.deadline_ms != NO_EXPIRY
 
         base_tat := if stored_tat > now_us: stored_tat else: now_us
+        if base_tat > INT64_MAX - cost_us - 1000:
+            fail "ERR rate limit state overflow"
         new_tat := base_tat + cost_us
         allow_at := new_tat - delay_var_us
         if allow_at > now_us:
@@ -1500,7 +1512,7 @@ impl Keyspace:
                         fail WRONGTYPE_ERR
                     packed_cur := slab.entry_bytes(h)
                     (updated, st) := hv.packed_set_range(packed_cur, buf, fs, fe, buf, vs, ve)
-                    if st >= 0 and sl.can_store(key.len(), updated.len()):
+                    if st >= 0 and slab.can_accept(key.len(), updated.len()):
                         acc := if self.track_lru: self.lru_now() else: 0
                         rc := slab.put_inline_code(key, sl.SLAB_KIND_HASH, updated, acc, false, self.track_lru)
                         if rc >= 0:
@@ -2879,15 +2891,19 @@ impl Keyspace:
     ) -> Bool!:
         if v.is_empty() or v.len() > vec.MAX_VECTOR_DIMS:
             fail "ERR invalid vector dimensionality: {v.len()}"
-        bpd := vec.quantization_bytes_per_dim(quant)
+        attr_est := if let ar = attrs_raw: 64 + ar.len() else: 0
         if let entry = self.live_complex_entry(key)!:
             if entry.kind != ValueKind.Vector:
                 fail WRONGTYPE_ERR
             if let col = entry.collection:
                 match col:
                     Collection.Vector(vs) =>
+                        if v.len() != vs.dim:
+                            fail "ERR dimension mismatch: expected {vs.dim}, got {v.len()}"
+                        if let ar = attrs_raw:
+                            vf.parse_attrs_json(ar)!
                         old_mem := vs.memory_usage()
-                        est_add := 128 + elem.len() + v.len() * bpd
+                        est_add := 128 + elem.len() + v.len() * vec.quantization_bytes_per_dim(vs.quantization) + attr_est
                         if not self.enforce_memory(key, est_add):
                             fail OOM_ERR
                         added := vs.add_with_attrs(elem, v, attrs_raw)!
@@ -2896,7 +2912,10 @@ impl Keyspace:
                             entry.last_access_sec = self.lru_now()
                         return added
                     _ => fail WRONGTYPE_ERR
-        needed := entry_mem(key.len(), vec.VECTOR_BASE_OVERHEAD + 128 + elem.len() + v.len() * bpd)
+        if let ar = attrs_raw:
+            vf.parse_attrs_json(ar)!
+        bpd := vec.quantization_bytes_per_dim(quant)
+        needed := entry_mem(key.len(), vec.VECTOR_BASE_OVERHEAD + 128 + elem.len() + v.len() * bpd + attr_est)
         if not self.enforce_memory(key, needed):
             fail OOM_ERR
         vs := vec.new_vector_set(v.len(), metric, quant, connectivity, expansion_add)
@@ -2919,6 +2938,8 @@ impl Keyspace:
         return self.vadd_attrs(key, elem, v, metric, quant, connectivity, expansion_add, none)!
 
     # Add or update a batch of vectors in `key` (`VADD_BATCH`). Returns newly added count.
+    # Validates all dimensions, finite f32 values, key type, and memory up front so
+    # a batch never partially mutates in-memory state on error or OOM.
     pub fn vadd_batch(
         key: Bytes,
         elems: List[Bytes],
@@ -2930,10 +2951,54 @@ impl Keyspace:
     ) -> Int!:
         if elems.is_empty():
             return 0
+        dim := vecs[0].len()
+        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
+            fail "ERR invalid vector dimensionality: {dim}"
+        for v in vecs:
+            if v.len() != dim:
+                fail "ERR dimension mismatch: expected {dim}, got {v.len()}"
+            for fv in v:
+                if not vec.is_valid_f32(fv):
+                    fail "ERR vector elements must be finite f32 values"
+        if let entry = self.live_complex_entry(key)!:
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) =>
+                        if vs.dim != dim:
+                            fail "ERR dimension mismatch: expected {vs.dim}, got {dim}"
+                        bpd := vec.quantization_bytes_per_dim(vs.quantization)
+                        mut est_add := 0
+                        for el in elems:
+                            est_add += 128 + el.len() + dim * bpd + vs.connectivity * 16
+                        if not self.enforce_memory(key, est_add):
+                            fail OOM_ERR
+                        old_mem := vs.memory_usage()
+                        mut added := 0
+                        for el, i in elems:
+                            if vs.add(el, vecs[i])!:
+                                added += 1
+                        self.adjust_used(old_mem, vs.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = self.lru_now()
+                        return added
+                    _ => fail WRONGTYPE_ERR
+        bpd := vec.quantization_bytes_per_dim(quant)
+        m_est := if connectivity < 4: 16 else: min(connectivity, vec.MAX_HNSW_PARAM)
+        mut payload_est := vec.VECTOR_BASE_OVERHEAD
+        for el in elems:
+            payload_est += 128 + el.len() + dim * bpd + m_est * 16
+        if not self.enforce_memory(key, entry_mem(key.len(), payload_est)):
+            fail OOM_ERR
+        vs := vec.new_vector_set(dim, metric, quant, connectivity, expansion_add)
         mut added := 0
         for el, i in elems:
-            if self.vadd(key, el, vecs[i], metric, quant, connectivity, expansion_add)!:
+            if vs.add(el, vecs[i])!:
                 added += 1
+        access := if self.track_lru: self.lru_now() else: 0
+        self.entries[key] = make_col_entry(ValueKind.Vector, Collection.Vector(vs), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), vs.memory_usage()))
         return added
 
     # Search `key` for up to `count` nearest neighbors matching optional `filter_prog` (`VSIM`).
@@ -2961,12 +3026,15 @@ impl Keyspace:
 
     # Set or clear JSON attributes on an existing vector element (`VSETATTR`).
     pub fn vsetattr(key: Bytes, elem: Bytes, raw_json: Bytes) -> Bool!:
+        vf.parse_attrs_json(raw_json)!
         if let entry = self.live_complex_entry(key)!:
             if entry.kind != ValueKind.Vector:
                 fail WRONGTYPE_ERR
             if let col = entry.collection:
                 match col:
                     Collection.Vector(vs) =>
+                        if vs.get(elem) == none:
+                            return false
                         old_mem := vs.memory_usage()
                         if raw_json.len() > 0 and not self.enforce_memory(key, 64 + raw_json.len()):
                             fail OOM_ERR
@@ -3514,7 +3582,7 @@ impl Keyspace:
                 return none
             pick := self.next_rand(tot)
             if pick < n_slab:
-                if let k = self.slab.random_key(pick):
+                if let k = self.slab.random_key():
                     if self.live_slab_slice(k) != none:
                         return k
             else:
@@ -3541,6 +3609,9 @@ impl Keyspace:
                         return false
                 ExpireCondition.Lt =>
                     if cur_dl != NO_EXPIRY and not delete_now and deadline_ms >= cur_dl:
+                        return false
+                ExpireCondition.XxLt =>
+                    if cur_dl == NO_EXPIRY or (not delete_now and deadline_ms >= cur_dl):
                         return false
                 ExpireCondition.Always =>
                     self.hits = self.hits
@@ -3825,7 +3896,8 @@ impl Keyspace:
             AofRecord.IncrBy(key, delta) =>
                 self.incr_by(key, delta) catch 0
             AofRecord.DecrBy(key, delta) =>
-                self.incr_by(key, 0 - delta) catch 0
+                if delta != -9223372036854775807 - 1:
+                    self.incr_by(key, 0 - delta) catch 0
             AofRecord.Append(key, val) =>
                 self.append(key, val) catch 0
             AofRecord.SetRange(key, offset, val) =>

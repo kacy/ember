@@ -130,6 +130,8 @@ fn parse_frame_at(buf: Bytes, pos: Int, limit: Int, depth: Int) -> ParseResult!:
             if limit - pos > MAX_INLINE_LEN:
                 fail "simple string too long"
             return ParseResult.Incomplete
+        if line_end - pos > MAX_INLINE_LEN:
+            fail "simple string too long"
         text := bytes.substring_utf8(buf, pos + 1, line_end) catch:
             fail "invalid UTF-8 in simple string"
         return ParseResult.Complete(Frame.Simple(text), line_end + 2 - pos)
@@ -140,6 +142,8 @@ fn parse_frame_at(buf: Bytes, pos: Int, limit: Int, depth: Int) -> ParseResult!:
             if limit - pos > MAX_INLINE_LEN:
                 fail "error line too long"
             return ParseResult.Incomplete
+        if line_end - pos > MAX_INLINE_LEN:
+            fail "error line too long"
         text := bytes.substring_utf8(buf, pos + 1, line_end) catch:
             fail "invalid UTF-8 in error"
         return ParseResult.Complete(Frame.Error(text), line_end + 2 - pos)
@@ -503,3 +507,16 @@ test "parse_i64_bytes covers extremes and rejects malformed inputs":
     assert(parse_i64_bytes(bytes.from_string_utf8("9223372036854775808"), 0, 19).is_err)
     assert(parse_i64_bytes(bytes.from_string_utf8("12a"), 0, 3).is_err)
     assert(parse_i64_bytes(bytes.from_string_utf8("+5"), 0, 2).is_err)
+    # Single-packet oversized simple string and error lines must fail length cap.
+    long_simple := "+" + "a".repeat(MAX_INLINE_LEN + 10) + "\r\n"
+    assert(parse_frame(bytes.from_string_utf8(long_simple)).is_err)
+    long_err := "-" + "e".repeat(MAX_INLINE_LEN + 10) + "\r\n"
+    assert(parse_frame(bytes.from_string_utf8(long_err)).is_err)
+    # RESP3 map decodes into interleaved key/value array.
+    mres := parse_frame(bytes.from_string_utf8("%1\r\n$1\r\nk\r\n:7\r\n"))!
+    match mres:
+        ParseResult.Complete(Frame.Array(items), _) =>
+            assert_eq(items.len(), 2)
+            assert_eq(items[0], Frame.Bulk(bytes.from_string_utf8("k")))
+            assert_eq(items[1], Frame.Integer(7))
+        _ => assert(false)

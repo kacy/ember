@@ -15,6 +15,12 @@ from bitmap import BitOpKind
 from resp import Frame
 from zset import ScoreBound, ZAddFlags
 
+# Maximum sample count accepted by HRANDFIELD / SRANDMEMBER (keeps replies within MAX_ARRAY_ELEMENTS).
+MAX_RAND_SAMPLE := 524288
+
+# Maximum rate-limit period in seconds (10 years; prevents microsecond integer overflow).
+MAX_RATELIMIT_PERIOD_SECS := 315360000
+
 # Condition controlling whether SET / DELEX creates, updates, or deletes a key.
 pub enum SetCondition:
     Always
@@ -30,6 +36,7 @@ pub enum ExpireCondition:
     Xx
     Gt
     Lt
+    XxLt
 
 # Expiration option carried by SET / GETEX.
 pub enum SetExpire:
@@ -599,7 +606,10 @@ fn parse_hello(items: List[Frame]) -> Command!:
         elif kw == "SETNAME":
             if i + 1 >= items.len():
                 fail "ERR Syntax error in HELLO option 'SETNAME'"
-            client_name = frame_text(items[i + 1])!
+            cname := frame_text(items[i + 1])!
+            if not is_valid_client_name(cname):
+                fail "ERR Client names cannot contain spaces, newlines or special characters, and are at most 1024 bytes"
+            client_name = cname
             i += 2
         else:
             fail "ERR Syntax error in HELLO option '{kw}'"
@@ -710,6 +720,8 @@ fn parse_expire_cond(items: List[Frame], cmd_name: String) -> ExpireCondition!:
         return ExpireCondition.Nx
     if gt:
         return ExpireCondition.Gt
+    if xx and lt:
+        return ExpireCondition.XxLt
     if lt:
         return ExpireCondition.Lt
     if xx:
@@ -725,12 +737,12 @@ fn parse_ratelimit(items: List[Frame]) -> Command!:
     count := parse_i64_arg(items[3])!
     period := parse_i64_arg(items[4])!
     quantity := if argc == 6: parse_i64_arg(items[5])! else: 1
-    if max_burst < 0:
-        fail "ERR max_burst must be non-negative"
+    if max_burst < 0 or max_burst >= 9223372036854775807:
+        fail "ERR max_burst is out of range"
     if count <= 0:
         fail "ERR count_per_period must be positive"
-    if period <= 0:
-        fail "ERR period_secs must be positive"
+    if period <= 0 or period > MAX_RATELIMIT_PERIOD_SECS:
+        fail "ERR period_secs is out of range"
     if quantity <= 0:
         fail "ERR quantity must be positive"
     return Command.RateLimit(key, max_burst, count, period, quantity)
@@ -1092,6 +1104,8 @@ fn parse_hash_command(name: String, items: List[Frame]) -> Command?!:
         if argc == 2:
             return Command.HRandField(key, none, false)
         cnt := parse_i64_arg(items[2])!
+        if cnt < (0 - MAX_RAND_SAMPLE) or cnt > MAX_RAND_SAMPLE:
+            fail "ERR value is out of range"
         mut with_vals := false
         if argc == 4:
             if frame_keyword(items[3])! != "WITHVALUES":
@@ -1141,7 +1155,10 @@ fn parse_set_command(name: String, items: List[Frame]) -> Command?!:
             fail wrong_arity("srandmember")
         mut cnt: Int? := none
         if argc == 3:
-            cnt = parse_i64_arg(items[2])!
+            c := parse_i64_arg(items[2])!
+            if c < (0 - MAX_RAND_SAMPLE) or c > MAX_RAND_SAMPLE:
+                fail "ERR value is out of range"
+            cnt = c
         return Command.SRandMember(frame_bytes(items[1])!, cnt)
     if name == "SMOVE":
         if argc != 4:
@@ -1508,9 +1525,11 @@ fn parse_vadd(items: List[Frame]) -> Command!:
         if is_vec_opt_kw(kw):
             break
         v := parse_f64_arg(items[i])!
-        if v != v or v == 1.0 / 0.0 or v == -1.0 / 0.0:
-            fail "ERR vector elements must be finite floats"
+        if not vec.is_valid_f32(v):
+            fail "ERR vector elements must be finite f32 values"
         vals.push(v)
+        if vals.len() > vec.MAX_VECTOR_DIMS:
+            fail "ERR vector dimensionality exceeds maximum ({vec.MAX_VECTOR_DIMS})"
         i += 1
     if vals.is_empty():
         fail "ERR VADD requires at least one float component"
@@ -1553,8 +1572,8 @@ fn parse_vadd_batch(items: List[Frame]) -> Command!:
             mut v: List[Float] := []
             for _ in 0..dim:
                 fv := parse_f64_arg(items[i])!
-                if fv != fv or fv == 1.0 / 0.0 or fv == -1.0 / 0.0:
-                    fail "ERR vector elements must be finite floats"
+                if not vec.is_valid_f32(fv):
+                    fail "ERR vector elements must be finite f32 values"
                 v.push(fv)
                 i += 1
             elems.push(el)
@@ -1572,9 +1591,11 @@ fn parse_vsim_tail(items: List[Frame], start: Int) -> (List[Float], Int, Int, Bo
         if kw == "COUNT":
             break
         v := parse_f64_arg(items[i])!
-        if v != v or v == 1.0 / 0.0 or v == -1.0 / 0.0:
-            fail "ERR query vector must contain finite floats"
+        if not vec.is_valid_f32(v):
+            fail "ERR query vector must contain finite f32 values"
         query.push(v)
+        if query.len() > vec.MAX_VECTOR_DIMS:
+            fail "ERR query vector dimensionality exceeds maximum ({vec.MAX_VECTOR_DIMS})"
         i += 1
     if query.is_empty() or i + 1 >= items.len() or frame_keyword(items[i])! != "COUNT":
         fail "ERR VSIM requires <query...> COUNT <k>"
@@ -1594,8 +1615,8 @@ fn parse_vsim_tail(items: List[Frame], start: Int) -> (List[Float], Int, Int, Bo
             if i + 1 >= items.len():
                 fail "ERR syntax error"
             ef_search = parse_i64_arg(items[i + 1])!
-            if ef_search <= 0:
-                fail "ERR EF must be positive"
+            if ef_search <= 0 or ef_search > vec.MAX_EF_SEARCH:
+                fail "ERR EF must be between 1 and {vec.MAX_EF_SEARCH}"
             i += 2
         elif kw == "FILTER":
             if i + 1 >= items.len():

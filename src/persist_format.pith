@@ -523,6 +523,7 @@ pub enum AofRecord:
 # Encode `rec` into raw record bytes (`[tag][payload...]`, without framing).
 pub fn encode_aof_record(rec: AofRecord) -> Bytes!:
     out := bytes.buffer_with_capacity(96)
+    defer out.free()
     match rec:
         AofRecord.Set(key, val, exp_ms) =>
             out.write_word(TAG_SET, 1)
@@ -913,6 +914,8 @@ pub fn decode_aof_record(raw: Bytes) -> AofRecord!:
         v := vec.decode_f32_blob(raw_v, dim)!
         metric := cur.read_u8()!
         quant := cur.read_u8()!
+        if metric > vec.METRIC_IP or quant > vec.QUANT_I8:
+            fail "invalid vector metric ({metric}) or quantization ({quant}) in VAdd AOF record"
         conn := cur.read_u32()!
         ef_add := cur.read_u32()!
         rec = AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
@@ -1199,6 +1202,39 @@ pub fn generate_snapshot_id() -> Int!:
             return id
     return 1
 
+fn write_snap_vector_header(
+    out: ByteBuffer,
+    tag: Int,
+    metric: Int,
+    quant: Int,
+    conn: Int,
+    ef_add: Int,
+    dim: Int,
+    count: Int
+):
+    out.write_word(tag, 1)
+    out.write_word(metric, 1)
+    out.write_word(quant, 1)
+    out.write_word(conn, 4)
+    out.write_word(ef_add, 4)
+    out.write_word(dim, 4)
+    out.write_word(count, 4)
+
+fn read_snap_vector_header(cur: BinCursor) -> (Int, Int, Int, Int, Int, Int)!:
+    metric := cur.read_u8()!
+    quant := cur.read_u8()!
+    if metric > vec.METRIC_IP or quant > vec.QUANT_I8:
+        fail "invalid vector metric ({metric}) or quantization ({quant}) in snapshot"
+    conn := cur.read_u32()!
+    ef_add := cur.read_u32()!
+    dim := cur.read_u32()!
+    if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
+        fail "invalid vector dim in snapshot: {dim}"
+    cnt := cur.read_u32()!
+    if cnt == 0 or cnt > MAX_COLLECTION_COUNT:
+        fail "invalid vector count in snapshot: {cnt}"
+    return (metric, quant, conn, ef_add, dim, cnt)
+
 # Encode `[type_tag: 1B][payload]` for a `SnapValue`.
 pub fn encode_snap_value(out: ByteBuffer, val: SnapValue) -> Bool!:
     match val:
@@ -1237,26 +1273,14 @@ pub fn encode_snap_value(out: ByteBuffer, val: SnapValue) -> Bool!:
             write_len_bytes(out, bytes.from_string_utf8(tname))
             write_len_bytes(out, data)
         SnapValue.Vector(metric, quant, conn, ef_add, dim, elems) =>
-            out.write_word(SNAP_TYPE_VECTOR, 1)
-            out.write_word(metric, 1)
-            out.write_word(quant, 1)
-            out.write_word(conn, 4)
-            out.write_word(ef_add, 4)
-            out.write_word(dim, 4)
-            out.write_word(elems.len(), 4)
+            write_snap_vector_header(out, SNAP_TYPE_VECTOR, metric, quant, conn, ef_add, dim, elems.len())
             for pair in elems:
                 (el, v) := pair
                 write_len_bytes(out, el)
                 for f in v:
                     vec.write_f32_le(out, f)
         SnapValue.VectorAttrs(metric, quant, conn, ef_add, dim, elems) =>
-            out.write_word(SNAP_TYPE_VECTOR_ATTRS, 1)
-            out.write_word(metric, 1)
-            out.write_word(quant, 1)
-            out.write_word(conn, 4)
-            out.write_word(ef_add, 4)
-            out.write_word(dim, 4)
-            out.write_word(elems.len(), 4)
+            write_snap_vector_header(out, SNAP_TYPE_VECTOR_ATTRS, metric, quant, conn, ef_add, dim, elems.len())
             for triple in elems:
                 (el, v, a_opt) := triple
                 write_len_bytes(out, el)
@@ -1308,16 +1332,7 @@ pub fn decode_snap_value(cur: BinCursor) -> SnapValue!:
             fail "invalid UTF-8 proto type_name in snapshot"
         return SnapValue.Proto(tname, cur.read_bytes()!)
     if tag == SNAP_TYPE_VECTOR:
-        metric := cur.read_u8()!
-        quant := cur.read_u8()!
-        conn := cur.read_u32()!
-        ef_add := cur.read_u32()!
-        dim := cur.read_u32()!
-        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
-            fail "invalid vector dim in snapshot: {dim}"
-        cnt := cur.read_u32()!
-        if cnt == 0 or cnt > MAX_COLLECTION_COUNT:
-            fail "invalid vector count in snapshot: {cnt}"
+        (metric, quant, conn, ef_add, dim, cnt) := read_snap_vector_header(cur)!
         mut elems: List[(Bytes, List[Float])] := []
         for _ in 0..cnt:
             el := cur.read_bytes()!
@@ -1326,16 +1341,7 @@ pub fn decode_snap_value(cur: BinCursor) -> SnapValue!:
             elems.push((el, v))
         return SnapValue.Vector(metric, quant, conn, ef_add, dim, elems)
     if tag == SNAP_TYPE_VECTOR_ATTRS:
-        metric := cur.read_u8()!
-        quant := cur.read_u8()!
-        conn := cur.read_u32()!
-        ef_add := cur.read_u32()!
-        dim := cur.read_u32()!
-        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
-            fail "invalid vector dim in snapshot: {dim}"
-        cnt := cur.read_u32()!
-        if cnt == 0 or cnt > MAX_COLLECTION_COUNT:
-            fail "invalid vector count in snapshot: {cnt}"
+        (metric, quant, conn, ef_add, dim, cnt) := read_snap_vector_header(cur)!
         mut elems: List[(Bytes, List[Float], Bytes?)] := []
         for _ in 0..cnt:
             el := cur.read_bytes()!
@@ -1350,6 +1356,7 @@ pub fn decode_snap_value(cur: BinCursor) -> SnapValue!:
 # Encode one `SnapEntry` as `[key][type_tag][payload][expires_at_ms: 8B]`.
 pub fn encode_snap_entry(entry: SnapEntry) -> Bytes!:
     out := bytes.buffer_with_capacity(64 + entry.key.len())
+    defer out.free()
     write_len_bytes(out, entry.key)
     encode_snap_value(out, entry.value)!
     out.write_word(entry.expires_at_ms, 8)

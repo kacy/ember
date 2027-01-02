@@ -356,8 +356,33 @@ test "vectors: real Q8/F16 quantization, SETATTR/VSETATTR/VGETATTR, FILTER, VSIM
     ])!
     assert_eq(m_odd, ["e:1:0", "e:1:1"])
 
-    # Verify SAVE + restart preserves vector quantization and JSON attributes.
+    # Duplicate keys in VSIM_MULTI are deduplicated; invalid f32 overflow and oversized JSON attrs fail cleanly.
+    m_dedup := h.req_str_list(c, [
+        "VSIM_MULTI", "3", "vpart:0", "vpart:0", "vpart:0",
+        "1.0", "0.0", "0.0", "0.0", "COUNT", "3"
+    ])!
+    assert_eq(m_dedup, ["e:0:0", "e:0:1", "e:0:2"])
+    h.assert_err(c, ["VADD", "vq8", "bad_f32", "1e40", "0.0", "0.0", "0.0"])!
+    huge_attr := "\{\"pad\":\"" + "a".repeat(70000) + "\"\}"
+    h.assert_err(c, ["VSETATTR", "vq8", "doc1", huge_attr])!
+
+    # DUMP / RESTORE preserves vector quantization and JSON metadata attributes.
+    dumped := c.send_str(["DUMP", "vq8"])!
+    if let Frame.Bulk(payload) = dumped:
+        restored := c.send([
+            bytes.from_string_utf8("RESTORE"),
+            bytes.from_string_utf8("vq8:restored"),
+            bytes.from_string_utf8("0"),
+            payload
+        ])!
+        assert_eq(restored, Frame.Simple("OK"))
+        assert_eq(h.req_str(c, ["VGETATTR", "vq8:restored", "doc3"])!, "\{\"cat\":\"books\",\"price\":18\}")
+    else:
+        assert(false)
+
+    # Verify SAVE + post-save AOF VSETATTR + restart preserve quantization and JSON attributes.
     h.assert_ok(c, ["SAVE"])!
+    assert_eq(h.req_int(c, ["VSETATTR", "vq8", "doc1", "\{\"cat\":\"books\",\"price\":12\}"])!, 1)
     c.close()
     srv.stop()
 
@@ -365,5 +390,6 @@ test "vectors: real Q8/F16 quantization, SETATTR/VSETATTR/VGETATTR, FILTER, VSIM
     defer srv2.stop()
     c2 := srv2.connect()!
     defer c2.close()
+    assert_eq(h.req_str(c2, ["VGETATTR", "vq8", "doc1"])!, "\{\"cat\":\"books\",\"price\":12\}")
     assert_eq(h.req_str(c2, ["VGETATTR", "vq8", "doc3"])!, "\{\"cat\":\"books\",\"price\":18\}")
     assert_eq(h.req_str_list(c2, ["VSIM", "vq8", "1.0", "0.0", "0.0", "0.0", "COUNT", "2", "FILTER", ".cat == \"books\" and .price <= 20"])!, ["doc1", "doc3"])

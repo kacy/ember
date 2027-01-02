@@ -528,7 +528,7 @@ fn format_nodes_conf_locked(
     last_vote_epoch: Int
 ) -> String:
     mut lines: List[String] := [
-        "# ember cluster config — do not edit",
+        "# ember cluster config (do not edit)",
         "vars currentEpoch {config_epoch} lastIncarnation {incarnation} lastVoteEpoch {last_vote_epoch}"
     ]
     for nid in sorted_node_ids(nodes):

@@ -352,13 +352,16 @@ pub fn packed_to_hash(buf: Bytes) -> HashValue:
         pos = v_end
     return h
 
+# Maximum sample count accepted when sampling with replacement.
+MAX_SAMPLE_WITH_REPLACEMENT := 524288
+
 fn sample_list(keys: List[Bytes], count: Int) -> List[Bytes]:
     n := keys.len()
     if n == 0 or count == 0:
         return []
     mut out: List[Bytes] := []
     if count < 0:
-        reps := 0 - count
+        reps := if count <= (0 - MAX_SAMPLE_WITH_REPLACEMENT): MAX_SAMPLE_WITH_REPLACEMENT else: 0 - count
         for _ in 0..reps:
             out.push(keys[rand.int(0, n - 1)])
         return out
@@ -413,7 +416,7 @@ impl HashValue:
     pub fn get(field: Bytes) -> Bytes?:
         return self.fields.get(field)
 
-    # Zero-slice lookup for `fbuf[fs..fe]`, returning the stored value or `none`.
+    # Lookup for wire span `fbuf[fs..fe]`, returning the stored value or `none`.
     pub fn get_range(fbuf: Bytes, fs: Int, fe: Int) -> Bytes?:
         return self.fields.get(fbuf.slice(fs, fe))
 
@@ -510,7 +513,7 @@ impl HashValue:
             return []
         if count > 0:
             return self.fields.sample_keys(count)
-        reps := 0 - count
+        reps := if count <= (0 - MAX_SAMPLE_WITH_REPLACEMENT): MAX_SAMPLE_WITH_REPLACEMENT else: 0 - count
         mut out: List[Bytes] := []
         for _ in 0..reps:
             if let k = self.fields.random_key():
@@ -542,12 +545,13 @@ test "packed hash supports upsert, overwrite, delete, scan, rand, and promotion"
     p = p3
     assert(bytes.eq(packed_get(p, f1).value(), v1b))
     assert(bytes.eq(packed_get(p, f2).value(), v2))
-    # Verify > 255 byte value uses 5-byte compact length cleanly.
-    long_v := bytes.from_string_utf8("x".repeat(300))
-    f3 := bytes.from_string_utf8("long")
-    (p_long, st_long) := packed_set_range(p, f3, 0, f3.len(), long_v, 0, long_v.len())
-    assert_eq(st_long, 1)
-    assert(bytes.eq(packed_get(p_long, f3).value(), long_v))
+    # Verify exact 1-byte / 5-byte compact length boundaries (0, 254, 255, 256 bytes).
+    for sz in [0, 254, 255, 256]:
+        fk := bytes.from_string_utf8("sz:{sz}")
+        bv := bytes.from_string_utf8("x".repeat(sz))
+        (pb, stb) := packed_set_range(p, fk, 0, fk.len(), bv, 0, bv.len())
+        assert_eq(stb, 1)
+        assert(bytes.eq(packed_get(pb, fk).value(), bv))
     (cur, pairs) := packed_scan(p, 0, 10, none)
     assert_eq(cur, 0)
     assert_eq(pairs.len(), 4)

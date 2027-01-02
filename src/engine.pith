@@ -2097,8 +2097,12 @@ impl Engine:
         if count <= 0 or keys.is_empty():
             resp.write_array_header(out, 0)
             return
+        mut seen: Set[Bytes] := {}
         mut by_shard: Map[Int, List[Bytes]] := {}
         for k in keys:
+            if seen.contains(k):
+                continue
+            seen.add(k)
             sid := self.shard_for(k).id
             if let bucket = by_shard.get(sid):
                 bucket.push(k)

@@ -108,6 +108,25 @@ fn pack_compact_meta(kind: Int, access_sec: Int, has_exp: Bool) -> Int:
         m = bit_or(m, 16384)
     return m
 
+fn write_record_into(
+    out: ByteBuffer,
+    kbuf: Bytes,
+    ks: Int,
+    klen: Int,
+    vbuf: Bytes,
+    vs: Int,
+    vlen: Int,
+    kind: Int
+) -> Int:
+    out.write_word(klen, 2)
+    if klen > 0:
+        out.write_range(kbuf, ks, klen)
+    out.write_word(bit_or(bit_shl(kind, 12), vlen), 2)
+    voff := out.len()
+    if vlen > 0:
+        out.write_range(vbuf, vs, vlen)
+    return voff
+
 # Zero-copy view of a slab-stored value: `buf[start..end]`, kind tag, access clock, and expiry flag.
 pub struct SlabSlice:
     pub buf: Bytes
@@ -184,6 +203,10 @@ impl ValueSlab:
     # True when the slab holds zero keys.
     pub fn is_empty() -> Bool:
         return self.index.is_empty()
+
+    # True when `(key_len, val_len)` fits in the slab and the 23-bit page table has capacity.
+    pub fn can_accept(key_len: Int, val_len: Int) -> Bool:
+        return can_store(key_len, val_len) and (self.pages.len() < PAGE_MASK or not self.free_pages.is_empty())
 
     # True when `key` is stored anywhere in the slab.
     pub fn contains(key: Bytes) -> Bool:
@@ -306,13 +329,7 @@ impl ValueSlab:
         if rec > SLAB_PAGE_TARGET:
             # Oversized record (> 960 B, <= 8,194 B): give it an exact-sized standalone page.
             obuf := bytes.buffer_with_capacity(rec)
-            obuf.write_word(klen, 2)
-            if klen > 0:
-                obuf.write_range(kbuf, ks, klen)
-            obuf.write_word(bit_or(bit_shl(kind, 12), vlen), 2)
-            voff := obuf.len()
-            if vlen > 0:
-                obuf.write_range(vbuf, vs, vlen)
+            voff := write_record_into(obuf, kbuf, ks, klen, vbuf, vs, vlen, kind)
             pg := obuf.take_bytes()
             pid := self.alloc_page_slot(pg, rec, rec)
             self.live_bytes += rec
@@ -325,19 +342,36 @@ impl ValueSlab:
         if pid < 0:
             pid = self.open_active(SLAB_PAGE_TARGET)
         ab := self.active_buf
-        ab.write_word(klen, 2)
-        if klen > 0:
-            ab.write_range(kbuf, ks, klen)
-        ab.write_word(bit_or(bit_shl(kind, 12), vlen), 2)
-        voff := ab.len()
-        if vlen > 0:
-            ab.write_range(vbuf, vs, vlen)
+        voff := write_record_into(ab, kbuf, ks, klen, vbuf, vs, vlen, kind)
         self.page_live[pid] += rec
         self.live_bytes += rec
         # Seal immediately when remaining room is too small for another typical entry.
         if ab.len() + 32 > SLAB_PAGE_TARGET:
             self.seal_active()
         return pack_handle(vlen, voff, pid, kind, access_sec, has_exp)
+
+    fn flush_compacted_page(out_buf: ByteBuffer):
+        new_pg := out_buf.take_bytes()
+        new_pid := self.alloc_page_slot(new_pg, new_pg.len(), new_pg.len())
+        self.live_bytes += new_pg.len()
+        p_keys := self.scratch_keys
+        p_vlens := self.scratch_vlens
+        p_voffs := self.scratch_voffs
+        p_metas := self.scratch_metas
+        for pk, idx in p_keys:
+            pm := p_metas[idx]
+            self.index[pk] = pack_handle(
+                p_vlens[idx],
+                p_voffs[idx],
+                new_pid,
+                bit_and(pm, 3),
+                bit_and(bit_shr(pm, 2), ACCESS_MASK),
+                bit_and(pm, 16384) != 0
+            )
+        p_keys.clear()
+        p_vlens.clear()
+        p_voffs.clear()
+        p_metas.clear()
 
     # Incremental compaction: pop up to 4 sparse (<25% live) pages, stream live
     # records into a single <= 960 B tcache page in one pass, and free old pages.
@@ -386,24 +420,8 @@ impl ValueSlab:
                 if let cur_h = self.index.get(kslice):
                     if handle_page(cur_h) == cur and handle_voff(cur_h) == voff:
                         if not p_keys.is_empty() and out_buf.len() + 4 + klen + vlen > SLAB_PAGE_TARGET:
-                            new_pg := out_buf.take_bytes()
-                            new_pid := self.alloc_page_slot(new_pg, new_pg.len(), new_pg.len())
-                            self.live_bytes += new_pg.len()
-                            for pk, idx in p_keys:
-                                pm := p_metas[idx]
-                                self.index[pk] = pack_handle(
-                                    p_vlens[idx],
-                                    p_voffs[idx],
-                                    new_pid,
-                                    bit_and(pm, 3),
-                                    bit_and(bit_shr(pm, 2), ACCESS_MASK),
-                                    bit_and(pm, 16384) != 0
-                                )
+                            self.flush_compacted_page(out_buf)
                             out_buf = bytes.buffer_with_capacity(SLAB_PAGE_TARGET)
-                            p_keys.clear()
-                            p_vlens.clear()
-                            p_voffs.clear()
-                            p_metas.clear()
                         out_buf.write_word(klen, 2)
                         if klen > 0:
                             out_buf.write_range(pg, kstart, klen)
@@ -435,22 +453,9 @@ impl ValueSlab:
             self.page_total[pid] = 0
             self.free_pages.push(pid)
         if not p_keys.is_empty():
-            new_pg := out_buf.take_bytes()
-            new_pid := self.alloc_page_slot(new_pg, new_pg.len(), new_pg.len())
-            self.live_bytes += new_pg.len()
-            for pk, idx in p_keys:
-                pm := p_metas[idx]
-                self.index[pk] = pack_handle(
-                    p_vlens[idx],
-                    p_voffs[idx],
-                    new_pid,
-                    bit_and(pm, 3),
-                    bit_and(bit_shr(pm, 2), ACCESS_MASK),
-                    bit_and(pm, 16384) != 0
-                )
+            self.flush_compacted_page(out_buf)
         else:
             out_buf.free()
-        p_keys.clear()
 
     # Zero-copy lookup returning a `SlabSlice` pointing into a sealed page (sealing `active_buf` if hit).
     pub fn get_slice(key: Bytes) -> SlabSlice?:
@@ -500,6 +505,14 @@ impl ValueSlab:
             return 1
         return 0
 
+    fn replace_handle_code(key: Bytes, klen: Int, new_h: Int) -> Int:
+        if let old_h = self.index.replace(key, new_h):
+            old_len := handle_vlen(old_h)
+            had_exp := handle_has_expiry(old_h)
+            self.release_handle(klen, old_h)
+            return if had_exp: bit_or(old_len, 65536) else: old_len
+        return -1
+
     # Hot-path zero-slice non-expiring string upsert directly from `buf[ks..ke]` and `buf[vs..ve]`:
     #   -1                          = newly inserted (did not exist in slab)
     #   >= 0 (old_len | exp_bit)    = replaced existing slab entry (`exp_bit = 65536`)
@@ -516,13 +529,7 @@ impl ValueSlab:
         vlen := ve - vs
         acc := if track_lru: now_sec else: 0
         new_h := self.append_record_range(buf, ks, klen, buf, vs, vlen, SLAB_KIND_STRING, acc, false)
-        key := buf.slice(ks, ke)
-        if let old_h = self.index.replace(key, new_h):
-            old_len := handle_vlen(old_h)
-            had_exp := handle_has_expiry(old_h)
-            self.release_handle(klen, old_h)
-            return if had_exp: bit_or(old_len, 65536) else: old_len
-        return -1
+        return self.replace_handle_code(buf.slice(ks, ke), klen, new_h)
 
     # Hot-path non-expiring string upsert returning a packed integer (single hash lookup):
     #   -1                          = newly inserted (did not exist in slab)
@@ -531,13 +538,7 @@ impl ValueSlab:
         klen := ke - ks
         acc := if track_lru: now_sec else: 0
         new_h := self.append_record_range(buf, ks, klen, val, 0, val.len(), SLAB_KIND_STRING, acc, false)
-        key := buf.slice(ks, ke)
-        if let old_h = self.index.replace(key, new_h):
-            old_len := handle_vlen(old_h)
-            had_exp := handle_has_expiry(old_h)
-            self.release_handle(klen, old_h)
-            return if had_exp: bit_or(old_len, 65536) else: old_len
-        return -1
+        return self.replace_handle_code(buf.slice(ks, ke), klen, new_h)
 
     # Hot-path non-expiring string upsert for `buf[ks..ke]` -> `val`.
     pub fn put_string_fast(buf: Bytes, ks: Int, ke: Int, val: Bytes, track_lru: Bool, now_sec: Int) -> SlabPutResult:
@@ -555,12 +556,7 @@ impl ValueSlab:
     pub fn put_inline_code(key: Bytes, kind: Int, val: Bytes, access_sec: Int, has_exp: Bool, track_lru: Bool) -> Int:
         acc := if track_lru: access_sec else: 0
         new_h := self.append_record_range(key, 0, key.len(), val, 0, val.len(), kind, acc, has_exp)
-        if let old_h = self.index.replace(key, new_h):
-            old_len := handle_vlen(old_h)
-            had_exp := handle_has_expiry(old_h)
-            self.release_handle(key.len(), old_h)
-            return if had_exp: bit_or(old_len, 65536) else: old_len
-        return -1
+        return self.replace_handle_code(key, key.len(), new_h)
 
     # Insert or overwrite any inline kind (`SLAB_KIND_*`) with explicit LRU clock and expiry flag.
     pub fn put_inline(key: Bytes, kind: Int, val: Bytes, access_sec: Int, has_exp: Bool, track_lru: Bool) -> SlabPutResult:
@@ -613,7 +609,7 @@ impl ValueSlab:
         return false
 
     # Pick one random `(key, access_sec, has_expiry)` sample from the slab, or `none` if empty.
-    pub fn random_candidate(pick: Int) -> (Bytes, Int, Bool)?:
+    pub fn random_candidate() -> (Bytes, Int, Bool)?:
         if self.index.is_empty():
             return none
         if let k = self.index.random_key():
@@ -622,7 +618,7 @@ impl ValueSlab:
         return none
 
     # Pick one random key from the slab, or `none` if empty.
-    pub fn random_key(pick: Int) -> Bytes?:
+    pub fn random_key() -> Bytes?:
         if self.index.is_empty():
             return none
         return self.index.random_key()
@@ -709,6 +705,10 @@ test "ValueSlab packs, reads, updates, deletes, and compacts sparse pages cleanl
         assert(rr.removed)
     s.compact_sparse()
     assert_eq(s.len(), 101)
+    assert(s.can_accept(16, 64))
+    assert(not s.can_accept(SLAB_MAX_KEY_LEN + 1, 1))
+    assert(s.random_candidate() != none)
+    assert(s.random_key() != none)
     for i in 600..700:
         k := bytes.from_string_utf8("k:{i}")
         sl := s.get_slice(k).value()
