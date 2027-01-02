@@ -5,6 +5,7 @@
 # BZPOPMIN/BZPOPMAX) with concurrent wakeups.
 
 import client as client
+import std.bytes as bytes
 import std.time as time
 import test_helpers as h
 from resp import Frame
@@ -207,3 +208,373 @@ fn delayed_rename_worker(port: Int, src: String, dst: String) -> Int:
     defer c.close()
     c.send_str(["RENAME", src, dst]) catch Frame.Null
     return 0
+
+test "Tier 1 collection parity: LPUSHX/RPUSHX, LMPOP, BLMOVE, S*STORE/SINTERCARD, ZRANGE unified, Z*LEX, ZREMRANGE*, ZRANDMEMBER, ZMPOP, ZUNION/INTER/DIFF":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Lists: LPUSHX, RPUSHX, LMPOP, BLMOVE (immediate, timeout, wakeup).
+    assert_eq(h.req_int(c, ["LPUSHX", "lx", "a"])!, 0)
+    assert_eq(h.req_int(c, ["RPUSHX", "lx", "a"])!, 0)
+    assert_eq(h.req_int(c, ["RPUSH", "lx", "b"])!, 1)
+    assert_eq(h.req_int(c, ["LPUSHX", "lx", "a"])!, 2)
+    assert_eq(h.req_int(c, ["RPUSHX", "lx", "c"])!, 3)
+    assert_eq(h.req_str_list(c, ["LRANGE", "lx", "0", "-1"])!, ["a", "b", "c"])
+
+    lmp := c.send_str(["LMPOP", "2", "empty_l", "lx", "LEFT", "COUNT", "2"])!
+    match lmp:
+        Frame.Array(pair) =>
+            assert_eq(pair.len(), 2)
+            assert_eq(pair[0], Frame.Bulk(bytes.from_string_utf8("lx")))
+            assert_eq(pair[1], Frame.Array([
+                Frame.Bulk(bytes.from_string_utf8("a")),
+                Frame.Bulk(bytes.from_string_utf8("b"))
+            ]))
+        _ => assert(false)
+    assert_eq(h.req_str(c, ["BLMOVE", "lx", "lx_dst", "LEFT", "RIGHT", "1"])!, "c")
+    assert_eq(h.req_str_list(c, ["LRANGE", "lx_dst", "0", "-1"])!, ["c"])
+    h.assert_null(c, ["BLMOVE", "lx", "lx_dst", "LEFT", "RIGHT", "0.05"])!
+    w := spawn delayed_push_worker(srv.port, "lx", "late", false)
+    assert_eq(h.req_str(c, ["BLMOVE", "lx", "lx_dst", "LEFT", "RIGHT", "2"])!, "late")
+    await w
+    assert_eq(h.req_str_list(c, ["LRANGE", "lx_dst", "0", "-1"])!, ["c", "late"])
+
+    # Sets: SUNIONSTORE, SINTERSTORE, SDIFFSTORE, SINTERCARD.
+    assert_eq(h.req_int(c, ["SADD", "sa", "a", "b", "c"])!, 3)
+    assert_eq(h.req_int(c, ["SADD", "sb", "b", "c", "d"])!, 3)
+    assert_eq(h.req_int(c, ["SUNIONSTORE", "su", "sa", "sb"])!, 4)
+    assert_eq(h.req_int(c, ["SCARD", "su"])!, 4)
+    assert_eq(h.req_int(c, ["SINTERSTORE", "si", "sa", "sb"])!, 2)
+    assert_eq(h.req_int(c, ["SINTERCARD", "2", "sa", "sb"])!, 2)
+    assert_eq(h.req_int(c, ["SINTERCARD", "2", "sa", "sb", "LIMIT", "1"])!, 1)
+    assert_eq(h.req_int(c, ["SDIFFSTORE", "sd", "sa", "sb"])!, 1)
+    assert_eq(h.req_str_list(c, ["SMEMBERS", "sd"])!, ["a"])
+
+    # Sorted sets: unified ZRANGE (BYSCORE / BYLEX / REV / LIMIT), ZREVRANGEBYSCORE, ZLEXCOUNT, ZREMRANGEBY*.
+    assert_eq(h.req_int(c, ["ZADD", "zs", "10", "a", "20", "b", "30", "c", "40", "d"])!, 4)
+    assert_eq(h.req_str_list(c, ["ZREVRANGEBYSCORE", "zs", "35", "10", "LIMIT", "0", "2"])!, ["c", "b"])
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zs", "35", "10", "BYSCORE", "REV", "WITHSCORES"])!, ["c", "30", "b", "20", "a", "10"])
+    assert_eq(h.req_int(c, ["ZREMRANGEBYSCORE", "zs", "20", "30"])!, 2)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zs", "0", "-1"])!, ["a", "d"])
+    assert_eq(h.req_int(c, ["ZREMRANGEBYRANK", "zs", "0", "0"])!, 1)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zs", "0", "-1"])!, ["d"])
+
+    # Lex operations on equal-score sorted set (also test promoted > 32 members for ZREMRANGEBY*).
+    assert_eq(h.req_int(c, ["ZADD", "zl", "0", "alpha", "0", "beta", "0", "delta", "0", "gamma"])!, 4)
+    assert_eq(h.req_str_list(c, ["ZRANGEBYLEX", "zl", "[beta", "[gamma"])!, ["beta", "delta", "gamma"])
+    assert_eq(h.req_str_list(c, ["ZREVRANGEBYLEX", "zl", "[gamma", "(alpha", "LIMIT", "0", "2"])!, ["gamma", "delta"])
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zl", "[beta", "(gamma", "BYLEX"])!, ["beta", "delta"])
+    assert_eq(h.req_int(c, ["ZLEXCOUNT", "zl", "[beta", "[gamma"])!, 3)
+    assert_eq(h.req_int(c, ["ZREMRANGEBYLEX", "zl", "[beta", "[delta"])!, 2)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zl", "0", "-1"])!, ["alpha", "gamma"])
+
+    # Promoted (> 32 members) ZREMRANGEBYSCORE / ZREMRANGEBYRANK / ZRANDMEMBER.
+    for i in 0..40:
+        assert_eq(h.req_int(c, ["ZADD", "zbig", i.to_string(), "m:{i}"])!, 1)
+    assert_eq(h.req_int(c, ["ZREMRANGEBYSCORE", "zbig", "10", "19"])!, 10)
+    assert_eq(h.req_int(c, ["ZREMRANGEBYRANK", "zbig", "0", "4"])!, 5)
+    assert_eq(h.req_int(c, ["ZCARD", "zbig"])!, 25)
+    assert_eq(h.req_str_list(c, ["ZRANDMEMBER", "zbig", "3", "WITHSCORES"])!.len(), 6)
+    assert_eq(h.req_str_list(c, ["ZRANDMEMBER", "zbig", "-5"])!.len(), 5)
+
+    # ZMPOP + ZUNION / ZINTER / ZDIFF + *STORE with WEIGHTS and AGGREGATE.
+    assert_eq(h.req_int(c, ["ZADD", "za", "1", "x", "2", "y", "3", "z"])!, 3)
+    assert_eq(h.req_int(c, ["ZADD", "zb", "10", "y", "20", "z", "30", "w"])!, 3)
+    assert_eq(h.req_str_list(c, ["ZUNION", "2", "za", "zb", "WEIGHTS", "2", "1", "AGGREGATE", "SUM", "WITHSCORES"])!, ["x", "2", "y", "14", "z", "26", "w", "30"])
+    assert_eq(h.req_str_list(c, ["ZINTER", "2", "za", "zb", "AGGREGATE", "MIN", "WITHSCORES"])!, ["y", "2", "z", "3"])
+    assert_eq(h.req_str_list(c, ["ZDIFF", "2", "za", "zb", "WITHSCORES"])!, ["x", "1"])
+    assert_eq(h.req_int(c, ["ZUNIONSTORE", "zus", "2", "za", "zb", "AGGREGATE", "MAX"])!, 4)
+    assert_eq(h.req_str(c, ["ZSCORE", "zus", "z"])!, "20")
+    assert_eq(h.req_int(c, ["ZINTERSTORE", "zis", "2", "za", "zb"])!, 2)
+    assert_eq(h.req_str(c, ["ZSCORE", "zis", "y"])!, "12")
+    assert_eq(h.req_int(c, ["ZDIFFSTORE", "zds", "2", "za", "zb"])!, 1)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zds", "0", "-1"])!, ["x"])
+
+    zmp := c.send_str(["ZMPOP", "2", "empty_z", "za", "MAX", "COUNT", "2"])!
+    match zmp:
+        Frame.Array(pair) =>
+            assert_eq(pair.len(), 2)
+            assert_eq(pair[0], Frame.Bulk(bytes.from_string_utf8("za")))
+            assert_eq(pair[1], Frame.Array([
+                Frame.Array([Frame.Bulk(bytes.from_string_utf8("z")), Frame.Bulk(bytes.from_string_utf8("3"))]),
+                Frame.Array([Frame.Bulk(bytes.from_string_utf8("y")), Frame.Bulk(bytes.from_string_utf8("2"))])
+            ]))
+        _ => assert(false)
+
+fn frame_int_list(f: Frame) -> List[Int]:
+    mut out: List[Int] := []
+    match f:
+        Frame.Array(xs) =>
+            for item in xs:
+                match item:
+                    Frame.Integer(n) => out.push(n)
+                    _ => assert(false)
+        _ => assert(false)
+    return out
+
+fn frame_opt_str_list(f: Frame) -> List[String?]:
+    mut out: List[String?] := []
+    match f:
+        Frame.Array(xs) =>
+            for item in xs:
+                match item:
+                    Frame.Bulk(b) => out.push(bytes.to_string_utf8(b) catch "")
+                    Frame.Null => out.push(none)
+                    _ => assert(false)
+        _ => assert(false)
+    return out
+
+test "hash per-field TTL (Redis 7.4/8.0): HEXPIRE*, HTTL*, HPERSIST, HSETEX, HGETEX, HGETDEL, COPY, DUMP/RESTORE":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Command registry reflects all 228 top-level commands.
+    assert_eq(h.req_int(c, ["COMMAND", "COUNT"])!, 228)
+
+    # Missing key returns -2 per field for HEXPIRE/HTTL/HPERSIST and nulls for HGETEX/HGETDEL.
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", "missing_h", "10", "FIELDS", "2", "a", "b"])!), [-2, -2])
+    assert_eq(frame_int_list(c.send_str(["HTTL", "missing_h", "FIELDS", "2", "a", "b"])!), [-2, -2])
+    assert_eq(frame_int_list(c.send_str(["HPERSIST", "missing_h", "FIELDS", "1", "a"])!), [-2])
+    assert_eq(frame_opt_str_list(c.send_str(["HGETEX", "missing_h", "FIELDS", "2", "a", "b"])!), [none, none])
+    assert_eq(frame_opt_str_list(c.send_str(["HGETDEL", "missing_h", "FIELDS", "1", "a"])!), [none])
+
+    # Compact hash stays listpack for read-only HTTL/HPTTL/HPERSIST/HGETEX without TTL.
+    k1 := "\{ht\}:h1"
+    k1_copy := "\{ht\}:h1_copy"
+    k1_rest := "\{ht\}:h1_restored"
+    assert_eq(h.req_int(c, ["HSET", k1, "f1", "10", "f2", "hello"])!, 2)
+    assert_eq(h.req_str(c, ["OBJECT", "ENCODING", k1])!, "listpack")
+    assert_eq(frame_int_list(c.send_str(["HTTL", k1, "FIELDS", "3", "f1", "f2", "nope"])!), [-1, -1, -2])
+    assert_eq(frame_int_list(c.send_str(["HPTTL", k1, "FIELDS", "2", "f1", "nope"])!), [-1, -2])
+    assert_eq(frame_int_list(c.send_str(["HEXPIRETIME", k1, "FIELDS", "2", "f1", "nope"])!), [-1, -2])
+    assert_eq(frame_int_list(c.send_str(["HPERSIST", k1, "FIELDS", "2", "f1", "nope"])!), [-1, -2])
+    assert_eq(h.req_str(c, ["OBJECT", "ENCODING", k1])!, "listpack")
+
+    # HEXPIRE / HPEXPIRE / HEXPIREAT / HPEXPIREAT with NX, XX, GT, LT, XX LT.
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", k1, "60", "XX", "FIELDS", "1", "f1"])!), [0])
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", k1, "60", "NX", "FIELDS", "2", "f1", "missing"])!), [1, -2])
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", k1, "120", "NX", "FIELDS", "1", "f1"])!), [0])
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", k1, "30", "GT", "FIELDS", "1", "f1"])!), [0])
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", k1, "120", "GT", "FIELDS", "1", "f1"])!), [1])
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", k1, "180", "LT", "FIELDS", "1", "f1"])!), [0])
+    assert_eq(frame_int_list(c.send_str(["HPEXPIRE", k1, "45000", "XX", "LT", "FIELDS", "2", "f1", "f2"])!), [1, 0])
+
+    pttls := frame_int_list(c.send_str(["HPTTL", k1, "FIELDS", "3", "f1", "f2", "missing"])!)
+    assert(pttls[0] > 20000 and pttls[0] <= 45000)
+    assert_eq(pttls[1], -1)
+    assert_eq(pttls[2], -2)
+    ttls := frame_int_list(c.send_str(["HTTL", k1, "FIELDS", "1", "f1"])!)
+    assert(ttls[0] >= 20 and ttls[0] <= 45)
+    et_s := frame_int_list(c.send_str(["HEXPIRETIME", k1, "FIELDS", "1", "f1"])!)
+    et_ms := frame_int_list(c.send_str(["HPEXPIRETIME", k1, "FIELDS", "1", "f1"])!)
+    assert(et_s[0] > 1700000000)
+    assert(et_ms[0] >= et_s[0] * 1000)
+
+    # HINCRBY / HINCRBYFLOAT preserve field TTL; HSET clears it.
+    assert_eq(h.req_int(c, ["HINCRBY", k1, "f1", "5"])!, 15)
+    assert(frame_int_list(c.send_str(["HPTTL", k1, "FIELDS", "1", "f1"])!)[0] > 10000)
+    assert_eq(h.req_str(c, ["HINCRBYFLOAT", k1, "f1", "0.5"])!, "15.5")
+    assert(frame_int_list(c.send_str(["HPTTL", k1, "FIELDS", "1", "f1"])!)[0] > 10000)
+    assert_eq(h.req_int(c, ["HSET", k1, "f1", "overwritten"])!, 0)
+    assert_eq(frame_int_list(c.send_str(["HPTTL", k1, "FIELDS", "1", "f1"])!), [-1])
+
+    # HEXPIREAT / HPEXPIREAT future + HPERSIST + immediate delete on <= 0 (returns 2).
+    future_ms := time.now() + 30000
+    assert_eq(frame_int_list(c.send_str(["HPEXPIREAT", k1, future_ms.to_string(), "FIELDS", "1", "f1"])!), [1])
+    assert_eq(frame_int_list(c.send_str(["HEXPIREAT", k1, ((future_ms / 1000) + 10).to_string(), "FIELDS", "1", "f2"])!), [1])
+    assert_eq(frame_int_list(c.send_str(["HPERSIST", k1, "FIELDS", "2", "f1", "missing"])!), [1, -2])
+    assert_eq(frame_int_list(c.send_str(["HPTTL", k1, "FIELDS", "1", "f1"])!), [-1])
+
+    # COPY and DUMP/RESTORE preserve per-field TTLs.
+    assert_eq(h.req_int(c, ["COPY", k1, k1_copy])!, 1)
+    assert(frame_int_list(c.send_str(["HPTTL", k1_copy, "FIELDS", "1", "f2"])!)[0] > 10000)
+    assert_eq(frame_int_list(c.send_str(["HPTTL", k1_copy, "FIELDS", "1", "f1"])!), [-1])
+    dump_f := c.send_str(["DUMP", k1])!
+    mut dump_bytes := bytes.empty()
+    match dump_f:
+        Frame.Bulk(b) => dump_bytes = b
+        _ => assert(false)
+    restore_reply := c.send([
+        bytes.from_string_utf8("RESTORE"),
+        bytes.from_string_utf8(k1_rest),
+        bytes.from_string_utf8("0"),
+        dump_bytes
+    ])!
+    assert_eq(restore_reply, Frame.Simple("OK"))
+    assert(frame_int_list(c.send_str(["HPTTL", k1_rest, "FIELDS", "1", "f2"])!)[0] > 10000)
+    assert_eq(h.req_str(c, ["HGET", k1_rest, "f1"])!, "overwritten")
+
+    # HEXPIRE with 0 deletes fields immediately (returns 2) and auto-deletes empty hash.
+    assert_eq(frame_int_list(c.send_str(["HEXPIRE", k1, "0", "FIELDS", "3", "f1", "f1", "f2"])!), [2, -2, 2])
+    assert_eq(h.req_int(c, ["EXISTS", k1])!, 0)
+    assert_eq(h.req_str(c, ["TYPE", k1])!, "none")
+
+    # Redis 8.0 HSETEX: FNX, FXX, EX, KEEPTTL, past EXAT.
+    assert_eq(h.req_int(c, ["HSETEX", "h8", "FXX", "FIELDS", "1", "a", "1"])!, 0)
+    assert_eq(h.req_int(c, ["HSETEX", "h8", "FNX", "EX", "30", "FIELDS", "2", "a", "1", "b", "2"])!, 1)
+    assert_eq(h.req_int(c, ["HSETEX", "h8", "FNX", "FIELDS", "2", "b", "9", "c", "3"])!, 0)
+    assert_eq(h.req_int(c, ["HSETEX", "h8", "FXX", "KEEPTTL", "FIELDS", "2", "a", "10", "b", "20"])!, 1)
+    assert_eq(h.req_str(c, ["HGET", "h8", "a"])!, "10")
+    assert(frame_int_list(c.send_str(["HPTTL", "h8", "FIELDS", "1", "a"])!)[0] > 10000)
+    assert_eq(h.req_int(c, ["HSETEX", "h8", "EXAT", "1", "FIELDS", "1", "b", "gone"])!, 1)
+    h.assert_null(c, ["HGET", "h8", "b"])!
+
+    # Redis 8.0 HGETEX (PX, PERSIST, past EXAT) and HGETDEL.
+    assert_eq(frame_opt_str_list(c.send_str(["HGETEX", "h8", "PERSIST", "FIELDS", "2", "a", "missing"])!), ["10", none])
+    assert_eq(frame_int_list(c.send_str(["HPTTL", "h8", "FIELDS", "1", "a"])!), [-1])
+    exp_a: List[String?] := ["10"]
+    assert_eq(frame_opt_str_list(c.send_str(["HGETEX", "h8", "PX", "25000", "FIELDS", "1", "a"])!), exp_a)
+    assert(frame_int_list(c.send_str(["HPTTL", "h8", "FIELDS", "1", "a"])!)[0] > 10000)
+    assert_eq(h.req_int(c, ["HSET", "h8", "c", "30"])!, 1)
+    assert_eq(frame_opt_str_list(c.send_str(["HGETDEL", "h8", "FIELDS", "3", "a", "a", "c"])!), ["10", none, "30"])
+    assert_eq(h.req_int(c, ["EXISTS", "h8"])!, 0)
+
+    # Lazy expiry and auto-delete when last field expires (EXISTS/TYPE/GET/KEYS all see key gone).
+    assert_eq(h.req_int(c, ["HSETEX", "h_short", "PX", "40", "FIELDS", "2", "x", "1", "y", "2"])!, 1)
+    assert_eq(h.req_int(c, ["HLEN", "h_short"])!, 2)
+    time.delay(70)
+    assert_eq(h.req_int(c, ["EXISTS", "h_short"])!, 0)
+    assert_eq(h.req_str(c, ["TYPE", "h_short"])!, "none")
+    h.assert_null(c, ["GET", "h_short"])!
+    assert_eq(h.req_str_list(c, ["KEYS", "h_short"])!.len(), 0)
+
+    # WRONGTYPE and argument validation.
+    h.assert_ok(c, ["SET", "notahash", "v"])!
+    assert(h.assert_err(c, ["HEXPIRE", "notahash", "10", "FIELDS", "1", "f"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["HTTL", "notahash", "FIELDS", "1", "f"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["HSETEX", "notahash", "EX", "10", "FIELDS", "1", "f", "v"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["HGETDEL", "notahash", "FIELDS", "1", "f"])!.starts_with("WRONGTYPE"))
+    h.assert_err(c, ["HEXPIRE", k1_copy, "10", "FIELDS", "2", "f1"])!
+    h.assert_err(c, ["HSETEX", "hbad", "FNX", "FXX", "FIELDS", "1", "a", "1"])!
+    h.assert_err(c, ["HSETEX", "hbad", "EX", "0", "FIELDS", "1", "a", "1"])!
+
+test "geospatial: GEOADD, GEOPOS, GEODIST, GEOHASH, GEOSEARCH/STORE (radius & box), GEORADIUS*, and ZSET interop":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Official Redis Sicily coordinates + NX/XX/CH options + validation errors.
+    assert_eq(
+        h.req_int(c, [
+            "GEOADD", "sicily",
+            "13.361389", "38.115556", "Palermo",
+            "15.087269", "37.502669", "Catania",
+            "13.583333", "37.316667", "Agrigento"
+        ])!,
+        3
+    )
+    assert_eq(h.req_int(c, ["GEOADD", "sicily", "NX", "13.0", "38.0", "Palermo"])!, 0)
+    assert_eq(h.req_int(c, ["GEOADD", "sicily", "XX", "14.0", "38.0", "Missing"])!, 0)
+    assert_eq(h.req_int(c, ["GEOADD", "sicily", "CH", "15.087269", "37.502669", "Catania"])!, 0)
+    h.assert_err(c, ["GEOADD", "sicily", "181.0", "10.0", "bad"])!
+    h.assert_err(c, ["GEOADD", "sicily", "10.0", "86.0", "bad"])!
+
+    # Interoperability with SortedSet commands (ZCARD, ZSCORE, ZREM).
+    assert_eq(h.req_int(c, ["ZCARD", "sicily"])!, 3)
+    assert_eq(h.req_str(c, ["ZSCORE", "sicily", "Palermo"])!, "3479099956230698")
+
+    # GEOHASH matches exact 11-char Redis base32 strings, null for missing.
+    assert_eq(
+        frame_opt_str_list(c.send_str(["GEOHASH", "sicily", "Palermo", "Catania", "None"])!),
+        ["sqc8b49rny0", "sqdtr74hyu0", none]
+    )
+
+    # GEODIST across M, KM, MI, FT, and null on missing member.
+    assert_eq(h.req_str(c, ["GEODIST", "sicily", "Palermo", "Catania"])!, "166274.1516")
+    assert_eq(h.req_str(c, ["GEODIST", "sicily", "Palermo", "Catania", "km"])!, "166.2742")
+    assert_eq(h.req_str(c, ["GEODIST", "sicily", "Palermo", "Catania", "mi"])!, "103.3182")
+    h.assert_null(c, ["GEODIST", "sicily", "Palermo", "Missing"])!
+
+    # GEOPOS returns [lon, lat] arrays and null for absent members.
+    pos := c.send_str(["GEOPOS", "sicily", "Palermo", "Missing"])!
+    match pos:
+        Frame.Array(xs) =>
+            assert_eq(xs.len(), 2)
+            match xs[0]:
+                Frame.Array(pair) =>
+                    assert_eq(pair.len(), 2)
+                _ => assert(false)
+            assert_eq(xs[1], Frame.Null)
+        _ => assert(false)
+
+    # GEOSEARCH FROMLONLAT BYRADIUS ASC/DESC + COUNT + WITHDIST WITHHASH WITHCOORD.
+    assert_eq(
+        h.req_str_list(c, ["GEOSEARCH", "sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "ASC"])!,
+        ["Catania", "Agrigento", "Palermo"]
+    )
+    assert_eq(
+        h.req_str_list(c, ["GEOSEARCH", "sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "DESC", "COUNT", "2"])!,
+        ["Palermo", "Agrigento"]
+    )
+    # GEOSEARCH FROMMEMBER BYBOX.
+    assert_eq(
+        h.req_str_list(c, ["GEOSEARCH", "sicily", "FROMMEMBER", "Palermo", "BYBOX", "400", "400", "km", "ASC"])!,
+        ["Palermo", "Agrigento", "Catania"]
+    )
+    with_all := c.send_str([
+        "GEOSEARCH", "sicily", "FROMMEMBER", "Palermo", "BYRADIUS", "10", "km",
+        "WITHDIST", "WITHHASH", "WITHCOORD"
+    ])!
+    match with_all:
+        Frame.Array(rows) =>
+            assert_eq(rows.len(), 1)
+            match rows[0]:
+                Frame.Array(cols) =>
+                    assert_eq(cols.len(), 4)
+                    assert_eq(cols[0], Frame.Bulk(bytes.from_string_utf8("Palermo")))
+                    assert_eq(cols[1], Frame.Bulk(bytes.from_string_utf8("0.0000")))
+                    assert_eq(cols[2], Frame.Integer(3479099956230698))
+                    match cols[3]:
+                        Frame.Array(cc) => assert_eq(cc.len(), 2)
+                        _ => assert(false)
+                _ => assert(false)
+        _ => assert(false)
+
+    # GEOSEARCHSTORE (both geohash score and STOREDIST) across shards.
+    assert_eq(
+        h.req_int(c, [
+            "GEOSEARCHSTORE", "near_hash", "sicily",
+            "FROMMEMBER", "Catania", "BYRADIUS", "200", "km", "ASC", "COUNT", "2"
+        ])!,
+        2
+    )
+    assert_eq(h.req_str(c, ["ZSCORE", "near_hash", "Catania"])!, "3479447370796909")
+    assert_eq(
+        h.req_int(c, [
+            "GEOSEARCHSTORE", "near_dist", "sicily",
+            "FROMMEMBER", "Palermo", "BYRADIUS", "200", "km", "ASC", "STOREDIST"
+        ])!,
+        3
+    )
+    assert_eq(h.req_str_list(c, ["ZRANGE", "near_dist", "0", "-1"])!, ["Palermo", "Agrigento", "Catania"])
+
+    # Legacy GEORADIUS / GEORADIUS_RO / GEORADIUSBYMEMBER / GEORADIUSBYMEMBER_RO.
+    assert_eq(
+        h.req_str_list(c, ["GEORADIUS", "sicily", "15", "37", "150", "km", "ASC"])!,
+        ["Catania", "Agrigento"]
+    )
+    assert_eq(
+        h.req_str_list(c, ["GEORADIUS_RO", "sicily", "15", "37", "150", "km", "ASC"])!,
+        ["Catania", "Agrigento"]
+    )
+    assert_eq(
+        h.req_str_list(c, ["GEORADIUSBYMEMBER_RO", "sicily", "Palermo", "100", "km", "ASC"])!,
+        ["Palermo", "Agrigento"]
+    )
+    assert_eq(
+        h.req_int(c, ["GEORADIUSBYMEMBER", "sicily", "Palermo", "100", "km", "STOREDIST", "legacy_out"])!,
+        2
+    )
+    assert_eq(h.req_int(c, ["ZCARD", "legacy_out"])!, 2)
+
+    # Error handling: _RO rejects STORE, missing FROMMEMBER errors, WRONGTYPE on string key.
+    h.assert_err(c, ["GEORADIUS_RO", "sicily", "15", "37", "100", "km", "STORE", "bad"])!
+    h.assert_err(c, ["GEOSEARCH", "sicily", "FROMMEMBER", "Ghost", "BYRADIUS", "10", "km"])!
+    h.assert_ok(c, ["SET", "notgeo", "v"])!
+    assert(h.assert_err(c, ["GEOPOS", "notgeo", "Palermo"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c, ["GEOSEARCH", "notgeo", "FROMLONLAT", "15", "37", "BYRADIUS", "10", "km"])!.starts_with("WRONGTYPE"))

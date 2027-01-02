@@ -440,10 +440,80 @@ fn exec_blocking_zpop(
                 step = step
     resp.write_null(out)
 
+# Execute a blocking list move (`BLMOVE`) without holding any lock while waiting.
+fn exec_blocking_lmove(
+    ctx: ServerContext,
+    conn: ConnState,
+    src: Bytes,
+    dst: Bytes,
+    from_left: Bool,
+    to_left: Bool,
+    timeout_ms: Int,
+    in_tx: Bool,
+    out: ByteBuffer
+):
+    first := ctx.engine.try_lmove(src, dst, from_left, to_left)
+    if first.is_err:
+        resp.write_error(out, first.err)
+        return
+    if let moved = first.ok:
+        resp.write_bulk(out, moved)
+        return
+    if in_tx:
+        resp.write_null(out)
+        return
+    watch_keys := [src]
+    waiter := ctx.engine.blocking.register(watch_keys)
+    defer ctx.engine.blocking.unregister(waiter.id, watch_keys)
+    deadline := if timeout_ms > 0: time.mono_millis() + timeout_ms else: 0
+    while not shutdown.requested() and conn.kill_flag.load() == 0 and not ctx.repl.is_replica():
+        retry := ctx.engine.try_lmove(src, dst, from_left, to_left)
+        if retry.is_err:
+            resp.write_error(out, retry.err)
+            return
+        if let moved = retry.ok:
+            resp.write_bulk(out, moved)
+            return
+        mut step := 100
+        if deadline > 0:
+            rem := deadline - time.mono_millis()
+            if rem <= 0:
+                resp.write_null(out)
+                return
+            step = min(rem, 100)
+        select:
+            _ := waiter.notify.recv() =>
+                step = step
+            timeout step =>
+                step = step
+    resp.write_null(out)
+
+# Reset per-connection session state back to defaults (`RESET`).
+fn reset_conn_session(ctx: ServerContext, conn: ConnState, out: ByteBuffer):
+    (auth_ok, fast_all, ep) := ctx.acl.initial_session()
+    conn.name = ""
+    conn.resp_version = 2
+    conn.username = "default"
+    conn.authenticated = auth_ok
+    conn.fast_all_allowed = fast_all
+    conn.acl_epoch = ep
+    conn.in_multi = false
+    conn.tx_dirty = false
+    conn.tx_queue.clear()
+    release_watches(ctx, conn)
+    conn.asking = false
+    conn.readonly = false
+    ctx.clients.set_name(conn.id, "")
+    ctx.clients.set_user(conn.id, "default")
+    ctx.clients.set_flags(conn.id, "N")
+    ctx.clients.set_lib_info(conn.id, "lib-name", "")
+    ctx.clients.set_lib_info(conn.id, "lib-ver", "")
+    resp.write_simple(out, "RESET")
+
 # Check ACL authorization for `cmd` on `conn`; writes error and returns `false` on denial.
 fn check_conn_acl(ctx: ServerContext, conn: ConnState, cmd: Command, context: String, out: ByteBuffer) -> Bool:
     match cmd:
-        Command.Auth(_, _) | Command.Hello(_, _, _, _) | Command.Quit =>
+        Command.Auth(_, _) | Command.Hello(_, _, _, _) | Command.Reset | Command.Quit =>
             return true
         Command.AclWhoAmI =>
             if not conn.authenticated:
@@ -503,7 +573,10 @@ fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx:
         return true
 
     if ctx.cluster_enabled:
-        keys := command.command_keys(cmd)
+        keys := match cmd:
+            Command.SSubscribe(chs) => chs
+            Command.SPublish(ch, _) => [ch]
+            _ => command.command_keys(cmd)
         is_migrate := match cmd:
             Command.Migrate(_, _, _, _, _, _, _, _, _) => true
             _ => false
@@ -570,6 +643,15 @@ fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx:
             resp.write_bulk_str(out, "modules")
             resp.write_array_header(out, 0)
             return true
+        Command.Reset =>
+            reset_conn_session(ctx, conn, out)
+            return true
+        Command.Select(db) =>
+            if db == 0:
+                resp.write_ok(out)
+            else:
+                resp.write_error(out, "ERR DB index is out of range")
+            return true
         Command.Auth(user_opt, password) =>
             uname := user_opt.unwrap_or("default")
             (ok, fast_all, ep) := ctx.acl.authenticate(uname, password)
@@ -604,6 +686,9 @@ fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx:
         Command.BRPop(keys, tms) =>
             exec_blocking_list_pop(ctx, conn, keys, tms, false, in_tx, out)
             return true
+        Command.BLMove(src, dst, from_left, to_left, tms) =>
+            exec_blocking_lmove(ctx, conn, src, dst, from_left, to_left, tms, in_tx, out)
+            return true
         Command.BZPopMin(keys, tms) =>
             exec_blocking_zpop(ctx, conn, keys, tms, false, in_tx, out)
             return true
@@ -622,6 +707,13 @@ fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx:
         Command.ClientSetName(cname) =>
             conn.name = cname
             ctx.clients.set_name(conn.id, cname)
+            resp.write_ok(out)
+            return true
+        Command.ClientInfo =>
+            resp.write_bulk_str(out, ctx.clients.format_one(conn.id))
+            return true
+        Command.ClientSetInfo(attr, val) =>
+            ctx.clients.set_lib_info(conn.id, attr, val)
             resp.write_ok(out)
             return true
         Command.ClientList =>
@@ -647,7 +739,7 @@ fn exec_authorized_cmd(ctx: ServerContext, conn: ConnState, cmd: Command, in_tx:
             conn.enter_monitor = true
             resp.write_ok(out)
             return true
-        Command.Subscribe(_) | Command.PSubscribe(_) | Command.Unsubscribe(_) | Command.PUnsubscribe(_) =>
+        Command.Subscribe(_) | Command.PSubscribe(_) | Command.Unsubscribe(_) | Command.PUnsubscribe(_) | Command.SSubscribe(_) | Command.SUnsubscribe(_) =>
             if in_tx:
                 resp.write_error(out, "ERR Pub/Sub commands cannot be called inside MULTI")
                 return true
@@ -680,6 +772,9 @@ fn dispatch_conn_command(
 
     if conn.in_multi:
         match cmd:
+            Command.Reset =>
+                reset_conn_session(ctx, conn, out)
+                return true
             Command.Multi =>
                 resp.write_error(out, "ERR MULTI calls can not be nested")
                 return true
@@ -1035,6 +1130,11 @@ fn encode_pubsub_event(ev: PubSubEvent) -> Bytes:
             resp.write_bulk(buf, pat)
             resp.write_bulk(buf, ch)
             resp.write_bulk(buf, payload)
+        PubSubEvent.SMessage(ch, payload) =>
+            resp.write_array_header(buf, 3)
+            resp.write_bulk_str(buf, "smessage")
+            resp.write_bulk(buf, ch)
+            resp.write_bulk(buf, payload)
     return buf.take_bytes()
 
 fn run_pubsub_writer(
@@ -1074,6 +1174,7 @@ fn apply_pubsub_cmd(
     sub: Subscriber,
     sub_chs: Set[Bytes],
     sub_pats: Set[Bytes],
+    sub_shards: Set[Bytes],
     cmd: Command,
     out: ByteBuffer
 ) -> Bool:
@@ -1091,6 +1192,19 @@ fn apply_pubsub_cmd(
                     ctx.pubsub.subscribe_pattern(sub, pat)
                     sub_pats.add(pat)
                 write_pubsub_ack(out, "psubscribe", pat, sub_chs.len() + sub_pats.len())
+            return true
+        Command.SSubscribe(chs) =>
+            if ctx.cluster_enabled:
+                match ctx.cluster.check_command(chs, false, false, false, conn.readonly):
+                    SlotCheck.Reply(emsg) =>
+                        resp.write_error(out, emsg)
+                        return true
+                    _ => conn.asking = conn.asking
+            for ch in chs:
+                if not sub_shards.contains(ch):
+                    ctx.pubsub.subscribe_shard_channel(sub, ch)
+                    sub_shards.add(ch)
+                write_pubsub_ack(out, "ssubscribe", ch, sub_shards.len())
             return true
         Command.Unsubscribe(chs) =>
             mut targets: List[Bytes] := []
@@ -1130,6 +1244,25 @@ fn apply_pubsub_cmd(
                         sub_pats.remove(pat)
                     write_pubsub_ack(out, "punsubscribe", pat, sub_chs.len() + sub_pats.len())
             return true
+        Command.SUnsubscribe(chs) =>
+            mut targets: List[Bytes] := []
+            if chs.is_empty():
+                for c in sub_shards:
+                    targets.push(c)
+            else:
+                targets = chs
+            if targets.is_empty():
+                resp.write_array_header(out, 3)
+                resp.write_bulk_str(out, "sunsubscribe")
+                resp.write_null(out)
+                resp.write_integer(out, sub_shards.len())
+            else:
+                for ch in targets:
+                    if sub_shards.contains(ch):
+                        ctx.pubsub.unsubscribe_shard_channel(sub.id, ch)
+                        sub_shards.remove(ch)
+                    write_pubsub_ack(out, "sunsubscribe", ch, sub_shards.len())
+            return true
         Command.Ping(msg) =>
             resp.write_array_header(out, 2)
             resp.write_bulk_str(out, "pong")
@@ -1138,12 +1271,19 @@ fn apply_pubsub_cmd(
             else:
                 resp.write_bulk_str(out, "")
             return true
+        Command.Reset =>
+            ctx.pubsub.unsubscribe_all(sub.id)
+            sub_chs.clear()
+            sub_pats.clear()
+            sub_shards.clear()
+            reset_conn_session(ctx, conn, out)
+            return true
         Command.Quit =>
             resp.write_ok(out)
             return false
         _ =>
             (cname, _) := command.command_meta(cmd)
-            resp.write_error(out, "ERR Can't execute '{cname}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT are allowed in this context")
+            resp.write_error(out, "ERR Can't execute '{cname}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
             return true
 
 # Run full-duplex Pub/Sub loop until all subscriptions are released or client disconnects.
@@ -1162,6 +1302,7 @@ fn serve_pubsub_mode(
     defer ctx.pubsub.unsubscribe_all(sub.id)
     mut sub_chs: Set[Bytes] := {}
     mut sub_pats: Set[Bytes] := {}
+    mut sub_shards: Set[Bytes] := {}
 
     reply_ch := Channel[Bytes](256)
     stop_ch := Channel[Bool](1)
@@ -1172,14 +1313,14 @@ fn serve_pubsub_mode(
     out := bytes.buffer_with_capacity(512)
     defer out.free()
     for init_cmd in conn.pending_sub_cmds:
-        apply_pubsub_cmd(ctx, conn, sub, sub_chs, sub_pats, init_cmd, out)
+        apply_pubsub_cmd(ctx, conn, sub, sub_chs, sub_pats, sub_shards, init_cmd, out)
     conn.pending_sub_cmds.clear()
     conn.enter_pubsub = false
     if out.len() > 0:
         reply_ch.send(out.take_bytes())
 
     mut keep_conn := true
-    while sub_chs.len() + sub_pats.len() > 0 and not shutdown.requested() and conn.kill_flag.load() == 0:
+    while sub_chs.len() + sub_pats.len() + sub_shards.len() > 0 and not shutdown.requested() and conn.kill_flag.load() == 0:
         mut work := bytes.empty()
         if in_buf.len() > 0:
             work = in_buf.take_bytes()
@@ -1193,7 +1334,7 @@ fn serve_pubsub_mode(
             work = chunk
         mut pos := 0
         wlen := work.len()
-        while pos < wlen and sub_chs.len() + sub_pats.len() > 0:
+        while pos < wlen and sub_chs.len() + sub_pats.len() + sub_shards.len() > 0:
             parsed := resp.parse_request_at(work, pos, wlen)
             if parsed.is_err:
                 resp.write_error(out, "ERR Protocol error: {parsed.err}")
@@ -1210,7 +1351,7 @@ fn serve_pubsub_mode(
                         resp.write_error(out, cmd_res.err)
                     else:
                         if check_conn_acl(ctx, conn, cmd_res.ok, "pubsub", out):
-                            if not apply_pubsub_cmd(ctx, conn, sub, sub_chs, sub_pats, cmd_res.ok, out):
+                            if not apply_pubsub_cmd(ctx, conn, sub, sub_chs, sub_pats, sub_shards, cmd_res.ok, out):
                                 keep_conn = false
                                 break
         if out.len() > 0:
@@ -1219,7 +1360,7 @@ fn serve_pubsub_mode(
             break
         if pos < wlen:
             in_buf.write_range(work, pos, wlen - pos)
-            if sub_chs.len() + sub_pats.len() > 0:
+            if sub_chs.len() + sub_pats.len() + sub_shards.len() > 0:
                 more := transport_read(fd, is_tls, tls_conn, MIN_READ_CHUNK) catch:
                     keep_conn = false
                     break

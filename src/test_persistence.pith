@@ -228,3 +228,76 @@ test "persistence: FLUSHDB + post-flush writes during AOF and rotation journal s
         save_interval_secs: 0
     )
     assert(eng.new_engine_with_persistence(4, 0, EvictionPolicy.NoEviction, pcfg).is_err)
+
+test "persistence: hash per-field TTL survives SAVE, AOF replay, and BGREWRITEAOF":
+    dir := fs.make_temp_dir("ember-ptest-httl-")!
+    defer fs.remove_tree(dir)
+    port := h.pick_free_port()!
+
+    srv1 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.Always, none))!
+    c1 := srv1.connect()!
+    assert_eq(h.req_int(c1, ["HSET", "sess", "plain", "keep", "snap_exp", "v1", "snap_short", "gone", "snap_persist", "stay"])!, 4)
+    c1.send_str(["HEXPIRE", "sess", "120", "FIELDS", "2", "snap_exp", "snap_persist"])!
+    c1.send_str(["HPEXPIRE", "sess", "45", "FIELDS", "1", "snap_short"])!
+    h.assert_ok(c1, ["SAVE"])!
+
+    # Post-snapshot AOF records: HPERSIST, HSETEX EX, HSETEX KEEPTTL, HINCRBYFLOAT on expiring field.
+    c1.send_str(["HPERSIST", "sess", "FIELDS", "1", "snap_persist"])!
+    assert_eq(h.req_int(c1, ["HSETEX", "sess", "EX", "90", "FIELDS", "2", "aof_exp", "10", "aof_keep", "init"])!, 1)
+    assert_eq(h.req_int(c1, ["HSETEX", "sess", "FXX", "KEEPTTL", "FIELDS", "1", "aof_keep", "updated"])!, 1)
+    assert_eq(h.req_str(c1, ["HINCRBYFLOAT", "sess", "aof_exp", "2.5"])!, "12.5")
+    time.delay(70)
+    c1.close()
+    srv1.stop()
+
+    # Restart 1: verify snapshot + AOF replay preserved every field value and TTL.
+    srv2 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.Always, none))!
+    c2 := srv2.connect()!
+    assert_eq(h.req_str(c2, ["HGET", "sess", "plain"])!, "keep")
+    assert_eq(h.req_str(c2, ["HGET", "sess", "snap_exp"])!, "v1")
+    assert_eq(h.req_str(c2, ["HGET", "sess", "snap_persist"])!, "stay")
+    assert_eq(h.req_str(c2, ["HGET", "sess", "aof_exp"])!, "12.5")
+    assert_eq(h.req_str(c2, ["HGET", "sess", "aof_keep"])!, "updated")
+    h.assert_null(c2, ["HGET", "sess", "snap_short"])!
+
+    t_res := c2.send_str(["HPTTL", "sess", "FIELDS", "6", "plain", "snap_exp", "snap_short", "snap_persist", "aof_exp", "aof_keep"])!
+    match t_res:
+        Frame.Array(xs) =>
+            assert_eq(xs.len(), 6)
+            assert_eq(xs[0], Frame.Integer(-1))
+            match xs[1]:
+                Frame.Integer(n) => assert(n > 60000)
+                _ => assert(false)
+            assert_eq(xs[2], Frame.Integer(-2))
+            assert_eq(xs[3], Frame.Integer(-1))
+            match xs[4]:
+                Frame.Integer(n) => assert(n > 30000)
+                _ => assert(false)
+            match xs[5]:
+                Frame.Integer(n) => assert(n > 30000)
+                _ => assert(false)
+        _ => assert(false)
+
+    # Compact via BGREWRITEAOF and restart again to verify HashExpiry AOF rewrite path.
+    h.req_str(c2, ["BGREWRITEAOF"])!
+    wait_bg_idle(c2, "aof_rewrite_in_progress")
+    c2.close()
+    srv2.stop()
+
+    srv3 := h.start_server(make_persist_cfg(port, dir, true, FsyncPolicy.Always, none))!
+    defer srv3.stop()
+    c3 := srv3.connect()!
+    defer c3.close()
+    assert_eq(h.req_str(c3, ["HGET", "sess", "aof_keep"])!, "updated")
+    t_res3 := c3.send_str(["HPTTL", "sess", "FIELDS", "4", "plain", "snap_exp", "snap_persist", "aof_exp"])!
+    match t_res3:
+        Frame.Array(xs) =>
+            assert_eq(xs[0], Frame.Integer(-1))
+            match xs[1]:
+                Frame.Integer(n) => assert(n > 50000)
+                _ => assert(false)
+            assert_eq(xs[2], Frame.Integer(-1))
+            match xs[3]:
+                Frame.Integer(n) => assert(n > 20000)
+                _ => assert(false)
+        _ => assert(false)

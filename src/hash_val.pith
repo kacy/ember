@@ -14,7 +14,13 @@ import glob as glob
 import resp as resp
 import std.bytes as bytes
 import std.rand as rand
+import std.time as time
 from std.bytes import ByteBuffer
+
+# Monotonic clock in milliseconds (>= 1 so 0 always means no field expiry).
+fn now_mono_ms() -> Int:
+    ms := time.mono_millis()
+    return if ms < 1: 1 else: ms
 
 # Maximum field count kept in compact packed encoding before promoting to `HashValue`.
 pub HASH_COMPACT_MAX_FIELDS := 32
@@ -377,62 +383,269 @@ fn sample_list(keys: List[Bytes], count: Int) -> List[Bytes]:
     return out
 
 # Promoted Redis Hash data structure backed by a single `Map[Bytes, Bytes]`.
+# Per-field deadlines live in an optional sidecar map (`expiries`) allocated
+# only when field TTLs (`HEXPIRE*` / `HSETEX`) are used on this key.
 pub struct HashValue:
     fields: Map[Bytes, Bytes]
+    mut expiries: Map[Bytes, Int]?
     mut payload_bytes: Int
 
 # Create a new empty promoted `HashValue`.
 pub fn new_hash() -> HashValue:
-    return HashValue(fields: {}, payload_bytes: 0)
+    return HashValue(fields: {}, expiries: none, payload_bytes: 0)
 
 impl HashValue:
-    # Number of fields in the hash.
+    # True when at least one field in this hash currently tracks a TTL.
+    pub fn has_expiries() -> Bool:
+        return self.expiries != none
+
+    # Remove `field` if its deadline has passed at monotonic `now`. Returns true if purged.
+    pub fn purge_field_if_expired(field: Bytes, now: Int) -> Bool:
+        if let exp = self.expiries:
+            if let dl = exp.get(field):
+                if now >= dl:
+                    exp.remove(field)
+                    if exp.is_empty():
+                        self.expiries = none
+                    if let old = self.fields.pop(field):
+                        self.payload_bytes -= field.len() + old.len()
+                    return true
+        return false
+
+    # Purge every expired field in this hash at monotonic `now`. Returns count removed.
+    pub fn purge_all_expired(now: Int) -> Int:
+        if let exp = self.expiries:
+            mut dead: List[Bytes] := []
+            for f, dl in exp:
+                if now >= dl:
+                    dead.push(f)
+            for f in dead:
+                exp.remove(f)
+                if let old = self.fields.pop(f):
+                    self.payload_bytes -= f.len() + old.len()
+            if exp.is_empty():
+                self.expiries = none
+            return dead.len()
+        return 0
+
+    # Sample up to `max_samples` expiring fields and purge any past `now` (active expiry).
+    pub fn expire_sample(now: Int, max_samples: Int) -> Int:
+        if let exp = self.expiries:
+            mut removed := 0
+            for _ in 0..max_samples:
+                if exp.is_empty():
+                    break
+                if let f = exp.random_key():
+                    if let dl = exp.get(f):
+                        if now >= dl:
+                            exp.remove(f)
+                            if let old = self.fields.pop(f):
+                                self.payload_bytes -= f.len() + old.len()
+                            removed += 1
+            if exp.is_empty():
+                self.expiries = none
+            return removed
+        return 0
+
+    # Number of live fields in the hash.
     pub fn len() -> Int:
+        if self.expiries != none:
+            self.purge_all_expired(now_mono_ms())
         return self.fields.len()
 
-    # True when the hash has zero fields.
+    # True when every field in this hash has expired without mutating `self`.
+    # O(1) whenever no field has a TTL or at least one field has no TTL.
+    pub fn all_fields_expired(now: Int) -> Bool:
+        if self.fields.is_empty():
+            return true
+        if let exp = self.expiries:
+            if exp.len() < self.fields.len():
+                return false
+            for _, dl in exp:
+                if now < dl:
+                    return false
+            return true
+        return false
+
+    # True when every field in this hash has expired, purging expired fields if so.
+    pub fn is_all_expired(now: Int) -> Bool:
+        if not self.all_fields_expired(now):
+            return false
+        if self.expiries != none:
+            self.purge_all_expired(now)
+        return true
+
+    # True when the hash has zero live fields.
     pub fn is_empty() -> Bool:
+        if self.expiries != none:
+            self.purge_all_expired(now_mono_ms())
         return self.fields.len() == 0
 
     # Estimated total memory usage in bytes.
     pub fn memory_usage() -> Int:
-        return HASH_BASE_OVERHEAD + self.payload_bytes + self.fields.len() * HASH_FIELD_OVERHEAD
+        exp_mem := if let exp = self.expiries: 128 + exp.len() * 64 else: 0
+        return HASH_BASE_OVERHEAD + self.payload_bytes + self.fields.len() * HASH_FIELD_OVERHEAD + exp_mem
 
-    # Set `field` to `val`. Returns `true` if `field` was newly added, `false` if updated.
+    fn clear_field_expiry(field: Bytes):
+        if let exp = self.expiries:
+            exp.remove(field)
+            if exp.is_empty():
+                self.expiries = none
+
+    # Set `field` to `val`, clearing any existing field TTL (`HSET`).
+    # Returns `true` if `field` was newly added (or previously expired), `false` if updated.
     pub fn set(field: Bytes, val: Bytes) -> Bool:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now_mono_ms())
+            self.clear_field_expiry(field)
         if let old = self.fields.replace(field, val):
             self.payload_bytes = self.payload_bytes - old.len() + val.len()
             return false
         self.payload_bytes += field.len() + val.len()
         return true
 
-    # Set `field` only if absent (`HSETNX`). Returns true if added.
+    # Set `field` to `val` while preserving any remaining live field TTL (`HSETEX KEEPTTL` / `HINCRBY`).
+    pub fn set_keep_ttl(field: Bytes, val: Bytes) -> Bool:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now_mono_ms())
+        if let old = self.fields.replace(field, val):
+            self.payload_bytes = self.payload_bytes - old.len() + val.len()
+            return false
+        self.payload_bytes += field.len() + val.len()
+        return true
+
+    # Set `field` only if absent or expired (`HSETNX`). Returns true if added.
     pub fn set_nx(field: Bytes, val: Bytes) -> Bool:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now_mono_ms())
         if self.fields.contains_key(field):
             return false
         return self.set(field, val)
 
-    # Retrieve the value stored at `field`, or `none`.
+    # Retrieve the live value stored at `field`, or `none`.
     pub fn get(field: Bytes) -> Bytes?:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now_mono_ms())
         return self.fields.get(field)
 
-    # Lookup for wire span `fbuf[fs..fe]`, returning the stored value or `none`.
+    # Lookup for wire span `fbuf[fs..fe]`, returning the live stored value or `none`.
     pub fn get_range(fbuf: Bytes, fs: Int, fe: Int) -> Bytes?:
-        return self.fields.get(fbuf.slice(fs, fe))
+        return self.get(fbuf.slice(fs, fe))
 
-    # Return true if `field` exists in the hash.
+    # Return true if `field` exists and is live in the hash.
     pub fn exists(field: Bytes) -> Bool:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now_mono_ms())
         return self.fields.contains_key(field)
 
-    # Remove `field`. Returns true if it existed.
+    # Remove `field`. Returns true if it existed and was live.
     pub fn remove(field: Bytes) -> Bool:
+        if self.expiries != none:
+            if self.purge_field_if_expired(field, now_mono_ms()):
+                return false
+            self.clear_field_expiry(field)
         if let old = self.fields.pop(field):
             self.payload_bytes -= field.len() + old.len()
             return true
         return false
 
-    # Increment integer field by `delta` with overflow checking.
+    # Apply a conditional monotonic expiration deadline to `field` (`HEXPIRE*`).
+    # `cond_code`: 0=Always, 1=Nx, 2=Xx, 3=Gt, 4=Lt, 5=XxLt.
+    # Returns: -2 missing, 0 condition not met, 1 expiry set, 2 deleted immediately.
+    pub fn set_field_expiry(field: Bytes, deadline_ms: Int, delete_now: Bool, cond_code: Int, now: Int) -> Int:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now)
+        if not self.fields.contains_key(field):
+            return -2
+        mut cur_dl := 0
+        if let exp = self.expiries:
+            cur_dl = exp.get(field).unwrap_or(0)
+        if cond_code == 1 and cur_dl != 0:
+            return 0
+        if cond_code == 2 and cur_dl == 0:
+            return 0
+        if cond_code == 3 and (cur_dl == 0 or delete_now or deadline_ms <= cur_dl):
+            return 0
+        if cond_code == 4 and cur_dl != 0 and not delete_now and deadline_ms >= cur_dl:
+            return 0
+        if cond_code == 5 and (cur_dl == 0 or (not delete_now and deadline_ms >= cur_dl)):
+            return 0
+        if delete_now or deadline_ms <= now:
+            self.clear_field_expiry(field)
+            if let old = self.fields.pop(field):
+                self.payload_bytes -= field.len() + old.len()
+            return 2
+        if let exp = self.expiries:
+            exp[field] = deadline_ms
+        else:
+            mut m: Map[Bytes, Int] := {}
+            m[field] = deadline_ms
+            self.expiries = m
+        return 1
+
+    # Remaining field TTL in milliseconds (`-2` missing, `-1` no field TTL, `>= 0` ms).
+    pub fn field_pttl(field: Bytes, now: Int) -> Int:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now)
+        if not self.fields.contains_key(field):
+            return -2
+        if let exp = self.expiries:
+            if let dl = exp.get(field):
+                rem := dl - now
+                return if rem < 0: 0 else: rem
+        return -1
+
+    # Remove field TTL (`HPERSIST`). Returns `-2` missing, `-1` no TTL, `1` persisted.
+    pub fn persist_field(field: Bytes, now: Int) -> Int:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now)
+        if not self.fields.contains_key(field):
+            return -2
+        if let exp = self.expiries:
+            if exp.pop(field) != none:
+                if exp.is_empty():
+                    self.expiries = none
+                return 1
+        return -1
+
+    # Set a raw monotonic deadline on an existing field without immediate expiry deletion
+    # (used only when restoring a snapshot before AOF replay with `keep_expired = true`).
+    pub fn set_field_deadline_raw(field: Bytes, deadline_ms: Int):
+        if not self.fields.contains_key(field):
+            return
+        if let exp = self.expiries:
+            exp[field] = deadline_ms
+        else:
+            mut m: Map[Bytes, Int] := {}
+            m[field] = deadline_ms
+            self.expiries = m
+
+    # Export live `(fields, vals, unix_exp_ms)` triples (`0` = no field expiry) for snapshots
+    # without mutating `self` so keyspace memory accounting stays unchanged.
+    pub fn export_with_expiries(now: Int, wall_ms: Int) -> (List[Bytes], List[Bytes], List[Int]):
+        mut fs: List[Bytes] := []
+        mut vs: List[Bytes] := []
+        mut exps: List[Int] := []
+        for k, v in self.fields:
+            mut unix_exp := 0
+            mut expired := false
+            if let exp = self.expiries:
+                if let dl = exp.get(k):
+                    rem := dl - now
+                    if rem <= 0:
+                        expired = true
+                    else:
+                        unix_exp = wall_ms + rem
+            if not expired:
+                fs.push(k)
+                vs.push(v)
+                exps.push(unix_exp)
+        return (fs, vs, exps)
+
+    # Increment integer field by `delta` with overflow checking (preserves live field TTL).
     pub fn incr_by(field: Bytes, delta: Int) -> Int!:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now_mono_ms())
         mut cur := 0
         if let raw = self.fields.get(field):
             cur = resp.parse_i64_bytes(raw, 0, raw.len()) catch:
@@ -442,11 +655,13 @@ impl HashValue:
         if delta < 0 and cur < (-9223372036854775807 - 1) - delta:
             fail "ERR increment or decrement would overflow"
         next_val := cur + delta
-        self.set(field, bytes.from_string_utf8(next_val.to_string()))
+        self.set_keep_ttl(field, bytes.from_string_utf8(next_val.to_string()))
         return next_val
 
-    # Increment floating-point field by `delta`, rejecting NaN/Infinity.
+    # Increment floating-point field by `delta`, rejecting NaN/Infinity (preserves live field TTL).
     pub fn incr_by_float(field: Bytes, delta: Float) -> String!:
+        if self.expiries != none:
+            self.purge_field_if_expired(field, now_mono_ms())
         mut cur := 0.0
         if let raw = self.fields.get(field):
             text := bytes.to_string_utf8(raw) catch:
@@ -459,22 +674,28 @@ impl HashValue:
         if not is_finite(next_val):
             fail "ERR increment would produce NaN or Infinity"
         formatted := format_float(next_val)
-        self.set(field, bytes.from_string_utf8(formatted))
+        self.set_keep_ttl(field, bytes.from_string_utf8(formatted))
         return formatted
 
-    # Return all field names.
+    # Return all live field names.
     pub fn all_keys() -> List[Bytes]:
+        if self.expiries != none:
+            self.purge_all_expired(now_mono_ms())
         return self.fields.keys()
 
-    # Return all field values.
+    # Return all live field values.
     pub fn all_vals() -> List[Bytes]:
+        if self.expiries != none:
+            self.purge_all_expired(now_mono_ms())
         mut out: List[Bytes] := []
         for _, v in self.fields:
             out.push(v)
         return out
 
-    # Return interleaved `[field, value, ...]` pairs.
+    # Return interleaved `[field, value, ...]` pairs for all live fields.
     pub fn all_pairs() -> List[Bytes]:
+        if self.expiries != none:
+            self.purge_all_expired(now_mono_ms())
         mut out: List[Bytes] := []
         for k, v in self.fields:
             out.push(k)
@@ -483,6 +704,8 @@ impl HashValue:
 
     # Cursor-based HSCAN returning `(next_cursor, [field, val, ...])` via O(count) Swiss-table scan.
     pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+        if self.expiries != none:
+            self.purge_all_expired(now_mono_ms())
         target := if count <= 0: 10 else: count
         mut cur := if cursor < 0: 0 else: cursor
         mut out: List[Bytes] := []
@@ -503,8 +726,10 @@ impl HashValue:
                 break
         return (cur, out)
 
-    # Return random fields (count > 0 distinct, count < 0 with replacement) via O(count) Swiss-table sampling.
+    # Return random live fields (`count > 0` distinct, `count < 0` with replacement).
     pub fn rand_fields(count: Int) -> List[Bytes]:
+        if self.expiries != none:
+            self.purge_all_expired(now_mono_ms())
         if self.fields.is_empty() or count == 0:
             return []
         if count == 1:
@@ -520,11 +745,21 @@ impl HashValue:
                 out.push(k)
         return out
 
-    # Deep-copy this hash (for COPY command).
+    # Deep-copy this hash including live field TTLs (for COPY / RENAME).
     pub fn clone() -> HashValue:
+        now := now_mono_ms()
+        if self.expiries != none:
+            self.purge_all_expired(now)
         copy := new_hash()
         for k, v in self.fields:
             copy.set(k, v)
+        if let exp = self.expiries:
+            mut exp_copy: Map[Bytes, Int] := {}
+            for k, dl in exp:
+                if dl > now:
+                    exp_copy[k] = dl
+            if not exp_copy.is_empty():
+                copy.expiries = exp_copy
         return copy
 
 test "packed hash supports upsert, overwrite, delete, scan, rand, and promotion":
@@ -582,3 +817,47 @@ test "hash supports set, get, del, incr, incr_float, scan, and rand_fields":
     assert_eq(h.rand_fields(2).len(), 2)
     assert(h.remove(f1))
     assert_eq(h.len(), 1)
+
+test "hash per-field TTL: conditions, overwrite vs incrby, lazy expiry, sampling, and clone":
+    h := new_hash()
+    f1 := bytes.from_string_utf8("f1")
+    f2 := bytes.from_string_utf8("f2")
+    f3 := bytes.from_string_utf8("f3")
+    h.set(f1, bytes.from_string_utf8("10"))
+    h.set(f2, bytes.from_string_utf8("20"))
+    now := now_mono_ms()
+
+    # Missing field returns -2; XX/GT fail with 0 on non-expiring field; NX sets with 1.
+    assert_eq(h.set_field_expiry(f3, now + 5000, false, 0, now), -2)
+    assert_eq(h.set_field_expiry(f1, now + 5000, false, 2, now), 0)
+    assert_eq(h.set_field_expiry(f1, now + 5000, false, 3, now), 0)
+    assert_eq(h.set_field_expiry(f1, now + 5000, false, 1, now), 1)
+    assert_eq(h.set_field_expiry(f1, now + 8000, false, 1, now), 0)
+    assert_eq(h.set_field_expiry(f1, now + 3000, false, 3, now), 0)
+    assert_eq(h.set_field_expiry(f1, now + 8000, false, 3, now), 1)
+    assert_eq(h.set_field_expiry(f1, now + 9000, false, 4, now), 0)
+    assert_eq(h.set_field_expiry(f1, now + 4000, false, 5, now), 1)
+    assert(h.field_pttl(f1, now) > 3000)
+
+    # HINCRBY preserves field TTL; HSET clears it.
+    assert_eq(h.incr_by(f1, 5)!, 15)
+    assert(h.field_pttl(f1, now) > 3000)
+    assert_eq(h.incr_by_float(f1, 0.5)!, "15.5")
+    assert(h.field_pttl(f1, now) > 3000)
+    h.set(f1, bytes.from_string_utf8("reset"))
+    assert_eq(h.field_pttl(f1, now), -1)
+    assert(not h.has_expiries())
+
+    # Immediate delete (code 2), clone preservation, and all_fields_expired.
+    assert_eq(h.set_field_expiry(f2, now + 1000, false, 0, now), 1)
+    c := h.clone()
+    assert(c.field_pttl(f2, now) > 0)
+    assert_eq(c.field_pttl(f1, now), -1)
+    assert_eq(h.set_field_expiry(f2, now, true, 0, now), 2)
+    assert(h.get(f2) == none)
+    assert_eq(h.set_field_expiry(f1, now + 100, false, 0, now), 1)
+    assert(not h.all_fields_expired(now + 50))
+    assert(h.all_fields_expired(now + 100))
+    assert_eq(h.expire_sample(now + 100, 10), 1)
+    assert(h.is_empty())
+    assert(not h.has_expiries())

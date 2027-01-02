@@ -17,7 +17,7 @@ import std.hash as hash
 import std.os.path as path
 import std.time as time
 
-# Command category bitmask flags (18 categories).
+# Command category bitmask flags (19 categories).
 pub CAT_ADMIN := 1
 pub CAT_CLUSTER := 2
 pub CAT_CONNECTION := 4
@@ -36,9 +36,10 @@ pub CAT_SORTEDSET := 16384
 pub CAT_STRING := 32768
 pub CAT_TRANSACTION := 65536
 pub CAT_WRITE := 131072
+pub CAT_GEO := 262144
 
-# Union of all 18 command categories.
-pub ALL_CATEGORIES := 262143
+# Union of all 19 command categories.
+pub ALL_CATEGORIES := 524287
 
 # Maximum entries kept in `ACL LOG`.
 ACL_LOG_MAX_ENTRIES := 128
@@ -59,6 +60,8 @@ pub fn category_from_name(name: String) -> Int:
         return CAT_DANGEROUS
     if low == "fast":
         return CAT_FAST
+    if low == "geo":
+        return CAT_GEO
     if low == "hash":
         return CAT_HASH
     if low == "hyperloglog":
@@ -87,10 +90,10 @@ pub fn category_from_name(name: String) -> Int:
         return CAT_WRITE
     return 0
 
-# Return all 18 sorted ACL category names (for `ACL CAT`).
+# Return all 19 sorted ACL category names (for `ACL CAT`).
 pub fn all_category_names() -> List[String]:
     return [
-        "admin", "cluster", "connection", "dangerous", "fast", "hash",
+        "admin", "cluster", "connection", "dangerous", "fast", "geo", "hash",
         "hyperloglog", "keyspace", "list", "pubsub", "read", "server",
         "set", "slow", "sortedset", "string", "transaction", "write"
     ]

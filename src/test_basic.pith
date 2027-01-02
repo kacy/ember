@@ -432,3 +432,50 @@ test "HELLO 2/3 handshake, SET IFEQ/IFNE, DELEX, conditional EXPIRE NX/XX/GT/LT,
     assert_eq(h.req_int(c, ["SADD", "sr:k", "m1"])!, 1)
     h.assert_err(c, ["SRANDMEMBER", "sr:k", "-9223372036854775808"])!
     h.assert_err(c, ["SRANDMEMBER", "sr:k", "-1000000000"])!
+
+test "Tier 1 handshake, aliases, and TTL parity: CLIENT SETINFO/INFO, SELECT, RESET, SETNX, SUBSTR, EXPIRETIME, OBJECT REFCOUNT, COMMAND LIST":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # CLIENT SETINFO + CLIENT INFO + SELECT 0/1 + CONFIG REWRITE + COMMAND COUNT/LIST.
+    h.assert_ok(c, ["CLIENT", "SETINFO", "LIB-NAME", "redis-py"])!
+    h.assert_ok(c, ["CLIENT", "SETINFO", "LIB-VER", "5.2.0"])!
+    h.assert_err(c, ["CLIENT", "SETINFO", "LIB-NAME", "bad name"])!
+    h.assert_err(c, ["CLIENT", "SETINFO", "UNKNOWN", "x"])!
+    cinfo := h.req_str(c, ["CLIENT", "INFO"])!
+    assert(cinfo.contains("lib-name=redis-py") and cinfo.contains("lib-ver=5.2.0"))
+    h.assert_ok(c, ["SELECT", "0"])!
+    h.assert_err(c, ["SELECT", "1"])!
+    h.assert_err(c, ["SELECT", "-1"])!
+    h.assert_ok(c, ["CONFIG", "REWRITE"])!
+    cmd_count := h.req_int(c, ["COMMAND", "COUNT"])!
+    cmd_list := h.req_str_list(c, ["COMMAND", "LIST"])!
+    assert_eq(cmd_count, cmd_list.len())
+    assert(cmd_count >= 200)
+
+    # RESET restores RESP2, clears client name/info, and aborts active MULTI.
+    h.req_str_list(c, ["HELLO", "3", "SETNAME", "pool-conn"])!
+    h.assert_ok(c, ["MULTI"])!
+    assert_eq(h.req_str(c, ["SET", "aborted:k", "1"])!, "QUEUED")
+    assert_eq(h.req_str(c, ["RESET"])!, "RESET")
+    h.assert_null(c, ["GET", "aborted:k"])!
+    h.assert_null(c, ["CLIENT", "GETNAME"])!
+    cinfo2 := h.req_str(c, ["CLIENT", "INFO"])!
+    assert(cinfo2.contains("lib-name= ") and cinfo2.contains("lib-ver="))
+
+    # SETNX, SUBSTR, EXPIRETIME, PEXPIRETIME, OBJECT REFCOUNT.
+    assert_eq(h.req_int(c, ["SETNX", "nx:k", "hello world"])!, 1)
+    assert_eq(h.req_int(c, ["SETNX", "nx:k", "other"])!, 0)
+    assert_eq(h.req_str(c, ["SUBSTR", "nx:k", "0", "4"])!, "hello")
+    assert_eq(h.req_int(c, ["OBJECT", "REFCOUNT", "nx:k"])!, 1)
+    h.assert_null(c, ["OBJECT", "REFCOUNT", "missing:k"])!
+    assert_eq(h.req_int(c, ["EXPIRETIME", "missing:k"])!, -2)
+    assert_eq(h.req_int(c, ["EXPIRETIME", "nx:k"])!, -1)
+    assert_eq(h.req_int(c, ["PEXPIRETIME", "nx:k"])!, -1)
+    assert_eq(h.req_int(c, ["EXPIRE", "nx:k", "120"])!, 1)
+    et := h.req_int(c, ["EXPIRETIME", "nx:k"])!
+    pet := h.req_int(c, ["PEXPIRETIME", "nx:k"])!
+    assert(et > 1700000000)
+    assert(pet >= et * 1000 and pet <= (et + 2) * 1000)
