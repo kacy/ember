@@ -724,7 +724,7 @@ fn handle_vadd(ctx: ServerContext, raw: Bytes) -> (Int, Bytes)!GrpcError:
         else:
             r.skip(tag.wire) catch err:
                 fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-    fr := exec_frame(ctx, Command.VAdd(key, elem, vec_vals, metric, quant, conn, ef_add))!
+    fr := exec_frame(ctx, Command.VAdd(key, elem, vec_vals, metric, quant, conn, ef_add, none))!
     return (PR_BOOL, enc_bool_resp(frame_as_int(fr)! != 0))
 
 fn handle_vadd_batch(ctx: ServerContext, raw: Bytes) -> (Int, Bytes)!GrpcError:
@@ -802,7 +802,7 @@ fn handle_vsim(ctx: ServerContext, raw: Bytes) -> (Int, Bytes)!GrpcError:
         else:
             r.skip(tag.wire) catch err:
                 fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-    fr := exec_frame(ctx, Command.VSim(key, query, count, ef_search, true))!
+    fr := exec_frame(ctx, Command.VSim(key, query, count, ef_search, true, none))!
     flat := frame_as_bytes_list(fr)!
     mut hits: List[VectorHit] := []
     mut i := 0

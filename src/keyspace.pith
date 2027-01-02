@@ -24,6 +24,7 @@ import std.bytes as bytes
 import std.collections as collections
 import std.time as time
 import vector as vec
+import vector_filter as vf
 import zset as zs
 from bitmap import BitOpKind
 from command import SetCondition, SetExpire
@@ -35,6 +36,7 @@ from set_val import SetValue
 from slab import SlabSlice, ValueSlab
 from std.bytes import ByteBuffer
 from vector import VectorHit, VectorInfo, VectorSet
+from vector_filter import FilterProgram
 from zset import ScoreBound, ScoredMember, SortedSet, ZAddFlags
 
 # Sentinel meaning a key has no expiration deadline.
@@ -2701,6 +2703,47 @@ impl Keyspace:
     # Vector Similarity Search (`VADD`, `VADD_BATCH`, `VSIM`, ...)
     # ===============================================================
 
+    # Add or update one vector element in `key` with optional JSON attributes (`VADD`).
+    # Returns `true` if newly added.
+    pub fn vadd_attrs(
+        key: Bytes,
+        elem: Bytes,
+        v: List[Float],
+        metric: Int,
+        quant: Int,
+        connectivity: Int,
+        expansion_add: Int,
+        attrs_raw: Bytes?
+    ) -> Bool!:
+        if v.is_empty() or v.len() > vec.MAX_VECTOR_DIMS:
+            fail "ERR invalid vector dimensionality: {v.len()}"
+        bpd := vec.quantization_bytes_per_dim(quant)
+        if let entry = self.live_complex_entry(key)!:
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) =>
+                        old_mem := vs.memory_usage()
+                        est_add := 128 + elem.len() + v.len() * bpd
+                        if not self.enforce_memory(key, est_add):
+                            fail OOM_ERR
+                        added := vs.add_with_attrs(elem, v, attrs_raw)!
+                        self.adjust_used(old_mem, vs.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = self.lru_now()
+                        return added
+                    _ => fail WRONGTYPE_ERR
+        needed := entry_mem(key.len(), vec.VECTOR_BASE_OVERHEAD + 128 + elem.len() + v.len() * bpd)
+        if not self.enforce_memory(key, needed):
+            fail OOM_ERR
+        vs := vec.new_vector_set(v.len(), metric, quant, connectivity, expansion_add)
+        added := vs.add_with_attrs(elem, v, attrs_raw)!
+        access := if self.track_lru: self.lru_now() else: 0
+        self.entries[key] = make_col_entry(ValueKind.Vector, Collection.Vector(vs), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), vs.memory_usage()))
+        return added
+
     # Add or update one vector element in `key` (`VADD`). Returns `true` if newly added.
     pub fn vadd(
         key: Bytes,
@@ -2711,33 +2754,7 @@ impl Keyspace:
         connectivity: Int,
         expansion_add: Int
     ) -> Bool!:
-        if v.is_empty() or v.len() > vec.MAX_VECTOR_DIMS:
-            fail "ERR invalid vector dimensionality: {v.len()}"
-        if let entry = self.live_complex_entry(key)!:
-            if entry.kind != ValueKind.Vector:
-                fail WRONGTYPE_ERR
-            if let col = entry.collection:
-                match col:
-                    Collection.Vector(vs) =>
-                        old_mem := vs.memory_usage()
-                        est_add := 96 + elem.len() + v.len() * 4
-                        if not self.enforce_memory(key, est_add):
-                            fail OOM_ERR
-                        added := vs.add(elem, v)!
-                        self.adjust_used(old_mem, vs.memory_usage())
-                        if self.track_lru:
-                            entry.last_access_sec = self.lru_now()
-                        return added
-                    _ => fail WRONGTYPE_ERR
-        needed := entry_mem(key.len(), vec.VECTOR_BASE_OVERHEAD + 96 + elem.len() + v.len() * 4)
-        if not self.enforce_memory(key, needed):
-            fail OOM_ERR
-        vs := vec.new_vector_set(v.len(), metric, quant, connectivity, expansion_add)
-        added := vs.add(elem, v)!
-        access := if self.track_lru: self.lru_now() else: 0
-        self.entries[key] = make_col_entry(ValueKind.Vector, Collection.Vector(vs), NO_EXPIRY, access)
-        self.add_used(entry_mem(key.len(), vs.memory_usage()))
-        return added
+        return self.vadd_attrs(key, elem, v, metric, quant, connectivity, expansion_add, none)!
 
     # Add or update a batch of vectors in `key` (`VADD_BATCH`). Returns newly added count.
     pub fn vadd_batch(
@@ -2757,8 +2774,14 @@ impl Keyspace:
                 added += 1
         return added
 
-    # Search `key` for up to `count` nearest neighbors (`VSIM`).
-    pub fn vsim(key: Bytes, query: List[Float], count: Int, ef_search: Int) -> List[VectorHit]!:
+    # Search `key` for up to `count` nearest neighbors matching optional `filter_prog` (`VSIM`).
+    pub fn vsim_filtered(
+        key: Bytes,
+        query: List[Float],
+        count: Int,
+        ef_search: Int,
+        filter_prog: FilterProgram?
+    ) -> List[VectorHit]!:
         if let entry = self.live_complex_entry(key)!:
             if entry.kind != ValueKind.Vector:
                 fail WRONGTYPE_ERR
@@ -2766,9 +2789,43 @@ impl Keyspace:
                 entry.last_access_sec = self.lru_now()
             if let col = entry.collection:
                 match col:
-                    Collection.Vector(vs) => return vs.search(query, count, ef_search)!
+                    Collection.Vector(vs) => return vs.search_filtered(query, count, ef_search, filter_prog)!
                     _ => fail WRONGTYPE_ERR
         return []
+
+    # Search `key` for up to `count` nearest neighbors (`VSIM`).
+    pub fn vsim(key: Bytes, query: List[Float], count: Int, ef_search: Int) -> List[VectorHit]!:
+        return self.vsim_filtered(key, query, count, ef_search, none)!
+
+    # Set or clear JSON attributes on an existing vector element (`VSETATTR`).
+    pub fn vsetattr(key: Bytes, elem: Bytes, raw_json: Bytes) -> Bool!:
+        if let entry = self.live_complex_entry(key)!:
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) =>
+                        old_mem := vs.memory_usage()
+                        if raw_json.len() > 0 and not self.enforce_memory(key, 64 + raw_json.len()):
+                            fail OOM_ERR
+                        ok := vs.set_attrs(elem, raw_json)!
+                        self.adjust_used(old_mem, vs.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = self.lru_now()
+                        return ok
+                    _ => fail WRONGTYPE_ERR
+        return false
+
+    # Return raw JSON attributes for `elem` in vector set `key` (`VGETATTR`), or `none`.
+    pub fn vgetattr(key: Bytes, elem: Bytes) -> Bytes?!:
+        if let entry = self.live_complex_entry(key)!:
+            if entry.kind != ValueKind.Vector:
+                fail WRONGTYPE_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.Vector(vs) => return vs.get_attrs(elem)
+                    _ => fail WRONGTYPE_ERR
+        return none
 
     # Remove `elem` from vector set `key` (`VREM`), auto-deleting the key if empty.
     pub fn vrem(key: Bytes, elem: Bytes) -> Bool!:
@@ -3495,6 +3552,8 @@ impl Keyspace:
                         Collection.Vector(vs) =>
                             if vs.is_empty():
                                 return none
+                            if vs.has_any_attrs():
+                                return SnapValue.VectorAttrs(vs.metric, vs.quantization, vs.connectivity, vs.expansion_add, vs.dim, vs.all_entries_with_attrs())
                             return SnapValue.Vector(vs.metric, vs.quantization, vs.connectivity, vs.expansion_add, vs.dim, vs.all_entries())
                         _ => return none
             ValueKind.Proto =>
@@ -3606,6 +3665,10 @@ impl Keyspace:
                 for pair in elems:
                     (el, v) := pair
                     self.vadd(entry.key, el, v, metric, quant, conn, ef_add) catch false
+            SnapValue.VectorAttrs(metric, quant, conn, ef_add, _, elems) =>
+                for triple in elems:
+                    (el, v, a_opt) := triple
+                    self.vadd_attrs(entry.key, el, v, metric, quant, conn, ef_add, a_opt) catch false
         if deadline != NO_EXPIRY:
             if self.slab.contains(entry.key):
                 self.slab.set_expiry_flag(entry.key, true)
@@ -3714,6 +3777,8 @@ impl Keyspace:
                 self.vadd(key, elem, v, metric, quant, conn, ef_add) catch false
             AofRecord.VRem(key, elem) =>
                 self.vrem(key, elem) catch false
+            AofRecord.VSetAttr(key, elem, attrs) =>
+                self.vsetattr(key, elem, attrs) catch false
             AofRecord.ProtoSet(key, tname, data, exp_ms) =>
                 exp := if exp_ms > 0: SetExpire.Px(exp_ms) else: SetExpire.None
                 self.proto_set(key, tname, data, exp, SetCondition.Always) catch SetOutcome.OutOfMemory

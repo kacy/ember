@@ -25,6 +25,7 @@ import std.fs as fs
 import std.rand as rand
 import std.time as time
 import vector as vec
+import vector_filter as vf
 import zset as zs
 from bitmap import BitOpKind
 from blocking import BlockingBroker, WatchTracker
@@ -37,10 +38,11 @@ from proto_store import ProtoFieldVal, SchemaRegistry
 from std.bytes import ByteBuffer
 from std.io import FileStream
 from vector import VectorHit, VectorInfo
+from vector_filter import FilterProgram
 from zset import ScoredMember
 
 # Total number of top-level commands registered in `COMMAND_TABLE`.
-pub COMMAND_COUNT := 183
+pub COMMAND_COUNT := 186
 
 # Returned by `PROTO.*` commands when `--protobuf` was not passed at startup.
 PROTO_DISABLED_ERR := "ERR protobuf support is not enabled (start with --protobuf)"
@@ -118,6 +120,31 @@ pub struct Engine:
         mut rewrite_in_progress: Bool
         mut last_bgsave_ok: Bool
         mut last_rewrite_ok: Bool
+
+fn search_shard_vectors(
+    shard: Shard,
+    keys: List[Bytes],
+    query: List[Float],
+    count: Int,
+    ef_search: Int,
+    filter_expr: String?
+) -> List[VectorHit]!:
+    mut prog: FilterProgram? := none
+    if let fstr = filter_expr:
+        prog = vf.parse_filter(fstr)!
+    mut out: List[VectorHit] := []
+    locked shard.mu:
+        for k in keys:
+            part := shard.store.vsim_filtered(k, query, count, ef_search, prog)!
+            out.extend(part)
+    return out
+
+fn write_vsim_hits(hits: List[VectorHit], with_scores: Bool, out: ByteBuffer):
+    resp.write_array_header(out, if with_scores: hits.len() * 2 else: hits.len())
+    for h in hits:
+        resp.write_bulk(out, h.element)
+        if with_scores:
+            resp.write_bulk_str(out, hv.format_float(h.distance))
 
 fn drain_shard_pending(shard: Shard) -> (Bytes, Int):
     locked shard.mu:
@@ -1891,16 +1918,30 @@ impl Engine:
         else:
             resp.write_ok(out)
 
-    fn exec_vadd(key: Bytes, elem: Bytes, v: List[Float], metric: Int, quant: Int, conn: Int, ef_add: Int, out: ByteBuffer):
+    fn exec_vadd(
+        key: Bytes,
+        elem: Bytes,
+        v: List[Float],
+        metric: Int,
+        quant: Int,
+        conn: Int,
+        ef_add: Int,
+        attrs_raw: Bytes?,
+        out: ByteBuffer
+    ):
         shard := self.shard_for(key)
         mut res: Bool! := false
         mut pending_len := 0
         locked shard.mu:
-            res = shard.store.vadd(key, elem, v, metric, quant, conn, ef_add)
+            res = shard.store.vadd_attrs(key, elem, v, metric, quant, conn, ef_add, attrs_raw)
             if res.is_ok and shard.log.active:
                 pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
                     AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
                 )
+                if let ar = attrs_raw:
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                        AofRecord.VSetAttr(key, elem, ar)
+                    )
         if res.is_ok and self.has_write_hooks():
             self.notify_write(shard, pending_len)
         write_bool_int_result(out, res)
@@ -1929,20 +1970,110 @@ impl Engine:
             self.notify_write(shard, pending_len)
         write_int_result(out, res)
 
-    fn exec_vsim(key: Bytes, query: List[Float], count: Int, ef_search: Int, with_scores: Bool, out: ByteBuffer):
+    fn exec_vsim(
+        key: Bytes,
+        query: List[Float],
+        count: Int,
+        ef_search: Int,
+        with_scores: Bool,
+        filter_expr: String?,
+        out: ByteBuffer
+    ):
+        mut prog: FilterProgram? := none
+        if let fstr = filter_expr:
+            p := vf.parse_filter(fstr) catch err:
+                resp.write_error(out, err)
+                return
+            prog = p
         shard := self.shard_for(key)
         mut res: List[VectorHit]! := []
         locked shard.mu:
-            res = shard.store.vsim(key, query, count, ef_search)
+            res = shard.store.vsim_filtered(key, query, count, ef_search, prog)
         if res.is_err:
             resp.write_error(out, res.err)
             return
-        hits := res.ok
-        resp.write_array_header(out, if with_scores: hits.len() * 2 else: hits.len())
-        for h in hits:
-            resp.write_bulk(out, h.element)
-            if with_scores:
-                resp.write_bulk_str(out, hv.format_float(h.distance))
+        write_vsim_hits(res.ok, with_scores, out)
+
+    # Parallel scatter-gather vector similarity search across multiple vector keys.
+    # Groups keys by owning shard, spawns one green task per shard concurrently,
+    # and merges partial top-`count` results into a single globally sorted reply.
+    fn exec_vsim_multi(
+        keys: List[Bytes],
+        query: List[Float],
+        count: Int,
+        ef_search: Int,
+        with_scores: Bool,
+        filter_expr: String?,
+        out: ByteBuffer
+    ):
+        if let fstr = filter_expr:
+            chk := vf.parse_filter(fstr)
+            if chk.is_err:
+                resp.write_error(out, chk.err)
+                return
+        if count <= 0 or keys.is_empty():
+            resp.write_array_header(out, 0)
+            return
+        mut by_shard: Map[Int, List[Bytes]] := {}
+        for k in keys:
+            sid := self.shard_for(k).id
+            if let bucket = by_shard.get(sid):
+                bucket.push(k)
+            else:
+                by_shard[sid] = [k]
+        if by_shard.len() == 1:
+            for sid, skeys in by_shard:
+                res := search_shard_vectors(self.shards[sid], skeys, query, count, ef_search, filter_expr)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                    return
+                write_vsim_hits(vec.merge_top_hits(res.ok, count), with_scores, out)
+                return
+        mut tasks: List[Task[List[VectorHit]!]] := []
+        for sid, skeys in by_shard:
+            sh := self.shards[sid]
+            k_copy := skeys.copy()
+            q_copy := query.copy()
+            tasks.push(spawn search_shard_vectors(sh, k_copy, q_copy, count, ef_search, filter_expr))
+        mut all_hits: List[VectorHit] := []
+        mut first_err := ""
+        for t in tasks:
+            r := await t
+            if r.is_err:
+                if first_err.is_empty():
+                    first_err = r.err
+            else:
+                all_hits.extend(r.ok)
+        if not first_err.is_empty():
+            resp.write_error(out, first_err)
+            return
+        write_vsim_hits(vec.merge_top_hits(all_hits, count), with_scores, out)
+
+    fn exec_vsetattr(key: Bytes, elem: Bytes, raw_json: Bytes, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Bool! := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.vsetattr(key, elem, raw_json)
+            if res.is_ok and res.ok and shard.log.active:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                    AofRecord.VSetAttr(key, elem, raw_json)
+                )
+        if res.is_ok and res.ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        write_bool_int_result(out, res)
+
+    fn exec_vgetattr(key: Bytes, elem: Bytes, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Bytes?! := none
+        locked shard.mu:
+            res = shard.store.vgetattr(key, elem)
+        if res.is_err:
+            resp.write_error(out, res.err)
+        elif let raw = res.ok:
+            resp.write_bulk(out, raw)
+        else:
+            resp.write_null(out)
 
     fn exec_vinfo(key: Bytes, out: ByteBuffer):
         shard := self.shard_for(key)
@@ -2981,12 +3112,18 @@ impl Engine:
                 resp.write_bulk_str(out, secs.to_string())
                 resp.write_bulk_str(out, usec.to_string())
             # Vector similarity search
-            Command.VAdd(key, elem, v, metric, quant, conn, ef_add) =>
-                self.exec_vadd(key, elem, v, metric, quant, conn, ef_add, out)
+            Command.VAdd(key, elem, v, metric, quant, conn, ef_add, attrs_raw) =>
+                self.exec_vadd(key, elem, v, metric, quant, conn, ef_add, attrs_raw, out)
             Command.VAddBatch(key, elems, vecs, metric, quant, conn, ef_add) =>
                 self.exec_vadd_batch(key, elems, vecs, metric, quant, conn, ef_add, out)
-            Command.VSim(key, query, count, ef_search, with_scores) =>
-                self.exec_vsim(key, query, count, ef_search, with_scores, out)
+            Command.VSim(key, query, count, ef_search, with_scores, filter_expr) =>
+                self.exec_vsim(key, query, count, ef_search, with_scores, filter_expr, out)
+            Command.VSimMulti(keys, query, count, ef_search, with_scores, filter_expr) =>
+                self.exec_vsim_multi(keys, query, count, ef_search, with_scores, filter_expr, out)
+            Command.VSetAttr(key, elem, raw_json) =>
+                self.exec_vsetattr(key, elem, raw_json, out)
+            Command.VGetAttr(key, elem) =>
+                self.exec_vgetattr(key, elem, out)
             Command.VRem(key, elem) =>
                 shard := self.shard_for(key)
                 mut res: Bool! := false

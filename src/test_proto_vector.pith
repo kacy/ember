@@ -312,3 +312,58 @@ test "vectors: COSINE/L2/IP, BINARY batch, HNSW >128 search, VGET/VREM/VINFO, di
     # WRONGTYPE
     h.assert_ok(c, ["SET", "notvec", "hi"])!
     assert(h.assert_err(c, ["VCARD", "notvec"])!.starts_with("WRONGTYPE"))
+
+test "vectors: real Q8/F16 quantization, SETATTR/VSETATTR/VGETATTR, FILTER, VSIM_MULTI parallel scatter-gather, and persistence":
+    dir := fs.make_temp_dir("ember-vec-m2-")!
+    defer fs.remove_tree(dir)
+    port := h.pick_free_port(48500, 52000)!
+    srv := h.start_server(make_proto_cfg(port, dir, true, false))!
+    c := srv.connect()!
+
+    # Q8 quantized index with inline JSON SETATTR + VGETATTR + VSETATTR + FILTER.
+    assert_eq(h.req_int(c, ["VADD", "vq8", "doc1", "1.0", "0.0", "0.0", "0.0", "METRIC", "COSINE", "QUANT", "Q8", "SETATTR", "\{\"cat\":\"books\",\"price\":15\}"])!, 1)
+    assert_eq(h.req_int(c, ["VADD", "vq8", "doc2", "0.98", "0.15", "0.0", "0.0", "SETATTR", "\{\"cat\":\"games\",\"price\":60\}"])!, 1)
+    assert_eq(h.req_int(c, ["VADD", "vq8", "doc3", "0.90", "0.35", "0.0", "0.0", "SETATTR", "\{\"cat\":\"books\",\"price\":40\}"])!, 1)
+    assert_eq(h.req_str(c, ["VGETATTR", "vq8", "doc1"])!, "\{\"cat\":\"books\",\"price\":15\}")
+    assert_eq(h.req_int(c, ["VSETATTR", "vq8", "doc3", "\{\"cat\":\"books\",\"price\":18\}"])!, 1)
+    assert_eq(h.req_str_list(c, ["VSIM", "vq8", "1.0", "0.0", "0.0", "0.0", "COUNT", "2", "FILTER", ".cat == \"books\" and .price <= 20"])!, ["doc1", "doc3"])
+    h.assert_err(c, ["VSIM", "vq8", "1.0", "0.0", "0.0", "0.0", "COUNT", "2", "FILTER", ".cat =="])!
+
+    # Partitioned 8-key vector set queried in parallel via VSIM_MULTI (with & without FILTER).
+    for p in 0..8:
+        k := "vpart:{p}"
+        for j in 0..4:
+            x := 1.0 - (p * 4 + j).to_float() * 0.02
+            y := (p * 4 + j).to_float() * 0.02
+            tag := if p % 2 == 0: "even" else: "odd"
+            assert_eq(h.req_int(c, [
+                "VADD", k, "e:{p}:{j}", x.to_string(), y.to_string(), "0.0", "0.0",
+                "METRIC", "COSINE", "QUANT", "Q8",
+                "SETATTR", "\{\"part\":\"{tag}\",\"p\":{p}\}"
+            ])!, 1)
+
+    m_all := h.req_str_list(c, [
+        "VSIM_MULTI", "8",
+        "vpart:0", "vpart:1", "vpart:2", "vpart:3", "vpart:4", "vpart:5", "vpart:6", "vpart:7",
+        "1.0", "0.0", "0.0", "0.0", "COUNT", "3"
+    ])!
+    assert_eq(m_all, ["e:0:0", "e:0:1", "e:0:2"])
+
+    m_odd := h.req_str_list(c, [
+        "VSIM_MULTI", "8",
+        "vpart:0", "vpart:1", "vpart:2", "vpart:3", "vpart:4", "vpart:5", "vpart:6", "vpart:7",
+        "1.0", "0.0", "0.0", "0.0", "COUNT", "2", "FILTER", ".part == \"odd\""
+    ])!
+    assert_eq(m_odd, ["e:1:0", "e:1:1"])
+
+    # Verify SAVE + restart preserves vector quantization and JSON attributes.
+    h.assert_ok(c, ["SAVE"])!
+    c.close()
+    srv.stop()
+
+    srv2 := h.start_server(make_proto_cfg(port, dir, true, false))!
+    defer srv2.stop()
+    c2 := srv2.connect()!
+    defer c2.close()
+    assert_eq(h.req_str(c2, ["VGETATTR", "vq8", "doc3"])!, "\{\"cat\":\"books\",\"price\":18\}")
+    assert_eq(h.req_str_list(c2, ["VSIM", "vq8", "1.0", "0.0", "0.0", "0.0", "COUNT", "2", "FILTER", ".cat == \"books\" and .price <= 20"])!, ["doc1", "doc3"])
