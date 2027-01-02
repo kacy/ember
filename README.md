@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="ember-logo.png" alt="ember logo" width="200">
+  <img src="assets/ember-logo.svg" alt="Ember" width="280">
 </p>
 
 <p align="center">

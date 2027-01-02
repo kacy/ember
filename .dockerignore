@@ -1,4 +1,5 @@
 .git
+assets/
 bin/
 bench/
 bench/__pycache__/
