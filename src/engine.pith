@@ -897,6 +897,32 @@ impl Engine:
         locked shard.mu:
             return shard.store.get_into(buf, ks_start, ks_end, out)
 
+    # Hot-path zero-slice unconditional SET for `buf[ks..ke]` -> `buf[vs..ve]`. Returns 0 on OK, 1 on OOM.
+    pub fn set_raw_range(buf: Bytes, ks_start: Int, ks_end: Int, vs_start: Int, vs_end: Int) -> Int:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        mut rc := 0
+        mut pending_len := -1
+        locked shard.mu:
+            rc = shard.store.set_raw_range(buf, ks_start, ks_end, vs_start, vs_end)
+            if rc == 0 and shard.log.active:
+                val := buf.slice(vs_start, vs_end)
+                if shard.log.aof_enabled:
+                    pf.stage_set_record(shard.log.aof_pending, buf, ks_start, ks_end, val, -1)
+                    if shard.log.capture_tail:
+                        pf.stage_set_record(shard.log.tail_staged, buf, ks_start, ks_end, val, -1)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_set_record(shard.log.repl_pending, buf, ks_start, ks_end, val, -1)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
+        if rc == 0 and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
+        return rc
+
     # Hot-path unconditional SET for `buf[ks..ke]`. Returns 0 on OK, 1 on OOM.
     pub fn set_raw(buf: Bytes, ks_start: Int, ks_end: Int, val: Bytes) -> Int:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)

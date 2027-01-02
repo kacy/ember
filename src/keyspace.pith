@@ -659,9 +659,9 @@ impl Keyspace:
     pub fn get_into(buf: Bytes, ks: Int, ke: Int, out: ByteBuffer) -> Int:
         slab := self.slab
         if not slab.index.is_empty():
-            if let h = slab.index.get(buf.slice(ks, ke)):
+            key := buf.slice(ks, ke)
+            if let h = slab.index.get(key):
                 if sl.handle_has_expiry(h):
-                    key := buf.slice(ks, ke)
                     if let s = self.live_slab_slice(key):
                         if s.kind != sl.SLAB_KIND_STRING:
                             return -1
@@ -675,31 +675,16 @@ impl Keyspace:
                 if sl.handle_kind(h) != sl.SLAB_KIND_STRING:
                     return -1
                 pid := sl.handle_page(h)
+                if pid == slab.active_pid:
+                    slab.seal_active()
                 voff := sl.handle_voff(h)
                 vlen := sl.handle_vlen(h)
                 resp.write_bulk_range(out, slab.pages[pid], voff, voff + vlen)
                 if self.track_lru:
                     sec12 := bit_and(self.lru_now(), 4095)
                     if sl.handle_access(h) != sec12:
-                        slab.index[buf.slice(ks, ke)] = sl.handle_with_access(h, sec12)
+                        slab.index[key] = sl.handle_with_access(h, sec12)
                 self.hits += 1
-                return 1
-        if not slab.staging_str.is_empty():
-            if let v = slab.staging_str.get(buf.slice(ks, ke)):
-                resp.write_bulk(out, v)
-                if self.track_lru:
-                    slab.touch(buf.slice(ks, ke), self.lru_now())
-                self.hits += 1
-                return 1
-        if not slab.staging_other_val.is_empty():
-            key := buf.slice(ks, ke)
-            if let s = self.live_slab_slice(key):
-                if s.kind != sl.SLAB_KIND_STRING:
-                    return -1
-                if self.track_lru:
-                    slab.touch(key, self.lru_now())
-                self.hits += 1
-                resp.write_bulk_range(out, s.buf, s.start, s.end)
                 return 1
         if not self.entries.is_empty():
             if let entry = self.entries.get(buf.slice(ks, ke)):
@@ -723,35 +708,18 @@ impl Keyspace:
         slab := self.slab
         if not slab.index.is_empty():
             if let h = slab.index.get(key):
-                if sl.handle_has_expiry(h):
+                if slab.entry_has_expiry(h):
                     dl := self.key_deadline(key)
                     if dl != NO_EXPIRY and now_ms() >= dl:
                         self.remove_slab_key(key, true)
                         self.misses += 1
                         return none
-                if sl.handle_kind(h) != sl.SLAB_KIND_STRING:
-                    fail WRONGTYPE_ERR
-                if self.track_lru:
-                    sec12 := bit_and(self.lru_now(), 4095)
-                    if sl.handle_access(h) != sec12:
-                        slab.index[key] = sl.handle_with_access(h, sec12)
-                self.hits += 1
-                voff := sl.handle_voff(h)
-                return slab.pages[sl.handle_page(h)].slice(voff, voff + sl.handle_vlen(h))
-        if not slab.staging_str.is_empty():
-            if let v = slab.staging_str.get(key):
-                if self.track_lru:
-                    slab.touch(key, self.lru_now())
-                self.hits += 1
-                return v
-        if not slab.staging_other_val.is_empty():
-            if let s = self.live_slab_slice(key):
-                if s.kind != sl.SLAB_KIND_STRING:
+                if slab.entry_kind(h) != sl.SLAB_KIND_STRING:
                     fail WRONGTYPE_ERR
                 if self.track_lru:
                     slab.touch(key, self.lru_now())
                 self.hits += 1
-                return s.buf
+                return slab.entry_bytes(h)
         if let entry = self.live_entry(key):
             if entry.kind != ValueKind.String:
                 fail WRONGTYPE_ERR
@@ -761,6 +729,49 @@ impl Keyspace:
             return entry.data
         self.misses += 1
         return none
+
+    # Hot-path zero-slice unconditional SET without expiry for `buf[ks..ke]` -> `buf[vs..ve]`.
+    # Returns 0 on OK, 1 on OOM.
+    pub fn set_raw_range(buf: Bytes, ks: Int, ke: Int, vs: Int, ve: Int) -> Int:
+        klen := ke - ks
+        vlen := ve - vs
+        if sl.can_store(klen, vlen):
+            if self.limit_bytes > 0:
+                key := buf.slice(ks, ke)
+                new_size := slab_entry_mem(klen, vlen)
+                mut old_size := 0
+                if let s = self.live_slab_slice(key):
+                    old_size = slab_entry_mem(klen, s.end - s.start)
+                elif let old_e = self.live_entry(key):
+                    old_size = entry_mem(klen, entry_payload_bytes(old_e))
+                net := if new_size > old_size: new_size - old_size else: 0
+                if not self.enforce_memory(key, net):
+                    return 1
+            mut old_ent_mem := 0
+            mut old_ent_exp := false
+            if not self.entries.is_empty():
+                if let old_e = self.entries.pop(buf.slice(ks, ke)):
+                    old_ent_mem = entry_mem(klen, entry_payload_bytes(old_e))
+                    old_ent_exp = old_e.expires_at_ms != NO_EXPIRY
+            now_s := if self.track_lru: self.lru_now() else: 0
+            rc := self.slab.put_string_range_code(buf, ks, ke, vs, ve, self.track_lru, now_s)
+            if rc >= 0:
+                self.adjust_used(bit_and(rc, 65535), vlen)
+                if bit_and(rc, 65536) != 0:
+                    self.track_expiring_remove_range(buf, ks, ke)
+            elif old_ent_mem > 0:
+                self.adjust_used(old_ent_mem, slab_entry_mem(klen, vlen))
+                if old_ent_exp:
+                    self.track_expiring_remove_range(buf, ks, ke)
+            else:
+                self.add_used(slab_entry_mem(klen, vlen))
+            return 0
+        key := buf.slice(ks, ke)
+        val := buf.slice(vs, ve)
+        res := self.set(key, val, SetExpire.None, SetCondition.Always, false) catch SetOutcome.OutOfMemory
+        return match res:
+            SetOutcome.Ok(_) => 0
+            _ => 1
 
     # Hot-path unconditional SET without expiry for `buf[ks..ke]`. Returns 0 on OK, 1 on OOM.
     pub fn set_raw(buf: Bytes, ks: Int, ke: Int, val: Bytes) -> Int:
@@ -1420,16 +1431,38 @@ impl Keyspace:
     # Returns `1` on hit (bulk written to `out`), `0` on miss, `-1` on WRONGTYPE.
     pub fn hget_into(buf: Bytes, ks: Int, ke: Int, fs: Int, fe: Int, out: ByteBuffer) -> Int:
         key := buf.slice(ks, ke)
-        if let s = self.live_slab_slice(key):
-            if s.kind != sl.SLAB_KIND_HASH:
-                return -1
-            if self.track_lru:
-                self.slab.touch(key, self.lru_now())
-            (vs, ve) := hv.packed_find_val_in(s.buf, s.start, s.end, buf, fs, fe)
-            if vs < 0:
+        slab := self.slab
+        if not slab.index.is_empty():
+            if let h = slab.index.get(key):
+                if not sl.handle_has_expiry(h):
+                    if sl.handle_kind(h) != sl.SLAB_KIND_HASH:
+                        return -1
+                    pid := sl.handle_page(h)
+                    if pid == slab.active_pid:
+                        slab.seal_active()
+                    pg := slab.pages[pid]
+                    voff := sl.handle_voff(h)
+                    vend := voff + sl.handle_vlen(h)
+                    if self.track_lru:
+                        sec12 := bit_and(self.lru_now(), 4095)
+                        if sl.handle_access(h) != sec12:
+                            slab.index[key] = sl.handle_with_access(h, sec12)
+                    (vs, ve) := hv.packed_find_val_in(pg, voff, vend, buf, fs, fe)
+                    if vs < 0:
+                        return 0
+                    resp.write_bulk_range(out, pg, vs, ve)
+                    return 1
+                if let s = self.live_slab_slice(key):
+                    if s.kind != sl.SLAB_KIND_HASH:
+                        return -1
+                    if self.track_lru:
+                        slab.touch(key, self.lru_now())
+                    (vs, ve) := hv.packed_find_val_in(s.buf, s.start, s.end, buf, fs, fe)
+                    if vs < 0:
+                        return 0
+                    resp.write_bulk_range(out, s.buf, vs, ve)
+                    return 1
                 return 0
-            resp.write_bulk_range(out, s.buf, vs, ve)
-            return 1
         if let entry = self.live_entry(key):
             if entry.kind == ValueKind.CompactHash:
                 if self.track_lru:
@@ -1458,6 +1491,21 @@ impl Keyspace:
         flen := fe - fs
         vlen := ve - vs
         key := buf.slice(ks, ke)
+        # Fast path for non-expiring slab-resident CompactHash (avoids SlabSlice/InlineView/SlabPutResult allocs).
+        slab := self.slab
+        if self.limit_bytes == 0 and not slab.index.is_empty():
+            if let h = slab.index.get(key):
+                if not slab.entry_has_expiry(h):
+                    if slab.entry_kind(h) != sl.SLAB_KIND_HASH:
+                        fail WRONGTYPE_ERR
+                    packed_cur := slab.entry_bytes(h)
+                    (updated, st) := hv.packed_set_range(packed_cur, buf, fs, fe, buf, vs, ve)
+                    if st >= 0 and sl.can_store(key.len(), updated.len()):
+                        acc := if self.track_lru: self.lru_now() else: 0
+                        rc := slab.put_inline_code(key, sl.SLAB_KIND_HASH, updated, acc, false, self.track_lru)
+                        if rc >= 0:
+                            self.adjust_used(bit_and(rc, 65535), updated.len())
+                        return st
         if let v = self.live_inline(key):
             if v.kind == ValueKind.CompactHash:
                 if self.limit_bytes > 0 and not self.enforce_memory(key, flen + vlen + 6):
@@ -3399,28 +3447,21 @@ impl Keyspace:
         now := now_ms()
         mut out: List[Bytes] := []
         for k, h in self.slab.index:
-            if self.is_slab_key_live(k, sl.handle_has_expiry(h), now) and glob.glob_match(pattern, k):
-                out.push(k)
-        for k, _ in self.slab.staging_str:
-            if glob.glob_match(pattern, k):
-                out.push(k)
-        for k, _ in self.slab.staging_other_val:
-            dl := self.key_deadline(k)
-            if (dl == NO_EXPIRY or now < dl) and glob.glob_match(pattern, k):
+            if self.is_slab_key_live(k, self.slab.entry_has_expiry(h), now) and glob.glob_match(pattern, k):
                 out.push(k)
         for k, entry in self.entries:
             if (entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms) and glob.glob_match(pattern, k):
                 out.push(k)
         return out
 
-    # Incremental per-shard cursor scan across all 4 internal maps via 2-bit phase tag.
+    # Incremental per-shard cursor scan across `slab.index` and `entries` via 1-bit phase tag.
     pub fn scan_keys(offset: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
         target := if count <= 0: 10 else: count
         now := now_ms()
-        mut phase := if offset <= 0: 0 else: bit_and(offset, 3)
-        mut inner := if offset <= 0: 0 else: bit_shr(offset, 2)
+        mut phase := if offset <= 0: 0 else: bit_and(offset, 1)
+        mut inner := if offset <= 0: 0 else: bit_shr(offset, 1)
         mut out: List[Bytes] := []
-        while out.len() < target and phase < 4:
+        while out.len() < target and phase < 2:
             if phase == 0:
                 if self.slab.index.is_empty():
                     phase = 1
@@ -3429,7 +3470,7 @@ impl Keyspace:
                     (next_c, batch) := self.slab.index.scan(inner, target - out.len())
                     for pair in batch:
                         (k, h) := pair
-                        if self.is_slab_key_live(k, sl.handle_has_expiry(h), now):
+                        if self.is_slab_key_live(k, self.slab.entry_has_expiry(h), now):
                             mut ok := true
                             if let pat = pattern:
                                 ok = glob.glob_match(pat, k)
@@ -3440,47 +3481,9 @@ impl Keyspace:
                         inner = 0
                     else:
                         inner = next_c
-            elif phase == 1:
-                if self.slab.staging_str.is_empty():
-                    phase = 2
-                    inner = 0
-                else:
-                    (next_c, batch) := self.slab.staging_str.scan(inner, target - out.len())
-                    for pair in batch:
-                        (k, _) := pair
-                        mut ok := true
-                        if let pat = pattern:
-                            ok = glob.glob_match(pat, k)
-                        if ok:
-                            out.push(k)
-                    if next_c == 0 or batch.is_empty():
-                        phase = 2
-                        inner = 0
-                    else:
-                        inner = next_c
-            elif phase == 2:
-                if self.slab.staging_other_val.is_empty():
-                    phase = 3
-                    inner = 0
-                else:
-                    (next_c, batch) := self.slab.staging_other_val.scan(inner, target - out.len())
-                    for pair in batch:
-                        (k, _) := pair
-                        dl := self.key_deadline(k)
-                        if dl == NO_EXPIRY or now < dl:
-                            mut ok := true
-                            if let pat = pattern:
-                                ok = glob.glob_match(pat, k)
-                            if ok:
-                                out.push(k)
-                    if next_c == 0 or batch.is_empty():
-                        phase = 3
-                        inner = 0
-                    else:
-                        inner = next_c
             else:
                 if self.entries.is_empty():
-                    phase = 4
+                    phase = 2
                     inner = 0
                 else:
                     (next_c, batch) := self.entries.scan(inner, target - out.len())
@@ -3493,13 +3496,13 @@ impl Keyspace:
                             if ok:
                                 out.push(k)
                     if next_c == 0 or batch.is_empty():
-                        phase = 4
+                        phase = 2
                         inner = 0
                     else:
                         inner = next_c
-        if phase >= 4:
+        if phase >= 2:
             return (0, out)
-        return (bit_or(bit_shl(inner, 2), phase), out)
+        return (bit_or(bit_shl(inner, 1), phase), out)
 
     # Pick a random live key from this shard in O(1), or `none` if empty (`RANDOMKEY`).
     pub fn random_key() -> Bytes?:
@@ -3722,32 +3725,16 @@ impl Keyspace:
         mut out: List[SnapEntry] := []
         for k, h in self.slab.index:
             mut unix_exp := 0
-            if sl.handle_has_expiry(h):
+            if self.slab.entry_has_expiry(h):
                 dl := self.key_deadline(k)
                 if dl != NO_EXPIRY:
                     rem := dl - mono
                     if rem <= 0:
                         continue
                     unix_exp = wall + rem
-            pid := sl.handle_page(h)
-            voff := sl.handle_voff(h)
-            vlen := sl.handle_vlen(h)
-            data := self.slab.pages[pid].slice(voff, voff + vlen)
-            if let sv_val = self.inline_to_snap_value(value_kind_from_slab(sl.handle_kind(h)), data):
+            data := self.slab.entry_bytes(h)
+            if let sv_val = self.inline_to_snap_value(value_kind_from_slab(self.slab.entry_kind(h)), data):
                 out.push(SnapEntry(key: k, value: sv_val, expires_at_ms: unix_exp))
-        for k, v in self.slab.staging_str:
-            out.push(SnapEntry(key: k, value: SnapValue.String(v), expires_at_ms: 0))
-        for k, v in self.slab.staging_other_val:
-            mut unix_exp := 0
-            dl := self.key_deadline(k)
-            if dl != NO_EXPIRY:
-                rem := dl - mono
-                if rem <= 0:
-                    continue
-                unix_exp = wall + rem
-            if let sl_v = self.slab.get_slice(k):
-                if let sv_val = self.inline_to_snap_value(value_kind_from_slab(sl_v.kind), v):
-                    out.push(SnapEntry(key: k, value: sv_val, expires_at_ms: unix_exp))
         for k, entry in self.entries:
             mut unix_exp := 0
             if entry.expires_at_ms != NO_EXPIRY:
@@ -3926,14 +3913,7 @@ impl Keyspace:
         now := now_ms()
         mut count := 0
         for k, h in self.slab.index:
-            if self.is_slab_key_live(k, sl.handle_has_expiry(h), now) and slots.key_slot(k) == slot:
-                count += 1
-        for k, _ in self.slab.staging_str:
-            if slots.key_slot(k) == slot:
-                count += 1
-        for k, _ in self.slab.staging_other_val:
-            dl := self.key_deadline(k)
-            if (dl == NO_EXPIRY or now < dl) and slots.key_slot(k) == slot:
+            if self.is_slab_key_live(k, self.slab.entry_has_expiry(h), now) and slots.key_slot(k) == slot:
                 count += 1
         for k, entry in self.entries:
             if (entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms) and slots.key_slot(k) == slot:
@@ -3947,18 +3927,7 @@ impl Keyspace:
         now := now_ms()
         mut out: List[Bytes] := []
         for k, h in self.slab.index:
-            if self.is_slab_key_live(k, sl.handle_has_expiry(h), now) and slots.key_slot(k) == slot:
-                out.push(k)
-                if out.len() >= limit:
-                    return out
-        for k, _ in self.slab.staging_str:
-            if slots.key_slot(k) == slot:
-                out.push(k)
-                if out.len() >= limit:
-                    return out
-        for k, _ in self.slab.staging_other_val:
-            dl := self.key_deadline(k)
-            if (dl == NO_EXPIRY or now < dl) and slots.key_slot(k) == slot:
+            if self.is_slab_key_live(k, self.slab.entry_has_expiry(h), now) and slots.key_slot(k) == slot:
                 out.push(k)
                 if out.len() >= limit:
                     return out

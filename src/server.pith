@@ -829,8 +829,7 @@ fn process_conn_buffer(ctx: ServerContext, conn: ConnState, buf: Bytes, n: Int, 
                         pos = cur
                         continue
                     if slot_ok and kind == FAST_SET and argc == 3:
-                        val := buf.slice(spans[4], spans[5])
-                        if engine.set_raw(buf, spans[2], spans[3], val) == 0:
+                        if engine.set_raw_range(buf, spans[2], spans[3], spans[4], spans[5]) == 0:
                             resp.write_ok(out)
                         else:
                             resp.write_error(out, ks.OOM_ERR)

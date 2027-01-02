@@ -1052,7 +1052,8 @@ impl VectorSet:
                     chosen.push(fid)
                     if chosen.len() >= max_deg:
                         break
-            set_node_neighbors_at(self.nodes[id], lc, chosen)
+            cur_node := self.nodes[id]
+            set_node_neighbors_at(cur_node, lc, chosen)
             for nb in chosen:
                 self.add_neighbor_bounded(nb, lc, id, max_deg)
             if not found_id.is_empty():
@@ -1075,14 +1076,16 @@ impl VectorSet:
             for lc in 0..=node.level:
                 layer_nbs := node_neighbors_at(node, lc)
                 for nb in layer_nbs:
-                    if nb < self.nodes.len() and lc <= self.nodes[nb].level:
-                        nb_list := node_neighbors_at(self.nodes[nb], lc)
-                        for cand, ci in nb_list:
-                            if cand == id:
-                                last := nb_list.pop().unwrap_or(-1)
-                                if ci < nb_list.len():
-                                    nb_list[ci] = last
-                                break
+                    if nb < self.nodes.len():
+                        nb_node := self.nodes[nb]
+                        if lc <= nb_node.level:
+                            nb_list := node_neighbors_at(nb_node, lc)
+                            for cand, ci in nb_list:
+                                if cand == id:
+                                    last := nb_list.pop().unwrap_or(-1)
+                                    if ci < nb_list.len():
+                                        nb_list[ci] = last
+                                    break
             attr_mem := if let ar = node.attrs_raw: 64 + ar.len() else: 0
             if node.attrs_raw != none:
                 self.attrs_count -= 1
