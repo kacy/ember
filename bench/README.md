@@ -56,11 +56,10 @@ Redis 7's `redis-benchmark` uses a 250ms timer loop that clips throughput above 
 | `ember-cli benchmark` (50c, 16 shards) | **3.71x** | **3.65x** | **1.87x** | **1.80x** |
 | `ember-cli benchmark` (50c, 64 shards) | **3.81x** | **3.79x** | **1.93x** | **1.87x** |
 
-Ember is narrower than Redis and Dragonfly, which have years of production history and broader command sets. Redis and Dragonfly keep clear advantages in three areas:
+Ember is narrower than Redis and Dragonfly, which have years of production history and broader command sets. Two clear gaps remain:
 
-- Full Redis API compatibility (200+ commands vs Ember's 183 top-level commands, 223 with subcommands), plus Lua scripting, Streams, Geo, and modules.
-- Much lower memory usage per item: Dragonfly's Dashtable and Redis's single-threaded `embstr` and listpack encodings use **1.7x to 4.5x less RAM per item** (see [Memory usage](#memory-usage)).
-- Higher `ZADD` throughput on Dragonfly (`4.17M` vs Ember's `3.27M` ops/s).
+- Full Redis API compatibility (200+ commands vs Ember's 189 top-level commands), plus Lua scripting, Streams, Geo, and modules.
+- Dragonfly's Dashtable still uses less memory per item (`48` to `64 B` vs Ember's `79` to `144 B`; see [Memory usage](#memory-usage)). Ember now matches or beats Redis 7.4.12 on string, set, and sorted-set RAM.
 
 ## Pipeline and shard scaling
 
@@ -94,17 +93,19 @@ With M:N green tasks and fine-grained per-shard mutexes (no cross-thread channel
 
 ### Data types (`ember-cli benchmark`, 64B, P=16, 1M req, 50 clients)
 
-Each data-type workload uses its own key prefix (`key:`, `list:`, `set:`, `zset:`, `hash:`):
+Each data-type workload uses its own key prefix (`key:`, `list:`, `set:`, `zset:`, `hash:`). Ember column reflects direct-append `ValueSlab` and packed `ZBlock` sorted sets:
 
 | Command | Ember (16sh) | Redis 7.4.12 | Dragonfly 2.2.1 | Ember vs Redis |
 |---------|-------------:|-------------:|----------------:|---------------:|
-| SET | **7,744,791** | 2,088,162 | 4,134,582 | 3.7x |
-| GET | **8,301,073** | 2,271,180 | 4,603,920 | 3.7x |
-| LPUSH | **5,414,368** | 1,278,103 | 4,454,730 | 4.2x |
-| SADD | **7,371,326** | 1,711,333 | 4,434,171 | 4.3x |
-| ZADD | 3,270,354 | 619,360 | **4,165,001** | 5.3x |
-| HSET | **6,770,327** | 1,728,539 | 4,647,541 | 3.9x |
-| HGET | **6,629,142** | 1,964,576 | 4,400,730 | 3.4x |
+| SET | **6,984,435** | 2,088,162 | 4,134,582 | 3.3x |
+| GET | **14,392,692** | 2,271,180 | 4,603,920 | 6.3x |
+| LPUSH | **5,114,240** | 1,278,103 | 4,454,730 | 4.0x |
+| SADD | **9,972,172** | 1,711,333 | 4,434,171 | 5.8x |
+| ZADD | **9,448,756** | 619,360 | 4,165,001 | 15.3x |
+| HSET | **6,790,535** | 1,728,539 | 4,647,541 | 3.9x |
+| HGET | **11,745,902** | 1,964,576 | 4,400,730 | 6.0x |
+
+With `ValueSlab` packing all 100k keys into contiguous `<= 960 B` pages inside L3 cache and `ZBlock` eliminating per-member heap chasing, 2M-request `GET` reaches `15.32M` ops/s (`2.3µs` p50), `P=1` reaches `1.28M` SET/s and `1.69M` GET/s, and `ZADD` reaches `9.45M` ops/s (`2.27x` Dragonfly).
 
 ### Transaction overhead (`ember-cli benchmark -t set,multi`, 200k req, 50 clients, P=1, 64B)
 
@@ -134,32 +135,43 @@ Even with full AES-256-GCM encryption at rest (`SecretBytes` + per-file HKDF + s
 
 Per-item memory footprint measured across 100,000 items of each type (reporting `INFO memory` delta / OS RSS delta per item):
 
-| Data type | Ember (16sh) | Redis 7.4.12 | Dragonfly 2.2.1 |
-|-----------|-------------:|-------------:|----------------:|
-| String (64B) | 250 B *(271 B RSS Δ)* | 147 B *(144 B RSS Δ)* | **48 B** *(60 B RSS Δ)* |
-| Hash (5 fields) | 246 B *(274 B RSS Δ)* | 131 B *(129 B RSS Δ)* | **64 B** *(80 B RSS Δ)* |
-| Sorted set (100k members) | 152 B *(167 B RSS Δ)* | 97 B *(81 B RSS Δ)* | **54 B** *(59 B RSS Δ)* |
-| Vector (128-dim, cosine, M=16) | 753 B *(INFO)* / ~1.8 KB *(RSS)* | - | - |
+| Data type | Ember (16sh) | Ember `v0.5.0` | Redis 7.4.12 | Dragonfly 2.2.1 |
+|-----------|-------------:|---------------:|-------------:|----------------:|
+| String (64B) | 140 B *(144 B RSS Δ)* | 250 B *(271 B RSS Δ)* | 147 B *(144 B RSS Δ)* | **48 B** *(60 B RSS Δ)* |
+| String (64B, `allkeys-lru`) | 140 B *(145 B RSS Δ)* | *(384 B RSS Δ)* | - | - |
+| Hash (5 fields) | 132 B *(144 B RSS Δ)* | 246 B *(274 B RSS Δ)* | 131 B *(129 B RSS Δ)* | **64 B** *(80 B RSS Δ)* |
+| Set (5 members) | 86 B *(87 B RSS Δ)* | *(274 B RSS Δ)* | - | - |
+| Sorted set (100k members) | 80 B *(79 B RSS Δ)* | 152 B *(167 B RSS Δ)* | 97 B *(81 B RSS Δ)* | **54 B** *(59 B RSS Δ)* |
+| Vector (128d, M=16, `F32` / `F16` / `Q8`) | 1,276 / 1,022 / **884 B** *(RSS Δ)* | ~1,830 B *(RSS Δ)* | - | - |
 
-Dragonfly's Dashtable and Redis's single-threaded `embstr`/listpack encodings use significantly less RAM per item than Ember's ARC-managed 16-shard tables and per-entry expiry/LRU metadata.
+Direct-append `ValueSlab` (`src/slab.pith`), 1-byte compact listpack lengths, packed `ZBlock` sorted sets, and Swiss-table `random_key()` LRU cut per-key RAM by 47% to 68% across all types without adding any `unsafe` code. Ember matches or beats Redis 7.4.12 on strings (`140 B` vs `147 B`) and sorted sets (`79 B` vs `81 B` RSS), while Dragonfly's Dashtable keeps the lowest overall per-item footprint.
 
 ## Vector similarity
 
-Ember (pure-Pith SIMD HNSW, 0 `unsafe`, zero C++ dependencies) vs ChromaDB vs pgvector (PostgreSQL 18) vs Qdrant `v1.20.4`. All systems were tested with 100k random 128-dim unit vectors, cosine metric, k=10 kNN search, and HNSW parameters `M=16`, `ef_construction=64`. Loaded memory was measured with all 100k vectors and the HNSW index in RAM (`--keep-data`, before teardown).
+Ember (pure-Pith SIMD HNSW, 0 `unsafe`, zero C++ dependencies) vs ChromaDB vs pgvector (PostgreSQL 18) vs Qdrant `v1.20.4`. All systems were tested with 100k random 128-dim unit vectors, cosine metric, k=10 kNN search, and HNSW parameters `M=16`, `ef_construction=64`. Loaded memory was measured with all 100k vectors and the HNSW index in RAM before teardown.
 
-| Metric | Ember (1 key, gRPC) | Ember (1 key, RESP p=4) | Ember (8 shards, RESP) | Ember (16 shards, RESP) | ChromaDB | pgvector (pg18) | Qdrant v1.20.4 |
-|--------|--------------------:|------------------------:|-----------------------:|------------------------:|---------:|----------------:|---------------:|
-| Insert (vectors/sec) | 2,419 | 2,426 | 6,876 | 7,929 | 10,950 | 388 *(376 w/ idx)* | **41,906** |
-| Query (queries/sec) | 1,538 | 1,482 | 218 | 119 | 1,291 | **2,000** | 671 |
-| Query p50 (ms) | 0.639 | 0.665 | 4.573 | 8.358 | 0.748 | **0.488** | 1.509 |
-| Query p99 (ms) | 0.863 | 0.838 | 5.708 | 8.945 | 1.124 | **0.682** | 1.954 |
-| Loaded memory (MB) | 185 MB | 183 MB | 183 MB | 184 MB | **159 MB** | 193 MB | 1,107 MB |
+| Metric | Ember `Q8` (1 key, RESP) | Ember `F32` (1 key, RESP) | Ember `Q8` (16 parts, `VSIM_MULTI`) | Ember `F32` (16 parts, `VSIM_MULTI`) | ChromaDB | pgvector (pg18) | Qdrant v1.20.4 |
+|--------|-------------------------:|--------------------------:|------------------------------------:|-------------------------------------:|---------:|----------------:|---------------:|
+| Insert (vectors/sec) | 2,810 | 2,470 | 34,394 | **45,244** | 10,950 | 388 *(376 w/ idx)* | 41,906 |
+| Query (queries/sec) | **2,895** | 2,084 | 1,174 | 910 | 1,291 | 2,000 | 671 |
+| Query p99 (ms) | **0.45** | 0.59 | 1.07 | 1.40 | 1.12 | 0.68 | 1.95 |
+| Loaded memory (MiB / MB) | **84.3 MiB** | 121.6 MiB | - | - | 159 MB | 193 MB | 1,107 MB |
 
-Single-key Ember over gRPC reaches **1,538 queries/sec** (`0.86ms` p99), ahead of ChromaDB (`1,291` qps, `1.12ms` p99) and Qdrant (`671` qps, `1.95ms` p99) while using **6.0x less RAM than Qdrant** (`185 MB` vs `1,107 MB`).
+### Quantization and parallel `VSIM_MULTI` breakdown (100k x 128d, M=16, ef=64)
 
-pgvector (`2,000` qps, `0.68ms` p99) leads single-key query latency, while Qdrant (`41.9k` vec/s, asynchronous background HNSW segment indexing) and ChromaDB (`11.0k` vec/s) lead bulk insert throughput.
+| Mode | Loaded RSS | RSS / vector | INFO / vector | Insert (vec/s) | Query (qps) | Query p99 | vs sequential `VSIM` |
+|------|-----------:|-------------:|--------------:|---------------:|------------:|----------:|---------------------:|
+| `F32` (single key) | 121.64 MiB | 1,275.5 B | 850.7 B | 2,470 | 2,084 | 0.59ms | - |
+| `F16` (single key) | 97.42 MiB | 1,021.5 B | 594.7 B | 2,042 | 1,334 | 1.18ms | - |
+| `Q8` (single key) | **84.32 MiB** | **884.2 B** | **466.7 B** | 2,810 | **2,895** | **0.45ms** | - |
+| `Q8` (16 partitions, `VSIM_MULTI`) | - | - | - | 34,394 | **1,174** | **1.07ms** | **6.0x** (`196` seq) |
+| `F32` (16 partitions, `VSIM_MULTI`) | - | - | - | **45,244** | 910 | 1.40ms | **5.7x** (`159` seq) |
 
-Sharding vectors across 16 keys lifts Ember's insert rate to `7,929` vec/s, though full-dataset sharded queries currently run sequentially inside one RESP pipeline, which raises fan-out latency.
+Packed 64-vector pages, in-place bounded layer-0 neighbor arrays, and lazy upper-layer allocations cut `F32` memory from `183 MB` (`v0.5.0`) to `121.6 MiB` and raised single-key `F32` query speed to `2,084` qps (`0.59ms` p99), edging past pgvector (`2,000` qps, `0.68ms` p99).
+
+Real `Q8` scalar quantization cuts memory further to `84.3 MiB` (`13x` less RAM than Qdrant) and reaches `2,895` qps (`0.45ms` p99). On clustered 5k x 128d embeddings, `recall@10` holds within 0.8 points of `F32` (`85.0%` `F32`, `84.2%` `Q8`, `83.5%` `F16`), and hybrid `VSIM ... FILTER` at 5% selectivity runs at `8,942` qps with 100% predicate accuracy.
+
+Across 16 sharded keys, parallel bulk insert reaches `45,244` vec/s (`F32`, ahead of Qdrant's `41,906` vec/s), and server-side green-task scatter-gather (`VSIM_MULTI`) lifts sharded queries from `119` qps (`v0.5.0`) to `1,174` qps (`Q8`, `1.07ms` p99).
 
 ## gRPC vs RESP3, pub/sub, protobuf, and stress
 
@@ -220,14 +232,14 @@ Measured with `make bench-micro` (`src/bench_micro.pith`, LLVM `--release`, `PIT
 
 | Benchmark | Latency |
 |-----------|--------:|
-| `parse_request/ping` | 65.62 ns/op |
-| `parse_request/get` | 93.88 ns/op |
-| `parse_request/set_64B` | 120.69 ns/op |
-| `resp3_serialize/simple_ok` | **1.16 ns/op** |
-| `resp3_serialize/bulk_64B` | **4.77 ns/op** |
-| `keyspace_get/64B` | 17.66 ns/op |
-| `keyspace_get_into_resp/64B` | **13.95 ns/op** |
-| `keyspace_set_overwrite/64B` | **11.08 ns/op** |
+| `parse_request/ping` | 64.49 ns/op |
+| `parse_request/get` | 92.20 ns/op |
+| `parse_request/set_64B` | 120.18 ns/op |
+| `resp3_serialize/simple_ok` | **1.13 ns/op** |
+| `resp3_serialize/bulk_64B` | **4.71 ns/op** |
+| `keyspace_get/64B` | 19.00 ns/op |
+| `keyspace_get_into_resp/64B` | **15.45 ns/op** |
+| `keyspace_set_overwrite/64B` | 28.62 ns/op |
 
 ## Running benchmarks
 

@@ -19,28 +19,28 @@ Ember is a low-latency, memory-safe cache written in [Pith](https://pithlang.org
 
 ### Data types and commands
 
-- Strings: `GET`, `SET` (`NX`/`XX`/`EX`/`PX`), `MGET`, `MSET`, `MSETNX`, `INCR`/`DECR`, `INCRBY`/`DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `GETRANGE`/`SUBSTR`, `SETRANGE`, `GETSET`, `GETDEL`, `GETEX`, `SETNX`, `SETEX`, `PSETEX`
+- Strings: `GET`, `SET` (`NX`/`XX`/`EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL`/`IFEQ`/`IFNE`/`GET`), `MGET`, `MSET`, `MSETNX`, `INCR`/`DECR`, `INCRBY`/`DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `GETRANGE`/`SUBSTR`, `SETRANGE`, `GETSET`, `GETDEL`, `GETEX`, `SETNX`, `SETEX`, `PSETEX`
 - Lists: `LPUSH`, `LPUSHX`, `RPUSH`, `RPUSHX`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LINSERT`, `LREM`, `LPOS`, `LMOVE`, `LMPOP`, `BLPOP`, `BRPOP`
 - Sorted sets: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `ZINCRBY`, `ZCOUNT`, `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `BZPOPMAX`, `ZCARD`, `ZSCAN`, `ZUNION`, `ZINTER`, `ZDIFF`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZMPOP`, `ZRANDMEMBER`
 - Hashes: `HSET`, `HMSET`, `HGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HKEYS`, `HVALS`, `HMGET`, `HSCAN`, `HRANDFIELD`
 - Sets: `SADD`, `SREM`, `SMEMBERS`, `SISMEMBER`, `SCARD`, `SMISMEMBER`, `SUNION`, `SINTER`, `SDIFF`, `SUNIONSTORE`, `SINTERSTORE`, `SDIFFSTORE`, `SRANDMEMBER`, `SPOP`, `SSCAN`, `SMOVE`, `SINTERCARD`
 - Bitmaps: `GETBIT`, `SETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`
 - HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE` (14-bit precision, compact sparse representation auto-promoting to a 12 KiB packed dense array, single-shard and cross-shard support)
-- Keys and lifecycle: `DEL`, `UNLINK`, `EXISTS`, `EXPIRE`, `EXPIREAT`, `EXPIRETIME`, `TTL`, `PEXPIRE`, `PEXPIREAT`, `PEXPIRETIME`, `PTTL`, `PERSIST`, `TYPE`, `SCAN`, `KEYS`, `RENAME`, `RENAMENX`, `COPY`, `TOUCH`, `RANDOMKEY`, `SORT`, `OBJECT ENCODING`/`REFCOUNT`, `WAIT`
+- Keys, CAS, and lifecycle: `DEL`, `DELEX` (`IFEQ`/`IFNE`), `UNLINK`, `EXISTS`, `EXPIRE`/`PEXPIRE`/`EXPIREAT`/`PEXPIREAT` (`NX`/`XX`/`GT`/`LT`), `EXPIRETIME`, `PEXPIRETIME`, `TTL`, `PTTL`, `PERSIST`, `RATELIMIT` (atomic GCRA), `TYPE`, `SCAN`, `KEYS`, `RENAME`, `RENAMENX`, `COPY`, `TOUCH`, `RANDOMKEY`, `SORT`, `OBJECT ENCODING`/`REFCOUNT`, `WAIT`
 - Transactions and pub/sub: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB`
-- Server and ACLs: `PING`, `ECHO`, `INFO` (7 sections), `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `MEMORY USAGE`, `BGSAVE`, `BGREWRITEAOF`, `AUTH`, `QUIT`, `CONFIG GET`/`SET`/`REWRITE`, `SLOWLOG`, `CLIENT ID`/`SETNAME`/`GETNAME`/`LIST`/`KILL`, `TIME`, `LASTSAVE`, `ROLE`, `MONITOR`, `COMMAND`, and `ACL` (`SETUSER`, `GETUSER`, `DELUSER`, `LIST`, `WHOAMI`, `CAT`, `USERS`, `LOG`, `SAVE`, `LOAD`)
+- Server and ACLs: `HELLO` (`2`/`3`, `AUTH`, `SETNAME`), `PING`, `ECHO`, `INFO` (7 sections), `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `MEMORY USAGE`, `BGSAVE`, `BGREWRITEAOF`, `AUTH`, `QUIT`, `CONFIG GET`/`SET`/`REWRITE`, `SLOWLOG`, `CLIENT ID`/`SETNAME`/`GETNAME`/`LIST`/`KILL`, `TIME`, `LASTSAVE`, `ROLE`, `MONITOR`, `COMMAND`, and `ACL` (`SETUSER`, `GETUSER`, `DELUSER`, `LIST`, `WHOAMI`, `CAT`, `USERS`, `LOG`, `SAVE`, `LOAD`)
 
 ### Engine, durability, and security
 
-Ember runs a sharded engine on Pith's M:N green-task scheduler, with compile-time guarded per-shard locks (`guard`/`locked`/`holding`) and zero `unsafe` blocks. It supports pipelined batch dispatch, lazy and active key expiration, per-shard memory accounting with approximate `allkeys-lru` eviction, and graceful shutdown draining on `SIGINT`/`SIGTERM`.
+Ember runs a sharded engine on Pith's M:N green-task scheduler, with compile-time guarded per-shard locks (`guard`/`locked`/`holding`) and zero `unsafe` blocks. Inline strings and compact collections live in a direct-append paged arena (`ValueSlab`) with 63-bit handles, lazy and active key expiration, per-shard memory accounting with Swiss-table `allkeys-lru` eviction, and graceful shutdown draining on `SIGINT`/`SIGTERM`.
 
 Persistence writes per-shard append-only logs (AOF v6/v7) and point-in-time snapshots (`BGSAVE`, `BGREWRITEAOF`, and `--save-interval`) with hardware CRC32 checksums and atomic file commits (`fsync`, atomic rename, and directory sync). Recovery runs across shards at startup, and AES-256-GCM encryption at rest (`--encryption-key-file`) stores master keys in zeroize-on-drop `SecretBytes`.
 
-Everything compiles into one `~8.6 MB` binary with no compile-time feature flags:
+Everything compiles into one `~9.1 MB` binary with no compile-time feature flags:
 
 - **Cluster mode (`--cluster-enabled`):** 16,384 CRC16 hash slots, SWIM gossip over UDP with HMAC-SHA256 authentication, epoch-based failover, replication protocol v5, and live slot migration (`MIGRATE`/`RESTORE`/`ASKING`).
 - **Security and observability:** `--requirepass` / `--requirepass-file`, `--aclfile`, protected mode on public binds, TLS 1.3 and mTLS (`--tls-port`), and Prometheus `/metrics` plus `/health` (`--metrics-port`).
-- **Built-in extensions:** pure-Pith SIMD HNSW vector search (`VADD`, `VADD_BATCH`, `VSIM`, `VREM`, `VGET`, `VCARD`, `VDIM`, `VINFO`), schema-validated protobuf storage (`--protobuf`, `PROTO.*`), and a native HTTP/2 gRPC server (`--grpc-port 6380`) with Go, Python, and TypeScript SDKs covering all 130 RPCs, bidirectional `Pipeline`, typed errors, and channel pooling.
+- **Built-in extensions:** pure-Pith SIMD HNSW vector search (`VADD`, `VADD_BATCH`, `VSETATTR`, `VGETATTR`, `VSIM` with `FILTER`, `VSIM_MULTI` parallel shard search, `VREM`, `VGET`, `VCARD`, `VDIM`, `VINFO`, real `F32`/`F16`/`Q8` quantization), schema-validated protobuf storage (`--protobuf`, `PROTO.*`), and a native HTTP/2 gRPC server (`--grpc-port 6380`) with Go, Python, and TypeScript SDKs covering all 130 RPCs, bidirectional `Pipeline`, typed errors, and channel pooling.
 - **`ember-cli`:** interactive REPL with autocomplete and help, `doctor` diagnostics, key `watch`, cluster subcommands, and a multi-client pipelined `benchmark` tool.
 
 ## Quickest start
@@ -198,7 +198,20 @@ PFADD visitors alice bob alice  # => (integer) 1
 PFCOUNT visitors                # => (integer) 2
 
 SET temp data EX 60
-TTL temp                        # => 59
+EXPIRE temp 120 GT              # => (integer) 1 (extends only if new TTL is greater)
+TTL temp                        # => 120
+
+# atomic compare-and-swap / compare-and-delete (distributed locks without Lua)
+SET lock:job1 token-abc NX PX 30000
+SET lock:job1 token-def IFEQ token-abc   # => OK
+DELEX lock:job1 IFEQ token-def           # => (integer) 1
+
+# atomic GCRA rate limiting: max_burst=5, 10 req per 60s
+RATELIMIT rl:user:42 5 10 60
+# => [0, 6, 5, -1, 6]  (allowed=0, limit=6, remaining=5, retry_after=-1, reset_after=6s)
+
+# protocol negotiation (RESP2 / RESP3)
+HELLO 3 SETNAME worker-1
 
 SCAN 0 MATCH "user:*" COUNT 100
 DBSIZE                          # => (integer) 7
@@ -319,15 +332,18 @@ Field-level operations decode, mutate, and re-encode on the server, so clients d
 
 ## Vector similarity search
 
-Ember includes a pure-Pith SIMD HNSW index (`std.math.simd` AVX-512F / AVX2+FMA / SSE2 / NEON) for approximate nearest neighbor search in recommendation systems, semantic search, and RAG pipelines. It compiles into every binary with no extra build flags.
+Ember includes a pure-Pith SIMD HNSW index (`std.math.simd` AVX-512F / AVX2+FMA / SSE2 / NEON) with real `F32`, `F16`, and `Q8` (`I8`) quantized storage, JSON metadata filtering, and parallel multi-shard search. It compiles into every binary with no extra build flags.
 
 | Command | Description |
 |---------|-------------|
-| `VADD key element f32 [f32 ...] [METRIC COSINE\|L2\|IP] [QUANT F32\|F16\|Q8] [M n] [EF n]` | Add a vector to the set |
+| `VADD key element f32 [f32 ...] [METRIC COSINE\|L2\|IP] [QUANT F32\|F16\|Q8] [M n] [EF n] [SETATTR json]` | Add a vector and optional JSON attributes |
 | `VADD_BATCH key DIM n [BINARY] elem1 vec1 elem2 vec2 ... [METRIC\|QUANT\|M\|EF]` | Add multiple vectors in one command |
-| `VSIM key f32 [f32 ...] COUNT k [EF n] [WITHSCORES]` | Find `k` nearest neighbors |
+| `VSETATTR key element json` | Set or clear (`""` / `"{}"`) JSON metadata attributes on a vector |
+| `VGETATTR key element` | Retrieve raw JSON metadata attributes for a vector |
+| `VSIM key f32 [f32 ...] COUNT k [EF n] [WITHSCORES] [FILTER expr]` | Find `k` nearest neighbors, optionally filtered on metadata |
+| `VSIM_MULTI numkeys key... f32 [f32 ...] COUNT k [EF n] [WITHSCORES] [FILTER expr]` | Search multiple sharded vector keys in parallel across shards and merge global top-`k` |
 | `VREM key element` | Remove a vector |
-| `VGET key element` | Retrieve stored vector values |
+| `VGET key element` | Retrieve stored (or dequantized) vector values |
 | `VCARD key` | Number of vectors in the set |
 | `VDIM key` | Dimensionality of the vector set |
 | `VINFO key` | Metadata: dim, count, metric, quantization, M, ef |
@@ -335,21 +351,25 @@ Ember includes a pure-Pith SIMD HNSW index (`std.math.simd` AVX-512F / AVX2+FMA 
 Index configuration (`METRIC`, `QUANT`, `M`, `EF`) is set on the first `VADD` and locked after that. Dimensionality is inferred from the first vector, and each key owns an independent HNSW index.
 
 ```bash
-# store embeddings
-VADD docs doc1 0.1 0.2 0.3 METRIC COSINE
-VADD docs doc2 0.9 0.1 0.0
-VADD docs doc3 0.0 0.8 0.2
+# store Q8-quantized embeddings with JSON metadata
+VADD docs doc1 0.1 0.2 0.3 METRIC COSINE QUANT Q8 SETATTR '{"tenant":"acme","score":95}'
+VADD docs doc2 0.9 0.1 0.0 SETATTR '{"tenant":"beta","score":40}'
+VADD docs doc3 0.0 0.8 0.2 SETATTR '{"tenant":"acme","score":80}'
 
-# find 2 nearest neighbors
-VSIM docs 0.1 0.3 0.2 COUNT 2 WITHSCORES
+# hybrid filtered nearest-neighbor search
+VSIM docs 0.1 0.3 0.2 COUNT 2 WITHSCORES FILTER '.tenant == "acme" and .score >= 50'
 # => 1) "doc1" 2) "0.05" 3) "doc3" 4) "0.12"
 
+# parallel search across partitioned vector keys
+VSIM_MULTI 2 docs:part0 docs:part1 0.1 0.3 0.2 COUNT 10 WITHSCORES
+
+VGETATTR docs doc1              # => "{\"tenant\":\"acme\",\"score\":95}"
 VCARD docs                      # => (integer) 3
 VDIM docs                       # => (integer) 3
 VINFO docs                      # => metric, quantization, dim, count, M, ef
 ```
 
-Distance metrics are `COSINE` (default), `L2` (squared Euclidean), and `IP` (inner product). Quantization metadata accepts `F32` (default), `F16`, and `Q8`.
+Distance metrics are `COSINE` (default), `L2` (squared Euclidean), and `IP` (inner product). Storage formats are `F32` (default, 4 bytes/dim), `F16` (IEEE-754 binary16, 2 bytes/dim), and `Q8` / `I8` (per-vector affine 8-bit quantization, 1 byte/dim). Filter expressions support `.field` / `field` paths (including nested objects), `==`, `!=`, `<`, `<=`, `>`, `>=`, `in [...]`, `not in [...]`, `and`/`&&`, `or`/`||`, `not`/`!`, and parentheses.
 
 ## Configuration
 
@@ -451,16 +471,18 @@ See [helm/ember/values.yaml](helm/ember/values.yaml) for all configurable values
 
 ```text
 pith.toml             package manifest (root = "src/main.pith")
-src/                  29 production modules (~26.2k LOC, 0 unsafe) + 9 integration test suites
+src/                  31 production modules (~30.0k LOC, 0 unsafe) + 9 integration test suites
   main.pith           ember-server CLI, env config, healthcheck, signal handling
   cli_main.pith       ember-cli (REPL, doctor, watch, cluster subcommands, benchmark)
-  server.pith         TCP/TLS listener, connection loop, pipeline batching, protected mode
-  engine.pith         sharded engine, {tag} FNV-1a routing, fan-out, active expiry
-  keyspace.pith       Swiss-table keyspace, TTLs, approximate LRU, WATCH versions
-  resp.pith           zero-copy RESP3 parser and serializer
-  command.pith        command decoder and static COMMAND_TABLE
+  server.pith         TCP/TLS listener, connection loop, HELLO negotiation, pipeline batching
+  engine.pith         sharded engine, {tag} FNV-1a routing, fan-out, parallel VSIM_MULTI
+  keyspace.pith       sharded keyspace, parallel-deadline TTLs, GCRA RATELIMIT, WATCH versions
+  slab.pith           direct-append ValueSlab inline arena (tcache pages, 63-bit handles)
+  resp.pith           zero-copy RESP3/RESP2 parser and serializer
+  command.pith        command decoder and static COMMAND_TABLE (189 top-level commands)
   grpc_server.pith    native HTTP/2 gRPC server (130 RPCs, bidirectional Pipeline)
-  vector.pith         pure-Pith SIMD HNSW index (Float32Buffer AVX-512F/AVX2/NEON)
+  vector.pith         pure-Pith SIMD HNSW index (F32/F16/Q8 packed pages, filtered search)
+  vector_filter.pith  JSON metadata attribute parser and flat-AST FILTER evaluator
   persistence.pith    per-shard AOF v6/v7, snapshots, atomic commits, recovery
   cluster.pith        16,384 CRC16 slots, SWIM gossip, epochs, failover, migration
   replication.pith    primary/replica streaming replication v5
@@ -485,15 +507,14 @@ Tested sequentially on a quiet AMD Ryzen 9 9950X (16 cores / 32 threads, Linux 7
 | GET (`memtier_benchmark`, 48c, 5s) | **2.76x faster** (`7.89M` vs `2.86M`, `0.17ms` vs `0.42ms` p99) | **2.07x faster** (`7.89M` vs `3.82M`, `0.17ms` vs `0.50ms` p99) |
 | SET / GET (`ember-cli`, 50c, 16 shards) | **3.71x / 3.65x faster** (`7.74M / 8.30M`) | **1.87x / 1.80x faster** (`4.13M / 4.60M`) |
 
-Ember is narrower than Redis and Dragonfly, which have years of production history, broader command sets, and lower per-key RAM footprints (Dragonfly's Dashtable and Redis's single-threaded encodings use 1.7x to 4.5x less memory per item). Dragonfly also leads `ZADD` (`4.17M` vs `3.27M`), and pgvector, ChromaDB, and Qdrant lead parts of the vector benchmark. See [bench/README.md](bench/README.md) for the complete breakdown.
+Ember is narrower than Redis and Dragonfly, which have years of production history and broader command sets (Lua scripting, Streams, Geo, and modules). Dragonfly's Dashtable also uses less RAM per item (`48` to `64 B` vs Ember's `79` to `144 B`), while Ember now matches or beats Redis on string, set, and sorted-set RAM and leads Dragonfly across all 7 data-type throughput workloads. See [bench/README.md](bench/README.md) for the complete breakdown.
 
 Highlights from the quiet-host benchmark suite:
 
-- **Throughput and latency:** Leads both Redis and Dragonfly across all 8 steady-state `memtier_benchmark` workloads on ops/s and p99 latency (`7.14M` SET/s, `7.89M` GET/s, `8.03M` mixed 1:10/s at P=16 with `0.17ms` to `0.18ms` p99; `999k` SET/s and `1.05M` GET/s at P=1 with `0.09ms` p99). Throughput scales monotonically up to `7.96M` SET/s and `8.61M` GET/s (`12µs`/`9µs` p99) at 64 shards (P=16), and reaches `17.45M` SET/s and `20.41M` GET/s at 64 shards (P=256).
-- **Data types, transactions, and connection storms:** Sustains `5.41M` to `7.37M` ops/s across `LPUSH`, `SADD`, `HSET`, and `HGET` at P=16 (`3.4x` to `4.3x` Redis, ahead of Dragonfly on 6/7 types; `ZADD` `3.27M` = `5.3x` Redis). Runs `634k` `MULTI/SET/EXEC`/s at P=1 (`1.57x` Redis, edging out Dragonfly's `626k`) and sustains `7.63M` SET/s at 1,000 concurrent connections.
+- **Throughput and latency:** Leads both Redis and Dragonfly across all 8 steady-state `memtier_benchmark` workloads on ops/s and p99 latency (`7.14M` SET/s, `7.89M` GET/s, `8.03M` mixed 1:10/s at P=16 with `0.17ms` to `0.18ms` p99; `999k` SET/s and `1.05M` GET/s at P=1 with `0.09ms` p99). With direct-append `ValueSlab` and packed `ZBlock`, `ember-cli benchmark` (16 shards, 64B, P=16) reaches `15.32M` GET/s, `6.98M` SET/s, `11.75M` HGET/s, `6.79M` HSET/s, `9.97M` SADD/s, and `9.45M` ZADD/s (and `1.28M` SET/s / `1.69M` GET/s at P=1).
+- **Memory:** Direct-append `ValueSlab` and packed sorted sets cut RAM by 47% to 68%: `140 B INFO / 144 B RSS` for 64B strings (`145 B` under `allkeys-lru`), `132 B INFO / 144 B RSS` for 5-field hashes, `86 B INFO / 87 B RSS` for 5-member sets, and `80 B INFO / 79 B RSS` for 100k-member sorted sets (Redis: `147 / 131 / 97 B`; Dragonfly: `48 / 64 / 54 B`).
 - **Persistence and encryption:** Reaches `6.11M` SET/s with plaintext AOF `everysec` and `5.28M` SET/s with AES-256-GCM encrypted AOF on NVMe (`4.90x` Redis plaintext AOF, with ~0% overhead at P=1).
-- **Vector similarity (100k x 128-dim, cosine, k=10, M=16, ef=64):** Pure-Pith SIMD HNSW reaches `1,538` queries/sec (`0.86ms` p99, gRPC) and `1,482` qps (RESP) in `183` to `185 MB` RSS, faster than ChromaDB (`1,291` qps, `1.12ms` p99) and Qdrant (`671` qps, `1.95ms` p99, `1.11 GB` RAM). pgvector leads single-key query (`2,000` qps, `0.68ms` p99), while Qdrant and ChromaDB lead bulk insert.
-- **Memory:** Uses `250 B/key` for strings (`271 B` RSS delta), `246 B/key` for 5-field hashes, and `152 B/member` for sorted sets (Redis: `147 / 131 / 97 B`; Dragonfly: `48 / 64 / 54 B`).
+- **Vector similarity (100k x 128-dim, cosine, k=10, M=16, ef=64):** Single-key `F32` reaches `2,084` qps (`0.59ms` p99) in `121.6 MiB` RSS, while `Q8` reaches `2,895` qps (`0.45ms` p99) in `84.3 MiB` RSS, outperforming pgvector (`2,000` qps, `193 MB`), ChromaDB (`1,291` qps, `159 MB`), and Qdrant (`671` qps, `1,107 MB`). Sharded across 16 partitions, parallel bulk insert reaches `45,244` vec/s (`F32`) and `34,394` vec/s (`Q8`), and `VSIM_MULTI` reaches `1,174` qps (`1.07ms` p99, `6.0x` faster than sequential `VSIM`).
 
 ```bash
 ./bench/bench-quick.sh       # quick sanity check

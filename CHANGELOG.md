@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Memory Footprint Reduction
+- Added direct-append `ValueSlab` (`src/slab.pith`), packing inline strings and compact `Hash`, `Set`, and `SortedSet` buffers (`<= 4,095 B`) into `<= 960 B` tcache-sized `Bytes` pages indexed by a single `Map[Bytes, Int]` of 63-bit handles with O(1) sealing and zero `unsafe` blocks.
+- Switched compact `Hash`, `Set`, and `SortedSet` buffers to 1-byte compact lengths (`0..254` = 1 B, `0xFF + u32` = 5 B) and replaced per-member `List[Bytes]` inside `ZBlock` sorted sets with packed per-block `Bytes` + `List[Int]` spans.
+- Replaced shadow LRU lists with direct Swiss-table `Map.random_key()` sampling and added parallel `expiring_dl` deadline storage so expiring keys stay in `ValueSlab` and active expiry sweeps without probing hash tables.
+- Cut 100k-item RSS per entry by 47% to 68%: 64B strings `271 B` -> `144 B` (`allkeys-lru` `384 B` -> `145 B`), 5-field hashes `274 B` -> `144 B`, 5-member sets `274 B` -> `87 B`, and 100k-member sorted sets `167 B` -> `79 B`.
+- Improved L3 cache locality lifted `ember-cli benchmark` (16 shards, 64B, P=16) to `15.32M` GET/s, `11.75M` HGET/s, `9.97M` SADD/s, `9.45M` ZADD/s, `6.98M` SET/s, and `6.79M` HSET/s (`1.28M` SET/s and `1.69M` GET/s at P=1).
+
+### Quantized, Filtered, and Parallel Vector Search
+- Replaced metadata-only `QUANT F16|I8` with real contiguous 64-vector packed pages for `F32` (SIMD byte-offset kernels), `F16` (IEEE-754 binary16 with lazy 65,536-entry LUT), and `Q8`/`I8` (per-vector affine 8-bit scalar quantization with 8-byte unrolled integer dot products).
+- Added in-place bounded layer-0 neighbor replacement and lazy `upper` layer allocation, cutting 100k x 128d RSS from `183 MB` (`v0.5.0`) to `121.6 MiB` (`F32`, `2,084` qps / `0.59ms` p99), `97.4 MiB` (`F16`), and `84.3 MiB` (`Q8`, `2,895` qps / `0.45ms` p99).
+- Added JSON metadata attributes (`VADD ... SETATTR <json>`, `VSETATTR`, `VGETATTR`) and flat-AST in-graph filtered HNSW search (`VSIM ... FILTER <expr>`, `src/vector_filter.pith`) with automatic low-selectivity fallback scan and AOF/snapshot persistence (`TAG_VSETATTR = 43`, `SNAP_TYPE_VECTOR_ATTRS = 8`).
+- Added server-side parallel shard scatter-gather (`VSIM_MULTI`), reaching `1,174` qps (`1.07ms` p99, `6.0x` faster than sequential `VSIM`) across 16 partitions with `45,244` vec/s (`F32`) and `34,394` vec/s (`Q8`) parallel bulk insert.
+
+### Drop-in Redis Ergonomics
+- Added `HELLO [2|3] [AUTH user pass] [SETNAME name]` protocol negotiation returning RESP3 `%7` maps or RESP2 `*14` arrays, with `NOPROTO`, `WRONGPASS`, and `NOAUTH` handling.
+- Added atomic compare-and-swap and compare-and-delete primitives (`SET ... IFEQ|IFNE` and `DELEX key [IFEQ|IFNE]`).
+- Added Redis 7 conditional expiration flags (`NX`, `XX`, `GT`, `LT`) to `EXPIRE`, `PEXPIRE`, `EXPIREAT`, and `PEXPIREAT`.
+- Added atomic per-shard GCRA rate limiting (`RATELIMIT key max_burst count period [quantity]`) backed by auto-expiring string keys.
+- Unified server version reporting (`EMBER_SERVER_VERSION`) across `INFO server`, `HELLO`, and `Makefile`'s `do-release` target.
+
 ## 0.5.0 (2027-01-01)
 
 ### Complete Pith Rewrite
