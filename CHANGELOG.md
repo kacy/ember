@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.5.0 (Unreleased)
+## 0.5.0 (2027-01-01)
 
 ### Complete Pith Rewrite
 - Rewrote `ember-server`, `ember-cli`, and the core engine completely from Rust (~113,000 LOC across 7 crates) to [Pith](https://pithlang.org) (`~26,200` production LOC across 29 modules under `src/` + `~2,500` LOC of integration tests, a **4.3x code reduction**), with **zero `unsafe` blocks** across the entire codebase.
-- Single unified binary (`~8.6 MB` `ember-server`, `~3.3 MB` `ember-cli`, zero `libstdc++6` dependency) with vector similarity search (pure-Pith SIMD HNSW via `Float32Buffer`), protobuf storage (`--protobuf`), native HTTP/2 gRPC (`--grpc-port`), and AES-256-GCM encryption at rest (`--encryption-key-file`) all built in without compile-time feature flags.
+- Single unified binary (`~8.4 MB` `ember-server`, `~3.3 MB` `ember-cli`, zero `libstdc++6` dependency) with vector similarity search (pure-Pith SIMD HNSW via `Float32Buffer`), protobuf storage (`--protobuf`), native HTTP/2 gRPC (`--grpc-port`, 130/130 RPCs), and AES-256-GCM encryption at rest (`--encryption-key-file`) all built in without compile-time feature flags.
 - Compile times dropped from ~30s+ (Rust release) to ~5s for `ember-server` and ~3s for `ember-cli` using Pith's LLVM `--release` backend.
 - Full verification under `pith fmt --check`, `pith check --json`, `pith lint --json` (0 warnings), `pith doc --check` (100% public doc coverage), `PITH_CHECK_COUNTS=1` (0 refcount imbalances), and `PITH_QUARANTINE=1` (all unit and integration test modules passing with poison-on-free UAF detection).
 
