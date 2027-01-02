@@ -137,6 +137,7 @@ pub struct ValueSlab:
     pub pages: List[Bytes]
     page_live: List[Int]
     page_total: List[Int]
+    page_in_sparse: List[Bool]
     free_pages: List[Int]
     sparse_pages: List[Int]
     pub active_pid: Int
@@ -157,6 +158,7 @@ pub fn new_slab() -> ValueSlab:
         pages: [],
         page_live: [],
         page_total: [],
+        page_in_sparse: [],
         free_pages: [],
         sparse_pages: [],
         active_pid: -1,
@@ -217,7 +219,13 @@ impl ValueSlab:
         self.pages.push(page_bytes)
         self.page_live.push(live_b)
         self.page_total.push(total_b)
+        self.page_in_sparse.push(false)
         return pid
+
+    fn enqueue_sparse(pid: Int):
+        if not self.page_in_sparse[pid]:
+            self.page_in_sparse[pid] = true
+            self.sparse_pages.push(pid)
 
     # Seal the active append buffer into `self.pages[active_pid]` in O(1) without copying.
     pub fn seal_active():
@@ -240,7 +248,7 @@ impl ValueSlab:
         if dead > 0:
             self.dead_bytes += dead
             if live * 4 < tot:
-                self.sparse_pages.push(pid)
+                self.enqueue_sparse(pid)
 
     fn open_active(cap: Int) -> Int:
         self.active_buf.free()
@@ -277,7 +285,7 @@ impl ValueSlab:
         else:
             self.dead_bytes += rec_bytes
             if old_live * 4 >= tot and new_live * 4 < tot:
-                self.sparse_pages.push(pid)
+                self.enqueue_sparse(pid)
             if self.sparse_pages.len() >= 8 and self.dead_bytes >= COMPACT_MIN_DEAD and self.dead_bytes > self.live_bytes:
                 self.compact_sparse()
 
@@ -349,7 +357,10 @@ impl ValueSlab:
         mut out_buf := bytes.buffer_with_capacity(SLAB_PAGE_TARGET)
         while not self.sparse_pages.is_empty() and collected.len() < 4 and out_buf.len() < SLAB_PAGE_TARGET - 256:
             cur := self.sparse_pages.pop().unwrap_or(-1)
-            if cur < 0 or cur >= self.pages.len() or cur == self.active_pid:
+            if cur < 0 or cur >= self.pages.len():
+                continue
+            self.page_in_sparse[cur] = false
+            if cur == self.active_pid:
                 continue
             tot := self.page_total[cur]
             live := self.page_live[cur]
@@ -622,6 +633,7 @@ impl ValueSlab:
         self.pages.clear()
         self.page_live.clear()
         self.page_total.clear()
+        self.page_in_sparse.clear()
         self.free_pages.clear()
         self.sparse_pages.clear()
         self.active_pid = -1
@@ -701,3 +713,31 @@ test "ValueSlab packs, reads, updates, deletes, and compacts sparse pages cleanl
         k := bytes.from_string_utf8("k:{i}")
         sl := s.get_slice(k).value()
         assert(bytes.eq_range(sl.buf, sl.start, val, 0, val.len()))
+
+test "ValueSlab resists page reuse and heavy random overwrite compaction without corruption":
+    s := new_slab()
+    out := bytes.buffer_with_capacity(128)
+    defer out.free()
+    vbuf := bytes.buffer_with_capacity(64)
+    defer vbuf.free()
+    for i in 0..64:
+        vbuf.write_word(65 + (i % 26), 1)
+    val := vbuf.take_bytes()
+    # Heavy random overwrites across 2,500 keys (40,000 writes -> repeated page frees, reuses, and compactions).
+    mut rng := 123456789
+    for _ in 0..40000:
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        idx := bit_and(bit_shr(rng, 33), 2147483647) % 2500
+        k := bytes.from_string_utf8("memtier-{idx}")
+        s.put_string_fast_code(k, 0, k.len(), val, false, 0)
+    # Every stored key must read back its exact 64-byte payload.
+    for idx in 0..2500:
+        k := bytes.from_string_utf8("memtier-{idx}")
+        if s.contains(k):
+            out.clear()
+            rc := s.get_str_into(k, 0, k.len(), out, false, 0)
+            assert_eq(rc, 1)
+            assert_eq(out.len(), 71)
+            sl := s.get_slice(k).value()
+            assert_eq(sl.end - sl.start, 64)
+            assert(bytes.eq_range(sl.buf, sl.start, val, 0, 64))

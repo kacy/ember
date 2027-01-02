@@ -3326,7 +3326,7 @@ test "engine routes core and collection commands across shards":
     assert(eng.execute(Command.Set(bytes.from_string_utf8("alpha"), bytes.from_string_utf8("10"), SetExpire.None, SetCondition.Always, false), out))
     assert(eng.execute(Command.IncrBy(bytes.from_string_utf8("alpha"), 5), out))
     assert(eng.execute(Command.MGet([bytes.from_string_utf8("alpha"), bytes.from_string_utf8("missing")]), out))
-    assert_eq(out.string(), "+OK\r\n:15\r\n*2\r\n$2\r\n15\r\n_\r\n")
+    assert_eq(out.string(), "+OK\r\n:15\r\n*2\r\n$2\r\n15\r\n$-1\r\n")
 
     # Cross-shard set union + HLL merge + rename.
     out.clear()

@@ -372,9 +372,9 @@ pub fn write_ok(out: ByteBuffer):
 pub fn write_pong(out: ByteBuffer):
     out.write_string_utf8("+PONG\r\n") catch 0
 
-# Append `_\r\n` (RESP3 null) to `out`.
+# Append `$-1\r\n` (RESP2/RESP3 null bulk string, accepted by both RESP2 and RESP3 clients) to `out`.
 pub fn write_null(out: ByteBuffer):
-    out.write_string_utf8("_\r\n") catch 0
+    out.write_string_utf8("$-1\r\n") catch 0
 
 # Write a single-line status/error payload with CR/LF stripped to spaces to prevent
 # RESP response-splitting injection.

@@ -1583,7 +1583,7 @@ test "process_buffer handles pipelined hot path, general commands, partial frame
     assert_eq(used2, rest.len())
     assert_eq(
         out.string(),
-        "+PONG\r\n+OK\r\n:101\r\n$3\r\n101\r\n_\r\n$2\r\nhi\r\n:1\r\n:1\r\n$3\r\nval\r\n:1\r\n:1\r\n+OK\r\n"
+        "+PONG\r\n+OK\r\n:101\r\n$3\r\n101\r\n$-1\r\n$2\r\nhi\r\n:1\r\n:1\r\n$3\r\nval\r\n:1\r\n:1\r\n+OK\r\n"
     )
     out.clear()
     quit_res := process_buffer(engine, bytes.from_string_utf8("QUIT\r\n"), 6, out)
