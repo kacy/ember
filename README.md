@@ -66,7 +66,7 @@ Several Redis subsystems are intentionally excluded:
 
 - Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT *`, `FCALL`, `FUNCTION *`) is not implemented and not planned.
 - Streams (`XADD`, `XREAD`, and related commands) are not implemented; use a dedicated stream store such as Kafka or Redpanda.
-- Multiple databases (`SELECT`, `MOVE`, `SWAPDB`) are not supported; Ember is single-database by design.
+- Multiple databases (`MOVE`, `SWAPDB`, and `SELECT` with non-zero indices) are not supported; Ember is single-database by design (`SELECT 0` is accepted as a no-op for client compatibility).
 - `BITFIELD` and `BITFIELD_RO` are not planned.
 
 See [docs/compatibility.md](docs/compatibility.md) for the full command support matrix.
@@ -479,7 +479,7 @@ src/                  31 production modules (~30.0k LOC, 0 unsafe) + 9 integrati
   keyspace.pith       sharded keyspace, parallel-deadline TTLs, GCRA RATELIMIT, WATCH versions
   slab.pith           direct-append ValueSlab inline arena (tcache pages, 63-bit handles)
   resp.pith           zero-copy RESP3/RESP2 parser and serializer
-  command.pith        command decoder and static COMMAND_TABLE (189 top-level commands)
+  command.pith        command decoder and command registry (203 top-level commands)
   grpc_server.pith    native HTTP/2 gRPC server (130 RPCs, bidirectional Pipeline)
   vector.pith         pure-Pith SIMD HNSW index (F32/F16/Q8 packed pages, filtered search)
   vector_filter.pith  JSON metadata attribute parser and flat-AST FILTER evaluator

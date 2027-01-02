@@ -208,6 +208,8 @@ struct ClientMeta:
     is_tls: Bool
     created_ms: Int
     mut name: String
+    mut lib_name: String
+    mut lib_ver: String
     mut user: String
     mut flags: String
     mut last_cmd: String
@@ -247,6 +249,8 @@ impl ClientRegistry:
                 is_tls: is_tls,
                 created_ms: now,
                 name: "",
+                lib_name: "",
+                lib_ver: "",
                 user: user,
                 flags: "N",
                 last_cmd: "",
@@ -272,6 +276,15 @@ impl ClientRegistry:
             if let c = self.clients.get(id):
                 c.name = name
 
+    # Update client library metadata (`CLIENT SETINFO LIB-NAME|LIB-VER`).
+    pub fn set_lib_info(id: Int, attr: String, val: String):
+        locked self.mu:
+            if let c = self.clients.get(id):
+                if attr == "lib-name":
+                    c.lib_name = val
+                elif attr == "lib-ver":
+                    c.lib_ver = val
+
     # Update authenticated username (`AUTH`).
     pub fn set_user(id: Int, user: String):
         locked self.mu:
@@ -290,6 +303,19 @@ impl ClientRegistry:
             if let c = self.clients.get(id):
                 c.last_cmd = cmd
 
+    fn format_meta_line(c: ClientMeta, now: Int) -> String:
+        age := max(0, (now - c.created_ms) / 1000)
+        tls_s := if c.is_tls: "1" else: "0"
+        return "id={c.id} addr={c.addr} name={c.name} age={age} flags={c.flags} db=0 user={c.user} cmd={c.last_cmd} tls={tls_s} lib-name={c.lib_name} lib-ver={c.lib_ver}"
+
+    # Format one Redis-compatible `CLIENT INFO` line for connection `id`.
+    pub fn format_one(id: Int) -> String:
+        now := time.mono_millis()
+        locked self.mu:
+            if let c = self.clients.get(id):
+                return self.format_meta_line(c, now) + "\n"
+        return ""
+
     # Format Redis-compatible `CLIENT LIST` lines.
     pub fn format_list() -> String:
         now := time.mono_millis()
@@ -297,11 +323,7 @@ impl ClientRegistry:
         locked self.mu:
             for id in self.clients.keys().sort():
                 if let c = self.clients.get(id):
-                    age := max(0, (now - c.created_ms) / 1000)
-                    tls_s := if c.is_tls: "1" else: "0"
-                    lines.push(
-                        "id={c.id} addr={c.addr} name={c.name} age={age} flags={c.flags} db=0 user={c.user} cmd={c.last_cmd} tls={tls_s}"
-                    )
+                    lines.push(self.format_meta_line(c, now))
         if lines.is_empty():
             return ""
         return lines.join("\n") + "\n"

@@ -184,6 +184,8 @@ pub fn exec_admin_cmd(ctx: ServerContext, cmd: Command, out: ByteBuffer) -> Bool
         Command.SlowLogReset =>
             ctx.slowlog.reset()
             resp.write_ok(out)
+        Command.ConfigRewrite =>
+            resp.write_ok(out)
         Command.ConfigGet(pattern) =>
             pat_b := bytes.from_string_utf8(pattern.to_lower())
             mut kvs: List[(String, String)] := [

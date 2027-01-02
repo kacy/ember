@@ -20,6 +20,7 @@ import proto_store as pstore
 import resp as resp
 import slots as slots
 import std.bytes as bytes
+import std.collections as collections
 import std.debug as debug
 import std.fs as fs
 import std.rand as rand
@@ -39,10 +40,10 @@ from std.bytes import ByteBuffer
 from std.io import FileStream
 from vector import VectorHit, VectorInfo
 from vector_filter import FilterProgram
-from zset import ScoredMember
+from zset import LexBound, ScoreBound, ScoredMember
 
-# Total number of top-level commands registered in `COMMAND_TABLE`.
-pub COMMAND_COUNT := 189
+# Total number of top-level commands supported by Ember.
+pub COMMAND_COUNT := 203
 
 # Server version reported in `INFO server` and `HELLO`.
 pub EMBER_SERVER_VERSION := "0.5.0"
@@ -874,6 +875,86 @@ impl Engine:
                 return (key, res.ok[0])
         return none
 
+    # Try moving one element from `src` to `dst` (`LMOVE`/`BLMOVE`), returning the moved element or `none`.
+    pub fn try_lmove(src: Bytes, dst: Bytes, from_left: Bool, to_left: Bool) -> Bytes?!:
+        src_sh := slots.shard_for_key(src, self.shard_count)
+        dst_sh := slots.shard_for_key(dst, self.shard_count)
+        if src_sh == dst_sh:
+            shard := self.shards[src_sh]
+            mut err_msg := ""
+            mut moved: Bytes? := none
+            mut pending_len := -1
+            locked shard.mu:
+                popped := shard.store.list_pop(src, 1, from_left)
+                if popped.is_err:
+                    err_msg = popped.err
+                elif not popped.ok.is_empty():
+                    elem := popped.ok[0]
+                    pushed := shard.store.list_push(dst, [elem], to_left)
+                    if pushed.is_err:
+                        # Roll back on WRONGTYPE/OOM on destination.
+                        shard.store.list_push(src, [elem], from_left) catch 0
+                        err_msg = pushed.err
+                    else:
+                        moved = elem
+                        if shard.log.active:
+                            pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
+                            push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
+                            log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, pop_rec)
+                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, push_rec)
+            if not err_msg.is_empty():
+                fail err_msg
+            if moved != none:
+                if pending_len >= 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
+                if self.blocking.has_waiters():
+                    self.blocking.notify_key(dst)
+                if self.watches.has_watches():
+                    self.watches.touch_key(src)
+                    self.watches.touch_key(dst)
+            return moved
+        s_shard := self.shards[src_sh]
+        mut popped_res: List[Bytes]! := []
+        mut s_pending := -1
+        locked s_shard.mu:
+            popped_res = s_shard.store.list_pop(src, 1, from_left)
+            if popped_res.is_ok and not popped_res.ok.is_empty() and s_shard.log.active:
+                pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
+                s_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, pop_rec)
+        if popped_res.is_err:
+            fail popped_res.err
+        if popped_res.ok.is_empty():
+            return none
+        if s_pending >= 0 and self.has_write_hooks():
+            self.notify_write(s_shard, s_pending)
+        elem := popped_res.ok[0]
+        d_shard := self.shards[dst_sh]
+        mut push_res: Int! := 0
+        mut d_pending := -1
+        locked d_shard.mu:
+            push_res = d_shard.store.list_push(dst, [elem], to_left)
+            if push_res.is_ok and d_shard.log.active:
+                push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
+                d_pending = log_shard_write(d_shard.log, d_shard.latest_seq, d_shard.repl_offset, push_rec)
+        if push_res.is_err:
+            mut rb_pending := -1
+            locked s_shard.mu:
+                s_shard.store.list_push(src, [elem], from_left) catch 0
+                if s_shard.log.active:
+                    rb_rec := if from_left: AofRecord.LPush(src, [elem]) else: AofRecord.RPush(src, [elem])
+                    rb_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, rb_rec)
+            if rb_pending >= 0 and self.has_write_hooks():
+                self.notify_write(s_shard, rb_pending)
+            fail push_res.err
+        if d_pending >= 0 and self.has_write_hooks():
+            self.notify_write(d_shard, d_pending)
+        if self.blocking.has_waiters():
+            self.blocking.notify_key(dst)
+        if self.watches.has_watches():
+            self.watches.touch_key(src)
+            self.watches.touch_key(dst)
+        return elem
+
     fn shard_for(key: Bytes) -> Shard:
         return self.shards[slots.shard_for_key(key, self.shard_count)]
 
@@ -1391,83 +1472,31 @@ impl Engine:
             resp.write_integer(out, result.len())
 
     fn exec_lmove(src: Bytes, dst: Bytes, from_left: Bool, to_left: Bool, out: ByteBuffer):
-        src_sh := slots.shard_for_key(src, self.shard_count)
-        dst_sh := slots.shard_for_key(dst, self.shard_count)
-        if src_sh == dst_sh:
-            shard := self.shards[src_sh]
-            mut err_msg := ""
-            mut moved: Bytes? := none
-            mut pending_len := 0
+        res := self.try_lmove(src, dst, from_left, to_left)
+        write_opt_bytes_result(out, res)
+
+    fn exec_lmpop(keys: List[Bytes], left: Bool, count: Int, out: ByteBuffer):
+        for key in keys:
+            shard := self.shard_for(key)
+            mut res: List[Bytes]! := []
+            mut pending_len := -1
             locked shard.mu:
-                popped := shard.store.list_pop(src, 1, from_left)
-                if popped.is_err:
-                    err_msg = popped.err
-                elif not popped.ok.is_empty():
-                    elem := popped.ok[0]
-                    pushed := shard.store.list_push(dst, [elem], to_left)
-                    if pushed.is_err:
-                        # Roll back on WRONGTYPE/OOM on destination.
-                        shard.store.list_push(src, [elem], from_left) catch 0
-                        err_msg = pushed.err
-                    else:
-                        moved = elem
-                        if shard.log.active:
-                            pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
-                            push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
-                            log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, pop_rec)
-                            pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, push_rec)
-            if moved != none and self.has_write_hooks():
-                self.notify_write(shard, pending_len)
-            if moved != none and self.blocking.has_waiters():
-                self.blocking.notify_key(dst)
-            if err_msg != "":
-                resp.write_error(out, err_msg)
-            elif let v = moved:
-                resp.write_bulk(out, v)
-            else:
-                resp.write_null(out)
-            return
-        s_shard := self.shards[src_sh]
-        mut popped_res: List[Bytes]! := []
-        mut s_pending := 0
-        locked s_shard.mu:
-            popped_res = s_shard.store.list_pop(src, 1, from_left)
-            if popped_res.is_ok and not popped_res.ok.is_empty() and s_shard.log.active:
-                pop_rec := if from_left: AofRecord.LPop(src) else: AofRecord.RPop(src)
-                s_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, pop_rec)
-        if popped_res.is_err:
-            resp.write_error(out, popped_res.err)
-            return
-        if popped_res.ok.is_empty():
-            resp.write_null(out)
-            return
-        if self.has_write_hooks():
-            self.notify_write(s_shard, s_pending)
-        elem := popped_res.ok[0]
-        d_shard := self.shards[dst_sh]
-        mut push_res: Int! := 0
-        mut d_pending := 0
-        locked d_shard.mu:
-            push_res = d_shard.store.list_push(dst, [elem], to_left)
-            if push_res.is_ok and d_shard.log.active:
-                push_rec := if to_left: AofRecord.LPush(dst, [elem]) else: AofRecord.RPush(dst, [elem])
-                d_pending = log_shard_write(d_shard.log, d_shard.latest_seq, d_shard.repl_offset, push_rec)
-        if push_res.is_err:
-            mut rb_pending := 0
-            locked s_shard.mu:
-                s_shard.store.list_push(src, [elem], from_left) catch 0
-                if s_shard.log.active:
-                    rb_rec := if from_left: AofRecord.LPush(src, [elem]) else: AofRecord.RPush(src, [elem])
-                    rb_pending = log_shard_write(s_shard.log, s_shard.latest_seq, s_shard.repl_offset, rb_rec)
-            if self.has_write_hooks():
-                self.notify_write(s_shard, rb_pending)
-            resp.write_error(out, push_res.err)
-            return
-        if self.has_write_hooks():
-            self.notify_write(d_shard, d_pending)
-        if self.blocking.has_waiters():
-            self.blocking.notify_key(dst)
-        resp.write_bulk(out, elem)
+                res = shard.store.list_pop(key, count, left)
+                if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                    rec := if left: AofRecord.LPop(key) else: AofRecord.RPop(key)
+                    for _ in 0..res.ok.len():
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+            if res.is_err:
+                resp.write_error(out, res.err)
+                return
+            if not res.ok.is_empty():
+                if pending_len >= 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
+                resp.write_array_header(out, 2)
+                resp.write_bulk(out, key)
+                write_bytes_array(out, res.ok)
+                return
+        resp.write_null(out)
 
     fn exec_smove(src: Bytes, dst: Bytes, member: Bytes, out: ByteBuffer):
         src_sh := slots.shard_for_key(src, self.shard_count)
@@ -1541,15 +1570,11 @@ impl Engine:
             res = shard.store.smembers(key)
         return res
 
-    fn exec_set_algebra(kind: Int, keys: List[Bytes], out: ByteBuffer):
+    fn compute_set_algebra(kind: Int, keys: List[Bytes]) -> List[Bytes]!:
         # kind: 0 = SUNION, 1 = SINTER, 2 = SDIFF
         mut sets: List[List[Bytes]] := []
         for k in keys:
-            ms := self.load_set_members(k)
-            if ms.is_err:
-                resp.write_error(out, ms.err)
-                return
-            sets.push(ms.ok)
+            sets.push(self.load_set_members(k)!)
         if kind == 0:
             mut seen: Set[Bytes] := {}
             mut res: List[Bytes] := []
@@ -1558,11 +1583,9 @@ impl Engine:
                     if not seen.contains(m):
                         seen.add(m)
                         res.push(m)
-            write_bytes_array(out, res)
-            return
+            return res
         if sets.is_empty():
-            resp.write_array_header(out, 0)
-            return
+            return []
         if kind == 1:
             mut acc: Set[Bytes] := {}
             for m in sets[0]:
@@ -1579,8 +1602,7 @@ impl Engine:
             for m in sets[0]:
                 if acc.contains(m):
                     res.push(m)
-            write_bytes_array(out, res)
-            return
+            return res
         mut drop: Set[Bytes] := {}
         mut i := 1
         while i < sets.len():
@@ -1591,7 +1613,203 @@ impl Engine:
         for m in sets[0]:
             if not drop.contains(m):
                 res.push(m)
-        write_bytes_array(out, res)
+        return res
+
+    fn exec_set_algebra(kind: Int, keys: List[Bytes], out: ByteBuffer):
+        res := self.compute_set_algebra(kind, keys)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        write_bytes_array(out, res.ok)
+
+    fn exec_set_algebra_store(kind: Int, dst: Bytes, keys: List[Bytes], out: ByteBuffer):
+        computed := self.compute_set_algebra(kind, keys)
+        if computed.is_err:
+            resp.write_error(out, computed.err)
+            return
+        members := computed.ok
+        shard := self.shard_for(dst)
+        mut add_res: Int! := 0
+        mut pending_len := -1
+        locked shard.mu:
+            shard.store.del(dst)
+            if not members.is_empty():
+                add_res = shard.store.sadd(dst, members)
+            if add_res.is_ok and shard.log.active:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Del(dst))
+                if not members.is_empty():
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.SAdd(dst, members))
+        if add_res.is_err:
+            resp.write_error(out, add_res.err)
+            return
+        if pending_len >= 0 and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        resp.write_integer(out, members.len())
+
+    fn exec_sintercard(keys: List[Bytes], limit: Int, out: ByteBuffer):
+        computed := self.compute_set_algebra(1, keys)
+        if computed.is_err:
+            resp.write_error(out, computed.err)
+            return
+        n := computed.ok.len()
+        resp.write_integer(out, if limit > 0 and n > limit: limit else: n)
+
+    fn load_zset_entries(key: Bytes) -> List[ScoredMember]!:
+        shard := self.shard_for(key)
+        mut res: List[ScoredMember]! := []
+        locked shard.mu:
+            res = shard.store.zall(key)
+        return res
+
+    fn exec_z_algebra(
+        kind: Int,
+        dest_opt: Bytes?,
+        keys: List[Bytes],
+        weights: List[Float],
+        agg: Int,
+        with_scores: Bool,
+        out: ByteBuffer
+    ):
+        # kind: 0 = ZUNION, 1 = ZINTER, 2 = ZDIFF
+        mut sets: List[List[ScoredMember]] := []
+        for k in keys:
+            part := self.load_zset_entries(k)
+            if part.is_err:
+                resp.write_error(out, part.err)
+                return
+            sets.push(part.ok)
+        mut score_map: Map[Bytes, Float] := {}
+        if kind == 0:
+            for entries, ki in sets:
+                w := if ki < weights.len(): weights[ki] else: 1.0
+                for sm in entries:
+                    mut ws := sm.score * w
+                    if ws != ws:
+                        ws = 0.0
+                    if let cur = score_map.get(sm.member):
+                        if agg == zs.ZAGG_MIN:
+                            score_map[sm.member] = if ws < cur: ws else: cur
+                        elif agg == zs.ZAGG_MAX:
+                            score_map[sm.member] = if ws > cur: ws else: cur
+                        else:
+                            mut sum := cur + ws
+                            if sum != sum:
+                                sum = 0.0
+                            score_map[sm.member] = sum
+                    else:
+                        score_map[sm.member] = ws
+        elif kind == 1:
+            if not sets.is_empty():
+                w0 := if weights.len() > 0: weights[0] else: 1.0
+                for sm in sets[0]:
+                    mut ws := sm.score * w0
+                    if ws != ws:
+                        ws = 0.0
+                    score_map[sm.member] = ws
+                mut ki := 1
+                while ki < sets.len() and not score_map.is_empty():
+                    w := if ki < weights.len(): weights[ki] else: 1.0
+                    mut next_map: Map[Bytes, Float] := {}
+                    for sm in sets[ki]:
+                        if let cur = score_map.get(sm.member):
+                            mut ws := sm.score * w
+                            if ws != ws:
+                                ws = 0.0
+                            if agg == zs.ZAGG_MIN:
+                                next_map[sm.member] = if ws < cur: ws else: cur
+                            elif agg == zs.ZAGG_MAX:
+                                next_map[sm.member] = if ws > cur: ws else: cur
+                            else:
+                                mut sum := cur + ws
+                                if sum != sum:
+                                    sum = 0.0
+                                next_map[sm.member] = sum
+                    score_map = next_map
+                    ki += 1
+        else:
+            if not sets.is_empty():
+                mut drop: Set[Bytes] := {}
+                mut ki := 1
+                while ki < sets.len():
+                    for sm in sets[ki]:
+                        drop.add(sm.member)
+                    ki += 1
+                for sm in sets[0]:
+                    if not drop.contains(sm.member):
+                        score_map[sm.member] = sm.score
+        mut items: List[ScoredMember] := []
+        for m, sc in score_map:
+            items.push(ScoredMember(member: m, score: sc))
+        ordered := collections.sorted_by(items, fn(a: ScoredMember, b: ScoredMember) -> Bool:
+            if a.score < b.score:
+                return true
+            if a.score > b.score:
+                return false
+            return zs.cmp_bytes(a.member, b.member) < 0
+        )
+        if let dst = dest_opt:
+            mut members: List[Bytes] := []
+            mut scores: List[Float] := []
+            for sm in ordered:
+                members.push(sm.member)
+                scores.push(sm.score)
+            shard := self.shard_for(dst)
+            mut add_res: Int! := 0
+            mut pending_len := -1
+            locked shard.mu:
+                shard.store.del(dst)
+                if not members.is_empty():
+                    add_res = shard.store.zadd(dst, members, scores, zs.default_zadd_flags())
+                if add_res.is_ok and shard.log.active:
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Del(dst))
+                    if not members.is_empty():
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZAdd(dst, scores, members))
+            if add_res.is_err:
+                resp.write_error(out, add_res.err)
+                return
+            if pending_len >= 0 and self.has_write_hooks():
+                self.notify_write(shard, pending_len)
+            if not members.is_empty() and self.blocking.has_waiters():
+                self.blocking.notify_key(dst)
+            resp.write_integer(out, ordered.len())
+            return
+        write_scored_array(out, ordered, with_scores)
+
+    fn exec_zmpop(keys: List[Bytes], is_max: Bool, count: Int, out: ByteBuffer):
+        for key in keys:
+            shard := self.shard_for(key)
+            mut res: List[ScoredMember]! := []
+            mut pending_len := -1
+            locked shard.mu:
+                res = shard.store.zpop(key, count, is_max)
+                if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                    mut removed: List[Bytes] := []
+                    for sm in res.ok:
+                        removed.push(sm.member)
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZRem(key, removed))
+            if res.is_err:
+                resp.write_error(out, res.err)
+                return
+            if not res.ok.is_empty():
+                if pending_len >= 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
+                resp.write_array_header(out, 2)
+                resp.write_bulk(out, key)
+                resp.write_array_header(out, res.ok.len())
+                for sm in res.ok:
+                    resp.write_array_header(out, 2)
+                    resp.write_bulk(out, sm.member)
+                    resp.write_bulk_str(out, hv.format_float(sm.score))
+                return
+        resp.write_null(out)
+
+    fn finish_zrem_range(shard: Shard, res: List[Bytes]!, pending_len: Int, out: ByteBuffer):
+        if res.is_ok and not res.ok.is_empty() and pending_len >= 0 and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+        else:
+            resp.write_integer(out, res.ok.len())
 
     fn exec_rename(src: Bytes, dst: Bytes, nx: Bool, out: ByteBuffer):
         if bytes.eq(src, dst):
@@ -1923,6 +2141,22 @@ impl Engine:
             self.notify_write(shard, pending_len)
         if res.is_ok and self.blocking.has_waiters():
             self.blocking.notify_key(key)
+        write_int_result(out, res)
+
+    fn exec_list_push_x(key: Bytes, vals: List[Bytes], left: Bool, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Int! := 0
+        mut pending_len := -1
+        locked shard.mu:
+            res = shard.store.list_push_x(key, vals, left)
+            if res.is_ok and res.ok > 0 and shard.log.active:
+                rec := if left: AofRecord.LPush(key, vals) else: AofRecord.RPush(key, vals)
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, rec)
+        if res.is_ok and res.ok > 0:
+            if pending_len >= 0 and self.has_write_hooks():
+                self.notify_write(shard, pending_len)
+            if self.blocking.has_waiters():
+                self.blocking.notify_key(key)
         write_int_result(out, res)
 
     fn exec_list_pop(key: Bytes, cnt: Int?, left: Bool, out: ByteBuffer):
@@ -2332,6 +2566,30 @@ impl Engine:
                     resp.write_error(out, ks.WRONGTYPE_ERR)
             Command.Set(key, val, exp, cond, get_old) =>
                 self.exec_set(key, val, exp, cond, get_old, out)
+            Command.SetNx(key, val) =>
+                shard := self.shard_for(key)
+                mut res: SetOutcome! := SetOutcome.Blocked(none)
+                mut wrote := false
+                mut pending_len := -1
+                locked shard.mu:
+                    res = shard.store.set(key, val, SetExpire.None, SetCondition.Nx, false)
+                    if res.is_ok:
+                        match res.ok:
+                            SetOutcome.Ok(_) =>
+                                wrote = true
+                                if shard.log.active:
+                                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Set(key, val, -1))
+                            _ =>
+                                wrote = false
+                if wrote and pending_len >= 0 and self.has_write_hooks():
+                    self.notify_write(shard, pending_len)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    match res.ok:
+                        SetOutcome.Ok(_) => resp.write_integer(out, 1)
+                        SetOutcome.Blocked(_) => resp.write_integer(out, 0)
+                        SetOutcome.OutOfMemory => resp.write_error(out, ks.OOM_ERR)
             Command.GetDel(key) =>
                 shard := self.shard_for(key)
                 mut res: Bytes?! := none
@@ -2548,6 +2806,18 @@ impl Engine:
                 locked shard.mu:
                     rem = shard.store.pttl(key)
                 resp.write_integer(out, rem)
+            Command.ExpireTime(key) =>
+                shard := self.shard_for(key)
+                mut ts := -2
+                locked shard.mu:
+                    ts = shard.store.expiretime(key)
+                resp.write_integer(out, ts)
+            Command.PExpireTime(key) =>
+                shard := self.shard_for(key)
+                mut ts := -2
+                locked shard.mu:
+                    ts = shard.store.pexpiretime(key)
+                resp.write_integer(out, ts)
             Command.Persist(key) =>
                 shard := self.shard_for(key)
                 mut ok := false
@@ -2618,6 +2888,15 @@ impl Engine:
                     resp.write_bulk_str(out, enc)
                 else:
                     resp.write_null(out)
+            Command.ObjectRefcount(key) =>
+                shard := self.shard_for(key)
+                mut present := false
+                locked shard.mu:
+                    present = shard.store.exists(key)
+                if present:
+                    resp.write_integer(out, 1)
+                else:
+                    resp.write_null(out)
             Command.Sort(key, desc, alpha, has_limit, offset, count, store) =>
                 self.exec_sort(key, desc, alpha, has_limit, offset, count, store, out)
             # Lists
@@ -2625,6 +2904,10 @@ impl Engine:
                 self.exec_list_push(key, vals, true, out)
             Command.RPush(key, vals) =>
                 self.exec_list_push(key, vals, false, out)
+            Command.LPushX(key, vals) =>
+                self.exec_list_push_x(key, vals, true, out)
+            Command.RPushX(key, vals) =>
+                self.exec_list_push_x(key, vals, false, out)
             Command.LPop(key, cnt) =>
                 self.exec_list_pop(key, cnt, true, out)
             Command.RPop(key, cnt) =>
@@ -2719,6 +3002,8 @@ impl Engine:
                 write_int_result(out, res)
             Command.LMove(src, dst, from_left, to_left) =>
                 self.exec_lmove(src, dst, from_left, to_left, out)
+            Command.LMPop(keys, left, count) =>
+                self.exec_lmpop(keys, left, count, out)
             # Hashes
             Command.HSet(key, fields, vals, as_ok) =>
                 shard := self.shard_for(key)
@@ -2978,6 +3263,14 @@ impl Engine:
                 self.exec_set_algebra(1, keys, out)
             Command.SDiff(keys) =>
                 self.exec_set_algebra(2, keys, out)
+            Command.SUnionStore(dst, keys) =>
+                self.exec_set_algebra_store(0, dst, keys, out)
+            Command.SInterStore(dst, keys) =>
+                self.exec_set_algebra_store(1, dst, keys, out)
+            Command.SDiffStore(dst, keys) =>
+                self.exec_set_algebra_store(2, dst, keys, out)
+            Command.SInterCard(keys, limit) =>
+                self.exec_sintercard(keys, limit, out)
             Command.SScan(key, cursor, count, pattern) =>
                 shard := self.shard_for(key)
                 mut res: (Int, List[Bytes])! := (0, [])
@@ -3074,15 +3367,57 @@ impl Engine:
                     resp.write_error(out, res.err)
                 else:
                     write_scored_array(out, res.ok, with_scores)
-            Command.ZRangeByScore(key, min_b, max_b, with_scores, offset, limit) =>
+            Command.ZRangeByScore(key, min_b, max_b, rev, with_scores, offset, limit) =>
                 shard := self.shard_for(key)
                 mut res: List[ScoredMember]! := []
                 locked shard.mu:
-                    res = shard.store.zrangebyscore(key, min_b, max_b, offset, limit)
+                    res = shard.store.zrangebyscore(key, min_b, max_b, rev, offset, limit)
                 if res.is_err:
                     resp.write_error(out, res.err)
                 else:
                     write_scored_array(out, res.ok, with_scores)
+            Command.ZRangeByLex(key, min_b, max_b, rev, offset, limit) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                locked shard.mu:
+                    res = shard.store.zrangebylex(key, min_b, max_b, rev, offset, limit)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    write_bytes_array(out, res.ok)
+            Command.ZLexCount(key, min_b, max_b) =>
+                shard := self.shard_for(key)
+                mut res: Int! := 0
+                locked shard.mu:
+                    res = shard.store.zlexcount(key, min_b, max_b)
+                write_int_result(out, res)
+            Command.ZRemRangeByRank(key, start, stop) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                mut pending_len := -1
+                locked shard.mu:
+                    res = shard.store.zremrangebyrank(key, start, stop)
+                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZRem(key, res.ok))
+                self.finish_zrem_range(shard, res, pending_len, out)
+            Command.ZRemRangeByScore(key, min_b, max_b) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                mut pending_len := -1
+                locked shard.mu:
+                    res = shard.store.zremrangebyscore(key, min_b, max_b)
+                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZRem(key, res.ok))
+                self.finish_zrem_range(shard, res, pending_len, out)
+            Command.ZRemRangeByLex(key, min_b, max_b) =>
+                shard := self.shard_for(key)
+                mut res: List[Bytes]! := []
+                mut pending_len := -1
+                locked shard.mu:
+                    res = shard.store.zremrangebylex(key, min_b, max_b)
+                    if res.is_ok and not res.ok.is_empty() and shard.log.active:
+                        pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.ZRem(key, res.ok))
+                self.finish_zrem_range(shard, res, pending_len, out)
             Command.ZCard(key) =>
                 shard := self.shard_for(key)
                 mut res: Int! := 0
@@ -3128,6 +3463,25 @@ impl Engine:
                     resp.write_error(out, res.err)
                 else:
                     write_scored_array(out, res.ok, true)
+            Command.ZMPop(keys, is_max, count) =>
+                self.exec_zmpop(keys, is_max, count, out)
+            Command.ZRandMember(key, cnt_opt, with_scores) =>
+                shard := self.shard_for(key)
+                n := cnt_opt.unwrap_or(1)
+                mut res: List[ScoredMember]! := []
+                locked shard.mu:
+                    res = shard.store.zrandmember(key, n)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                elif cnt_opt == none:
+                    if res.ok.is_empty():
+                        resp.write_null(out)
+                    else:
+                        resp.write_bulk(out, res.ok[0].member)
+                else:
+                    write_scored_array(out, res.ok, with_scores)
+            Command.ZAlgebra(kind, dest_opt, keys, weights, agg, with_scores) =>
+                self.exec_z_algebra(kind, dest_opt, keys, weights, agg, with_scores, out)
             Command.ZScan(key, cursor, count, pattern) =>
                 shard := self.shard_for(key)
                 mut res: (Int, List[ScoredMember])! := (0, [])
@@ -3170,7 +3524,12 @@ impl Engine:
             Command.CommandInfo(sub) =>
                 if let s = sub:
                     if s == "COUNT":
-                        resp.write_integer(out, COMMAND_COUNT)
+                        resp.write_integer(out, command.all_command_names().len())
+                    elif s == "LIST":
+                        names := command.all_command_names()
+                        resp.write_array_header(out, names.len())
+                        for cn in names:
+                            resp.write_bulk_str(out, cn)
                     else:
                         resp.write_array_header(out, 0)
                 else:

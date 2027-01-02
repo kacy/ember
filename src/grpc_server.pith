@@ -1539,22 +1539,8 @@ fn dispatch_zset_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, By
                     fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
         min_b := parse_score_bound_str(if rev: f3 else: f2)!
         max_b := parse_score_bound_str(if rev: f2 else: f3)!
-        if not rev:
-            fr := exec_frame(ctx, Command.ZRangeByScore(k, min_b, max_b, ws, offset, count))!
-            return (PR_ZRANGE, enc_zrange_resp(frame_as_scored_list(fr, ws)!))
-        fr := exec_frame(ctx, Command.ZRangeByScore(k, min_b, max_b, true, 0, -1))!
-        all_items := frame_as_scored_list(fr, true)!
-        all_items.reverse()
-        mut out_items: List[(Bytes, Float)] := []
-        start_i := if offset > 0: offset else: 0
-        mut i := start_i
-        while i < all_items.len():
-            if count >= 0 and out_items.len() >= count:
-                break
-            pair := all_items[i]
-            out_items.push((pair.0, if ws: pair.1 else: 0.0))
-            i += 1
-        return (PR_ZRANGE, enc_zrange_resp(out_items))
+        fr := exec_frame(ctx, Command.ZRangeByScore(k, min_b, max_b, rev, ws, offset, count))!
+        return (PR_ZRANGE, enc_zrange_resp(frame_as_scored_list(fr, ws)!))
     if method == "ZDiff" or method == "ZInter" or method == "ZUnion":
         r := pb.reader(raw)
         mut ks_l: List[Bytes] := []

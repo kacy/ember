@@ -15,7 +15,7 @@ Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8
 
 Before migrating, audit your application against the main gaps and differences:
 
-- **Unsupported commands:** Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT *`, `FCALL`, `FUNCTION *`), Streams (`XADD`, `XREAD`, and related commands), multiple databases (`SELECT`, `MOVE`, `SWAPDB`), `BITFIELD`/`BITFIELD_RO`, Geo commands (`GEOADD`, `GEOSEARCH`, and related commands, not implemented yet), and `SHUTDOWN` (send `SIGTERM` instead).
+- **Unsupported commands:** Lua scripting (`EVAL`, `EVALSHA`, `SCRIPT *`, `FCALL`, `FUNCTION *`), Streams (`XADD`, `XREAD`, and related commands), multiple databases (`MOVE`, `SWAPDB`, and non-zero `SELECT`; `SELECT 0` is accepted), `BITFIELD`/`BITFIELD_RO`, Geo commands (`GEOADD`, `GEOSEARCH`, and related commands, not implemented yet), and `SHUTDOWN` (send `SIGTERM` instead).
 - **Same-shard requirement:** `RENAME`, `RENAMENX`, and `COPY` require both keys to hash to the same shard. Use `{tag}` hash tags to co-locate keys you plan to rename or copy.
 - **Transactions:** `MULTI`/`EXEC` is atomic within one shard. Cross-shard transactions run in order without global rollback, matching Redis Cluster.
 - **HyperLogLog type:** `PFADD`, `PFCOUNT`, and `PFMERGE` work on single-shard and multi-shard keys, though `TYPE` returns `hyperloglog` instead of `string`. String commands like `GET` return `WRONGTYPE` on HyperLogLog keys.
@@ -141,7 +141,7 @@ When the `default` user has no password and you bind `--host` to a non-loopback 
 
 ### Single database
 
-Only one database (`db0`) exists, so `SELECT`, `MOVE`, and `SWAPDB` are unsupported. If you used Redis numbered databases for isolation, switch to key prefixes or separate instances.
+Only one database (`db0`) exists: `SELECT 0` succeeds as a no-op for client pool compatibility, while non-zero `SELECT`, `MOVE`, and `SWAPDB` return errors. If you used Redis numbered databases for isolation, switch to key prefixes or separate instances.
 
 ### Built-in Prometheus metrics
 

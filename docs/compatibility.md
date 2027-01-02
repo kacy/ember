@@ -2,7 +2,7 @@
 
 Ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. Clients that speak RESP2 also work out of the box.
 
-Ember registers 189 top-level commands in `COMMAND_TABLE` (167 Redis and drop-in commands, 11 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`).
+Ember supports 203 top-level commands (181 Redis and drop-in commands, 11 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`).
 
 Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
@@ -63,7 +63,7 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | `WAIT` | ✓ | Waits for replica acknowledgements (capped at 300s) |
 | `RESTORE` | ✓ | Restores binary payloads from `DUMP` or cluster `MIGRATE` |
 | `MOVE` | ✗ | Single database only |
-| `SELECT` | ✗ | Single database only |
+| `SELECT` | ~ | Accepts `SELECT 0` (`OK`) for client compatibility; non-zero databases return `ERR DB index is out of range` |
 | `SWAPDB` | ✗ | Single database only |
 | `DUMP` | ✓ | Serializes a key in Ember's binary payload format for `RESTORE` and `MIGRATE` |
 
@@ -89,7 +89,7 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | `LMPOP` | ✓ | |
 | `BLPOP` | ✓ | Multi-key with timeout |
 | `BRPOP` | ✓ | Multi-key with timeout |
-| `BLMOVE` | ✗ | Not implemented |
+| `BLMOVE` | ✓ | Blocking list move with timeout (`LEFT`/`RIGHT`, single-shard atomic and cross-shard rollback) |
 
 ## Hashes
 
@@ -143,13 +143,17 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | `ZRANK` | ✓ | |
 | `ZREVRANK` | ✓ | |
 | `ZCARD` | ✓ | |
-| `ZRANGE` | ✓ | Rank-based with optional `WITHSCORES` |
+| `ZRANGE` | ✓ | Unified Redis 6.2+ syntax: rank, `BYSCORE`, `BYLEX`, `REV`, `LIMIT offset count`, `WITHSCORES` |
 | `ZREVRANGE` | ✓ | Optional `WITHSCORES` |
 | `ZINCRBY` | ✓ | |
 | `ZRANGEBYSCORE` | ✓ | Optional `WITHSCORES` and `LIMIT` |
 | `ZREVRANGEBYSCORE` | ✓ | Optional `WITHSCORES` and `LIMIT` |
 | `ZRANGEBYLEX` | ✓ | `-`, `+`, `[`, `(` bounds with optional `LIMIT offset count` |
+| `ZREVRANGEBYLEX` | ✓ | Reverse lex range with optional `LIMIT offset count` |
 | `ZLEXCOUNT` | ✓ | `-`, `+`, `[`, `(` bounds |
+| `ZREMRANGEBYRANK` | ✓ | Removes entries in inclusive rank range `[start, stop]` |
+| `ZREMRANGEBYSCORE` | ✓ | Removes entries with scores in `[min, max]` |
+| `ZREMRANGEBYLEX` | ✓ | Removes entries in lex range `[min, max]` |
 | `ZCOUNT` | ✓ | |
 | `ZPOPMIN` | ✓ | Optional count argument |
 | `ZPOPMAX` | ✓ | Optional count argument |
@@ -233,6 +237,8 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `CONFIG SET` | ✓ | Runtime-mutable: `slowlog-log-slower-than`, `slowlog-max-len`, `maxmemory`, `maxmemory-policy`, `notify-keyspace-events` |
 | `CONFIG REWRITE` | ~ | Accepted (`OK`) for client compatibility; runtime settings are managed via CLI flags and `EMBER_*` env vars |
 | `CLIENT ID` | ✓ | |
+| `CLIENT INFO` | ✓ | Returns connection metadata line for the current client |
+| `CLIENT SETINFO` | ✓ | `LIB-NAME` and `LIB-VER` (used during modern SDK handshakes) |
 | `CLIENT SETNAME` | ✓ | |
 | `CLIENT GETNAME` | ✓ | |
 | `CLIENT LIST` | ✓ | |
@@ -255,7 +261,7 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `LATENCY` | ✗ | Use `/metrics` Prometheus histograms instead |
 | `MEMORY STATS` | ✗ | Not implemented |
 | `MEMORY DOCTOR` | ✗ | Not implemented |
-| `RESET` | ✗ | Not implemented |
+| `RESET` | ✓ | Resets session state (`MULTI`, `WATCH`, `AUTH`, RESP version, client name/info) and replies `+RESET` |
 | `REPLICAOF` | ✓ | Stream from `host port`, or `REPLICAOF NO ONE` to promote |
 | `SLAVEOF` | ✓ | Alias for `REPLICAOF` |
 | `PSYNC` | ✗ | Internal replication protocol |

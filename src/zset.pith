@@ -13,7 +13,16 @@
 import bitmap as bitmap
 import glob as glob
 import std.bytes as bytes
+import std.rand as rand
 from std.bytes import ByteBuffer
+
+# Maximum sample count accepted when sampling with replacement.
+MAX_SAMPLE_WITH_REPLACEMENT := 524288
+
+# Aggregation modes for ZUNION / ZINTER / ZUNIONSTORE / ZINTERSTORE.
+pub ZAGG_SUM := 0
+pub ZAGG_MIN := 1
+pub ZAGG_MAX := 2
 
 # Maximum member count kept in compact packed encoding before promoting to `SortedSet`.
 pub ZSET_COMPACT_MAX_MEMBERS := 32
@@ -76,6 +85,13 @@ pub enum ScoreBound:
     Inclusive(Float)
     Exclusive(Float)
 
+# Inclusive/exclusive lexicographical bound for ZRANGEBYLEX / ZLEXCOUNT / ZREMRANGEBYLEX.
+pub enum LexBound:
+    NegInf
+    PosInf
+    Inclusive(Bytes)
+    Exclusive(Bytes)
+
 # A single `(member, score)` entry returned by range/pop/scan queries.
 pub struct ScoredMember:
     pub member: Bytes
@@ -111,6 +127,58 @@ fn matches_max(score: Float, max_b: ScoreBound) -> Bool:
         ScoreBound.NegInf => false
         ScoreBound.Inclusive(v) => score <= v
         ScoreBound.Exclusive(v) => score < v
+
+fn matches_lex_min(member: Bytes, min_b: LexBound) -> Bool:
+    return match min_b:
+        LexBound.NegInf => true
+        LexBound.PosInf => false
+        LexBound.Inclusive(v) => cmp_bytes(member, v) >= 0
+        LexBound.Exclusive(v) => cmp_bytes(member, v) > 0
+
+fn matches_lex_max(member: Bytes, max_b: LexBound) -> Bool:
+    return match max_b:
+        LexBound.PosInf => true
+        LexBound.NegInf => false
+        LexBound.Inclusive(v) => cmp_bytes(member, v) <= 0
+        LexBound.Exclusive(v) => cmp_bytes(member, v) < 0
+
+fn sample_scored(items: List[ScoredMember], count: Int) -> List[ScoredMember]:
+    n := items.len()
+    if n == 0 or count == 0:
+        return []
+    mut out: List[ScoredMember] := []
+    if count < 0:
+        reps := if count <= (0 - MAX_SAMPLE_WITH_REPLACEMENT): MAX_SAMPLE_WITH_REPLACEMENT else: 0 - count
+        for _ in 0..reps:
+            out.push(items[rand.int(0, n - 1)])
+        return out
+    want := min(count, n)
+    if want == n:
+        return items.copy()
+    mut picked: Set[Int] := {}
+    while out.len() < want:
+        idx := rand.int(0, n - 1)
+        if not picked.contains(idx):
+            picked.add(idx)
+            out.push(items[idx])
+    return out
+
+fn pack_scored_slice(items: List[ScoredMember], start: Int, end: Int) -> Bytes:
+    if start >= end:
+        return bytes.empty()
+    mut total := 2
+    for i in start..end:
+        ml := items[i].member.len()
+        total += 8 + clen_bytes(ml) + ml
+    out := bytes.buffer_with_capacity(total)
+    out.write_word(end - start, 2)
+    for i in start..end:
+        sm := items[i]
+        out.write_word(sm.score.to_bits(), 8)
+        write_clen(out, sm.member.len())
+        if sm.member.len() > 0:
+            out.write(sm.member) catch 0
+    return out.take_bytes()
 
 # ===============================================================
 # Compact Packed Sorted Set (`<= 32` members stored inline in `ValueSlab`)
@@ -342,19 +410,37 @@ pub fn packed_range_by_rank(buf: Bytes, start: Int, stop: Int, rev: Bool) -> Lis
             out.push(items[i])
     return out
 
-# Score range query over compact packed sorted set `buf`.
+# Score range query over compact packed sorted set `buf` (ascending or descending).
 pub fn packed_range_by_score(
     buf: Bytes,
     min_b: ScoreBound,
     max_b: ScoreBound,
+    rev: Bool,
     offset: Int,
     limit: Int
 ) -> List[ScoredMember]:
     mut out: List[ScoredMember] := []
     if offset < 0 or limit == 0:
         return out
+    items := packed_all(buf)
     mut skipped := 0
-    for sm in packed_all(buf):
+    if rev:
+        mut i := items.len() - 1
+        while i >= 0:
+            sm := items[i]
+            i -= 1
+            if not matches_max(sm.score, max_b):
+                continue
+            if not matches_min(sm.score, min_b):
+                break
+            if skipped < offset:
+                skipped += 1
+            else:
+                out.push(sm)
+                if limit > 0 and out.len() >= limit:
+                    break
+        return out
+    for sm in items:
         if not matches_min(sm.score, min_b):
             continue
         if not matches_max(sm.score, max_b):
@@ -366,6 +452,106 @@ pub fn packed_range_by_score(
             if limit > 0 and out.len() >= limit:
                 break
     return out
+
+# Lexicographical range query over compact packed sorted set `buf`.
+pub fn packed_range_by_lex(
+    buf: Bytes,
+    min_b: LexBound,
+    max_b: LexBound,
+    rev: Bool,
+    offset: Int,
+    limit: Int
+) -> List[Bytes]:
+    mut out: List[Bytes] := []
+    if offset < 0 or limit == 0:
+        return out
+    items := packed_all(buf)
+    mut skipped := 0
+    if rev:
+        mut i := items.len() - 1
+        while i >= 0:
+            m := items[i].member
+            i -= 1
+            if not matches_lex_max(m, max_b):
+                continue
+            if not matches_lex_min(m, min_b):
+                break
+            if skipped < offset:
+                skipped += 1
+            else:
+                out.push(m)
+                if limit > 0 and out.len() >= limit:
+                    break
+        return out
+    for sm in items:
+        if not matches_lex_min(sm.member, min_b):
+            continue
+        if not matches_lex_max(sm.member, max_b):
+            break
+        if skipped < offset:
+            skipped += 1
+        else:
+            out.push(sm.member)
+            if limit > 0 and out.len() >= limit:
+                break
+    return out
+
+# Lexicographical count query over compact packed sorted set `buf`.
+pub fn packed_count_by_lex(buf: Bytes, min_b: LexBound, max_b: LexBound) -> Int:
+    mut total := 0
+    for sm in packed_all(buf):
+        if matches_lex_min(sm.member, min_b):
+            if not matches_lex_max(sm.member, max_b):
+                break
+            total += 1
+    return total
+
+# Remove entries in rank range `[start, stop]` from compact packed sorted set `buf`.
+pub fn packed_rem_range_by_rank(buf: Bytes, start: Int, stop: Int) -> (Bytes, List[Bytes]):
+    items := packed_all(buf)
+    (s, e) := bitmap.normalize_range(start, stop, items.len())
+    if s > e:
+        return (buf, [])
+    mut kept: List[ScoredMember] := []
+    mut removed: List[Bytes] := []
+    for sm, i in items:
+        if i >= s and i <= e:
+            removed.push(sm.member)
+        else:
+            kept.push(sm)
+    return (pack_scored_slice(kept, 0, kept.len()), removed)
+
+# Remove entries with scores in `[min_b, max_b]` from compact packed sorted set `buf`.
+pub fn packed_rem_range_by_score(buf: Bytes, min_b: ScoreBound, max_b: ScoreBound) -> (Bytes, List[Bytes]):
+    items := packed_all(buf)
+    mut kept: List[ScoredMember] := []
+    mut removed: List[Bytes] := []
+    for sm in items:
+        if matches_min(sm.score, min_b) and matches_max(sm.score, max_b):
+            removed.push(sm.member)
+        else:
+            kept.push(sm)
+    if removed.is_empty():
+        return (buf, [])
+    return (pack_scored_slice(kept, 0, kept.len()), removed)
+
+# Remove entries with members in lex range `[min_b, max_b]` from compact packed sorted set `buf`.
+pub fn packed_rem_range_by_lex(buf: Bytes, min_b: LexBound, max_b: LexBound) -> (Bytes, List[Bytes]):
+    items := packed_all(buf)
+    mut kept: List[ScoredMember] := []
+    mut removed: List[Bytes] := []
+    for sm in items:
+        if matches_lex_min(sm.member, min_b) and matches_lex_max(sm.member, max_b):
+            removed.push(sm.member)
+        else:
+            kept.push(sm)
+    if removed.is_empty():
+        return (buf, [])
+    return (pack_scored_slice(kept, 0, kept.len()), removed)
+
+# Sample random scored members from compact packed sorted set `buf`.
+pub fn packed_rand_members(buf: Bytes, count: Int) -> List[ScoredMember]:
+    return sample_scored(packed_all(buf), count)
 
 # Score count query over compact packed sorted set `buf`.
 pub fn packed_count_by_score(buf: Bytes, min_b: ScoreBound, max_b: ScoreBound) -> Int:
@@ -409,20 +595,7 @@ pub fn packed_pop(buf: Bytes, count: Int, is_max: Bool) -> (Bytes, List[ScoredMe
         keep_start = take
     if keep_start >= keep_end:
         return (bytes.empty(), popped)
-    rem := keep_end - keep_start
-    mut total := 2
-    for i in keep_start..keep_end:
-        ml := items[i].member.len()
-        total += 8 + clen_bytes(ml) + ml
-    out := bytes.buffer_with_capacity(total)
-    out.write_word(rem, 2)
-    for i in keep_start..keep_end:
-        sm := items[i]
-        out.write_word(sm.score.to_bits(), 8)
-        write_clen(out, sm.member.len())
-        if sm.member.len() > 0:
-            out.write(sm.member) catch 0
-    return (out.take_bytes(), popped)
+    return (pack_scored_slice(items, keep_start, keep_end), popped)
 
 # Cursor-based ZSCAN over compact packed sorted set `buf`.
 pub fn packed_scan(buf: Bytes, cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[ScoredMember]):
@@ -918,6 +1091,129 @@ impl SortedSet:
             bi += 1
             idx = 0
         return out
+
+    # Members with scores in `[min_b, max_b]` in descending order (optional offset/limit).
+    pub fn rev_range_by_score(min_b: ScoreBound, max_b: ScoreBound, offset: Int, limit: Int) -> List[ScoredMember]:
+        mut out: List[ScoredMember] := []
+        if self.count == 0 or offset < 0 or limit == 0:
+            return out
+        mut skipped := 0
+        mut bi := self.blocks.len() - 1
+        while bi >= 0:
+            blk := self.blocks[bi]
+            if not matches_min(blk.scores[blk.scores.len() - 1], min_b):
+                break
+            if matches_max(blk.scores[0], max_b):
+                mut idx := blk.scores.len() - 1
+                while idx >= 0:
+                    sc := blk.scores[idx]
+                    idx -= 1
+                    if not matches_max(sc, max_b):
+                        continue
+                    if not matches_min(sc, min_b):
+                        return out
+                    if skipped < offset:
+                        skipped += 1
+                    else:
+                        out.push(ScoredMember(member: block_member_bytes(blk, idx + 1), score: sc))
+                        if limit > 0 and out.len() >= limit:
+                            return out
+            bi -= 1
+        return out
+
+    # Lexicographical range query over members (`ZRANGEBYLEX` / `ZREVRANGEBYLEX`).
+    pub fn range_by_lex(min_b: LexBound, max_b: LexBound, rev: Bool, offset: Int, limit: Int) -> List[Bytes]:
+        mut out: List[Bytes] := []
+        if self.count == 0 or offset < 0 or limit == 0:
+            return out
+        mut skipped := 0
+        if rev:
+            mut bi := self.blocks.len() - 1
+            while bi >= 0:
+                blk := self.blocks[bi]
+                mut idx := blk.scores.len() - 1
+                while idx >= 0:
+                    m := block_member_bytes(blk, idx)
+                    idx -= 1
+                    if not matches_lex_max(m, max_b):
+                        continue
+                    if not matches_lex_min(m, min_b):
+                        return out
+                    if skipped < offset:
+                        skipped += 1
+                    else:
+                        out.push(m)
+                        if limit > 0 and out.len() >= limit:
+                            return out
+                bi -= 1
+            return out
+        for blk in self.blocks:
+            for idx in 0..blk.scores.len():
+                m := block_member_bytes(blk, idx)
+                if not matches_lex_min(m, min_b):
+                    continue
+                if not matches_lex_max(m, max_b):
+                    return out
+                if skipped < offset:
+                    skipped += 1
+                else:
+                    out.push(m)
+                    if limit > 0 and out.len() >= limit:
+                        return out
+        return out
+
+    # Count members within lexicographical bounds `[min_b, max_b]` (`ZLEXCOUNT`).
+    pub fn count_by_lex(min_b: LexBound, max_b: LexBound) -> Int:
+        mut total := 0
+        for blk in self.blocks:
+            for idx in 0..blk.scores.len():
+                m := block_member_bytes(blk, idx)
+                if matches_lex_min(m, min_b):
+                    if not matches_lex_max(m, max_b):
+                        return total
+                    total += 1
+        return total
+
+    # Remove all members within rank range `[start, stop]` (`ZREMRANGEBYRANK`).
+    pub fn rem_range_by_rank(start: Int, stop: Int) -> List[Bytes]:
+        targets := self.range_by_rank(start, stop)
+        mut removed: List[Bytes] := []
+        for sm in targets:
+            if self.remove(sm.member):
+                removed.push(sm.member)
+        return removed
+
+    # Remove all members whose scores lie within `[min_b, max_b]` (`ZREMRANGEBYSCORE`).
+    pub fn rem_range_by_score(min_b: ScoreBound, max_b: ScoreBound) -> List[Bytes]:
+        targets := self.range_by_score(min_b, max_b, 0, -1)
+        mut removed: List[Bytes] := []
+        for sm in targets:
+            if self.remove(sm.member):
+                removed.push(sm.member)
+        return removed
+
+    # Remove all members within lexicographical range `[min_b, max_b]` (`ZREMRANGEBYLEX`).
+    pub fn rem_range_by_lex(min_b: LexBound, max_b: LexBound) -> List[Bytes]:
+        targets := self.range_by_lex(min_b, max_b, false, 0, -1)
+        mut removed: List[Bytes] := []
+        for m in targets:
+            if self.remove(m):
+                removed.push(m)
+        return removed
+
+    # Return all entries in ascending `(score, member)` order.
+    pub fn all_entries() -> List[ScoredMember]:
+        mut out: List[ScoredMember] := []
+        for blk in self.blocks:
+            for i in 0..blk.scores.len():
+                out.push(ScoredMember(member: block_member_bytes(blk, i), score: blk.scores[i]))
+        return out
+
+    # Sample random scored members (`count > 0` distinct, `count < 0` with replacement).
+    pub fn rand_members(count: Int) -> List[ScoredMember]:
+        if self.count == 0 or count == 0:
+            return []
+        return sample_scored(self.all_entries(), count)
 
     # Count members whose scores lie within `[min_b, max_b]`.
     pub fn count_by_score(min_b: ScoreBound, max_b: ScoreBound) -> Int:

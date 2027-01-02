@@ -37,7 +37,7 @@ from slab import SlabSlice, ValueSlab
 from std.bytes import ByteBuffer
 from vector import VectorHit, VectorInfo, VectorSet
 from vector_filter import FilterProgram
-from zset import ScoreBound, ScoredMember, SortedSet, ZAddFlags
+from zset import LexBound, ScoreBound, ScoredMember, SortedSet, ZAddFlags
 
 # Sentinel meaning a key has no expiration deadline.
 pub NO_EXPIRY := 0
@@ -1312,6 +1312,32 @@ impl Keyspace:
         self.entries[key] = make_col_entry(ValueKind.List, Collection.List(list), NO_EXPIRY, access)
         self.add_used(entry_mem(key.len(), list.memory_usage()))
         return list.len()
+
+    # Push `vals` onto head (`left=true`) or tail (`left=false`) only if list `key` already exists (`LPUSHX`/`RPUSHX`).
+    pub fn list_push_x(key: Bytes, vals: List[Bytes], left: Bool) -> Int!:
+        mut add_bytes := 0
+        for v in vals:
+            add_bytes += v.len() + lv.LIST_ELEM_OVERHEAD
+        if let entry = self.live_complex_entry(key)!:
+            if entry.kind != ValueKind.List:
+                fail WRONGTYPE_ERR
+            if not self.enforce_memory(key, add_bytes):
+                fail OOM_ERR
+            if let col = entry.collection:
+                match col:
+                    Collection.List(list) =>
+                        old_mem := list.memory_usage()
+                        for v in vals:
+                            if left:
+                                list.push_front(v)
+                            else:
+                                list.push_back(v)
+                        self.adjust_used(old_mem, list.memory_usage())
+                        if self.track_lru:
+                            entry.last_access_sec = self.lru_now()
+                        return list.len()
+                    _ => fail WRONGTYPE_ERR
+        return 0
 
     # Pop up to `count` items from head (`left=true`) or tail (`left=false`), deleting empty list.
     pub fn list_pop(key: Bytes, count: Int, left: Bool) -> List[Bytes]!:
@@ -2641,8 +2667,15 @@ impl Keyspace:
                         _ => fail WRONGTYPE_ERR
         return []
 
-    # Return `ZRANGEBYSCORE key min max [LIMIT offset count]`.
-    pub fn zrangebyscore(key: Bytes, min_b: ScoreBound, max_b: ScoreBound, offset: Int, limit: Int) -> List[ScoredMember]!:
+    # Return `ZRANGEBYSCORE` (`rev=false`) or `ZREVRANGEBYSCORE` (`rev=true`).
+    pub fn zrangebyscore(
+        key: Bytes,
+        min_b: ScoreBound,
+        max_b: ScoreBound,
+        rev: Bool,
+        offset: Int,
+        limit: Int
+    ) -> List[ScoredMember]!:
         if let v = self.live_inline(key):
             if v.kind == ValueKind.CompactZSet:
                 if self.track_lru:
@@ -2650,7 +2683,7 @@ impl Keyspace:
                         self.slab.touch(key, self.lru_now())
                     elif let e = v.entry:
                         e.last_access_sec = self.lru_now()
-                return zs.packed_range_by_score(view_bytes(v), min_b, max_b, offset, limit)
+                return zs.packed_range_by_score(view_bytes(v), min_b, max_b, rev, offset, limit)
             if v.kind != ValueKind.SortedSet:
                 fail WRONGTYPE_ERR
             if let entry = v.entry:
@@ -2658,7 +2691,161 @@ impl Keyspace:
                     entry.last_access_sec = self.lru_now()
                 if let col = entry.collection:
                     match col:
-                        Collection.SortedSet(z) => return z.range_by_score(min_b, max_b, offset, limit)
+                        Collection.SortedSet(z) =>
+                            return if rev: z.rev_range_by_score(min_b, max_b, offset, limit) else: z.range_by_score(min_b, max_b, offset, limit)
+                        _ => fail WRONGTYPE_ERR
+        return []
+
+    # Return `ZRANGEBYLEX` (`rev=false`) or `ZREVRANGEBYLEX` (`rev=true`).
+    pub fn zrangebylex(
+        key: Bytes,
+        min_b: LexBound,
+        max_b: LexBound,
+        rev: Bool,
+        offset: Int,
+        limit: Int
+    ) -> List[Bytes]!:
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactZSet:
+                if self.track_lru:
+                    if v.in_slab:
+                        self.slab.touch(key, self.lru_now())
+                    elif let e = v.entry:
+                        e.last_access_sec = self.lru_now()
+                return zs.packed_range_by_lex(view_bytes(v), min_b, max_b, rev, offset, limit)
+            if v.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if self.track_lru:
+                    entry.last_access_sec = self.lru_now()
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) => return z.range_by_lex(min_b, max_b, rev, offset, limit)
+                        _ => fail WRONGTYPE_ERR
+        return []
+
+    # Return `ZLEXCOUNT key min max`.
+    pub fn zlexcount(key: Bytes, min_b: LexBound, max_b: LexBound) -> Int!:
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactZSet:
+                if self.track_lru:
+                    if v.in_slab:
+                        self.slab.touch(key, self.lru_now())
+                    elif let e = v.entry:
+                        e.last_access_sec = self.lru_now()
+                return zs.packed_count_by_lex(view_bytes(v), min_b, max_b)
+            if v.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if self.track_lru:
+                    entry.last_access_sec = self.lru_now()
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) => return z.count_by_lex(min_b, max_b)
+                        _ => fail WRONGTYPE_ERR
+        return 0
+
+    # Return all entries from sorted set `key` (for `ZUNION`/`ZINTER`/`ZDIFF`).
+    pub fn zall(key: Bytes) -> List[ScoredMember]!:
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactZSet:
+                return zs.packed_all(view_bytes(v))
+            if v.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) => return z.all_entries()
+                        _ => fail WRONGTYPE_ERR
+        return []
+
+    # Sample random scored members from sorted set `key` (`ZRANDMEMBER`).
+    pub fn zrandmember(key: Bytes, count: Int) -> List[ScoredMember]!:
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactZSet:
+                return zs.packed_rand_members(view_bytes(v), count)
+            if v.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) => return z.rand_members(count)
+                        _ => fail WRONGTYPE_ERR
+        return []
+
+    fn finish_compact_zrem(key: Bytes, v: InlineView, updated: Bytes, removed: List[Bytes]) -> List[Bytes]:
+        if updated.is_empty():
+            if v.in_slab:
+                self.remove_slab_key(key, false)
+            elif let entry = v.entry:
+                self.remove_entry(key, entry, v.end - v.start, entry.expires_at_ms != NO_EXPIRY)
+        elif not removed.is_empty():
+            self.store_inline(key, ValueKind.CompactZSet, updated, v.deadline_ms)
+        return removed
+
+    # Remove members in rank range `[start, stop]` (`ZREMRANGEBYRANK`), returning removed member names.
+    pub fn zremrangebyrank(key: Bytes, start: Int, stop: Int) -> List[Bytes]!:
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactZSet:
+                (updated, removed) := zs.packed_rem_range_by_rank(view_bytes(v), start, stop)
+                return self.finish_compact_zrem(key, v, updated, removed)
+            if v.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) =>
+                            old_mem := z.memory_usage()
+                            removed := z.rem_range_by_rank(start, stop)
+                            if z.is_empty():
+                                self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                            elif not removed.is_empty():
+                                self.adjust_used(old_mem, z.memory_usage())
+                            return removed
+                        _ => fail WRONGTYPE_ERR
+        return []
+
+    # Remove members with scores in `[min_b, max_b]` (`ZREMRANGEBYSCORE`), returning removed member names.
+    pub fn zremrangebyscore(key: Bytes, min_b: ScoreBound, max_b: ScoreBound) -> List[Bytes]!:
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactZSet:
+                (updated, removed) := zs.packed_rem_range_by_score(view_bytes(v), min_b, max_b)
+                return self.finish_compact_zrem(key, v, updated, removed)
+            if v.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) =>
+                            old_mem := z.memory_usage()
+                            removed := z.rem_range_by_score(min_b, max_b)
+                            if z.is_empty():
+                                self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                            elif not removed.is_empty():
+                                self.adjust_used(old_mem, z.memory_usage())
+                            return removed
+                        _ => fail WRONGTYPE_ERR
+        return []
+
+    # Remove members in lex range `[min_b, max_b]` (`ZREMRANGEBYLEX`), returning removed member names.
+    pub fn zremrangebylex(key: Bytes, min_b: LexBound, max_b: LexBound) -> List[Bytes]!:
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactZSet:
+                (updated, removed) := zs.packed_rem_range_by_lex(view_bytes(v), min_b, max_b)
+                return self.finish_compact_zrem(key, v, updated, removed)
+            if v.kind != ValueKind.SortedSet:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.SortedSet(z) =>
+                            old_mem := z.memory_usage()
+                            removed := z.rem_range_by_lex(min_b, max_b)
+                            if z.is_empty():
+                                self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                            elif not removed.is_empty():
+                                self.adjust_used(old_mem, z.memory_usage())
+                            return removed
                         _ => fail WRONGTYPE_ERR
         return []
 
@@ -3649,6 +3836,18 @@ impl Keyspace:
     pub fn ttl(key: Bytes) -> Int:
         rem := self.pttl(key)
         return if rem < 0: rem else: rem / 1000
+
+    # Absolute Unix expiration timestamp in milliseconds (`-2` missing, `-1` no expiry).
+    pub fn pexpiretime(key: Bytes) -> Int:
+        rem := self.pttl(key)
+        if rem < 0:
+            return rem
+        return time.now() + rem
+
+    # Absolute Unix expiration timestamp in seconds (`-2` missing, `-1` no expiry).
+    pub fn expiretime(key: Bytes) -> Int:
+        ts := self.pexpiretime(key)
+        return if ts < 0: ts else: ts / 1000
 
     # Remove expiration from `key`. Returns true if a timeout was removed.
     pub fn persist(key: Bytes) -> Bool:

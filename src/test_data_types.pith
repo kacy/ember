@@ -5,6 +5,7 @@
 # BZPOPMIN/BZPOPMAX) with concurrent wakeups.
 
 import client as client
+import std.bytes as bytes
 import std.time as time
 import test_helpers as h
 from resp import Frame
@@ -207,3 +208,97 @@ fn delayed_rename_worker(port: Int, src: String, dst: String) -> Int:
     defer c.close()
     c.send_str(["RENAME", src, dst]) catch Frame.Null
     return 0
+
+test "Tier 1 collection parity: LPUSHX/RPUSHX, LMPOP, BLMOVE, S*STORE/SINTERCARD, ZRANGE unified, Z*LEX, ZREMRANGE*, ZRANDMEMBER, ZMPOP, ZUNION/INTER/DIFF":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Lists: LPUSHX, RPUSHX, LMPOP, BLMOVE (immediate, timeout, wakeup).
+    assert_eq(h.req_int(c, ["LPUSHX", "lx", "a"])!, 0)
+    assert_eq(h.req_int(c, ["RPUSHX", "lx", "a"])!, 0)
+    assert_eq(h.req_int(c, ["RPUSH", "lx", "b"])!, 1)
+    assert_eq(h.req_int(c, ["LPUSHX", "lx", "a"])!, 2)
+    assert_eq(h.req_int(c, ["RPUSHX", "lx", "c"])!, 3)
+    assert_eq(h.req_str_list(c, ["LRANGE", "lx", "0", "-1"])!, ["a", "b", "c"])
+
+    lmp := c.send_str(["LMPOP", "2", "empty_l", "lx", "LEFT", "COUNT", "2"])!
+    match lmp:
+        Frame.Array(pair) =>
+            assert_eq(pair.len(), 2)
+            assert_eq(pair[0], Frame.Bulk(bytes.from_string_utf8("lx")))
+            assert_eq(pair[1], Frame.Array([
+                Frame.Bulk(bytes.from_string_utf8("a")),
+                Frame.Bulk(bytes.from_string_utf8("b"))
+            ]))
+        _ => assert(false)
+    assert_eq(h.req_str(c, ["BLMOVE", "lx", "lx_dst", "LEFT", "RIGHT", "1"])!, "c")
+    assert_eq(h.req_str_list(c, ["LRANGE", "lx_dst", "0", "-1"])!, ["c"])
+    h.assert_null(c, ["BLMOVE", "lx", "lx_dst", "LEFT", "RIGHT", "0.05"])!
+    w := spawn delayed_push_worker(srv.port, "lx", "late", false)
+    assert_eq(h.req_str(c, ["BLMOVE", "lx", "lx_dst", "LEFT", "RIGHT", "2"])!, "late")
+    await w
+    assert_eq(h.req_str_list(c, ["LRANGE", "lx_dst", "0", "-1"])!, ["c", "late"])
+
+    # Sets: SUNIONSTORE, SINTERSTORE, SDIFFSTORE, SINTERCARD.
+    assert_eq(h.req_int(c, ["SADD", "sa", "a", "b", "c"])!, 3)
+    assert_eq(h.req_int(c, ["SADD", "sb", "b", "c", "d"])!, 3)
+    assert_eq(h.req_int(c, ["SUNIONSTORE", "su", "sa", "sb"])!, 4)
+    assert_eq(h.req_int(c, ["SCARD", "su"])!, 4)
+    assert_eq(h.req_int(c, ["SINTERSTORE", "si", "sa", "sb"])!, 2)
+    assert_eq(h.req_int(c, ["SINTERCARD", "2", "sa", "sb"])!, 2)
+    assert_eq(h.req_int(c, ["SINTERCARD", "2", "sa", "sb", "LIMIT", "1"])!, 1)
+    assert_eq(h.req_int(c, ["SDIFFSTORE", "sd", "sa", "sb"])!, 1)
+    assert_eq(h.req_str_list(c, ["SMEMBERS", "sd"])!, ["a"])
+
+    # Sorted sets: unified ZRANGE (BYSCORE / BYLEX / REV / LIMIT), ZREVRANGEBYSCORE, ZLEXCOUNT, ZREMRANGEBY*.
+    assert_eq(h.req_int(c, ["ZADD", "zs", "10", "a", "20", "b", "30", "c", "40", "d"])!, 4)
+    assert_eq(h.req_str_list(c, ["ZREVRANGEBYSCORE", "zs", "35", "10", "LIMIT", "0", "2"])!, ["c", "b"])
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zs", "35", "10", "BYSCORE", "REV", "WITHSCORES"])!, ["c", "30", "b", "20", "a", "10"])
+    assert_eq(h.req_int(c, ["ZREMRANGEBYSCORE", "zs", "20", "30"])!, 2)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zs", "0", "-1"])!, ["a", "d"])
+    assert_eq(h.req_int(c, ["ZREMRANGEBYRANK", "zs", "0", "0"])!, 1)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zs", "0", "-1"])!, ["d"])
+
+    # Lex operations on equal-score sorted set (also test promoted > 32 members for ZREMRANGEBY*).
+    assert_eq(h.req_int(c, ["ZADD", "zl", "0", "alpha", "0", "beta", "0", "delta", "0", "gamma"])!, 4)
+    assert_eq(h.req_str_list(c, ["ZRANGEBYLEX", "zl", "[beta", "[gamma"])!, ["beta", "delta", "gamma"])
+    assert_eq(h.req_str_list(c, ["ZREVRANGEBYLEX", "zl", "[gamma", "(alpha", "LIMIT", "0", "2"])!, ["gamma", "delta"])
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zl", "[beta", "(gamma", "BYLEX"])!, ["beta", "delta"])
+    assert_eq(h.req_int(c, ["ZLEXCOUNT", "zl", "[beta", "[gamma"])!, 3)
+    assert_eq(h.req_int(c, ["ZREMRANGEBYLEX", "zl", "[beta", "[delta"])!, 2)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zl", "0", "-1"])!, ["alpha", "gamma"])
+
+    # Promoted (> 32 members) ZREMRANGEBYSCORE / ZREMRANGEBYRANK / ZRANDMEMBER.
+    for i in 0..40:
+        assert_eq(h.req_int(c, ["ZADD", "zbig", i.to_string(), "m:{i}"])!, 1)
+    assert_eq(h.req_int(c, ["ZREMRANGEBYSCORE", "zbig", "10", "19"])!, 10)
+    assert_eq(h.req_int(c, ["ZREMRANGEBYRANK", "zbig", "0", "4"])!, 5)
+    assert_eq(h.req_int(c, ["ZCARD", "zbig"])!, 25)
+    assert_eq(h.req_str_list(c, ["ZRANDMEMBER", "zbig", "3", "WITHSCORES"])!.len(), 6)
+    assert_eq(h.req_str_list(c, ["ZRANDMEMBER", "zbig", "-5"])!.len(), 5)
+
+    # ZMPOP + ZUNION / ZINTER / ZDIFF + *STORE with WEIGHTS and AGGREGATE.
+    assert_eq(h.req_int(c, ["ZADD", "za", "1", "x", "2", "y", "3", "z"])!, 3)
+    assert_eq(h.req_int(c, ["ZADD", "zb", "10", "y", "20", "z", "30", "w"])!, 3)
+    assert_eq(h.req_str_list(c, ["ZUNION", "2", "za", "zb", "WEIGHTS", "2", "1", "AGGREGATE", "SUM", "WITHSCORES"])!, ["x", "2", "y", "14", "z", "26", "w", "30"])
+    assert_eq(h.req_str_list(c, ["ZINTER", "2", "za", "zb", "AGGREGATE", "MIN", "WITHSCORES"])!, ["y", "2", "z", "3"])
+    assert_eq(h.req_str_list(c, ["ZDIFF", "2", "za", "zb", "WITHSCORES"])!, ["x", "1"])
+    assert_eq(h.req_int(c, ["ZUNIONSTORE", "zus", "2", "za", "zb", "AGGREGATE", "MAX"])!, 4)
+    assert_eq(h.req_str(c, ["ZSCORE", "zus", "z"])!, "20")
+    assert_eq(h.req_int(c, ["ZINTERSTORE", "zis", "2", "za", "zb"])!, 2)
+    assert_eq(h.req_str(c, ["ZSCORE", "zis", "y"])!, "12")
+    assert_eq(h.req_int(c, ["ZDIFFSTORE", "zds", "2", "za", "zb"])!, 1)
+    assert_eq(h.req_str_list(c, ["ZRANGE", "zds", "0", "-1"])!, ["x"])
+
+    zmp := c.send_str(["ZMPOP", "2", "empty_z", "za", "MAX", "COUNT", "2"])!
+    match zmp:
+        Frame.Array(pair) =>
+            assert_eq(pair.len(), 2)
+            assert_eq(pair[0], Frame.Bulk(bytes.from_string_utf8("za")))
+            assert_eq(pair[1], Frame.Array([
+                Frame.Array([Frame.Bulk(bytes.from_string_utf8("z")), Frame.Bulk(bytes.from_string_utf8("3"))]),
+                Frame.Array([Frame.Bulk(bytes.from_string_utf8("y")), Frame.Bulk(bytes.from_string_utf8("2"))])
+            ]))
+        _ => assert(false)
