@@ -103,13 +103,14 @@ define do-release
 	@echo "bumping version: $(VERSION) -> $(1) (helm chart: $(CHART_VERSION) -> $(2))"
 	@sed -e 's/^version = "[^"]*"/version = "$(1)"/' pith.toml > pith.toml.tmp && mv pith.toml.tmp pith.toml
 	@sed -e 's/^pub EMBER_VERSION := "[^"]*"/pub EMBER_VERSION := "$(1)"/' src/main.pith > src/main.pith.tmp && mv src/main.pith.tmp src/main.pith
+	@sed -e 's/^pub EMBER_SERVER_VERSION := "[^"]*"/pub EMBER_SERVER_VERSION := "$(1)"/' src/engine.pith > src/engine.pith.tmp && mv src/engine.pith.tmp src/engine.pith
 	@sed -e 's/^EMBER_CLI_VERSION := "[^"]*"/EMBER_CLI_VERSION := "$(1)"/' src/cli_main.pith > src/cli_main.pith.tmp && mv src/cli_main.pith.tmp src/cli_main.pith
 	@sed \
 		-e 's/^version: .*/version: $(2)/' \
 		-e 's/^appVersion: "[^"]*"/appVersion: "$(1)"/' \
 		helm/ember/Chart.yaml > helm/ember/Chart.yaml.tmp && mv helm/ember/Chart.yaml.tmp helm/ember/Chart.yaml
 	@$(MAKE) check
-	git add pith.toml src/main.pith src/cli_main.pith helm/ember/Chart.yaml
+	git add pith.toml src/main.pith src/engine.pith src/cli_main.pith helm/ember/Chart.yaml
 	git commit -m "release: v$(1)"
 	git tag -a "v$(1)" -m "v$(1)"
 	@echo ""

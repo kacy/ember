@@ -191,6 +191,26 @@ fn parse_frame_at(buf: Bytes, pos: Int, limit: Int, depth: Int) -> ParseResult!:
                     items.push(item)
                     cur += used
         return ParseResult.Complete(Frame.Array(items), cur - pos)
+    if prefix == 37:
+        # '%' RESP3 Map (decoded as interleaved key/value Array for uniform handling)
+        line_end := find_crlf(buf, pos + 1, limit)
+        if line_end < 0:
+            if limit - pos > MAX_LENGTH_LINE + 2:
+                fail "map length line too long"
+            return ParseResult.Incomplete
+        pairs := parse_resp_len(buf, pos + 1, line_end, MAX_ARRAY_ELEMENTS / 2)!
+        if pairs == -1:
+            return ParseResult.Complete(Frame.Null, line_end + 2 - pos)
+        mut cur := line_end + 2
+        mut items: List[Frame] := []
+        for _ in 0..(pairs * 2):
+            res := parse_frame_at(buf, cur, limit, depth + 1)!
+            match res:
+                ParseResult.Incomplete => return ParseResult.Incomplete
+                ParseResult.Complete(item, used) =>
+                    items.push(item)
+                    cur += used
+        return ParseResult.Complete(Frame.Array(items), cur - pos)
     if prefix == 95:
         # '_' RESP3 Null
         if pos + 3 > limit:
@@ -352,9 +372,9 @@ pub fn write_ok(out: ByteBuffer):
 pub fn write_pong(out: ByteBuffer):
     out.write_string_utf8("+PONG\r\n") catch 0
 
-# Append `_\r\n` (RESP3 null) to `out`.
+# Append `$-1\r\n` (RESP2/RESP3 null bulk string, accepted by both RESP2 and RESP3 clients) to `out`.
 pub fn write_null(out: ByteBuffer):
-    out.write_string_utf8("_\r\n") catch 0
+    out.write_string_utf8("$-1\r\n") catch 0
 
 # Write a single-line status/error payload with CR/LF stripped to spaces to prevent
 # RESP response-splitting injection.
@@ -413,6 +433,12 @@ pub fn write_bulk_range(out: ByteBuffer, buf: Bytes, start: Int, end: Int):
 pub fn write_array_header(out: ByteBuffer, count: Int):
     out.write_word(42, 1)
     out.write_string_utf8(count.to_string()) catch 0
+    out.write_word(CRLF_WORD, 2)
+
+# Append a RESP3 map header `%<pairs>\r\n` to `out`.
+pub fn write_map_header(out: ByteBuffer, pairs: Int):
+    out.write_word(37, 1)
+    out.write_string_utf8(pairs.to_string()) catch 0
     out.write_word(CRLF_WORD, 2)
 
 # Serialize `frame` into `out`.

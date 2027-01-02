@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Memory Footprint Reduction
+- Added direct-append `ValueSlab` (`src/slab.pith`), packing inline strings and compact `Hash`, `Set`, and `SortedSet` buffers (`<= 4,095 B`) into `<= 960 B` tcache-sized `Bytes` pages indexed by a single `Map[Bytes, Int]` of 63-bit handles with O(1) sealing and zero `unsafe` blocks.
+- Switched compact `Hash`, `Set`, and `SortedSet` buffers to 1-byte compact lengths (`0..254` = 1 B, `0xFF + u32` = 5 B) and replaced per-member `List[Bytes]` inside `ZBlock` sorted sets with packed per-block `Bytes` + `List[Int]` spans.
+- Replaced shadow LRU lists with direct Swiss-table `Map.random_key()` sampling and added parallel `expiring_dl` deadline storage so expiring keys stay in `ValueSlab` and active expiry sweeps without probing hash tables.
+- Cut 100k-item RSS per entry by 48% to 69%: 64B strings `271 B` -> `140 B` (`allkeys-lru` `384 B` -> `137 B`), 5-field hashes `274 B` -> `116 B`, 5-member sets `274 B` -> `86 B`, and 100k-member sorted sets `167 B` -> `81 B`, beating Redis 7.4.12 (`147 / 131 / 102 / 105 B` RSS) across all four measured data types and Dragonfly 2.2.1 (`265 B` RSS) on 5-member sets.
+- Improved L3 cache locality lifted `ember-cli benchmark` (16 shards, 64B, P=16) to `12.89M` GET/s (`19.15M` at P=256, `32.42M` at 64 shards P=256), `10.14M` HGET/s, `9.76M` SADD/s, `8.87M` ZADD/s, `7.56M` SET/s, and `6.75M` HSET/s (`1.12M` SET/s and `1.50M` GET/s at P=1), while leading Redis and Dragonfly across all 8 steady-state `memtier_benchmark` workloads (`6.09M` SET/s, `7.14M` GET/s, `7.12M` mixed 1:10/s).
+
+### Quantized, Filtered, and Parallel Vector Search
+- Replaced metadata-only `QUANT F16|I8` with real contiguous 64-vector packed pages for `F32` (SIMD byte-offset kernels), `F16` (IEEE-754 binary16 with lazy 65,536-entry LUT), and `Q8`/`I8` (per-vector affine 8-bit scalar quantization with 8-byte unrolled integer dot products).
+- Added in-place bounded layer-0 neighbor replacement and lazy `upper` layer allocation, cutting 100k x 128d RSS from `183 MB` (`v0.5.0`) to `121.6 MiB` (`F32`, `2,081` qps / `0.59ms` p99; `1,650` qps over gRPC), `97.7 MiB` (`F16`, `1,916` qps / `0.70ms` p99), and `84.5 MiB` (`Q8`, `2,805` qps / `0.47ms` p99).
+- Added JSON metadata attributes (`VADD ... SETATTR <json>`, `VSETATTR`, `VGETATTR`) and flat-AST in-graph filtered HNSW search (`VSIM ... FILTER <expr>`, `src/vector_filter.pith`) with automatic low-selectivity fallback scan and AOF/snapshot persistence (`TAG_VSETATTR = 43`, `SNAP_TYPE_VECTOR_ATTRS = 8`).
+- Added server-side parallel shard scatter-gather (`VSIM_MULTI`), reaching `1,145` qps (`1.26ms` p99, `5.8x` faster than sequential `VSIM`) across 16 partitions with `45,540` vec/s (`F32`) and `33,751` vec/s (`Q8`) parallel bulk insert.
+
+### Drop-in Redis Ergonomics
+- Added `HELLO [2|3] [AUTH user pass] [SETNAME name]` protocol negotiation returning RESP3 `%7` maps or RESP2 `*14` arrays, with `NOPROTO`, `WRONGPASS`, and `NOAUTH` handling, and standardized null replies to `$-1\r\n` so both strict RESP2 clients (such as `memtier_benchmark`) and RESP3 clients parse cache misses cleanly.
+- Added atomic compare-and-swap and compare-and-delete primitives (`SET ... IFEQ|IFNE` and `DELEX key [IFEQ|IFNE]`).
+- Added Redis 7 conditional expiration flags (`NX`, `XX`, `GT`, `LT`) to `EXPIRE`, `PEXPIRE`, `EXPIREAT`, and `PEXPIREAT`.
+- Added atomic per-shard GCRA rate limiting (`RATELIMIT key max_burst count period [quantity]`) backed by auto-expiring string keys.
+- Unified server version reporting (`EMBER_SERVER_VERSION`) across `INFO server`, `HELLO`, and `Makefile`'s `do-release` target.
+
 ## 0.5.0 (2027-01-01)
 
 ### Complete Pith Rewrite

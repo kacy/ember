@@ -24,7 +24,7 @@ import std.rand as rand
 import std.time as time
 import vector as vec
 from bitmap import BitOpKind
-from command import Command, SetCondition, SetExpire
+from command import Command, ExpireCondition, SetCondition, SetExpire
 from keyspace import EvictionPolicy
 from pubsub import PubSubEvent
 from resp import Frame, ParseResult
@@ -724,7 +724,7 @@ fn handle_vadd(ctx: ServerContext, raw: Bytes) -> (Int, Bytes)!GrpcError:
         else:
             r.skip(tag.wire) catch err:
                 fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-    fr := exec_frame(ctx, Command.VAdd(key, elem, vec_vals, metric, quant, conn, ef_add))!
+    fr := exec_frame(ctx, Command.VAdd(key, elem, vec_vals, metric, quant, conn, ef_add, none))!
     return (PR_BOOL, enc_bool_resp(frame_as_int(fr)! != 0))
 
 fn handle_vadd_batch(ctx: ServerContext, raw: Bytes) -> (Int, Bytes)!GrpcError:
@@ -802,7 +802,7 @@ fn handle_vsim(ctx: ServerContext, raw: Bytes) -> (Int, Bytes)!GrpcError:
         else:
             r.skip(tag.wire) catch err:
                 fail grpc_err(grpc.GRPC_INVALID_ARGUMENT, err.message)
-    fr := exec_frame(ctx, Command.VSim(key, query, count, ef_search, true))!
+    fr := exec_frame(ctx, Command.VSim(key, query, count, ef_search, true, none))!
     flat := frame_as_bytes_list(fr)!
     mut hits: List[VectorHit] := []
     mut i := 0
@@ -1057,16 +1057,16 @@ fn dispatch_key_rpc(ctx: ServerContext, method: String, raw: Bytes) -> (Int, Byt
         return (PR_INT, enc_int_resp(frame_as_int(exec_frame(ctx, Command.Touch(dec_keys1(raw)!))!)!))
     if method == "Expire":
         (k, s) := dec_key_i64(raw)!
-        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.Expire(k, s))!)! != 0))
+        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.Expire(k, s, ExpireCondition.Always))!)! != 0))
     if method == "PExpire":
         (k, ms) := dec_key_i64(raw)!
-        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.PExpire(k, ms))!)! != 0))
+        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.PExpire(k, ms, ExpireCondition.Always))!)! != 0))
     if method == "Expireat":
         (k, ts) := dec_key_i64(raw)!
-        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.ExpireAt(k, ts))!)! != 0))
+        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.ExpireAt(k, ts, ExpireCondition.Always))!)! != 0))
     if method == "Pexpireat":
         (k, ts) := dec_key_i64(raw)!
-        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.PExpireAt(k, ts))!)! != 0))
+        return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.PExpireAt(k, ts, ExpireCondition.Always))!)! != 0))
     if method == "Persist":
         return (PR_BOOL, enc_bool_resp(frame_as_int(exec_frame(ctx, Command.Persist(dec_key1(raw)!))!)! != 0))
     if method == "Ttl":

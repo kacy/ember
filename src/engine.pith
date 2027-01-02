@@ -25,22 +25,27 @@ import std.fs as fs
 import std.rand as rand
 import std.time as time
 import vector as vec
+import vector_filter as vf
 import zset as zs
 from bitmap import BitOpKind
 from blocking import BlockingBroker, WatchTracker
-from command import Command, SetCondition, SetExpire
+from command import Command, ExpireCondition, SetCondition, SetExpire
 from crypto_store import EncryptionKey
-from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, SetOutcome
+from keyspace import EvictionPolicy, Keyspace, KeyspaceConfig, KeyspaceStats, KvSnapshot, RateLimitResult, SetOutcome
 from persist_format import AofRecord, FrameCodec, SnapEntry
 from persistence import FsyncPolicy, PersistenceConfig
 from proto_store import ProtoFieldVal, SchemaRegistry
 from std.bytes import ByteBuffer
 from std.io import FileStream
 from vector import VectorHit, VectorInfo
+from vector_filter import FilterProgram
 from zset import ScoredMember
 
 # Total number of top-level commands registered in `COMMAND_TABLE`.
-pub COMMAND_COUNT := 183
+pub COMMAND_COUNT := 189
+
+# Server version reported in `INFO server` and `HELLO`.
+pub EMBER_SERVER_VERSION := "0.5.0"
 
 # Returned by `PROTO.*` commands when `--protobuf` was not passed at startup.
 PROTO_DISABLED_ERR := "ERR protobuf support is not enabled (start with --protobuf)"
@@ -118,6 +123,31 @@ pub struct Engine:
         mut rewrite_in_progress: Bool
         mut last_bgsave_ok: Bool
         mut last_rewrite_ok: Bool
+
+fn search_shard_vectors(
+    shard: Shard,
+    keys: List[Bytes],
+    query: List[Float],
+    count: Int,
+    ef_search: Int,
+    filter_expr: String?
+) -> List[VectorHit]!:
+    mut prog: FilterProgram? := none
+    if let fstr = filter_expr:
+        prog = vf.parse_filter(fstr)!
+    mut out: List[VectorHit] := []
+    locked shard.mu:
+        for k in keys:
+            part := shard.store.vsim_filtered(k, query, count, ef_search, prog)!
+            out.extend(part)
+    return out
+
+fn write_vsim_hits(hits: List[VectorHit], with_scores: Bool, out: ByteBuffer):
+    resp.write_array_header(out, if with_scores: hits.len() * 2 else: hits.len())
+    for h in hits:
+        resp.write_bulk(out, h.element)
+        if with_scores:
+            resp.write_bulk_str(out, hv.format_float(h.distance))
 
 fn drain_shard_pending(shard: Shard) -> (Bytes, Int):
     locked shard.mu:
@@ -867,6 +897,32 @@ impl Engine:
         locked shard.mu:
             return shard.store.get_into(buf, ks_start, ks_end, out)
 
+    # Hot-path zero-slice unconditional SET for `buf[ks..ke]` -> `buf[vs..ve]`. Returns 0 on OK, 1 on OOM.
+    pub fn set_raw_range(buf: Bytes, ks_start: Int, ks_end: Int, vs_start: Int, vs_end: Int) -> Int:
+        sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
+        shard := self.shards[sh]
+        mut rc := 0
+        mut pending_len := -1
+        locked shard.mu:
+            rc = shard.store.set_raw_range(buf, ks_start, ks_end, vs_start, vs_end)
+            if rc == 0 and shard.log.active:
+                val := buf.slice(vs_start, vs_end)
+                if shard.log.aof_enabled:
+                    pf.stage_set_record(shard.log.aof_pending, buf, ks_start, ks_end, val, -1)
+                    if shard.log.capture_tail:
+                        pf.stage_set_record(shard.log.tail_staged, buf, ks_start, ks_end, val, -1)
+                    shard.latest_seq.fetch_add(1)
+                if shard.log.repl_enabled:
+                    off := shard.repl_offset.fetch_add(1) + 1
+                    shard.log.repl_pending.write_word(off, 8)
+                    pf.stage_set_record(shard.log.repl_pending, buf, ks_start, ks_end, val, -1)
+                pending_len = shard.log.aof_pending.len()
+        if pending_len >= 0:
+            self.notify_write(shard, pending_len)
+        if rc == 0 and self.watches.has_watches():
+            self.watches.touch_range(buf, ks_start, ks_end)
+        return rc
+
     # Hot-path unconditional SET for `buf[ks..ke]`. Returns 0 on OK, 1 on OOM.
     pub fn set_raw(buf: Bytes, ks_start: Int, ks_end: Int, val: Bytes) -> Int:
         sh := slots.shard_for_range(buf, ks_start, ks_end, self.shard_count)
@@ -1241,7 +1297,7 @@ impl Engine:
         mut lines: List[String] := []
         if sec == "ALL" or sec == "DEFAULT" or sec == "SERVER":
             lines.push("# Server")
-            lines.push("ember_version:0.2.0-pith")
+            lines.push("ember_version:{EMBER_SERVER_VERSION}")
             lines.push("ember_shards:{self.shard_count}")
             lines.push("uptime_in_seconds:{uptime_secs}")
             lines.push("")
@@ -1745,14 +1801,21 @@ impl Engine:
             SetOutcome.OutOfMemory =>
                 resp.write_error(out, ks.OOM_ERR)
 
-    # Apply a monotonic deadline to `key` and log either `Del` (if already expired)
-    # or `PexpireAt` (using `explicit_unix_ms` when >= 0, or `now + remaining`).
-    fn exec_expire(key: Bytes, dl: Int, expired_now: Bool, explicit_unix_ms: Int, out: ByteBuffer):
+    # Apply a conditional monotonic deadline to `key` and log either `Del` (if
+    # already expired) or `PexpireAt` (using `explicit_unix_ms` when >= 0, or `now + remaining`).
+    fn exec_expire(
+        key: Bytes,
+        dl: Int,
+        expired_now: Bool,
+        explicit_unix_ms: Int,
+        cond: ExpireCondition,
+        out: ByteBuffer
+    ):
         shard := self.shard_for(key)
         mut ok := false
         mut pending_len := 0
         locked shard.mu:
-            ok = shard.store.set_expiry_deadline(key, dl, expired_now)
+            ok = shard.store.set_expiry_deadline_cond(key, dl, expired_now, cond)
             if ok and shard.log.active:
                 rem_ms := shard.store.pttl(key)
                 aof_ts := if explicit_unix_ms >= 0: explicit_unix_ms else: time.now() + max(0, rem_ms)
@@ -1761,6 +1824,53 @@ impl Engine:
         if ok and self.has_write_hooks():
             self.notify_write(shard, pending_len)
         resp.write_integer(out, if ok: 1 else: 0)
+
+    fn exec_delex(key: Bytes, cond: SetCondition, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Bool! := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.delex(key, cond)
+            if res.is_ok and res.ok and shard.log.active:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset, AofRecord.Del(key))
+        if res.is_ok and res.ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        write_bool_int_result(out, res)
+
+    fn exec_ratelimit(key: Bytes, max_burst: Int, count: Int, period_secs: Int, quantity: Int, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: (RateLimitResult, Bytes, Int)! := (
+            RateLimitResult(allowed: false, limit: 0, remaining: 0, retry_after_ms: 0, reset_after_ms: 0),
+            bytes.empty(),
+            0
+        )
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.ratelimit_gcra(key, max_burst, count, period_secs, quantity)
+            if res.is_ok:
+                (rl, tat_b, exp_wall_ms) := res.ok
+                if rl.allowed:
+                    wrote = true
+                    if shard.log.active:
+                        pending_len = log_shard_write(
+                            shard.log,
+                            shard.latest_seq,
+                            shard.repl_offset,
+                            AofRecord.SetExpireAt(key, tat_b, exp_wall_ms)
+                        )
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        (rl, _, _) := res.ok
+        resp.write_array_header(out, 5)
+        resp.write_integer(out, if rl.allowed: 1 else: 0)
+        resp.write_integer(out, rl.limit)
+        resp.write_integer(out, rl.remaining)
+        resp.write_integer(out, rl.retry_after_ms)
+        resp.write_integer(out, rl.reset_after_ms)
 
     fn exec_sort(
         key: Bytes,
@@ -1891,16 +2001,30 @@ impl Engine:
         else:
             resp.write_ok(out)
 
-    fn exec_vadd(key: Bytes, elem: Bytes, v: List[Float], metric: Int, quant: Int, conn: Int, ef_add: Int, out: ByteBuffer):
+    fn exec_vadd(
+        key: Bytes,
+        elem: Bytes,
+        v: List[Float],
+        metric: Int,
+        quant: Int,
+        conn: Int,
+        ef_add: Int,
+        attrs_raw: Bytes?,
+        out: ByteBuffer
+    ):
         shard := self.shard_for(key)
         mut res: Bool! := false
         mut pending_len := 0
         locked shard.mu:
-            res = shard.store.vadd(key, elem, v, metric, quant, conn, ef_add)
+            res = shard.store.vadd_attrs(key, elem, v, metric, quant, conn, ef_add, attrs_raw)
             if res.is_ok and shard.log.active:
                 pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
                     AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
                 )
+                if let ar = attrs_raw:
+                    pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                        AofRecord.VSetAttr(key, elem, ar)
+                    )
         if res.is_ok and self.has_write_hooks():
             self.notify_write(shard, pending_len)
         write_bool_int_result(out, res)
@@ -1929,20 +2053,110 @@ impl Engine:
             self.notify_write(shard, pending_len)
         write_int_result(out, res)
 
-    fn exec_vsim(key: Bytes, query: List[Float], count: Int, ef_search: Int, with_scores: Bool, out: ByteBuffer):
+    fn exec_vsim(
+        key: Bytes,
+        query: List[Float],
+        count: Int,
+        ef_search: Int,
+        with_scores: Bool,
+        filter_expr: String?,
+        out: ByteBuffer
+    ):
+        mut prog: FilterProgram? := none
+        if let fstr = filter_expr:
+            p := vf.parse_filter(fstr) catch err:
+                resp.write_error(out, err)
+                return
+            prog = p
         shard := self.shard_for(key)
         mut res: List[VectorHit]! := []
         locked shard.mu:
-            res = shard.store.vsim(key, query, count, ef_search)
+            res = shard.store.vsim_filtered(key, query, count, ef_search, prog)
         if res.is_err:
             resp.write_error(out, res.err)
             return
-        hits := res.ok
-        resp.write_array_header(out, if with_scores: hits.len() * 2 else: hits.len())
-        for h in hits:
-            resp.write_bulk(out, h.element)
-            if with_scores:
-                resp.write_bulk_str(out, hv.format_float(h.distance))
+        write_vsim_hits(res.ok, with_scores, out)
+
+    # Parallel scatter-gather vector similarity search across multiple vector keys.
+    # Groups keys by owning shard, spawns one green task per shard concurrently,
+    # and merges partial top-`count` results into a single globally sorted reply.
+    fn exec_vsim_multi(
+        keys: List[Bytes],
+        query: List[Float],
+        count: Int,
+        ef_search: Int,
+        with_scores: Bool,
+        filter_expr: String?,
+        out: ByteBuffer
+    ):
+        if let fstr = filter_expr:
+            chk := vf.parse_filter(fstr)
+            if chk.is_err:
+                resp.write_error(out, chk.err)
+                return
+        if count <= 0 or keys.is_empty():
+            resp.write_array_header(out, 0)
+            return
+        mut by_shard: Map[Int, List[Bytes]] := {}
+        for k in keys:
+            sid := self.shard_for(k).id
+            if let bucket = by_shard.get(sid):
+                bucket.push(k)
+            else:
+                by_shard[sid] = [k]
+        if by_shard.len() == 1:
+            for sid, skeys in by_shard:
+                res := search_shard_vectors(self.shards[sid], skeys, query, count, ef_search, filter_expr)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                    return
+                write_vsim_hits(vec.merge_top_hits(res.ok, count), with_scores, out)
+                return
+        mut tasks: List[Task[List[VectorHit]!]] := []
+        for sid, skeys in by_shard:
+            sh := self.shards[sid]
+            k_copy := skeys.copy()
+            q_copy := query.copy()
+            tasks.push(spawn search_shard_vectors(sh, k_copy, q_copy, count, ef_search, filter_expr))
+        mut all_hits: List[VectorHit] := []
+        mut first_err := ""
+        for t in tasks:
+            r := await t
+            if r.is_err:
+                if first_err.is_empty():
+                    first_err = r.err
+            else:
+                all_hits.extend(r.ok)
+        if not first_err.is_empty():
+            resp.write_error(out, first_err)
+            return
+        write_vsim_hits(vec.merge_top_hits(all_hits, count), with_scores, out)
+
+    fn exec_vsetattr(key: Bytes, elem: Bytes, raw_json: Bytes, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Bool! := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.vsetattr(key, elem, raw_json)
+            if res.is_ok and res.ok and shard.log.active:
+                pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
+                    AofRecord.VSetAttr(key, elem, raw_json)
+                )
+        if res.is_ok and res.ok and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        write_bool_int_result(out, res)
+
+    fn exec_vgetattr(key: Bytes, elem: Bytes, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: Bytes?! := none
+        locked shard.mu:
+            res = shard.store.vgetattr(key, elem)
+        if res.is_err:
+            resp.write_error(out, res.err)
+        elif let raw = res.ok:
+            resp.write_bulk(out, raw)
+        else:
+            resp.write_null(out)
 
     fn exec_vinfo(key: Bytes, out: ByteBuffer):
         shard := self.shard_for(key)
@@ -2294,6 +2508,8 @@ impl Engine:
                 for key in keys:
                     removed += self.del_range(key, 0, key.len())
                 resp.write_integer(out, removed)
+            Command.DelEx(key, cond) =>
+                self.exec_delex(key, cond, out)
             Command.Exists(keys) =>
                 mut found := 0
                 for key in keys:
@@ -2302,18 +2518,20 @@ impl Engine:
                         if shard.store.exists(key):
                             found += 1
                 resp.write_integer(out, found)
-            Command.Expire(key, secs) =>
+            Command.Expire(key, secs, cond) =>
                 dl := if secs <= 0: 0 elif secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_rel_ms(secs * 1000)
-                self.exec_expire(key, dl, secs <= 0, -1, out)
-            Command.PExpire(key, ms) =>
+                self.exec_expire(key, dl, secs <= 0, -1, cond, out)
+            Command.PExpire(key, ms, cond) =>
                 dl := if ms <= 0: 0 else: ks.deadline_from_rel_ms(ms)
-                self.exec_expire(key, dl, ms <= 0, -1, out)
-            Command.ExpireAt(key, unix_secs) =>
+                self.exec_expire(key, dl, ms <= 0, -1, cond, out)
+            Command.ExpireAt(key, unix_secs, cond) =>
                 dl := if unix_secs <= 0: 0 elif unix_secs > 9223372036854775: 9223372036854775807 else: ks.deadline_from_unix_ms(unix_secs * 1000)
-                self.exec_expire(key, dl, unix_secs <= 0, unix_secs * 1000, out)
-            Command.PExpireAt(key, unix_ms) =>
+                self.exec_expire(key, dl, unix_secs <= 0, unix_secs * 1000, cond, out)
+            Command.PExpireAt(key, unix_ms, cond) =>
                 dl := if unix_ms <= 0: 0 else: ks.deadline_from_unix_ms(unix_ms)
-                self.exec_expire(key, dl, unix_ms <= 0, unix_ms, out)
+                self.exec_expire(key, dl, unix_ms <= 0, unix_ms, cond, out)
+            Command.RateLimit(key, max_burst, count, period_secs, quantity) =>
+                self.exec_ratelimit(key, max_burst, count, period_secs, quantity, out)
             Command.Ttl(key) =>
                 shard := self.shard_for(key)
                 mut rem := -2
@@ -2981,12 +3199,18 @@ impl Engine:
                 resp.write_bulk_str(out, secs.to_string())
                 resp.write_bulk_str(out, usec.to_string())
             # Vector similarity search
-            Command.VAdd(key, elem, v, metric, quant, conn, ef_add) =>
-                self.exec_vadd(key, elem, v, metric, quant, conn, ef_add, out)
+            Command.VAdd(key, elem, v, metric, quant, conn, ef_add, attrs_raw) =>
+                self.exec_vadd(key, elem, v, metric, quant, conn, ef_add, attrs_raw, out)
             Command.VAddBatch(key, elems, vecs, metric, quant, conn, ef_add) =>
                 self.exec_vadd_batch(key, elems, vecs, metric, quant, conn, ef_add, out)
-            Command.VSim(key, query, count, ef_search, with_scores) =>
-                self.exec_vsim(key, query, count, ef_search, with_scores, out)
+            Command.VSim(key, query, count, ef_search, with_scores, filter_expr) =>
+                self.exec_vsim(key, query, count, ef_search, with_scores, filter_expr, out)
+            Command.VSimMulti(keys, query, count, ef_search, with_scores, filter_expr) =>
+                self.exec_vsim_multi(keys, query, count, ef_search, with_scores, filter_expr, out)
+            Command.VSetAttr(key, elem, raw_json) =>
+                self.exec_vsetattr(key, elem, raw_json, out)
+            Command.VGetAttr(key, elem) =>
+                self.exec_vgetattr(key, elem, out)
             Command.VRem(key, elem) =>
                 shard := self.shard_for(key)
                 mut res: Bool! := false
@@ -3102,7 +3326,7 @@ test "engine routes core and collection commands across shards":
     assert(eng.execute(Command.Set(bytes.from_string_utf8("alpha"), bytes.from_string_utf8("10"), SetExpire.None, SetCondition.Always, false), out))
     assert(eng.execute(Command.IncrBy(bytes.from_string_utf8("alpha"), 5), out))
     assert(eng.execute(Command.MGet([bytes.from_string_utf8("alpha"), bytes.from_string_utf8("missing")]), out))
-    assert_eq(out.string(), "+OK\r\n:15\r\n*2\r\n$2\r\n15\r\n_\r\n")
+    assert_eq(out.string(), "+OK\r\n:15\r\n*2\r\n$2\r\n15\r\n$-1\r\n")
 
     # Cross-shard set union + HLL merge + rename.
     out.clear()

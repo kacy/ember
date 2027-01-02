@@ -317,6 +317,12 @@ fn append_snap_entry_as_aof(out: ByteBuffer, codec: FrameCodec, entry: SnapEntry
             for pair in elems:
                 (el, v) := pair
                 pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.VAdd(entry.key, el, v, metric, quant, conn, ef_add))!)!
+        SnapValue.VectorAttrs(metric, quant, conn, ef_add, _, elems) =>
+            for triple in elems:
+                (el, v, a_opt) := triple
+                pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.VAdd(entry.key, el, v, metric, quant, conn, ef_add))!)!
+                if let attrs = a_opt:
+                    pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.VSetAttr(entry.key, el, attrs))!)!
     if has_exp:
         pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.PexpireAt(entry.key, entry.expires_at_ms))!)!
     return true

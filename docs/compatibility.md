@@ -2,7 +2,7 @@
 
 Ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. Clients that speak RESP2 also work out of the box.
 
-Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`; 223 distinct commands and subcommands).
+Ember registers 189 top-level commands in `COMMAND_TABLE` (167 Redis and drop-in commands, 11 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`).
 
 Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
@@ -11,7 +11,7 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | Command | Status | Notes |
 |---------|--------|-------|
 | `GET` | ✓ | |
-| `SET` | ✓ | `EX`, `PX`, `NX`, `XX` flags supported |
+| `SET` | ✓ | `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `NX`, `XX`, `IFEQ`, `IFNE`, `GET` flags supported |
 | `MGET` | ✓ | |
 | `MSET` | ✓ | |
 | `MSETNX` | ✓ | |
@@ -37,12 +37,13 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | Command | Status | Notes |
 |---------|--------|-------|
 | `DEL` | ✓ | Multi-key supported |
+| `DELEX` | ✓ | Conditional compare-and-delete (`IFEQ value` / `IFNE value`) |
 | `UNLINK` | ✓ | Async background free for large collections |
 | `EXISTS` | ✓ | Multi-key supported |
-| `EXPIRE` | ✓ | |
-| `PEXPIRE` | ✓ | |
-| `EXPIREAT` | ✓ | |
-| `PEXPIREAT` | ✓ | |
+| `EXPIRE` | ✓ | `NX`, `XX`, `GT`, `LT` flags supported |
+| `PEXPIRE` | ✓ | `NX`, `XX`, `GT`, `LT` flags supported |
+| `EXPIREAT` | ✓ | `NX`, `XX`, `GT`, `LT` flags supported |
+| `PEXPIREAT` | ✓ | `NX`, `XX`, `GT`, `LT` flags supported |
 | `EXPIRETIME` | ✓ | |
 | `PEXPIRETIME` | ✓ | |
 | `TTL` | ✓ | |
@@ -211,7 +212,9 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 |---------|--------|-------|
 | `PING` | ✓ | Optional message echo |
 | `ECHO` | ✓ | |
+| `HELLO` | ✓ | `HELLO [2\|3] [AUTH user pass] [SETNAME name]`; returns RESP3 map or RESP2 array |
 | `AUTH` | ✓ | Password and username/password forms |
+| `RATELIMIT` | ✓ | Atomic per-shard GCRA rate limiter: `RATELIMIT key max_burst count period [quantity]` |
 | `QUIT` | ✓ | |
 | `INFO` | ✓ | 7 sections: `server`, `clients`, `memory` (including `used_memory_peak`, `mem_fragmentation_ratio`), `persistence` (`rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`), `stats` (`instantaneous_ops_per_sec`, `rejected_connections`, `expired_keys`, `evicted_keys`, `keyspace_hits`/`misses`), `keyspace`, `replication` (call with no args for all sections) |
 | `DBSIZE` | ✓ | |
@@ -318,6 +321,24 @@ See [production-checklist.md](production-checklist.md#7-clustering) for setup an
 | `ACL LOG` | ✓ | Bounded 128-entry ring buffer of coalesced security denials (`ACL LOG [count \| RESET]`) |
 | `ACL SAVE` | ✓ | Atomically persists active ACL users to the configured `--aclfile` |
 | `ACL LOAD` | ✓ | Validates and reloads ACL users from the configured `--aclfile` at runtime |
+
+## Vector similarity
+
+Built into every `ember-server` binary with no extra build flags:
+
+| Command | Status | Notes |
+|---------|--------|-------|
+| `VADD` | ✓ | `METRIC COSINE\|L2\|IP`, `QUANT F32\|F16\|Q8\|I8`, `M`, `EF`, optional `SETATTR <json>` |
+| `VADD_BATCH` | ✓ | Bulk insert (`DIM`, optional `BINARY` little-endian f32 blobs) |
+| `VSIM` | ✓ | `COUNT k`, `EF n`, `WITHSCORES`, optional `FILTER <expr>` hybrid search |
+| `VSIM_MULTI` | ✓ | Server-side parallel scatter-gather across sharded vector keys (`numkeys key... q... COUNT k [EF n] [WITHSCORES] [FILTER expr]`) |
+| `VSETATTR` | ✓ | Set or clear (`""` / `"{}"`) JSON metadata attributes on a vector |
+| `VGETATTR` | ✓ | Read raw JSON metadata attributes for a vector |
+| `VREM` | ✓ | Remove a vector |
+| `VGET` | ✓ | Retrieve stored (or dequantized) float values |
+| `VCARD` | ✓ | Number of vectors in the set |
+| `VDIM` | ✓ | Dimensionality of the vector set |
+| `VINFO` | ✓ | Metadata: dim, count, metric, quantization, M, ef |
 
 ## Commands out of scope or unimplemented
 

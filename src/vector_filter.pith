@@ -1,0 +1,523 @@
+# JSON metadata attribute parser and safe filter expression engine for hybrid
+# vector search (`VADD ... SETATTR`, `VSETATTR`, `VGETATTR`, `VSIM ... FILTER`).
+#
+# Supported filter expressions:
+#   - Field access: `.category` or `category` (nested JSON objects flattened as `a.b`)
+#   - Comparisons:  `==`, `!=`, `<`, `<=`, `>`, `>=`
+#   - Membership:   `in ["a", "b"]`, `not in [1, 2, 3]`
+#   - Combinators:  `and` / `&&`, `or` / `||`, `not` / `!`, parentheses `(...)`
+#   - Literals:     `"string"`, `'string'`, numbers (`42`, `-3.14`), `true`, `false`, `null`
+#
+# Expressions compile into a flat node array (`FilterProgram`) with integer child
+# indices so evaluation is cycle-free, allocation-free, and bounded in depth.
+
+import std.bytes as bytes
+import std.json as json
+import std.math as math
+
+# Hard bounds against pathological or adversarial filter strings.
+MAX_FILTER_LEN := 4096
+MAX_FILTER_TOKENS := 256
+MAX_FILTER_DEPTH := 32
+
+# Scalar attribute value stored on a vector node.
+pub enum AttrVal:
+    Str(String)
+    Num(Float)
+    Bool(Bool)
+    Null
+
+# Comparison operator in a compiled filter predicate.
+pub enum FilterOp:
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+
+# One flat AST node inside a compiled `FilterProgram`.
+enum FilterNode:
+    Cmp(String, FilterOp, AttrVal)
+    InList(String, Bool, List[AttrVal])
+    And(Int, Int)
+    Or(Int, Int)
+    Not(Int)
+
+# Compiled, immutable filter predicate ready to evaluate against vector attributes.
+pub struct FilterProgram:
+    nodes: List[FilterNode]
+    root: Int
+
+# ===============================================================
+# JSON Attribute Parsing
+# ===============================================================
+
+fn collect_json_fields(handle: Int, prefix: String, out: Map[String, AttrVal], depth: Int) -> Bool!:
+    if depth > 4:
+        fail "ERR JSON attributes exceed maximum nesting depth (4)"
+    keys := json.object_keys(handle)
+    for k in keys:
+        full_k := if prefix.is_empty(): k else: "{prefix}.{k}"
+        val_h := json.object_get(handle, k)
+        t := json.type_of(val_h)
+        if t == "string":
+            out[full_k] = AttrVal.Str(json.get_string(val_h))
+        elif t == "int":
+            out[full_k] = AttrVal.Num(json.get_int(val_h).to_float())
+        elif t == "float":
+            fv := json.get_float(val_h)
+            if not fv.is_finite():
+                fail "ERR JSON attribute '{full_k}' must be finite"
+            out[full_k] = AttrVal.Num(fv)
+        elif t == "bool":
+            out[full_k] = AttrVal.Bool(json.get_bool(val_h))
+        elif t == "null":
+            out[full_k] = AttrVal.Null
+        elif t == "object":
+            collect_json_fields(val_h, full_k, out, depth + 1)!
+    return true
+
+# Parse a JSON object into a flat attribute map. Empty input or `{}` returns `{}`.
+pub fn parse_attrs_json(raw: Bytes) -> Map[String, AttrVal]!:
+    if raw.is_empty():
+        return {}
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+    root := json.parse_bytes_required(raw) catch err:
+        fail "ERR invalid JSON attributes: {err.message}"
+    if json.type_of(root) != "object":
+        fail "ERR vector attributes must be a JSON object"
+    mut out: Map[String, AttrVal] := {}
+    collect_json_fields(root, "", out, 0)!
+    return out
+
+# ===============================================================
+# Filter Expression Lexer & Recursive-Descent Parser
+# ===============================================================
+
+enum TokKind:
+    Ident(String)
+    Str(String)
+    Num(Float)
+    Bool(Bool)
+    Null
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+    Not
+    In
+    LParen
+    RParen
+    LBracket
+    RBracket
+    Comma
+    Eof
+
+fn is_ident_start(b: Int) -> Bool:
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 46
+
+fn is_ident_cont(b: Int) -> Bool:
+    return is_ident_start(b) or (b >= 48 and b <= 57) or b == 45
+
+fn is_digit(b: Int) -> Bool:
+    return b >= 48 and b <= 57
+
+fn tokenize_filter(expr: String) -> List[TokKind]!:
+    if expr.len() > MAX_FILTER_LEN:
+        fail "ERR FILTER expression exceeds maximum length ({MAX_FILTER_LEN})"
+    raw := bytes.from_string_utf8(expr)
+    n := raw.len()
+    mut toks: List[TokKind] := []
+    mut i := 0
+    while i < n:
+        if toks.len() >= MAX_FILTER_TOKENS:
+            fail "ERR FILTER expression exceeds maximum token count ({MAX_FILTER_TOKENS})"
+        b := bytes.get(raw, i)
+        # Skip whitespace.
+        if b == 32 or b == 9 or b == 10 or b == 13:
+            i += 1
+            continue
+        if b == 40:
+            toks.push(TokKind.LParen)
+            i += 1
+            continue
+        if b == 41:
+            toks.push(TokKind.RParen)
+            i += 1
+            continue
+        if b == 91:
+            toks.push(TokKind.LBracket)
+            i += 1
+            continue
+        if b == 93:
+            toks.push(TokKind.RBracket)
+            i += 1
+            continue
+        if b == 44:
+            toks.push(TokKind.Comma)
+            i += 1
+            continue
+        if b == 61 and i + 1 < n and bytes.get(raw, i + 1) == 61:
+            toks.push(TokKind.Eq)
+            i += 2
+            continue
+        if b == 33:
+            if i + 1 < n and bytes.get(raw, i + 1) == 61:
+                toks.push(TokKind.Ne)
+                i += 2
+            else:
+                toks.push(TokKind.Not)
+                i += 1
+            continue
+        if b == 60:
+            if i + 1 < n and bytes.get(raw, i + 1) == 61:
+                toks.push(TokKind.Le)
+                i += 2
+            else:
+                toks.push(TokKind.Lt)
+                i += 1
+            continue
+        if b == 62:
+            if i + 1 < n and bytes.get(raw, i + 1) == 61:
+                toks.push(TokKind.Ge)
+                i += 2
+            else:
+                toks.push(TokKind.Gt)
+                i += 1
+            continue
+        if b == 38 and i + 1 < n and bytes.get(raw, i + 1) == 38:
+            toks.push(TokKind.And)
+            i += 2
+            continue
+        if b == 124 and i + 1 < n and bytes.get(raw, i + 1) == 124:
+            toks.push(TokKind.Or)
+            i += 2
+            continue
+        # Quoted string literal ('...' or "...").
+        if b == 34 or b == 39:
+            quote := b
+            i += 1
+            buf := bytes.buffer_with_capacity(32)
+            defer buf.free()
+            mut closed := false
+            while i < n:
+                ch := bytes.get(raw, i)
+                if ch == quote:
+                    i += 1
+                    closed = true
+                    break
+                if ch == 92 and i + 1 < n:
+                    nxt := bytes.get(raw, i + 1)
+                    if nxt == 110:
+                        buf.write_byte(10) catch 0
+                    elif nxt == 114:
+                        buf.write_byte(13) catch 0
+                    elif nxt == 116:
+                        buf.write_byte(9) catch 0
+                    else:
+                        buf.write_byte(nxt) catch 0
+                    i += 2
+                else:
+                    buf.write_byte(ch) catch 0
+                    i += 1
+            if not closed:
+                fail "ERR FILTER syntax error: unterminated string literal"
+            s := bytes.to_string_utf8(buf.take_bytes()) catch:
+                fail "ERR FILTER syntax error: invalid UTF-8 string"
+            toks.push(TokKind.Str(s))
+            continue
+        # Numeric literal (optional leading '-' followed by digit).
+        if is_digit(b) or (b == 45 and i + 1 < n and is_digit(bytes.get(raw, i + 1))):
+            start := i
+            if b == 45:
+                i += 1
+            while i < n and is_digit(bytes.get(raw, i)):
+                i += 1
+            if i < n and bytes.get(raw, i) == 46:
+                i += 1
+                while i < n and is_digit(bytes.get(raw, i)):
+                    i += 1
+            if i < n and (bytes.get(raw, i) == 101 or bytes.get(raw, i) == 69):
+                i += 1
+                if i < n and (bytes.get(raw, i) == 43 or bytes.get(raw, i) == 45):
+                    i += 1
+                while i < n and is_digit(bytes.get(raw, i)):
+                    i += 1
+            num_s := bytes.substring_utf8(raw, start, i) catch:
+                fail "ERR FILTER syntax error: invalid number"
+            fv := parse_float(num_s) catch:
+                fail "ERR FILTER syntax error: invalid number '{num_s}'"
+            if not fv.is_finite():
+                fail "ERR FILTER syntax error: non-finite number '{num_s}'"
+            toks.push(TokKind.Num(fv))
+            continue
+        # Identifier or keyword (strip optional leading `.` from field names).
+        if is_ident_start(b):
+            start := i
+            i += 1
+            while i < n and is_ident_cont(bytes.get(raw, i)):
+                i += 1
+            word := bytes.substring_utf8(raw, start, i) catch:
+                fail "ERR FILTER syntax error: invalid identifier"
+            low := word.to_lower()
+            if low == "and":
+                toks.push(TokKind.And)
+            elif low == "or":
+                toks.push(TokKind.Or)
+            elif low == "not":
+                toks.push(TokKind.Not)
+            elif low == "in":
+                toks.push(TokKind.In)
+            elif low == "true":
+                toks.push(TokKind.Bool(true))
+            elif low == "false":
+                toks.push(TokKind.Bool(false))
+            elif low == "null":
+                toks.push(TokKind.Null)
+            else:
+                field := if word.starts_with("."): word.substring(1, word.len()) else: word
+                if field.is_empty():
+                    fail "ERR FILTER syntax error: empty field name"
+                toks.push(TokKind.Ident(field))
+            continue
+        fail "ERR FILTER syntax error: unexpected character at offset {i}"
+    toks.push(TokKind.Eof)
+    return toks
+
+struct FilterParser:
+    toks: List[TokKind]
+    nodes: List[FilterNode]
+    mut pos: Int
+
+impl FilterParser:
+    fn peek() -> TokKind:
+        return self.toks[self.pos]
+
+    fn advance() -> TokKind:
+        t := self.toks[self.pos]
+        if self.pos + 1 < self.toks.len():
+            self.pos += 1
+        return t
+
+    fn push_node(node: FilterNode) -> Int:
+        id := self.nodes.len()
+        self.nodes.push(node)
+        return id
+
+    fn parse_literal() -> AttrVal!:
+        return match self.advance():
+            TokKind.Str(s) => AttrVal.Str(s)
+            TokKind.Num(v) => AttrVal.Num(v)
+            TokKind.Bool(b) => AttrVal.Bool(b)
+            TokKind.Null => AttrVal.Null
+            _ => fail "ERR FILTER syntax error: expected literal value"
+
+    fn parse_or(depth: Int) -> Int!:
+        if depth > MAX_FILTER_DEPTH:
+            fail "ERR FILTER expression exceeds maximum nesting depth"
+        mut left := self.parse_and(depth)!
+        while self.peek() == TokKind.Or:
+            self.advance()
+            right := self.parse_and(depth)!
+            left = self.push_node(FilterNode.Or(left, right))
+        return left
+
+    fn parse_and(depth: Int) -> Int!:
+        mut left := self.parse_unary(depth)!
+        while self.peek() == TokKind.And:
+            self.advance()
+            right := self.parse_unary(depth)!
+            left = self.push_node(FilterNode.And(left, right))
+        return left
+
+    fn parse_unary(depth: Int) -> Int!:
+        if self.peek() == TokKind.Not:
+            self.advance()
+            child := self.parse_unary(depth + 1)!
+            return self.push_node(FilterNode.Not(child))
+        return self.parse_primary(depth)!
+
+    fn parse_primary(depth: Int) -> Int!:
+        if self.peek() == TokKind.LParen:
+            self.advance()
+            inner := self.parse_or(depth + 1)!
+            if self.peek() != TokKind.RParen:
+                fail "ERR FILTER syntax error: expected ')'"
+            self.advance()
+            return inner
+        field := match self.advance():
+            TokKind.Ident(name) => name
+            _ => fail "ERR FILTER syntax error: expected field name or '('"
+        op_tok := self.advance()
+        if op_tok == TokKind.In or op_tok == TokKind.Not:
+            negated := op_tok == TokKind.Not
+            if negated:
+                if self.advance() != TokKind.In:
+                    fail "ERR FILTER syntax error: expected 'in' after 'not'"
+            if self.advance() != TokKind.LBracket:
+                fail "ERR FILTER syntax error: expected '[' after 'in'"
+            mut items: List[AttrVal] := []
+            if self.peek() != TokKind.RBracket:
+                while true:
+                    items.push(self.parse_literal()!)
+                    if self.peek() == TokKind.Comma:
+                        self.advance()
+                    else:
+                        break
+            if self.advance() != TokKind.RBracket:
+                fail "ERR FILTER syntax error: expected ']'"
+            return self.push_node(FilterNode.InList(field, negated, items))
+        op := match op_tok:
+            TokKind.Eq => FilterOp.Eq
+            TokKind.Ne => FilterOp.Ne
+            TokKind.Lt => FilterOp.Lt
+            TokKind.Le => FilterOp.Le
+            TokKind.Gt => FilterOp.Gt
+            TokKind.Ge => FilterOp.Ge
+            _ => fail "ERR FILTER syntax error: expected comparison operator after '{field}'"
+        rhs := self.parse_literal()!
+        return self.push_node(FilterNode.Cmp(field, op, rhs))
+
+# Compile a filter expression string into a reusable `FilterProgram`.
+pub fn parse_filter(expr: String) -> FilterProgram!:
+    trimmed := expr.trim()
+    if trimmed.is_empty():
+        fail "ERR FILTER expression cannot be empty"
+    toks := tokenize_filter(trimmed)!
+    parser := FilterParser(toks: toks, nodes: [], pos: 0)
+    root := parser.parse_or(0)!
+    if parser.peek() != TokKind.Eof:
+        fail "ERR FILTER syntax error: unexpected trailing tokens"
+    return FilterProgram(nodes: parser.nodes, root: root)
+
+# ===============================================================
+# Filter Evaluation
+# ===============================================================
+
+fn attr_eq(a: AttrVal, b: AttrVal) -> Bool:
+    match a:
+        AttrVal.Str(sa) =>
+            match b:
+                AttrVal.Str(sb) => return sa == sb
+                _ => return false
+        AttrVal.Num(na) =>
+            match b:
+                AttrVal.Num(nb) => return na == nb
+                _ => return false
+        AttrVal.Bool(ba) =>
+            match b:
+                AttrVal.Bool(bb) => return ba == bb
+                _ => return false
+        AttrVal.Null =>
+            match b:
+                AttrVal.Null => return true
+                _ => return false
+
+fn eval_cmp(lhs_opt: AttrVal?, op: FilterOp, rhs: AttrVal) -> Bool:
+    if let lhs = lhs_opt:
+        match op:
+            FilterOp.Eq => return attr_eq(lhs, rhs)
+            FilterOp.Ne => return not attr_eq(lhs, rhs)
+            FilterOp.Lt =>
+                match lhs:
+                    AttrVal.Num(a) =>
+                        match rhs:
+                            AttrVal.Num(b) => return a < b
+                            _ => return false
+                    AttrVal.Str(a) =>
+                        match rhs:
+                            AttrVal.Str(b) => return a < b
+                            _ => return false
+                    _ => return false
+            FilterOp.Le =>
+                match lhs:
+                    AttrVal.Num(a) =>
+                        match rhs:
+                            AttrVal.Num(b) => return a <= b
+                            _ => return false
+                    AttrVal.Str(a) =>
+                        match rhs:
+                            AttrVal.Str(b) => return a <= b
+                            _ => return false
+                    _ => return false
+            FilterOp.Gt =>
+                match lhs:
+                    AttrVal.Num(a) =>
+                        match rhs:
+                            AttrVal.Num(b) => return a > b
+                            _ => return false
+                    AttrVal.Str(a) =>
+                        match rhs:
+                            AttrVal.Str(b) => return a > b
+                            _ => return false
+                    _ => return false
+            FilterOp.Ge =>
+                match lhs:
+                    AttrVal.Num(a) =>
+                        match rhs:
+                            AttrVal.Num(b) => return a >= b
+                            _ => return false
+                    AttrVal.Str(a) =>
+                        match rhs:
+                            AttrVal.Str(b) => return a >= b
+                            _ => return false
+                    _ => return false
+    # Missing field matches `== null` and `!= <non-null>`.
+    match op:
+        FilterOp.Eq =>
+            match rhs:
+                AttrVal.Null => return true
+                _ => return false
+        FilterOp.Ne =>
+            match rhs:
+                AttrVal.Null => return false
+                _ => return true
+        _ => return false
+
+fn eval_node(nodes: List[FilterNode], idx: Int, attrs_opt: Map[String, AttrVal]?) -> Bool:
+    match nodes[idx]:
+        FilterNode.Cmp(field, op, rhs) =>
+            lhs := if let m = attrs_opt: m.get(field) else: none
+            return eval_cmp(lhs, op, rhs)
+        FilterNode.InList(field, negated, items) =>
+            mut found := false
+            if let m = attrs_opt:
+                if let lhs = m.get(field):
+                    for it in items:
+                        if attr_eq(lhs, it):
+                            found = true
+                            break
+            return if negated: not found else: found
+        FilterNode.And(l, r) =>
+            return eval_node(nodes, l, attrs_opt) and eval_node(nodes, r, attrs_opt)
+        FilterNode.Or(l, r) =>
+            return eval_node(nodes, l, attrs_opt) or eval_node(nodes, r, attrs_opt)
+        FilterNode.Not(c) =>
+            return not eval_node(nodes, c, attrs_opt)
+
+impl FilterProgram:
+    # Evaluate this compiled filter against a node's optional attribute map.
+    pub fn matches(attrs_opt: Map[String, AttrVal]?) -> Bool:
+        return eval_node(self.nodes, self.root, attrs_opt)
+
+test "vector filter parses JSON attributes and evaluates boolean, numeric, string, and IN predicates":
+    attrs := parse_attrs_json(bytes.from_string_utf8("\{\"category\":\"books\",\"price\":19.5,\"in_stock\":true,\"meta\":\{\"lang\":\"en\"\}\}"))!
+    p1 := parse_filter(".category == \"books\" and .price <= 20 and .in_stock == true")!
+    assert(p1.matches(attrs))
+    p2 := parse_filter("category in [\"music\", \"books\"] and meta.lang == 'en'")!
+    assert(p2.matches(attrs))
+    p3 := parse_filter(".price > 25 or .category == \"games\"")!
+    assert(not p3.matches(attrs))
+    p4 := parse_filter("not (.price > 25) and .category not in [\"games\", \"toys\"]")!
+    assert(p4.matches(attrs))
+    p5 := parse_filter(".missing == null")!
+    assert(p5.matches(attrs))
+    assert(p5.matches(none))
+    assert(parse_filter(".price ==").is_err)
+    assert(parse_attrs_json(bytes.from_string_utf8("[1,2,3]")).is_err)

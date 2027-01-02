@@ -1,13 +1,19 @@
 # Block-list + lazy hash-map Sorted Set backing Redis ZSET keys.
 #
-# Stores members in sorted contiguous blocks of up to 512 entries using parallel
-# `List[Float]` + `List[Bytes]` arrays (16 bytes per member in the ordered index,
-# zero per-node heap structs, zero forward/span lists, zero reference cycles).
-# Small sorted sets (<= 32 members) skip the `Map[Bytes, Float]` index entirely.
+# Dual representation:
+# - Small sorted sets (<= 32 members) live in a single flat packed `Bytes` buffer
+#   stored inline in the shard's `ValueSlab` (`ValueKind.CompactZSet`):
+#     [count: u16 LE]([score_bits: u64 LE][mlen: clen][member bytes])*
+# - Promoted sorted sets store members in sorted contiguous blocks of up to 512
+#   entries using parallel `List[Float]` scores and `List[Int]` spans pointing
+#   into a packed per-block `Bytes` buffer (`packed`). Newly inserted members
+#   buffer briefly in `pending` (<= 32 entries) and compact into `packed` so
+#   per-member `Bytes` heap allocations are eliminated in the ordered index.
 
 import bitmap as bitmap
 import glob as glob
 import std.bytes as bytes
+from std.bytes import ByteBuffer
 
 # Maximum member count kept in compact packed encoding before promoting to `SortedSet`.
 pub ZSET_COMPACT_MAX_MEMBERS := 32
@@ -15,14 +21,41 @@ pub ZSET_COMPACT_MAX_MEMBERS := 32
 # Split threshold for a single sorted block (splits into two 256-entry blocks).
 ZBLOCK_MAX := 512
 
+# Maximum uncompacted pending members per block before packing into `blk.packed`.
+ZBLOCK_PENDING_MAX := 32
+
+# Maximum packed span length / offset (20-bit length mask = 1,048,575 bytes).
+SPAN_LEN_MASK := 1048575
+SPAN_OFF_SHIFT := 20
+
 # Member count above which `SortedSet` materializes its `Map[Bytes, Float]` index.
 ZSET_MAP_THRESHOLD := 32
 
 # Per-member memory overhead estimate for a promoted SortedSet (calibrated to OS VmRSS).
-pub ZSET_MEMBER_OVERHEAD := 144
+pub ZSET_MEMBER_OVERHEAD := 68
 
 # Base memory overhead for a SortedSet.
 pub ZSET_BASE_OVERHEAD := 128
+
+fn write_clen(out: ByteBuffer, n: Int):
+    if n < 255:
+        out.write_word(n, 1)
+    else:
+        out.write_word(255, 1)
+        out.write_word(n, 4)
+
+fn clen_bytes(n: Int) -> Int:
+    return if n < 255: 1 else: 5
+
+fn read_clen(buf: Bytes, pos: Int, limit: Int) -> (Int, Int):
+    if pos >= limit:
+        return (-1, pos)
+    b := bytes.get(buf, pos)
+    if b < 255:
+        return (b, pos + 1)
+    if pos + 5 > limit:
+        return (-1, pos)
+    return (bytes.read_word(buf, pos + 1, 4), pos + 5)
 
 # Flags modifying ZADD behavior.
 pub struct ZAddFlags:
@@ -53,17 +86,8 @@ pub fn cmp_bytes_range(a: Bytes, a_off: Int, al: Int, b: Bytes, b_off: Int, bl: 
     return bytes.cmp_range(a, a_off, al, b, b_off, bl)
 
 # Lexicographic unsigned byte comparison: <0 if a<b, 0 if a==b, >0 if a>b.
-# Skips matching 8-byte words first so shared prefixes (`member:...`) compare fast.
 pub fn cmp_bytes(a: Bytes, b: Bytes) -> Int:
     return cmp_bytes_range(a, 0, a.len(), b, 0, b.len())
-
-# Total order comparison on `(score, member)`: <0, 0, or >0.
-fn order_cmp(s1: Float, m1: Bytes, s2: Float, m2: Bytes) -> Int:
-    if s1 < s2:
-        return -1
-    if s1 > s2:
-        return 1
-    return cmp_bytes(m1, m2)
 
 fn order_cmp_range(s1: Float, b1: Bytes, o1: Int, l1: Int, s2: Float, b2: Bytes, o2: Int, l2: Int) -> Int:
     if s1 < s2:
@@ -89,8 +113,8 @@ fn matches_max(score: Float, max_b: ScoreBound) -> Bool:
         ScoreBound.Exclusive(v) => score < v
 
 # ===============================================================
-# Compact Packed Sorted Set (`<= 32` members stored inline in `KvEntry.data`)
-# Format: [count: u16 LE]([score_bits: u64 LE][mlen: u32 LE][member bytes])*
+# Compact Packed Sorted Set (`<= 32` members stored inline in `ValueSlab`)
+# Format: [count: u16 LE]([score_bits: u64 LE][mlen: clen][member bytes])*
 # Entries are kept in strict ascending `(score, member)` order.
 # ===============================================================
 
@@ -103,10 +127,10 @@ pub fn packed_len(buf: Bytes) -> Int:
 # Create a 1-member compact packed sorted set from wire span `mbuf[ms..me]`.
 pub fn packed_new_one(score: Float, mbuf: Bytes, ms: Int, me: Int) -> Bytes:
     mlen := me - ms
-    out := bytes.buffer_with_capacity(14 + mlen)
+    out := bytes.buffer_with_capacity(10 + clen_bytes(mlen) + mlen)
     out.write_word(1, 2)
     out.write_word(score.to_bits(), 8)
-    out.write_word(mlen, 4)
+    write_clen(out, mlen)
     if mlen > 0:
         out.write_range(mbuf, ms, mlen)
     return out.take_bytes()
@@ -120,10 +144,11 @@ pub fn packed_score(buf: Bytes, member: Bytes) -> Float?:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 12 > blen:
+        if pos + 9 > blen:
             return none
-        mlen := bytes.read_word(buf, pos + 8, 4)
-        m_start := pos + 12
+        (mlen, m_start) := read_clen(buf, pos + 8, blen)
+        if mlen < 0:
+            return none
         m_end := m_start + mlen
         if m_end > blen:
             return none
@@ -141,10 +166,11 @@ pub fn packed_rank(buf: Bytes, member: Bytes) -> Int?:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for idx in 0..count:
-        if pos + 12 > blen:
+        if pos + 9 > blen:
             return none
-        mlen := bytes.read_word(buf, pos + 8, 4)
-        m_start := pos + 12
+        (mlen, m_start) := read_clen(buf, pos + 8, blen)
+        if mlen < 0:
+            return none
         m_end := m_start + mlen
         if m_end > blen:
             return none
@@ -180,11 +206,12 @@ pub fn packed_add_range(
     mut old_score := 0.0
     mut ins_off := -1
     for _ in 0..count:
-        if pos + 12 > blen:
+        if pos + 9 > blen:
             break
         sc := float_from_bits(bytes.read_word(buf, pos, 8))
-        elen := bytes.read_word(buf, pos + 8, 4)
-        m_start := pos + 12
+        (elen, m_start) := read_clen(buf, pos + 8, blen)
+        if elen < 0:
+            break
         m_end := m_start + elen
         if m_end > blen:
             break
@@ -212,7 +239,7 @@ pub fn packed_add_range(
             if ins_off > 2:
                 out.write_range(buf, 2, ins_off - 2)
             out.write_word(score.to_bits(), 8)
-            out.write_word(mlen, 4)
+            write_clen(out, mlen)
             if mlen > 0:
                 out.write_range(mbuf, ms, mlen)
             if old_es > ins_off:
@@ -225,7 +252,7 @@ pub fn packed_add_range(
             if ins_off > old_ee:
                 out.write_range(buf, old_ee, ins_off - old_ee)
             out.write_word(score.to_bits(), 8)
-            out.write_word(mlen, 4)
+            write_clen(out, mlen)
             if mlen > 0:
                 out.write_range(mbuf, ms, mlen)
             if ins_off < blen:
@@ -235,12 +262,12 @@ pub fn packed_add_range(
         return (buf, 0)
     if count >= ZSET_COMPACT_MAX_MEMBERS:
         return (buf, -1)
-    out := bytes.buffer_with_capacity(blen + 12 + mlen)
+    out := bytes.buffer_with_capacity(blen + 8 + clen_bytes(mlen) + mlen)
     out.write_word(count + 1, 2)
     if ins_off > 2:
         out.write_range(buf, 2, ins_off - 2)
     out.write_word(score.to_bits(), 8)
-    out.write_word(mlen, 4)
+    write_clen(out, mlen)
     if mlen > 0:
         out.write_range(mbuf, ms, mlen)
     if ins_off < blen:
@@ -256,10 +283,11 @@ pub fn packed_remove(buf: Bytes, member: Bytes) -> (Bytes, Bool):
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 12 > blen:
+        if pos + 9 > blen:
             return (buf, false)
-        mlen := bytes.read_word(buf, pos + 8, 4)
-        m_start := pos + 12
+        (mlen, m_start) := read_clen(buf, pos + 8, blen)
+        if mlen < 0:
+            return (buf, false)
         m_end := m_start + mlen
         if m_end > blen:
             return (buf, false)
@@ -285,11 +313,12 @@ pub fn packed_all(buf: Bytes) -> List[ScoredMember]:
     count := bytes.read_word(buf, 0, 2)
     mut pos := 2
     for _ in 0..count:
-        if pos + 12 > blen:
+        if pos + 9 > blen:
             break
         sc := float_from_bits(bytes.read_word(buf, pos, 8))
-        mlen := bytes.read_word(buf, pos + 8, 4)
-        m_start := pos + 12
+        (mlen, m_start) := read_clen(buf, pos + 8, blen)
+        if mlen < 0:
+            break
         m_end := m_start + mlen
         if m_end > blen:
             break
@@ -347,11 +376,13 @@ pub fn packed_count_by_score(buf: Bytes, min_b: ScoreBound, max_b: ScoreBound) -
     mut pos := 2
     mut total := 0
     for _ in 0..count:
-        if pos + 12 > blen:
+        if pos + 9 > blen:
             break
         sc := float_from_bits(bytes.read_word(buf, pos, 8))
-        mlen := bytes.read_word(buf, pos + 8, 4)
-        pos += 12 + mlen
+        (mlen, m_start) := read_clen(buf, pos + 8, blen)
+        if mlen < 0:
+            break
+        pos = m_start + mlen
         if matches_min(sc, min_b):
             if not matches_max(sc, max_b):
                 break
@@ -381,13 +412,14 @@ pub fn packed_pop(buf: Bytes, count: Int, is_max: Bool) -> (Bytes, List[ScoredMe
     rem := keep_end - keep_start
     mut total := 2
     for i in keep_start..keep_end:
-        total += 12 + items[i].member.len()
+        ml := items[i].member.len()
+        total += 8 + clen_bytes(ml) + ml
     out := bytes.buffer_with_capacity(total)
     out.write_word(rem, 2)
     for i in keep_start..keep_end:
         sm := items[i]
         out.write_word(sm.score.to_bits(), 8)
-        out.write_word(sm.member.len(), 4)
+        write_clen(out, sm.member.len())
         if sm.member.len() > 0:
             out.write(sm.member) catch 0
     return (out.take_bytes(), popped)
@@ -419,16 +451,132 @@ pub fn packed_to_zset(buf: Bytes) -> SortedSet:
         z.add_default(sm.member, sm.score)
     return z
 
+# ===============================================================
+# Packed Block-List SortedSet (promoted > 32 members)
+# ===============================================================
+
+# One sorted block holding up to `ZBLOCK_MAX` members.
+# `spans[i] >= 0` encodes `(offset << 20) | len` inside `packed`;
+# `spans[i] < 0` encodes pending index `(-span - 1)` inside `pending`.
 struct ZBlock:
     mut scores: List[Float]
-    mut members: List[Bytes]
+    mut spans: List[Int]
+    mut packed: Bytes
+    mut pending: List[Bytes]
+
+fn pack_span(off: Int, mlen: Int) -> Int:
+    return bit_or(bit_shl(off, SPAN_OFF_SHIFT), bit_and(mlen, SPAN_LEN_MASK))
+
+fn block_member_bytes(blk: ZBlock, idx: Int) -> Bytes:
+    sp := blk.spans[idx]
+    if sp >= 0:
+        off := bit_shr(sp, SPAN_OFF_SHIFT)
+        mlen := bit_and(sp, SPAN_LEN_MASK)
+        return blk.packed.slice(off, off + mlen)
+    return blk.pending[0 - sp - 1]
+
+fn block_member_eq(blk: ZBlock, idx: Int, target: Bytes) -> Bool:
+    sp := blk.spans[idx]
+    if sp >= 0:
+        off := bit_shr(sp, SPAN_OFF_SHIFT)
+        mlen := bit_and(sp, SPAN_LEN_MASK)
+        return mlen == target.len() and bytes.eq_range(blk.packed, off, target, 0, mlen)
+    return bytes.eq(blk.pending[0 - sp - 1], target)
+
+fn block_cmp_entry(blk: ZBlock, idx: Int, score: Float, member: Bytes) -> Int:
+    s1 := blk.scores[idx]
+    if s1 < score:
+        return -1
+    if s1 > score:
+        return 1
+    sp := blk.spans[idx]
+    if sp >= 0:
+        off := bit_shr(sp, SPAN_OFF_SHIFT)
+        mlen := bit_and(sp, SPAN_LEN_MASK)
+        return bytes.cmp_range(blk.packed, off, mlen, member, 0, member.len())
+    m := blk.pending[0 - sp - 1]
+    return bytes.cmp_range(m, 0, m.len(), member, 0, member.len())
+
+fn block_compact(blk: ZBlock):
+    n := blk.spans.len()
+    mut total := 0
+    for sp in blk.spans:
+        if sp >= 0:
+            total += bit_and(sp, SPAN_LEN_MASK)
+        else:
+            ml := blk.pending[0 - sp - 1].len()
+            if ml <= SPAN_LEN_MASK:
+                total += ml
+    out := bytes.buffer_with_capacity(total)
+    mut keep_pending: List[Bytes] := []
+    mut off := 0
+    for i in 0..n:
+        sp := blk.spans[i]
+        if sp >= 0:
+            so := bit_shr(sp, SPAN_OFF_SHIFT)
+            sl := bit_and(sp, SPAN_LEN_MASK)
+            out.write_range(blk.packed, so, sl)
+            blk.spans[i] = pack_span(off, sl)
+            off += sl
+        else:
+            m := blk.pending[0 - sp - 1]
+            ml := m.len()
+            if ml <= SPAN_LEN_MASK:
+                if ml > 0:
+                    out.write(m) catch 0
+                blk.spans[i] = pack_span(off, ml)
+                off += ml
+            else:
+                pidx := keep_pending.len()
+                keep_pending.push(m)
+                blk.spans[i] = 0 - pidx - 1
+    blk.packed = out.take_bytes()
+    blk.pending = keep_pending
+
+fn block_build_slice(src: ZBlock, start: Int, end: Int) -> ZBlock:
+    mut scores: List[Float] := []
+    mut spans: List[Int] := []
+    mut keep_pending: List[Bytes] := []
+    mut total := 0
+    for i in start..end:
+        sp := src.spans[i]
+        if sp >= 0:
+            total += bit_and(sp, SPAN_LEN_MASK)
+        else:
+            ml := src.pending[0 - sp - 1].len()
+            if ml <= SPAN_LEN_MASK:
+                total += ml
+    out := bytes.buffer_with_capacity(total)
+    mut off := 0
+    for i in start..end:
+        scores.push(src.scores[i])
+        sp := src.spans[i]
+        if sp >= 0:
+            so := bit_shr(sp, SPAN_OFF_SHIFT)
+            sl := bit_and(sp, SPAN_LEN_MASK)
+            out.write_range(src.packed, so, sl)
+            spans.push(pack_span(off, sl))
+            off += sl
+        else:
+            m := src.pending[0 - sp - 1]
+            ml := m.len()
+            if ml <= SPAN_LEN_MASK:
+                if ml > 0:
+                    out.write(m) catch 0
+                spans.push(pack_span(off, ml))
+                off += ml
+            else:
+                pidx := keep_pending.len()
+                keep_pending.push(m)
+                spans.push(0 - pidx - 1)
+    return ZBlock(scores: scores, spans: spans, packed: out.take_bytes(), pending: keep_pending)
 
 fn block_lower_bound(blk: ZBlock, score: Float, member: Bytes) -> Int:
     mut lo := 0
     mut hi := blk.scores.len()
     while lo < hi:
         mid := lo + (hi - lo) / 2
-        if order_cmp(blk.scores[mid], blk.members[mid], score, member) < 0:
+        if block_cmp_entry(blk, mid, score, member) < 0:
             lo = mid + 1
         else:
             hi = mid
@@ -445,7 +593,7 @@ fn block_first_matching_min(blk: ZBlock, min_b: ScoreBound) -> Int:
             hi = mid
     return lo
 
-# Redis Sorted Set backed by a parallel-array `BlockList` and lazy `Map[Bytes, Float]`.
+# Redis Sorted Set backed by a packed parallel-array `BlockList` and lazy `Map[Bytes, Float]`.
 pub struct SortedSet:
     mut scores: Map[Bytes, Float]?
     blocks: List[ZBlock]
@@ -468,7 +616,7 @@ impl SortedSet:
     # Estimated total memory usage in bytes.
     pub fn memory_usage() -> Int:
         if self.scores == none:
-            return ZSET_BASE_OVERHEAD + self.payload_bytes + self.count * 48
+            return ZSET_BASE_OVERHEAD + self.payload_bytes + self.count * 24
         return ZSET_BASE_OVERHEAD + self.payload_bytes + self.count * ZSET_MEMBER_OVERHEAD
 
     # Current encoding label (`listpack` when compact without map, `skiplist` when indexed).
@@ -482,8 +630,8 @@ impl SortedSet:
             return
         mut m: Map[Bytes, Float] := {}
         for blk in self.blocks:
-            for mem, i in blk.members:
-                m[mem] = blk.scores[i]
+            for i in 0..blk.scores.len():
+                m[block_member_bytes(blk, i)] = blk.scores[i]
         self.scores = m
 
     # Find the index of the block where `(score, member)` belongs.
@@ -497,7 +645,7 @@ impl SortedSet:
             mid := lo + (hi - lo) / 2
             blk := self.blocks[mid]
             last := blk.scores.len() - 1
-            if order_cmp(blk.scores[last], blk.members[last], score, member) < 0:
+            if block_cmp_entry(blk, last, score, member) < 0:
                 lo = mid + 1
             else:
                 hi = mid
@@ -520,29 +668,38 @@ impl SortedSet:
 
     fn insert_ordered(member: Bytes, score: Float):
         if self.blocks.is_empty():
-            self.blocks.push(ZBlock(scores: [score], members: [member]))
+            self.blocks.push(ZBlock(
+                scores: [score],
+                spans: [pack_span(0, member.len())],
+                packed: if member.len() <= SPAN_LEN_MASK: member else: bytes.empty(),
+                pending: if member.len() <= SPAN_LEN_MASK: [] else: [member]
+            ))
+            if member.len() > SPAN_LEN_MASK:
+                self.blocks[0].spans[0] = -1
             self.count += 1
             return
         bi := self.find_block(score, member)
         blk := self.blocks[bi]
         pos := block_lower_bound(blk, score, member)
+        pidx := blk.pending.len()
+        blk.pending.push(member)
+        span := 0 - pidx - 1
         if pos == blk.scores.len():
             blk.scores.push(score)
-            blk.members.push(member)
+            blk.spans.push(span)
         else:
             blk.scores.insert(pos, score)
-            blk.members.insert(pos, member)
+            blk.spans.insert(pos, span)
         self.count += 1
         if blk.scores.len() >= ZBLOCK_MAX:
             n := blk.scores.len()
             half := n / 2
-            right := ZBlock(
-                scores: blk.scores.slice(half, n),
-                members: blk.members.slice(half, n)
-            )
-            blk.scores = blk.scores.slice(0, half)
-            blk.members = blk.members.slice(0, half)
+            left := block_build_slice(blk, 0, half)
+            right := block_build_slice(blk, half, n)
+            self.blocks[bi] = left
             self.blocks.insert(bi + 1, right)
+        elif blk.pending.len() >= ZBLOCK_PENDING_MAX:
+            block_compact(blk)
 
     fn delete_ordered(member: Bytes, score: Float) -> Bool:
         if self.blocks.is_empty():
@@ -550,10 +707,10 @@ impl SortedSet:
         bi := self.find_block(score, member)
         blk := self.blocks[bi]
         pos := block_lower_bound(blk, score, member)
-        if pos >= blk.scores.len() or blk.scores[pos] != score or not bytes.eq(blk.members[pos], member):
+        if pos >= blk.scores.len() or blk.scores[pos] != score or not block_member_eq(blk, pos, member):
             return false
         blk.scores.remove(pos)
-        blk.members.remove(pos)
+        blk.spans.remove(pos)
         self.count -= 1
         if blk.scores.is_empty():
             self.blocks.remove(bi)
@@ -564,8 +721,8 @@ impl SortedSet:
         if self.blocks.is_empty():
             return -1
         blk := self.blocks[0]
-        for m, i in blk.members:
-            if bytes.eq(m, member):
+        for i in 0..blk.scores.len():
+            if block_member_eq(blk, i, member):
                 return i
         return -1
 
@@ -602,7 +759,7 @@ impl SortedSet:
             if score == old_score:
                 return 0
             blk.scores.remove(idx)
-            blk.members.remove(idx)
+            blk.spans.remove(idx)
             self.count -= 1
             if blk.scores.is_empty():
                 self.blocks.remove(0)
@@ -656,7 +813,7 @@ impl SortedSet:
             return false
         blk := self.blocks[0]
         blk.scores.remove(idx)
-        blk.members.remove(idx)
+        blk.spans.remove(idx)
         self.count -= 1
         if blk.scores.is_empty():
             self.blocks.remove(0)
@@ -691,7 +848,7 @@ impl SortedSet:
             bi := self.find_block(sc, member)
             blk := self.blocks[bi]
             pos := block_lower_bound(blk, sc, member)
-            if pos >= blk.scores.len() or not bytes.eq(blk.members[pos], member):
+            if pos >= blk.scores.len() or not block_member_eq(blk, pos, member):
                 return none
             mut total := 0
             for k in 0..bi:
@@ -722,7 +879,7 @@ impl SortedSet:
             blk := self.blocks[bi]
             blen := blk.scores.len()
             while idx < blen and rem > 0:
-                out.push(ScoredMember(member: blk.members[idx], score: blk.scores[idx]))
+                out.push(ScoredMember(member: block_member_bytes(blk, idx), score: blk.scores[idx]))
                 idx += 1
                 rem -= 1
             bi += 1
@@ -746,7 +903,7 @@ impl SortedSet:
         while bi >= 0 and rem > 0:
             blk := self.blocks[bi]
             while idx >= 0 and rem > 0:
-                out.push(ScoredMember(member: blk.members[idx], score: blk.scores[idx]))
+                out.push(ScoredMember(member: block_member_bytes(blk, idx), score: blk.scores[idx]))
                 idx -= 1
                 rem -= 1
             bi -= 1
@@ -774,7 +931,7 @@ impl SortedSet:
                 if skipped < offset:
                     skipped += 1
                 else:
-                    out.push(ScoredMember(member: blk.members[idx], score: sc))
+                    out.push(ScoredMember(member: block_member_bytes(blk, idx), score: sc))
                     if limit > 0 and out.len() >= limit:
                         return out
                 idx += 1
@@ -815,9 +972,9 @@ impl SortedSet:
             if self.blocks.is_empty():
                 break
             blk := self.blocks[0]
-            m := blk.members[0]
+            m := block_member_bytes(blk, 0)
             sc := blk.scores[0]
-            blk.members.remove(0)
+            blk.spans.remove(0)
             blk.scores.remove(0)
             if blk.scores.is_empty():
                 self.blocks.remove(0)
@@ -838,7 +995,9 @@ impl SortedSet:
                 break
             last_bi := self.blocks.len() - 1
             blk := self.blocks[last_bi]
-            m := blk.members.pop().value()
+            last_i := blk.scores.len() - 1
+            m := block_member_bytes(blk, last_i)
+            blk.spans.pop()
             sc := blk.scores.pop().value()
             if blk.scores.is_empty():
                 self.blocks.pop()
@@ -868,7 +1027,7 @@ impl SortedSet:
             blen := blk.scores.len()
             while idx < blen and out.len() < target:
                 pos += 1
-                m := blk.members[idx]
+                m := block_member_bytes(blk, idx)
                 mut ok := true
                 if let pat = pattern:
                     ok = glob.glob_match(pat, m)
@@ -884,8 +1043,8 @@ impl SortedSet:
     pub fn clone() -> SortedSet:
         copy := new_zset()
         for blk in self.blocks:
-            for m, i in blk.members:
-                copy.add_default(m, blk.scores[i])
+            for i in 0..blk.scores.len():
+                copy.add_default(block_member_bytes(blk, i), blk.scores[i])
         return copy
 
 test "sorted set maintains exact rank, score order, tie-breaking, pop, block split, and scan":
@@ -910,9 +1069,10 @@ test "sorted set maintains exact rank, score order, tie-breaking, pop, block spl
     assert_eq(top.len(), 1)
     assert(bytes.eq(top[0].member, bytes.from_string_utf8("a")))
     low := zs.pop_min(1)
+    assert_eq(low.len(), 1)
     assert(bytes.eq(low[0].member, bytes.from_string_utf8("b")))
     assert_eq(zs.len(), 2)
-    # Exercise map promotion (> 32) and block splitting (> 512).
+    # Exercise map promotion (> 32), block compaction (> 32 pending), and block splitting (> 512).
     big := new_zset()
     for i in 0..600:
         score := (600 - i).to_float()

@@ -64,6 +64,7 @@ pub SNAP_TYPE_SET := 4
 pub SNAP_TYPE_PROTO := 5
 pub SNAP_TYPE_VECTOR := 6
 pub SNAP_TYPE_HLL := 7
+pub SNAP_TYPE_VECTOR_ATTRS := 8
 
 # Snapshot trailer lengths (18B with random 64-bit snapshot_id, 10B legacy).
 pub TRAILER_LEN := 18
@@ -116,6 +117,7 @@ pub TAG_CHECKPOINT_LEGACY := 39
 pub TAG_CHECKPOINT := 40
 pub TAG_PFADD := 41
 pub TAG_PFSETREGISTERS := 42
+pub TAG_VSETATTR := 43
 
 # ===============================================================
 # Durable Atomic Private Writes (`0600` + Parent Dir Sync)
@@ -514,6 +516,7 @@ pub enum AofRecord:
     PfSetRegisters(Bytes, Bytes)
     VAdd(Bytes, Bytes, List[Float], Int, Int, Int, Int)
     VRem(Bytes, Bytes)
+    VSetAttr(Bytes, Bytes, Bytes)
     ProtoSet(Bytes, String, Bytes, Int)
     ProtoRegister(String, Bytes)
 
@@ -712,6 +715,11 @@ pub fn encode_aof_record(rec: AofRecord) -> Bytes!:
             out.write_word(TAG_VREM, 1)
             write_len_bytes(out, key)
             write_len_bytes(out, elem)
+        AofRecord.VSetAttr(key, elem, attrs) =>
+            out.write_word(TAG_VSETATTR, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, elem)
+            write_len_bytes(out, attrs)
         AofRecord.ProtoSet(key, tname, data, exp_ms) =>
             out.write_word(TAG_PROTO_SET, 1)
             write_len_bytes(out, key)
@@ -911,6 +919,10 @@ pub fn decode_aof_record(raw: Bytes) -> AofRecord!:
     elif tag == TAG_VREM:
         key := cur.read_bytes()!
         rec = AofRecord.VRem(key, cur.read_bytes()!)
+    elif tag == TAG_VSETATTR:
+        key := cur.read_bytes()!
+        elem := cur.read_bytes()!
+        rec = AofRecord.VSetAttr(key, elem, cur.read_bytes()!)
     elif tag == TAG_PROTO_SET:
         key := cur.read_bytes()!
         tname := bytes.to_string_utf8(cur.read_bytes()!) catch:
@@ -1170,6 +1182,7 @@ pub enum SnapValue:
     HyperLogLog(Bytes)
     Proto(String, Bytes)
     Vector(Int, Int, Int, Int, Int, List[(Bytes, List[Float])])
+    VectorAttrs(Int, Int, Int, Int, Int, List[(Bytes, List[Float], Bytes?)])
 
 # A single entry in a binary snapshot file (`expires_at_ms` is Unix ms, or 0 for none).
 pub struct SnapEntry:
@@ -1236,6 +1249,23 @@ pub fn encode_snap_value(out: ByteBuffer, val: SnapValue) -> Bool!:
                 write_len_bytes(out, el)
                 for f in v:
                     vec.write_f32_le(out, f)
+        SnapValue.VectorAttrs(metric, quant, conn, ef_add, dim, elems) =>
+            out.write_word(SNAP_TYPE_VECTOR_ATTRS, 1)
+            out.write_word(metric, 1)
+            out.write_word(quant, 1)
+            out.write_word(conn, 4)
+            out.write_word(ef_add, 4)
+            out.write_word(dim, 4)
+            out.write_word(elems.len(), 4)
+            for triple in elems:
+                (el, v, a_opt) := triple
+                write_len_bytes(out, el)
+                for f in v:
+                    vec.write_f32_le(out, f)
+                if let a = a_opt:
+                    write_len_bytes(out, a)
+                else:
+                    out.write_word(0, 4)
     return true
 
 # Decode `[type_tag: 1B][payload]` from `cur`.
@@ -1295,6 +1325,26 @@ pub fn decode_snap_value(cur: BinCursor) -> SnapValue!:
             v := vec.decode_f32_blob(raw_v, dim)!
             elems.push((el, v))
         return SnapValue.Vector(metric, quant, conn, ef_add, dim, elems)
+    if tag == SNAP_TYPE_VECTOR_ATTRS:
+        metric := cur.read_u8()!
+        quant := cur.read_u8()!
+        conn := cur.read_u32()!
+        ef_add := cur.read_u32()!
+        dim := cur.read_u32()!
+        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
+            fail "invalid vector dim in snapshot: {dim}"
+        cnt := cur.read_u32()!
+        if cnt == 0 or cnt > MAX_COLLECTION_COUNT:
+            fail "invalid vector count in snapshot: {cnt}"
+        mut elems: List[(Bytes, List[Float], Bytes?)] := []
+        for _ in 0..cnt:
+            el := cur.read_bytes()!
+            raw_v := cur.read_exact(dim * 4)!
+            v := vec.decode_f32_blob(raw_v, dim)!
+            ab := cur.read_bytes()!
+            a_opt: Bytes? := if ab.is_empty(): none else: ab
+            elems.push((el, v, a_opt))
+        return SnapValue.VectorAttrs(metric, quant, conn, ef_add, dim, elems)
     fail "unknown snapshot value type tag: {tag}"
 
 # Encode one `SnapEntry` as `[key][type_tag][payload][expires_at_ms: 8B]`.
