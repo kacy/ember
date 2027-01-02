@@ -2,6 +2,22 @@ apiVersion: v1
 entries:
   ember:
   - apiVersion: v2
+    appVersion: 0.5.0
+    created: "2027-01-02T00:14:13.252254122Z"
+    description: a low-latency, memory-efficient distributed cache
+    digest: b12861a546b19daa85305abbc22c67a24534148a8d3890636d5802b393e0937a
+    keywords:
+    - cache
+    - redis
+    - distributed
+    - pith
+    - kv
+    name: ember
+    type: application
+    urls:
+    - https://github.com/kacy/ember/releases/download/ember-0.1.4/ember-0.1.4.tgz
+    version: 0.1.4
+  - apiVersion: v2
     appVersion: 0.4.10
     created: "2026-07-04T13:24:49.227428809Z"
     description: a low-latency, memory-efficient distributed cache
@@ -49,4 +65,4 @@ entries:
     urls:
     - https://github.com/kacy/ember/releases/download/ember-0.1.1/ember-0.1.1.tgz
     version: 0.1.1
-generated: "2026-07-04T13:24:49.227444532Z"
+generated: "2027-01-02T00:14:13.252269299Z"
