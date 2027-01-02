@@ -11,20 +11,11 @@ Four self-contained applications demonstrating Ember over gRPC and RESP3.
 
 ## Prerequisites
 
-All four examples expect a running `ember-server` instance.
-
-The gRPC examples (`live-leaderboard` and `protobuf-profiles`) connect on port `6380` and require the `grpc` feature:
+All four examples expect a running `ember-server` instance. Vector search, gRPC, Protobuf, and encryption are all compiled into the single `ember-server` binary by default:
 
 ```sh
-cargo build --release --features grpc
-./target/release/ember-server
+make release
+./bin/ember-server --port 6379 --grpc-port 6380 --protobuf
 ```
 
-For `semantic-search`, enable both `grpc` and `vector`:
-
-```sh
-cargo build --release --features grpc,vector
-./target/release/ember-server
-```
-
-The `event-router` example connects over RESP3 on port `6379` and works with a default build (`cargo build --release`).
+The gRPC examples (`semantic-search`, `live-leaderboard`, and `protobuf-profiles`) connect on port `6380`. The `event-router` example connects over RESP3 on port `6379`.

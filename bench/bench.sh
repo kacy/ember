@@ -5,7 +5,7 @@
 # usage: ./bench/bench.sh
 #
 # requirements:
-#   - ember built with: cargo build --release --features jemalloc
+#   - ember built with: make release
 #   - redis-server and redis-benchmark installed
 #   - redis-benchmark with --threads support (redis 6+)
 
@@ -39,10 +39,10 @@ echo "============================================="
 echo ""
 
 # find ember binary
-EMBER_BIN="./target/release/ember-server"
+EMBER_BIN="./bin/ember-server"
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN"
-    echo "run: cargo build --release --features jemalloc"
+    echo "run: make release"
     exit 1
 fi
 

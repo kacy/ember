@@ -6,9 +6,9 @@ Common operational problems and how to diagnose or resolve them.
 
 ### "DENIED: protected mode is enabled"
 
-Ember enables protected mode when the `default` user has no password and the server binds to a non-loopback address such as `0.0.0.0`. In that state, RESP, gRPC, and metrics listeners only accept loopback connections so an unauthenticated instance is not exposed on a public interface by accident.
+Ember turns on protected mode when the `default` user has no password and the server binds to a non-loopback address such as `0.0.0.0`. In that state, RESP, gRPC, and metrics listeners accept loopback connections only so an unauthenticated instance is not exposed publicly by accident.
 
-To fix this, give the `default` user a password via `requirepass` (or in your `--aclfile`), or bind to `127.0.0.1`. On a private container network where clients connect over the container bridge, set `protected-mode = "no"` (or `EMBER_PROTECTED_MODE=no`). The Docker Compose quickstart and Helm chart set this by default.
+Give the `default` user a password via `--requirepass-file` (or in `--aclfile`), or bind to `127.0.0.1`. On a private container network where clients connect across the container bridge, set `--protected-mode no` (`EMBER_PROTECTED_MODE=no`). The Docker Compose quickstart and Helm chart set this by default.
 
 ### Connection refused
 
@@ -20,17 +20,17 @@ ember-cli --host 127.0.0.1 --port 6379 PING
 
 If the process is running, check these three settings:
 
-- `bind`: if set to `127.0.0.1`, remote hosts cannot connect.
-- `port`: defaults to `6379` (`port = 0` disables the plaintext listener).
-- `maxclients`: if reached, new connections are rejected; compare `connected_clients` against `max_clients` in `INFO clients`, check `rejected_connections` in `INFO stats`, and check `ember_connections_rejected` on `/metrics`.
+- `--host` (`EMBER_HOST`): if set to `127.0.0.1`, remote hosts cannot connect.
+- `--port` (`EMBER_PORT`): defaults to `6379` (`0` disables the plaintext listener).
+- `--max-clients` (`EMBER_MAX_CLIENTS`): if reached, new connections are rejected; compare `connected_clients` against `max_clients` in `INFO clients`, check `rejected_connections` in `INFO stats`, and check `ember_connections_rejected` on `/metrics`.
 
 ### TLS handshake failure
 
 Verify that the configured paths exist and are readable by the `ember-server` process:
 
-- `tls-cert-file`: server certificate (PEM)
-- `tls-key-file`: private key (PEM)
-- `tls-ca-cert-file`: CA bundle for client verification (enables mTLS automatically when `tls-auth-clients = "auto"`)
+- `--tls-cert-file`: server certificate (PEM)
+- `--tls-key-file`: private key (PEM)
+- `--tls-ca-cert-file`: CA bundle for client verification (enables mTLS automatically when `--tls-auth-clients` is `auto`)
 
 A mismatch between the server certificate's CN/SAN and the hostname the client connects to also fails verification. Test the handshake directly with:
 
@@ -38,22 +38,22 @@ A mismatch between the server certificate's CN/SAN and the hostname the client c
 openssl s_client -connect host:port -CAfile ca.pem
 ```
 
-Verify that clients connect to `tls-port` for RESP over TLS or `grpc-port` for gRPC over TLS; plaintext RESP remains on `port`.
+Verify that clients connect to `--tls-port` for RESP over TLS or `--grpc-port` for gRPC over TLS; plaintext RESP remains on `--port`.
 
 ### "Too many connections"
 
-`INFO clients` reports `connected_clients` and `max_clients`, and `INFO stats` tracks `rejected_connections`. If you hit `maxclients` (default `10000`):
+`INFO clients` reports `connected_clients` and `max_clients`, and `INFO stats` tracks `rejected_connections`. If you hit `--max-clients` (default `10000`):
 
-- Increase `maxclients` in `ember.toml` or via `--maxclients`.
+- Increase `--max-clients` (`EMBER_MAX_CLIENTS`).
 - Check applications for connection leaks where clients open connections without closing or pooling them.
-- Use a bounded client-side connection pool and keep `idle-timeout-secs` configured so abandoned connections are closed.
+- Use a bounded client-side connection pool so idle or abandoned connections are bounded.
 - Inspect active sessions with `CLIENT LIST` and drop stuck or leaked clients with `CLIENT KILL ID <id>` or `CLIENT KILL ADDR <ip:port>`.
 
 ## Memory issues
 
 ### "ERR OOM command not allowed when used memory > 'maxmemory'"
 
-Ember is rejecting writes because tracked memory reached the effective memory limit (90% of `maxmemory`). You can raise `maxmemory` if the host has headroom, or switch `maxmemory-policy` to `allkeys-lru` so Ember evicts least-recently-used keys automatically (Ember supports `noeviction` and `allkeys-lru`).
+Ember is rejecting writes because tracked memory reached the effective limit (90% of `--maxmemory`). Raise `maxmemory` if the host has headroom, or switch `maxmemory-policy` to `allkeys-lru` so Ember evicts least-recently-used keys (Ember supports `noeviction` and `allkeys-lru`).
 
 Both settings can be changed live:
 
@@ -80,34 +80,34 @@ If many keys return `-1` (no expiry), set TTLs in your application or switch `ma
 
 ### High resident memory (RSS vs tracked memory)
 
-Check `used_memory`, `used_memory_peak`, `used_memory_rss`, and `mem_fragmentation_ratio` in `INFO memory`. A `mem_fragmentation_ratio` well above `1.5` (or a wide gap between `used_memory_rss` and `used_memory`) usually points to allocator fragmentation from workloads that allocate and delete values of varying sizes, or transparent huge pages on builds without jemalloc.
+Check `used_memory`, `used_memory_peak`, `used_memory_rss`, and `mem_fragmentation_ratio` in `INFO memory`. A `mem_fragmentation_ratio` well above `1.5` (or a wide gap between `used_memory_rss` and `used_memory`) usually points to allocator fragmentation from workloads that allocate and delete values of varying sizes, or transparent huge pages on Linux.
 
-A rolling restart compacts heap memory immediately. Default builds use jemalloc with THP disabled (`thp:never`); if you built without the `jemalloc` feature, verify that host THP is set to `madvise` or `never`.
+A rolling restart compacts heap memory immediately. Also verify host Transparent Huge Pages are set to `madvise` or `never`.
 
 ## Persistence issues
 
 ### "ERR the aof can't be written"
 
-A shard failed to write or fsync its AOF, usually because the disk holding `data-dir` is full. The shard rejects writes until a retry succeeds (it retries once per second); reads continue to work. Free disk space on the volume (logs, old backups, etc.), or move `data-dir` to a larger volume and restart.
+A shard failed to write or fsync its AOF, usually because the disk holding `--data-dir` is full. The shard rejects writes until a retry succeeds; reads still work. Free space on the volume or move `--data-dir` to a larger volume and restart.
 
-`BGSAVE` and `BGREWRITEAOF` run asynchronously in the background without blocking shards on disk or encryption I/O, and write temporary `.snap.tmp` files alongside existing data before renaming them into place. Leave sufficient disk headroom, and check `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, and `aof_last_bgrewrite_status` in `INFO persistence` if a save fails or returns `ERR Background save already in progress`.
+`BGSAVE` and `BGREWRITEAOF` write temporary snapshot files beside existing data before atomically renaming them into place. Leave enough free disk space for a full copy, and check `rdb_bgsave_in_progress`, `rdb_last_bgsave_status`, `aof_rewrite_in_progress`, and `aof_last_bgrewrite_status` in `INFO persistence` when a save fails or returns `ERR Background save already in progress`.
 
 ### Slow startup
 
-Startup time scales with the size of the largest shard's snapshot and AOF tail. Run `BGREWRITEAOF` periodically to compact long AOF histories, and keep snapshots recent (via `BGSAVE` or `save-interval-secs`) so startup loads the snapshot and replays only the remaining AOF tail.
+Startup time scales with the size of the largest shard's snapshot and AOF tail. Run `BGREWRITEAOF` periodically to compact long AOF histories, and keep snapshots recent (via `BGSAVE` or `--save-interval`) so startup loads the snapshot and replays only the remaining AOF tail.
 
 ### Server exits at startup with "failed to load snapshot" or "failed to read aof"
 
 A shard could not read one of its files, so the server exited without modifying anything on disk. The error message names the file and reason:
 
-- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `encryption-key-file` that wrote those files. To switch to a new key, stop the server and rotate offline with `ember-server --rotate-key --data-dir <dir> --encryption-key-file <old> --new-encryption-key-file <new>` (`--rotate-key` requires all files in `data-dir` to be encrypted and acquires `data-dir/.lock` so it cannot run while the server is up).
-- `file is not encrypted but an encryption key was provided`: the files on disk are plaintext, and a server configured with an encryption key refuses plaintext files. Start without `encryption-key-file`, or move the files out of `data-dir`. To encrypt existing data, start an empty server with `--encryption-key-file` and `--appendonly` as a replica of the unencrypted instance so it writes all replicated data encrypted.
-- `unsupported format version`: another version of Ember wrote the files in an incompatible layout. Start that version again, or move the files out of `data-dir` to start clean.
+- `file is encrypted but no encryption key was provided` or `decryption failed`: start with the `--encryption-key-file` that wrote those files. To switch to a new key, bring up a replica configured with the new `--encryption-key-file` and `--appendonly`, allow full sync to finish, and cut over before retiring the old node.
+- `file is not encrypted but an encryption key was provided`: the files on disk are plaintext, and a server configured with an encryption key refuses plaintext files. Start without `--encryption-key-file`, or move the files out of `--data-dir`. To encrypt existing data, start an empty server with `--encryption-key-file` and `--appendonly` as a replica of the unencrypted instance so it writes all replicated data encrypted.
+- `unsupported format version` or shard-count mismatch: another version of Ember or a different `--shards` count wrote the files. Match the original `--shards` count, or start with a fresh `--data-dir`.
 - `crc32 mismatch`, `frame length failed its check`, `invalid magic bytes`, or `unknown record tag`: the file is corrupted. Restore from a backup, or remove the file to start without it (which loses that shard's data).
 
 ### Data loss after crash
 
-Check your `appendfsync` setting:
+Check your `--appendfsync` (`EMBER_APPENDFSYNC`) setting:
 
 | Setting | Behavior | Risk |
 |---|---|---|
@@ -115,7 +115,7 @@ Check your `appendfsync` setting:
 | `everysec` | Fsync once per second | A machine crash can lose up to ~1 second |
 | `no` | OS decides when to fsync | A machine crash can lose more than a second |
 
-A crash of the `ember-server` process alone loses no acknowledged write under any policy because each write reaches the OS before its reply is sent. Use `appendfsync = "always"` if you cannot tolerate losing writes on a host crash or power loss.
+A crash of the `ember-server` process alone loses no acknowledged write under any policy because each write reaches the OS before its reply is sent. Use `--appendfsync always` if you cannot tolerate losing writes on a host crash or power loss.
 
 ## Performance issues
 
@@ -139,7 +139,9 @@ Check three factors first:
 
 ### CPU not fully utilized
 
-Ember uses one worker thread per shard. If CPU usage stays low under load, verify that `shards` matches the cores allocated to the process (especially inside containers with CPU limits), and confirm clients are generating concurrent or pipelined traffic by checking `instantaneous_ops_per_sec` and `total_commands_processed` in `INFO stats`, or `rate(ember_commands_total[1m])` on `/metrics`.
+Ember spreads keyspace work across `--shards` independent shards on Pith's M:N green-task scheduler. If CPU usage stays low under load, confirm `--shards` matches the cores allocated to the process (especially inside containers with CPU limits).
+
+Check `instantaneous_ops_per_sec` and `total_commands_processed` in `INFO stats`, or `rate(ember_commands_total[1m])` on `/metrics`, to verify clients are sending concurrent or pipelined traffic.
 
 ## Cluster issues
 
@@ -151,14 +153,14 @@ Ember uses one worker thread per shard. If CPU usage stays low under load, verif
 
 When bringing up a cluster:
 
-- Every node must be reachable on both its data port (default `6379`) and its gossip port (`port + cluster.port-offset`, `16379` by default).
-- If `cluster.auth-pass` is set (required off loopback), it must match on every node or gossip packets are dropped silently.
+- Every node must be reachable on both its data port (default `6379`) and its gossip port (`port + cluster-port-offset`, `16379` by default).
+- If `--cluster-auth-pass` / `--cluster-auth-pass-file` is set (required off loopback), it must match on every node or gossip packets are dropped silently.
 - Keep system clocks within 30 seconds of each other via NTP (signed gossip messages older or newer than 30 seconds are dropped).
 - Inspect `CLUSTER INFO`, `CLUSTER NODES`, and `CLUSTER REPLICAS <primary-id>` on each node to check its topology view and replica attachment.
 
 ### Split-brain
 
-If a network partition separates nodes, a replica can only win promotion with votes from a majority of all primaries (including the failed primary), so a minority partition cannot elect a new primary. A primary isolated from a majority rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` and serves reads only. Writes accepted before failure detection fired can still be lost when the majority promotes a replica.
+If a network partition splits the cluster, a replica can only win promotion with votes from a majority of all primaries (including the failed primary), so a minority partition cannot elect a new primary. A primary isolated from a majority rejects writes with `CLUSTERDOWN this primary can't reach a majority of the primaries` and serves reads only. Writes accepted before failure detection fired can still be lost when the majority promotes a replica.
 
 To recover:
 
@@ -166,11 +168,11 @@ To recover:
 2. Check `CLUSTER NODES` on each node until every node agrees on slot owners.
 3. Confirm `CLUSTER INFO` reports `cluster_state:ok`.
 
-If a primary is permanently lost and no replica can win an election, reassign its slots manually on the replacement node with `CLUSTER SETSLOT <slot> NODE <replacement-node-id>` (claiming them at a new config epoch), then run `CLUSTER FORGET <lost-node-id>` on every node. Do this only when the lost node will not return.
+If a primary is permanently lost and no replica can win an election, reassign its slots manually on the replacement node with `CLUSTER SETSLOT <slot> NODE <replacement-node-id>` (claiming them at a new config epoch). Then run `CLUSTER FORGET <lost-node-id>` on every node. Do this only when the lost node will not return.
 
 ### Slot migration stuck
 
-A migration can stall if the source or destination node becomes unreachable mid-transfer. Inspect cluster state with `CLUSTER NODES` and `ember-cli cluster check <host:port>`.
+A migration can stall if the source or destination node becomes unreachable mid-transfer. Inspect cluster state with `CLUSTER NODES`.
 
 To clear an importing or migrating state for a stuck slot, run on both the source and destination nodes:
 
@@ -196,7 +198,7 @@ ember-cli -H 127.0.0.1 -p 6379 doctor
 
 Run `INFO` with no arguments for all seven sections, or pass a single section name:
 
-- `INFO server`: version, PID, uptime, shard count, port, `hz`, config file path
+- `INFO server`: version, PID, uptime, shard count, port, `hz`
 - `INFO clients`: `connected_clients`, `max_clients`
 - `INFO memory`: `used_memory`, `used_memory_peak`, `used_memory_rss`, `mem_fragmentation_ratio`, `max_memory`, `max_memory_effective`
 - `INFO persistence`: `persistence_enabled`, `aof_enabled`, `aof_rewrite_in_progress`, `aof_last_bgrewrite_status`, `rdb_bgsave_in_progress`, `rdb_last_save_time`, `rdb_last_bgsave_status`
@@ -234,7 +236,7 @@ CLIENT KILL TYPE pubsub SKIPME yes
 
 ### `SLOWLOG`
 
-Records commands slower than `slowlog-log-slower-than` (default 10 ms):
+Records commands slower than `--slowlog-log-slower-than` (default 10 ms):
 
 ```text
 # last 25 slow commands
@@ -272,7 +274,7 @@ CONFIG GET "*"
 
 ### Prometheus metrics
 
-When enabled with `--metrics-port` / `metrics-port` (disabled by default; `0`), Ember serves `/metrics` (per-command counters and latency histograms, memory and key gauges, connection and auth counters, replication lag) and `/health`.
+When enabled with `--metrics-port` (`EMBER_METRICS_PORT`, disabled by default; `0`), Ember serves `/metrics` (per-command counters and latency histograms, memory and key gauges, connection and auth counters, replication lag) and `/health`.
 
 ### `CLUSTER INFO`, `CLUSTER NODES`, and `CLUSTER REPLICAS`
 

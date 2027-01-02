@@ -6,70 +6,79 @@ on:
   pull_request:
     branches: [main]
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
 jobs:
   check:
     name: check
     runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '28.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: install pith
+        run: |
+          curl -fsSL https://pithlang.org/install.sh | sh
+          echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
       - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
-        run: cargo clippy --workspace --features protobuf,grpc,vector,encryption -- -D warnings
+        run: pith fmt --check src/*.pith
+      - name: typecheck
+        run: |
+          pith check --json
+          pith check --json src/cli_main.pith
+          pith check --json src/bench_micro.pith
+          for f in src/test_*.pith; do pith check --json "$f" >/dev/null; done
+      - name: lint
+        run: pith lint --json src/*.pith
+      - name: doc check
+        run: pith doc --check src/*.pith
+      - name: verify zero unsafe
+        run: |
+          if grep -rnE '(^|[^a-zA-Z0-9_])unsafe([^a-zA-Z0-9_]|$)' src/*.pith | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#'; then
+            echo "error: unsafe block found in src/" >&2
+            exit 1
+          fi
 
   test:
     name: test
     runs-on: ${{ matrix.os }}
-    env:
-      RUSTUP_TOOLCHAIN: stable
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '28.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: build
-        run: cargo build --workspace --features protobuf,grpc,vector,encryption
-      - name: unit tests
-        run: cargo test --workspace --features protobuf,grpc,vector,encryption --exclude ember-integration-tests
-      - name: integration tests
-        run: cargo test -p ember-integration-tests --test integration -- --test-threads=1
+      - name: install pith
+        run: |
+          curl -fsSL https://pithlang.org/install.sh | sh
+          echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+      - name: unit and integration tests (PITH_QUARANTINE=1)
+        run: bash scripts/run-tests.sh
+      - name: verify refcount balance (PITH_CHECK_COUNTS=1)
+        run: |
+          PITH_CHECK_COUNTS=1 pith build src/main.pith -o /tmp/ember-server-rc
+          PITH_CHECK_COUNTS=1 pith build src/cli_main.pith -o /tmp/ember-cli-rc
 
   build:
     name: build
     runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: install pith and llvm 19
+        run: |
+          curl -fsSL https://pithlang.org/install.sh | sh
+          echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 llvm-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
       - name: build release
-        run: cargo build --release
-      - name: upload binary
+        run: PITH_CPU=baseline make release
+      - name: smoke test binaries
+        run: |
+          ./bin/ember-server --version
+          ./bin/ember-cli --version
+      - name: upload binaries
         uses: actions/upload-artifact@v4
         with:
-          name: ember-server
-          path: target/release/ember-server
+          name: ember-binaries
+          path: |
+            bin/ember-server
+            bin/ember-cli
 
   helm:
     name: helm lint
@@ -105,22 +114,6 @@ jobs:
       - name: test
         working-directory: clients/ember-go
         run: go test ./...
-
-  msrv:
-    name: msrv (1.93)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: '1.93'
-      - uses: Swatinem/rust-cache@v2
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '28.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: check
-        run: cargo check --workspace --features protobuf,grpc,vector,encryption
 
   python-client:
     name: python client
@@ -168,12 +161,15 @@ jobs:
   sdk-e2e:
     name: sdk live e2e
     runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: install pith and llvm 19
+        run: |
+          curl -fsSL https://pithlang.org/install.sh | sh
+          echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 llvm-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
       - uses: arduino/setup-protoc@v3
         with:
           version: '28.x'
@@ -190,8 +186,8 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: clients/ember-ts/package-lock.json
-      - name: build ember-server (grpc + vector)
-        run: cargo build --bin ember-server --features grpc,vector
+      - name: build ember-server
+        run: PITH_CPU=baseline make release
       - name: install python client and example dependencies
         run: pip install -e "./clients/ember-py[dev]" numpy
       - name: install and build ts client
@@ -199,7 +195,7 @@ jobs:
         run: npm ci && npm run build
       - name: start ember-server
         run: |
-          ./target/debug/ember-server --port 6379 --grpc-port 6380 > /tmp/ember-server.log 2>&1 < /dev/null &
+          ./bin/ember-server --port 6379 --grpc-port 6380 --protobuf > /tmp/ember-server.log 2>&1 < /dev/null &
           echo $! > /tmp/ember-server.pid
           for i in $(seq 1 60); do
             if python3 -c "import socket; s = socket.create_connection(('127.0.0.1', 6380), timeout=0.5); s.close()" 2>/dev/null; then
@@ -238,16 +234,3 @@ jobs:
             kill "$(cat /tmp/ember-server.pid)" 2>/dev/null || true
             rm -f /tmp/ember-server.pid
           fi
-
-  security:
-    name: security
-    runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: stable
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: install cargo-audit
-        run: cargo +stable install cargo-audit --locked
-      - name: audit
-        run: cargo audit

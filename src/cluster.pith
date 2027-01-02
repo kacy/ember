@@ -1,0 +1,2085 @@
+# Distributed Redis-compatible clustering: 16,384 hash slots, SWIM UDP gossip,
+# HMAC cluster bus authentication, `nodes.conf` persistence, live slot migration
+# (`MOVED`/`ASK`/`ASKING`/`TRYAGAIN`), and epoch-voted automatic & manual failover.
+
+import engine as eng
+import persist_format as pf
+import replication as repl
+import resp as resp
+import slots as slots
+import std.bytes as bytes
+import std.fs as fs
+import std.net.udp as udp
+import std.os.path as path
+import std.rand as rand
+import std.shutdown as shutdown
+import std.time as time
+import std.uuid as uuid
+from keyspace import EvictionPolicy
+from replication import ClusterSecret, ReplicationHub
+from std.bytes import ByteBuffer
+
+# Default cluster gossip UDP bus port offset (`data_port + 10000`).
+pub DEFAULT_BUS_PORT_OFFSET := 10000
+
+# Replication TCP port offset added on top of the gossip bus port (`+2`).
+pub REPLICATION_PORT_OFFSET := 2
+
+# Default failure-detection node timeout in milliseconds.
+pub DEFAULT_NODE_TIMEOUT_MS := 5000
+
+# Periodic SWIM gossip probe interval in milliseconds.
+GOSSIP_TICK_MS := 200
+
+# Duration a `CLUSTER FORGET` node stays banned from re-entering via gossip (60 s).
+FORGET_BAN_MS := 60000
+
+# Upper bound on tracked cluster nodes to cap gossip state memory.
+MAX_CLUSTER_NODES := 1024
+
+# Maximum accepted configuration epoch (leaves huge headroom against overflow).
+MAX_CONFIG_EPOCH := 4611686018427387903
+
+# Maximum epochs ahead of local epoch a failover vote request may ask for.
+MAX_VOTE_EPOCH_AHEAD := 100
+
+# Maximum election rounds before a replica gives up on a failed primary.
+ELECTION_ROUNDS := 5
+
+# Grace window for default (non-FORCE) manual `CLUSTER FAILOVER` (ms).
+FAILOVER_GRACE_MS := 500
+
+# Gossip binary packet magic and version.
+GOSSIP_MAGIC := "ECGP"
+GOSSIP_VERSION := 1
+
+# Gossip UDP message tags.
+GMSG_PING := 1
+GMSG_ACK := 2
+GMSG_JOIN := 3
+GMSG_WELCOME := 4
+GMSG_SLOT_CLAIM := 5
+GMSG_VOTE_REQ := 6
+GMSG_VOTE_GRANT := 7
+GMSG_PING_REQ := 8
+GMSG_PING_REQ_ACK := 9
+
+# Maximum peer summaries piggybacked in one gossip datagram.
+MAX_GOSSIP_PEERS := 16
+
+# An inclusive hash slot range (`start..=end`).
+pub struct SlotRange:
+    pub start: Int
+    pub end: Int
+
+impl SlotRange:
+    # Format as `"start"` (single slot) or `"start-end"`.
+    pub fn to_string() -> String:
+        if self.start == self.end:
+            return self.start.to_string()
+        return "{self.start}-{self.end}"
+
+# Parse `"0-5460"` or `"100"` into a validated `SlotRange`.
+pub fn parse_slot_range(text: String) -> SlotRange!:
+    if let parts = text.split_once("-"):
+        (a, b) := parts
+        s := parse_int(a) catch:
+            fail "invalid slot range '{text}'"
+        e := parse_int(b) catch:
+            fail "invalid slot range '{text}'"
+        if s < 0 or e < s or e >= slots.SLOT_COUNT:
+            fail "slot range out of bounds '{text}'"
+        return SlotRange(start: s, end: e)
+    s := parse_int(text) catch:
+        fail "invalid slot '{text}'"
+    if s < 0 or s >= slots.SLOT_COUNT:
+        fail "slot out of bounds '{text}'"
+    return SlotRange(start: s, end: s)
+
+# Manual `CLUSTER FAILOVER` mode.
+pub enum FailoverMode:
+    Default
+    Force
+    Takeover
+
+# Routing outcome of `ClusterCoordinator.check_command`.
+pub enum SlotCheck:
+    Local
+    AskIfMissing(Int, String)
+    Reply(String)
+
+# Metadata for one known node in the cluster topology.
+struct ClusterNode:
+    id: String
+    ip: String
+    port: Int
+    bus_port: Int
+    mut is_replica: Bool
+    mut replicates_id: String
+    mut myself: Bool
+    mut pfail: Bool
+    mut failed: Bool
+    mut handshake: Bool
+    mut config_epoch: Int
+    mut incarnation: Int
+    mut repl_offset: Int
+    mut last_seen_ms: Int
+    mut suspect_since_ms: Int
+    mut slots: List[SlotRange]
+
+fn clone_ranges(src: List[SlotRange]) -> List[SlotRange]:
+    mut out: List[SlotRange] := []
+    for r in src:
+        out.push(SlotRange(start: r.start, end: r.end))
+    return out
+
+fn node_is_healthy(n: ClusterNode) -> Bool:
+    return not n.failed and not n.pfail
+
+fn node_addr_str(n: ClusterNode) -> String:
+    return "{n.ip}:{n.port}"
+
+fn format_node_line(n: ClusterNode) -> String:
+    mut flags: List[String] := []
+    if n.myself:
+        flags.push("myself")
+    flags.push(if n.is_replica: "slave" else: "master")
+    if n.failed:
+        flags.push("fail")
+    elif n.pfail:
+        flags.push("fail?")
+    if n.handshake:
+        flags.push("handshake")
+    master_col := if n.replicates_id.is_empty(): "-" else: n.replicates_id
+    mut line := "{n.id} {n.ip}:{n.port}@{n.bus_port} {flags.join(\",\")} {master_col} 0 0 {n.config_epoch} connected"
+    if not n.is_replica:
+        for r in n.slots:
+            line = "{line} {r.to_string()}"
+    return line
+
+# Wire summary of one node carried in SWIM UDP gossip packets.
+struct PeerSummary:
+    id: String
+    ip: String
+    port: Int
+    bus_port: Int
+    is_replica: Bool
+    pfail: Bool
+    failed: Bool
+    replicates_id: String
+    config_epoch: Int
+    incarnation: Int
+    repl_offset: Int
+    slots: List[SlotRange]
+
+fn summary_from_node(n: ClusterNode) -> PeerSummary:
+    return PeerSummary(
+        id: n.id,
+        ip: n.ip,
+        port: n.port,
+        bus_port: n.bus_port,
+        is_replica: n.is_replica,
+        pfail: n.pfail,
+        failed: n.failed,
+        replicates_id: n.replicates_id,
+        config_epoch: n.config_epoch,
+        incarnation: n.incarnation,
+        repl_offset: n.repl_offset,
+        slots: clone_ranges(n.slots)
+    )
+
+# Outgoing UDP datagram queued for the gossip sender task.
+struct UdpOut:
+    ip: String
+    port: Int
+    payload: Bytes
+
+# Configuration options for initializing a `ClusterCoordinator`.
+pub struct ClusterConfig:
+    pub enabled: Bool
+    pub bootstrap: Bool
+    pub node_id: String
+    pub bind_host: String
+    pub announce_ip: String
+    pub data_port: Int
+    pub bus_port_offset: Int
+    pub node_timeout_ms: Int
+    pub data_dir: String
+    pub secret: ClusterSecret?
+
+# Return a disabled `ClusterConfig` (used in standalone mode).
+pub fn disabled_cluster_config() -> ClusterConfig:
+    return ClusterConfig(
+        enabled: false,
+        bootstrap: false,
+        node_id: "",
+        bind_host: "127.0.0.1",
+        announce_ip: "127.0.0.1",
+        data_port: 6379,
+        bus_port_offset: DEFAULT_BUS_PORT_OFFSET,
+        node_timeout_ms: DEFAULT_NODE_TIMEOUT_MS,
+        data_dir: "",
+        secret: none
+    )
+
+# Resolve the persisted cluster node ID from `<data_dir>/nodes.conf`, or generate a fresh UUID v4.
+pub fn resolve_node_id(data_dir: String) -> String!:
+    if not data_dir.is_empty():
+        conf_path := nodes_conf_path(data_dir)
+        if fs.exists(conf_path):
+            raw := fs.read(conf_path)!
+            parsed := parse_nodes_conf(raw)!
+            return parsed.local_id
+    return uuid.v4()!
+
+# Distributed cluster coordinator managing slots, SWIM gossip, `nodes.conf`,
+# live migrations, and automatic/manual failover.
+pub struct ClusterCoordinator:
+    pub frozen enabled: Bool
+    pub frozen local_id: String
+    pub frozen bind_host: String
+    pub frozen announce_ip: String
+    pub frozen data_port: Int
+    pub frozen bus_port: Int
+    pub frozen bus_port_offset: Int
+    pub frozen node_timeout_ms: Int
+    pub frozen data_dir: String
+    pub frozen repl: ReplicationHub
+    frozen electing_flag: AtomicInt
+    frozen rr_cursor: AtomicInt
+    frozen out_ch: Channel[UdpOut]
+    # Lock-free per-slot local-primary fast-path cache (`1` = safe to serve directly).
+    frozen slot_fast: List[AtomicInt]
+    guard secret_mu:
+        mut secret: ClusterSecret?
+    guard state_mu:
+        nodes: Map[String, ClusterNode]
+        slot_owners: List[String]
+        mut config_epoch: Int
+        mut last_vote_epoch: Int
+        mut local_incarnation: Int
+        mut healthy: Bool
+        importing: Map[Int, String]
+        migrating: Map[Int, String]
+        in_flight_keys: Set[Bytes]
+        forgotten: Map[String, Int]
+        failover_votes: Map[String, (String, Int)]
+        mut election_epoch: Int
+        mut election_primary: String
+        election_voters: Set[String]
+        election_votes: Set[String]
+        mut election_promoted: Bool
+        mut election_notify: Channel[Bool]?
+
+# Derive the gossip UDP bus port (`data_port + offset`), or fail on overflow.
+pub fn compute_bus_port(data_port: Int, offset: Int) -> Int!:
+    p := data_port + offset
+    if p < 1 or p > 65535:
+        fail "gossip bus port {p} out of valid range (1..=65535)"
+    return p
+
+# Derive the replication TCP port (`data_port + bus_offset + 2`), or fail on overflow.
+pub fn compute_repl_port(data_port: Int, bus_offset: Int) -> Int!:
+    p := data_port + bus_offset + REPLICATION_PORT_OFFSET
+    if p < 1 or p > 65535:
+        fail "replication port {p} out of valid range (1..=65535)"
+    return p
+
+fn empty_slot_owners() -> List[String]:
+    mut out: List[String] := []
+    for _ in 0..slots.SLOT_COUNT:
+        out.push("")
+    return out
+
+fn empty_slot_fast() -> List[AtomicInt]:
+    mut out: List[AtomicInt] := []
+    for _ in 0..slots.SLOT_COUNT:
+        out.push(AtomicInt(0))
+    return out
+
+fn slots_for_owner(slot_owners: List[String], node_id: String) -> List[SlotRange]:
+    mut out: List[SlotRange] := []
+    mut start := -1
+    for i in 0..slots.SLOT_COUNT:
+        if slot_owners[i] == node_id:
+            if start < 0:
+                start = i
+        elif start >= 0:
+            out.push(SlotRange(start: start, end: i - 1))
+            start = -1
+    if start >= 0:
+        out.push(SlotRange(start: start, end: slots.SLOT_COUNT - 1))
+    return out
+
+fn rebuild_all_slot_lists(nodes: Map[String, ClusterNode], slot_owners: List[String]):
+    mut by_node: Map[String, List[SlotRange]] := {}
+    mut cur_id := ""
+    mut cur_start := -1
+    for i in 0..slots.SLOT_COUNT:
+        owner := slot_owners[i]
+        if owner == cur_id:
+            continue
+        if not cur_id.is_empty():
+            r := SlotRange(start: cur_start, end: i - 1)
+            if let existing = by_node.get(cur_id):
+                existing.push(r)
+            else:
+                by_node[cur_id] = [r]
+        cur_id = owner
+        cur_start = if owner.is_empty(): -1 else: i
+    if not cur_id.is_empty():
+        r := SlotRange(start: cur_start, end: slots.SLOT_COUNT - 1)
+        if let existing = by_node.get(cur_id):
+            existing.push(r)
+        else:
+            by_node[cur_id] = [r]
+    for nid, node in nodes:
+        if let rs = by_node.get(nid):
+            node.slots = rs
+        else:
+            node.slots = []
+
+fn compute_cluster_health(nodes: Map[String, ClusterNode], slot_owners: List[String]) -> Bool:
+    mut last_ok := ""
+    for i in 0..slots.SLOT_COUNT:
+        owner := slot_owners[i]
+        if owner.is_empty():
+            return false
+        if owner == last_ok:
+            continue
+        if let n = nodes.get(owner):
+            if not node_is_healthy(n):
+                return false
+            last_ok = owner
+        else:
+            return false
+    return true
+
+# Recompute the lock-free per-slot fast-path bitmap after any topology/migration change.
+fn refresh_fast_slots_locked(
+    slot_fast: List[AtomicInt],
+    local_id: String,
+    nodes: Map[String, ClusterNode],
+    slot_owners: List[String],
+    migrating: Map[Int, String],
+    in_flight_keys: Set[Bytes]
+):
+    mut can_write := false
+    if let ln = nodes.get(local_id):
+        if not ln.is_replica and in_flight_keys.is_empty():
+            mut total_vp := 0
+            mut reach_vp := 0
+            for _, n in nodes:
+                if not n.is_replica and not n.handshake and not n.slots.is_empty():
+                    total_vp += 1
+                    if n.id == local_id or node_is_healthy(n):
+                        reach_vp += 1
+            can_write = total_vp == 0 or reach_vp * 2 > total_vp
+    if not can_write:
+        for i in 0..slots.SLOT_COUNT:
+            slot_fast[i].store(0)
+        return
+    for i in 0..slots.SLOT_COUNT:
+        ok := slot_owners[i] == local_id and not migrating.contains_key(i)
+        slot_fast[i].store(if ok: 1 else: 0)
+
+fn nodes_conf_path(data_dir: String) -> String:
+    return path.join(data_dir, "nodes.conf")
+
+fn sorted_node_ids(nodes: Map[String, ClusterNode]) -> List[String]:
+    mut ids := nodes.keys()
+    return ids.sort()
+
+# Parsed representation of `nodes.conf` ready to hydrate `ClusterCoordinator`.
+struct ParsedNodesConf:
+    local_id: String
+    config_epoch: Int
+    incarnation: Int
+    last_vote_epoch: Int
+    nodes: List[ClusterNode]
+    slot_owners: List[String]
+
+fn parse_addr_at_bus(field: String) -> (String, Int, Int)!:
+    at_opt := field.split_once("@")
+    if at_opt == none:
+        fail "invalid address '{field}': missing @bus-port"
+    (hp, bus_s) := at_opt.value()
+    bus_port := parse_int(bus_s) catch:
+        fail "invalid bus port in '{field}'"
+    colon := hp.last_index_of(":")
+    if colon <= 0:
+        fail "invalid ip:port in '{field}'"
+    ip := hp.substring(0, colon)
+    port := parse_int(hp.substring(colon + 1, hp.len())) catch:
+        fail "invalid port in '{field}'"
+    return (ip, port, bus_port)
+
+fn parse_nodes_conf(text: String) -> ParsedNodesConf!:
+    mut config_epoch := 0
+    mut incarnation := 0
+    mut last_vote_epoch := 0
+    mut found_vars := false
+    mut local_id := ""
+    mut parsed_nodes: List[ClusterNode] := []
+    mut owners := empty_slot_owners()
+    now := time.mono_millis()
+
+    for raw_line in text.split("\n"):
+        line := raw_line.trim()
+        if line.is_empty() or line.starts_with("#"):
+            continue
+        if line == "vars" or line.starts_with("vars "):
+            parts := line.split(" ")
+            mut i := 1
+            mut got_ep := false
+            mut got_inc := false
+            while i < parts.len():
+                if i + 1 >= parts.len():
+                    fail "invalid vars line: {line}"
+                k := parts[i]
+                v := parse_int(parts[i + 1]) catch:
+                    fail "invalid vars value in: {line}"
+                if k == "currentEpoch":
+                    config_epoch = v
+                    got_ep = true
+                elif k == "lastIncarnation":
+                    incarnation = v
+                    got_inc = true
+                elif k == "lastVoteEpoch":
+                    last_vote_epoch = v
+                else:
+                    fail "unknown vars key '{k}'"
+                i += 2
+            if not got_ep or not got_inc:
+                fail "incomplete vars line: {line}"
+            found_vars = true
+            continue
+
+        parts := line.split(" ")
+        if parts.len() < 8:
+            fail "invalid node line: {line}"
+        nid := parts[0]
+        if not uuid.is_valid(nid):
+            fail "invalid node id '{nid}'"
+        (ip, port, bus_port) := parse_addr_at_bus(parts[1])!
+        mut is_myself := false
+        mut is_replica := false
+        mut is_handshake := false
+        for fl in parts[2].split(","):
+            if fl == "myself":
+                if is_myself:
+                    fail "duplicate myself flag"
+                is_myself = true
+            elif fl == "slave":
+                is_replica = true
+            elif fl == "handshake":
+                is_handshake = true
+        if is_myself:
+            if not local_id.is_empty():
+                fail "multiple myself nodes in nodes.conf"
+            local_id = nid
+        replicates_id := if parts[3] == "-": "" else: parts[3]
+        if not replicates_id.is_empty() and not uuid.is_valid(replicates_id):
+            fail "invalid master id '{replicates_id}'"
+        node_ep := parse_int(parts[6]) catch:
+            fail "invalid config_epoch in node line: {line}"
+        mut si := 8
+        while si < parts.len():
+            sr := parse_slot_range(parts[si])!
+            for sl in sr.start..=sr.end:
+                owners[sl] = nid
+            si += 1
+        parsed_nodes.push(ClusterNode(
+            id: nid,
+            ip: ip,
+            port: port,
+            bus_port: bus_port,
+            is_replica: is_replica,
+            replicates_id: replicates_id,
+            myself: is_myself,
+            pfail: false,
+            failed: false,
+            handshake: is_handshake,
+            config_epoch: node_ep,
+            incarnation: 0,
+            repl_offset: 0,
+            last_seen_ms: now,
+            suspect_since_ms: 0,
+            slots: []
+        ))
+
+    if not found_vars:
+        fail "missing vars header line in nodes.conf"
+    if local_id.is_empty():
+        fail "no node with 'myself' flag in nodes.conf"
+    return ParsedNodesConf(
+        local_id: local_id,
+        config_epoch: config_epoch,
+        incarnation: incarnation,
+        last_vote_epoch: last_vote_epoch,
+        nodes: parsed_nodes,
+        slot_owners: owners
+    )
+
+fn format_nodes_conf_locked(
+    nodes: Map[String, ClusterNode],
+    config_epoch: Int,
+    incarnation: Int,
+    last_vote_epoch: Int
+) -> String:
+    mut lines: List[String] := [
+        "# ember cluster config — do not edit",
+        "vars currentEpoch {config_epoch} lastIncarnation {incarnation} lastVoteEpoch {last_vote_epoch}"
+    ]
+    for nid in sorted_node_ids(nodes):
+        if let n = nodes.get(nid):
+            lines.push(format_node_line(n))
+    return lines.join("\n") + "\n"
+
+# Create a `ClusterCoordinator` (disabled when `cfg.enabled` is false).
+# Restores `<data_dir>/nodes.conf` if present; otherwise generates a fresh UUID v4
+# node ID and optionally bootstraps all 16,384 slots when `cfg.bootstrap` is true.
+pub fn new_cluster_coordinator(cfg: ClusterConfig, repl_hub: ReplicationHub) -> ClusterCoordinator!:
+    announce := if cfg.announce_ip.is_empty() or cfg.announce_ip == "0.0.0.0": "127.0.0.1" else: cfg.announce_ip
+    bus_off := if cfg.bus_port_offset > 0: cfg.bus_port_offset else: DEFAULT_BUS_PORT_OFFSET
+    bus_port := if cfg.enabled: compute_bus_port(cfg.data_port, bus_off)! else: 0
+    timeout_ms := if cfg.node_timeout_ms > 0: cfg.node_timeout_ms else: DEFAULT_NODE_TIMEOUT_MS
+    sec_copy := repl.clone_opt_secret(cfg.secret)!
+
+    mut loaded: ParsedNodesConf? := none
+    if cfg.enabled and not cfg.data_dir.is_empty():
+        conf_path := nodes_conf_path(cfg.data_dir)
+        if fs.exists(conf_path):
+            raw := fs.read(conf_path)!
+            loaded = parse_nodes_conf(raw)!
+
+    local_id := if let l = loaded: l.local_id elif not cfg.node_id.is_empty(): cfg.node_id else: uuid.v4()!
+    coord := ClusterCoordinator(
+        enabled: cfg.enabled,
+        local_id: local_id,
+        bind_host: cfg.bind_host,
+        announce_ip: announce,
+        data_port: cfg.data_port,
+        bus_port: bus_port,
+        bus_port_offset: bus_off,
+        node_timeout_ms: timeout_ms,
+        data_dir: cfg.data_dir,
+        repl: repl_hub,
+        electing_flag: AtomicInt(0),
+        rr_cursor: AtomicInt(0),
+        out_ch: Channel[UdpOut](512),
+        slot_fast: empty_slot_fast(),
+        secret: sec_copy,
+        nodes: {},
+        slot_owners: empty_slot_owners(),
+        config_epoch: 0,
+        last_vote_epoch: 0,
+        local_incarnation: 0,
+        healthy: false,
+        importing: {},
+        migrating: {},
+        in_flight_keys: {},
+        forgotten: {},
+        failover_votes: {},
+        election_epoch: 0,
+        election_primary: "",
+        election_voters: {},
+        election_votes: {},
+        election_promoted: false,
+        election_notify: none
+    )
+
+    if not cfg.enabled:
+        return coord
+
+    now := time.mono_millis()
+    locked coord.state_mu:
+        if let l = loaded:
+            coord.config_epoch = l.config_epoch
+            coord.local_incarnation = l.incarnation
+            coord.last_vote_epoch = l.last_vote_epoch
+            for i in 0..slots.SLOT_COUNT:
+                coord.slot_owners[i] = l.slot_owners[i]
+            for n in l.nodes:
+                coord.nodes[n.id] = ClusterNode(
+                    id: n.id,
+                    ip: n.ip,
+                    port: n.port,
+                    bus_port: n.bus_port,
+                    is_replica: n.is_replica,
+                    replicates_id: n.replicates_id,
+                    myself: n.myself,
+                    pfail: false,
+                    failed: false,
+                    handshake: n.handshake,
+                    config_epoch: n.config_epoch,
+                    incarnation: n.incarnation,
+                    repl_offset: 0,
+                    last_seen_ms: now,
+                    suspect_since_ms: 0,
+                    slots: []
+                )
+            rebuild_all_slot_lists(coord.nodes, coord.slot_owners)
+            coord.healthy = compute_cluster_health(coord.nodes, coord.slot_owners)
+        else:
+            local_node := ClusterNode(
+                id: local_id,
+                ip: announce,
+                port: cfg.data_port,
+                bus_port: bus_port,
+                is_replica: false,
+                replicates_id: "",
+                myself: true,
+                pfail: false,
+                failed: false,
+                handshake: false,
+                config_epoch: if cfg.bootstrap: 1 else: 0,
+                incarnation: 0,
+                repl_offset: 0,
+                last_seen_ms: now,
+                suspect_since_ms: 0,
+                slots: []
+            )
+            coord.nodes[local_id] = local_node
+            if cfg.bootstrap:
+                coord.config_epoch = 1
+                for i in 0..slots.SLOT_COUNT:
+                    coord.slot_owners[i] = local_id
+                rebuild_all_slot_lists(coord.nodes, coord.slot_owners)
+                coord.healthy = true
+        refresh_fast_slots_locked(
+            coord.slot_fast, coord.local_id, coord.nodes, coord.slot_owners, coord.migrating, coord.in_flight_keys
+        )
+    return coord
+
+# ===============================================================
+# SWIM UDP Gossip Wire Codec
+# ===============================================================
+
+fn write_str(out: ByteBuffer, s: String):
+    b := bytes.from_string_utf8(s)
+    out.write_word(b.len(), 2)
+    if b.len() > 0:
+        out.write(b) catch 0
+
+fn read_str(cur: pf.BinCursor) -> String!:
+    n := cur.read_u16()!
+    if n == 0:
+        return ""
+    raw := cur.read_exact(n)!
+    return bytes.to_string_utf8(raw)!
+
+fn write_summary(out: ByteBuffer, p: PeerSummary):
+    write_str(out, p.id)
+    write_str(out, p.ip)
+    out.write_word(p.port, 2)
+    out.write_word(p.bus_port, 2)
+    mut flags := 0
+    if p.is_replica:
+        flags = bit_or(flags, 1)
+    if p.pfail:
+        flags = bit_or(flags, 2)
+    if p.failed:
+        flags = bit_or(flags, 4)
+    out.write_word(flags, 1)
+    write_str(out, p.replicates_id)
+    out.write_word(p.config_epoch, 8)
+    out.write_word(p.incarnation, 8)
+    out.write_word(p.repl_offset, 8)
+    out.write_word(p.slots.len(), 2)
+    for sr in p.slots:
+        out.write_word(sr.start, 2)
+        out.write_word(sr.end, 2)
+
+fn read_summary(cur: pf.BinCursor) -> PeerSummary!:
+    id := read_str(cur)!
+    ip := read_str(cur)!
+    port := cur.read_u16()!
+    bus_port := cur.read_u16()!
+    flags := cur.read_u8()!
+    replicates_id := read_str(cur)!
+    config_epoch := cur.read_i64()!
+    incarnation := cur.read_i64()!
+    repl_offset := cur.read_i64()!
+    rcnt := cur.read_u16()!
+    if rcnt > slots.SLOT_COUNT:
+        fail "slot range count {rcnt} exceeds max"
+    mut ranges: List[SlotRange] := []
+    for _ in 0..rcnt:
+        s := cur.read_u16()!
+        e := cur.read_u16()!
+        if s > e or e >= slots.SLOT_COUNT:
+            fail "invalid slot range {s}-{e}"
+        ranges.push(SlotRange(start: s, end: e))
+    return PeerSummary(
+        id: id,
+        ip: ip,
+        port: port,
+        bus_port: bus_port,
+        is_replica: bit_and(flags, 1) != 0,
+        pfail: bit_and(flags, 2) != 0,
+        failed: bit_and(flags, 4) != 0,
+        replicates_id: replicates_id,
+        config_epoch: config_epoch,
+        incarnation: incarnation,
+        repl_offset: repl_offset,
+        slots: ranges
+    )
+
+fn seal_gossip_body(body: Bytes, secret: ClusterSecret?) -> Bytes:
+    if let s = secret:
+        tag := s.sign(body)
+        return tag.concat(body)
+    return body
+
+fn open_gossip_packet(pkt: Bytes, secret: ClusterSecret?) -> Bytes?:
+    if let s = secret:
+        if pkt.len() < repl.TAG_LEN + 6:
+            return none
+        tag := pkt.slice(0, repl.TAG_LEN)
+        body := pkt.slice(repl.TAG_LEN, pkt.len())
+        if not s.verify(body, tag):
+            return none
+        return body
+    if pkt.len() < 6:
+        return none
+    return pkt
+
+fn encode_gossip_envelope(msg_type: Int, sender: PeerSummary, peers: List[PeerSummary]) -> Bytes:
+    out := bytes.buffer_with_capacity(256)
+    out.write(bytes.from_string_utf8(GOSSIP_MAGIC)) catch 0
+    out.write_word(GOSSIP_VERSION, 1)
+    out.write_word(msg_type, 1)
+    write_summary(out, sender)
+    out.write_word(peers.len(), 2)
+    for p in peers:
+        write_summary(out, p)
+    return out.take_bytes()
+
+fn encode_slot_claim_msg(sender_id: String, epoch: Int, ranges: List[SlotRange]) -> Bytes:
+    out := bytes.buffer_with_capacity(64 + ranges.len() * 4)
+    out.write(bytes.from_string_utf8(GOSSIP_MAGIC)) catch 0
+    out.write_word(GOSSIP_VERSION, 1)
+    out.write_word(GMSG_SLOT_CLAIM, 1)
+    write_str(out, sender_id)
+    out.write_word(epoch, 8)
+    out.write_word(ranges.len(), 2)
+    for r in ranges:
+        out.write_word(r.start, 2)
+        out.write_word(r.end, 2)
+    return out.take_bytes()
+
+fn encode_vote_req_msg(candidate_id: String, failed_primary_id: String, epoch: Int, offset: Int) -> Bytes:
+    out := bytes.buffer_with_capacity(128)
+    out.write(bytes.from_string_utf8(GOSSIP_MAGIC)) catch 0
+    out.write_word(GOSSIP_VERSION, 1)
+    out.write_word(GMSG_VOTE_REQ, 1)
+    write_str(out, candidate_id)
+    write_str(out, failed_primary_id)
+    out.write_word(epoch, 8)
+    out.write_word(offset, 8)
+    return out.take_bytes()
+
+fn encode_vote_grant_msg(voter_id: String, candidate_id: String, epoch: Int) -> Bytes:
+    out := bytes.buffer_with_capacity(128)
+    out.write(bytes.from_string_utf8(GOSSIP_MAGIC)) catch 0
+    out.write_word(GOSSIP_VERSION, 1)
+    out.write_word(GMSG_VOTE_GRANT, 1)
+    write_str(out, voter_id)
+    write_str(out, candidate_id)
+    out.write_word(epoch, 8)
+    return out.take_bytes()
+
+fn encode_ping_req_msg(requester_id: String, target_id: String, target_ip: String, target_bus_port: Int) -> Bytes:
+    out := bytes.buffer_with_capacity(128)
+    out.write(bytes.from_string_utf8(GOSSIP_MAGIC)) catch 0
+    out.write_word(GOSSIP_VERSION, 1)
+    out.write_word(GMSG_PING_REQ, 1)
+    write_str(out, requester_id)
+    write_str(out, target_id)
+    write_str(out, target_ip)
+    out.write_word(target_bus_port, 2)
+    return out.take_bytes()
+
+fn encode_ping_req_ack_msg(responder_id: String, target_id: String, incarnation: Int) -> Bytes:
+    out := bytes.buffer_with_capacity(128)
+    out.write(bytes.from_string_utf8(GOSSIP_MAGIC)) catch 0
+    out.write_word(GOSSIP_VERSION, 1)
+    out.write_word(GMSG_PING_REQ_ACK, 1)
+    write_str(out, responder_id)
+    write_str(out, target_id)
+    out.write_word(incarnation, 8)
+    return out.take_bytes()
+
+# Apply a slot claim into `nodes`/`slot_owners`. Returns `true` if slot ownership changed.
+fn apply_slot_claim_locked(
+    nodes: Map[String, ClusterNode],
+    slot_owners: List[String],
+    claimant_id: String,
+    ranges: List[SlotRange],
+    raw_epoch: Int,
+    cluster_epoch: Int
+) -> (Bool, Int):
+    epoch := min(raw_epoch, MAX_CONFIG_EPOCH)
+    if let claimant = nodes.get(claimant_id):
+        if epoch < claimant.config_epoch:
+            return (false, cluster_epoch)
+        claimant.config_epoch = epoch
+    else:
+        return (false, cluster_epoch)
+    new_cluster_ep := max(cluster_epoch, epoch)
+
+    mut claimed: List[Bool] := []
+    for _ in 0..slots.SLOT_COUNT:
+        claimed.push(false)
+    for r in ranges:
+        for sl in r.start..=r.end:
+            claimed[sl] = true
+
+    mut changed := false
+    for sl in 0..slots.SLOT_COUNT:
+        owner := slot_owners[sl]
+        if not claimed[sl]:
+            if owner == claimant_id:
+                slot_owners[sl] = ""
+                changed = true
+            continue
+        if owner == claimant_id:
+            continue
+        mut wins := owner.is_empty()
+        if not wins:
+            owner_ep := if let onode = nodes.get(owner): onode.config_epoch else: 0
+            if epoch > owner_ep or (epoch == owner_ep and claimant_id > owner):
+                wins = true
+        if wins:
+            slot_owners[sl] = claimant_id
+            changed = true
+
+    if changed:
+        rebuild_all_slot_lists(nodes, slot_owners)
+        if let cnode = nodes.get(claimant_id):
+            if cnode.is_replica and not cnode.slots.is_empty():
+                cnode.is_replica = false
+                cnode.replicates_id = ""
+    return (changed, new_cluster_ep)
+
+impl ClusterCoordinator:
+    fn clone_secret() -> ClusterSecret?:
+        locked self.secret_mu:
+            return repl.clone_opt_secret(self.secret) catch none
+
+    # Return an owned clone of the configured cluster secret (if any) for replication clients.
+    pub fn clone_secret_for_repl() -> ClusterSecret?:
+        return self.clone_secret()
+
+    fn queue_udp(ip: String, port: Int, body: Bytes):
+        if port <= 0 or ip.is_empty():
+            return
+        self.out_ch.try_send(UdpOut(ip: ip, port: port, payload: body))
+
+    # Atomically persist `nodes.conf` when `--data-dir` is configured.
+    pub fn save_config() -> Bool!:
+        if not self.enabled or self.data_dir.is_empty():
+            return true
+        mut content := ""
+        locked self.state_mu:
+            content = format_nodes_conf_locked(
+                self.nodes, self.config_epoch, self.local_incarnation, self.last_vote_epoch
+            )
+        if not fs.exists(self.data_dir):
+            fs.make_dirs(self.data_dir)
+        fs.write_bytes_atomic_mode(nodes_conf_path(self.data_dir), bytes.from_string_utf8(content), 384)!
+        fs.sync_dir(self.data_dir) catch false
+        return true
+
+    # Snapshot `(local_summary, peer_summaries)` under lock for outgoing gossip.
+    fn build_gossip_payload() -> (PeerSummary, List[PeerSummary]):
+        cur_off := if self.repl.is_replica(): self.repl.replica_applied_offset.load() else: self.repl.engine.total_repl_offset()
+        locked self.state_mu:
+            mut local_sum := PeerSummary(
+                id: self.local_id,
+                ip: self.announce_ip,
+                port: self.data_port,
+                bus_port: self.bus_port,
+                is_replica: false,
+                pfail: false,
+                failed: false,
+                replicates_id: "",
+                config_epoch: self.config_epoch,
+                incarnation: self.local_incarnation,
+                repl_offset: cur_off,
+                slots: []
+            )
+            if let ln = self.nodes.get(self.local_id):
+                ln.repl_offset = cur_off
+                ln.incarnation = self.local_incarnation
+                local_sum = summary_from_node(ln)
+            mut peers: List[PeerSummary] := []
+            for nid, n in self.nodes:
+                if nid == self.local_id or n.handshake:
+                    continue
+                peers.push(summary_from_node(n))
+                if peers.len() >= MAX_GOSSIP_PEERS:
+                    break
+            return (local_sum, peers)
+
+    # Broadcast local slot ownership + gossip ping to every known peer.
+    fn broadcast_topology():
+        mut targets: List[(String, Int)] := []
+        mut my_ranges: List[SlotRange] := []
+        mut my_epoch := 0
+        locked self.state_mu:
+            my_ranges = slots_for_owner(self.slot_owners, self.local_id)
+            if let ln = self.nodes.get(self.local_id):
+                my_epoch = ln.config_epoch
+            for nid, n in self.nodes:
+                if nid != self.local_id:
+                    targets.push((n.ip, n.bus_port))
+        (local_sum, peers) := self.build_gossip_payload()
+        claim_body := encode_slot_claim_msg(self.local_id, my_epoch, my_ranges)
+        ping_body := encode_gossip_envelope(GMSG_PING, local_sum, peers)
+        for pair in targets:
+            (ip, bport) := pair
+            self.queue_udp(ip, bport, claim_body)
+            self.queue_udp(ip, bport, ping_body)
+
+    # Resume replicating from our saved primary after loading `nodes.conf` at startup.
+    pub fn resume_replication():
+        if not self.enabled:
+            return
+        mut prim_id := ""
+        mut prim_ip := ""
+        mut prim_port := 0
+        locked self.state_mu:
+            if let ln = self.nodes.get(self.local_id):
+                if ln.is_replica and not ln.replicates_id.is_empty():
+                    prim_id = ln.replicates_id
+                    if let pn = self.nodes.get(prim_id):
+                        prim_ip = pn.ip
+                        prim_port = pn.port
+        if not prim_id.is_empty() and prim_port > 0:
+            rport := compute_repl_port(prim_port, self.bus_port_offset) catch 0
+            if rport > 0:
+                sec := self.clone_secret()
+                self.repl.start_replica_client(prim_ip, prim_port, rport, prim_id, sec) catch false
+
+    # ===============================================================
+    # Command Routing & Slot Enforcement
+    # ===============================================================
+
+    # Check whether `keys` / `is_write` may execute locally on this cluster node.
+    # Handles `READONLY` / `MOVED` / `CLUSTERDOWN` / `CROSSSLOT` / `ASK` / `TRYAGAIN`.
+    pub fn check_command(
+        keys: List[Bytes],
+        is_write: Bool,
+        asking: Bool,
+        is_migrate: Bool,
+        client_readonly: Bool
+    ) -> SlotCheck:
+        if not self.enabled:
+            return SlotCheck.Local
+        if keys.is_empty() and not is_write:
+            return SlotCheck.Local
+
+        locked self.state_mu:
+            local_is_replica := if let ln = self.nodes.get(self.local_id): ln.is_replica else: false
+            local_replicates := if let ln = self.nodes.get(self.local_id): ln.replicates_id else: ""
+
+            if is_write:
+                if local_is_replica:
+                    if not keys.is_empty():
+                        sl := slots.key_slot(keys[0])
+                        owner_id := self.slot_owners[sl]
+                        if not owner_id.is_empty():
+                            if let onode = self.nodes.get(owner_id):
+                                if not onode.is_replica:
+                                    return SlotCheck.Reply("MOVED {sl} {node_addr_str(onode)}")
+                    return SlotCheck.Reply("READONLY You can't write against a read only replica.")
+                # Verify this primary can reach a majority of voting primaries.
+                mut total_vp := 0
+                mut reach_vp := 0
+                for _, n in self.nodes:
+                    if not n.is_replica and not n.handshake and not n.slots.is_empty():
+                        total_vp += 1
+                        if n.id == self.local_id or node_is_healthy(n):
+                            reach_vp += 1
+                if total_vp > 0 and reach_vp * 2 <= total_vp:
+                    return SlotCheck.Reply("CLUSTERDOWN this primary can't reach a majority of the primaries")
+
+            if keys.is_empty():
+                return SlotCheck.Local
+
+            first_slot := slots.key_slot(keys[0])
+            for k, i in keys:
+                if i > 0 and slots.key_slot(k) != first_slot:
+                    return SlotCheck.Reply("CROSSSLOT Keys in request don't hash to the same slot")
+
+            owner_id := self.slot_owners[first_slot]
+            if local_is_replica:
+                if owner_id.is_empty() or (owner_id == local_replicates and client_readonly):
+                    return SlotCheck.Local
+                if owner_id == local_replicates:
+                    # Serve local reads directly on replicas without requiring `READONLY`.
+                    return SlotCheck.Local
+                if let onode = self.nodes.get(owner_id):
+                    if not onode.is_replica:
+                        return SlotCheck.Reply("MOVED {first_slot} {node_addr_str(onode)}")
+                return SlotCheck.Local
+
+            if owner_id == self.local_id:
+                for k in keys:
+                    if self.in_flight_keys.contains(k):
+                        return SlotCheck.Reply("TRYAGAIN the key is being migrated, retry shortly")
+                if is_migrate:
+                    return SlotCheck.Local
+                if let dst_id = self.migrating.get(first_slot):
+                    if let dst_node = self.nodes.get(dst_id):
+                        return SlotCheck.AskIfMissing(first_slot, node_addr_str(dst_node))
+                return SlotCheck.Local
+
+            if asking and self.importing.contains_key(first_slot):
+                return SlotCheck.Local
+
+            if not owner_id.is_empty():
+                if let onode = self.nodes.get(owner_id):
+                    return SlotCheck.Reply("MOVED {first_slot} {node_addr_str(onode)}")
+            return SlotCheck.Reply("CLUSTERDOWN Hash slot not served")
+
+    # Lock-free hot-path check: true when `buf[ks..ke]` maps to a locally owned,
+    # non-migrating primary slot with majority quorum and zero in-flight transfers.
+    pub fn is_slot_fast_local_range(buf: Bytes, ks: Int, ke: Int) -> Bool:
+        sl := slots.key_slot_range(buf, ks, ke)
+        return self.slot_fast[sl].load() != 0
+
+    # Mark `key` as actively being copied by `MIGRATE`. Returns `false` if already in flight.
+    pub fn begin_key_transfer(key: Bytes) -> Bool:
+        locked self.state_mu:
+            if self.in_flight_keys.contains(key):
+                return false
+            self.in_flight_keys.add(key)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+            return true
+
+    # Clear the in-flight transfer marker set by `begin_key_transfer`.
+    pub fn end_key_transfer(key: Bytes):
+        locked self.state_mu:
+            self.in_flight_keys.remove(key)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+
+    # Return `true` when `(host, port)` belongs to a known node in this cluster (SSRF guard for `MIGRATE`).
+    pub fn is_known_node_addr(host: String, port: Int) -> Bool:
+        norm := if host == "localhost": "127.0.0.1" else: host
+        locked self.state_mu:
+            for _, n in self.nodes:
+                if n.port == port and (n.ip == norm or n.ip == host):
+                    return true
+        return false
+
+    # Look up a known cluster node's replication port from its data `(host, port)`, or `0`.
+    pub fn repl_port_for_node(host: String, data_port: Int) -> Int:
+        if not self.enabled:
+            return 0
+        norm := if host == "localhost": "127.0.0.1" else: host
+        locked self.state_mu:
+            for _, n in self.nodes:
+                if n.port == data_port and (n.ip == norm or n.ip == host):
+                    return compute_repl_port(n.port, self.bus_port_offset) catch 0
+        return 0
+
+    # ===============================================================
+    # CLUSTER Subcommand Handlers
+    # ===============================================================
+
+    # Format `CLUSTER INFO` response payload.
+    pub fn format_cluster_info() -> String:
+        if not self.enabled:
+            return "cluster_enabled:0\r\n"
+        locked self.state_mu:
+            mut assigned := 0
+            mut ok_cnt := 0
+            mut pfail_cnt := 0
+            mut fail_cnt := 0
+            for i in 0..slots.SLOT_COUNT:
+                owner := self.slot_owners[i]
+                if owner.is_empty():
+                    continue
+                assigned += 1
+                if let n = self.nodes.get(owner):
+                    if n.failed:
+                        fail_cnt += 1
+                    elif n.pfail:
+                        pfail_cnt += 1
+                    else:
+                        ok_cnt += 1
+                else:
+                    fail_cnt += 1
+            mut primaries := 0
+            for _, n in self.nodes:
+                if not n.is_replica:
+                    primaries += 1
+            my_ep := if let ln = self.nodes.get(self.local_id): ln.config_epoch else: 0
+            st_str := if self.healthy: "ok" else: "fail"
+            return (
+                "cluster_state:{st_str}\r\n" +
+                "cluster_slots_assigned:{assigned}\r\n" +
+                "cluster_slots_ok:{ok_cnt}\r\n" +
+                "cluster_slots_pfail:{pfail_cnt}\r\n" +
+                "cluster_slots_fail:{fail_cnt}\r\n" +
+                "cluster_known_nodes:{self.nodes.len()}\r\n" +
+                "cluster_size:{primaries}\r\n" +
+                "cluster_current_epoch:{self.config_epoch}\r\n" +
+                "cluster_my_epoch:{my_ep}\r\n"
+            )
+
+    # Format `CLUSTER NODES` response payload.
+    pub fn format_cluster_nodes() -> String:
+        if not self.enabled:
+            return ""
+        locked self.state_mu:
+            mut lines: List[String] := []
+            for nid in sorted_node_ids(self.nodes):
+                if let n = self.nodes.get(nid):
+                    lines.push(format_node_line(n))
+            if lines.is_empty():
+                return ""
+            return lines.join("\n") + "\n"
+
+    # Write `CLUSTER SLOTS` RESP array directly into `out`.
+    pub fn write_cluster_slots(out: ByteBuffer):
+        if not self.enabled:
+            resp.write_array_header(out, 0)
+            return
+        locked self.state_mu:
+            mut rows: List[(Int, Int, List[(String, Int, String)])] := []
+            for nid in sorted_node_ids(self.nodes):
+                if let pnode = self.nodes.get(nid):
+                    if pnode.is_replica or pnode.slots.is_empty():
+                        continue
+                    mut members: List[(String, Int, String)] := [(pnode.ip, pnode.port, pnode.id)]
+                    for rid in sorted_node_ids(self.nodes):
+                        if let rnode = self.nodes.get(rid):
+                            if rnode.is_replica and rnode.replicates_id == pnode.id:
+                                members.push((rnode.ip, rnode.port, rnode.id))
+                    for sr in pnode.slots:
+                        rows.push((sr.start, sr.end, members))
+            resp.write_array_header(out, rows.len())
+            for row in rows:
+                (s, e, members) := row
+                resp.write_array_header(out, 2 + members.len())
+                resp.write_integer(out, s)
+                resp.write_integer(out, e)
+                for m in members:
+                    (mip, mport, mid) := m
+                    resp.write_array_header(out, 3)
+                    resp.write_bulk_str(out, mip)
+                    resp.write_integer(out, mport)
+                    resp.write_bulk_str(out, mid)
+
+    # Execute `CLUSTER MEET ip port`.
+    pub fn cluster_meet(ip: String, port: Int) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if port < 1 or port > 65535:
+            fail "ERR invalid port {port}"
+        bport := compute_bus_port(port, self.bus_port_offset)!
+        norm_ip := if ip == "localhost": "127.0.0.1" else: ip
+        temp_id := uuid.v4()!
+        now := time.mono_millis()
+        locked self.state_mu:
+            # Avoid adding duplicate placeholder if peer already known at (ip, port).
+            mut already := false
+            for _, n in self.nodes:
+                if n.ip == norm_ip and n.port == port:
+                    already = true
+                    break
+            if not already:
+                self.nodes[temp_id] = ClusterNode(
+                    id: temp_id,
+                    ip: norm_ip,
+                    port: port,
+                    bus_port: bport,
+                    is_replica: false,
+                    replicates_id: "",
+                    myself: false,
+                    pfail: false,
+                    failed: false,
+                    handshake: true,
+                    config_epoch: 0,
+                    incarnation: 0,
+                    repl_offset: 0,
+                    last_seen_ms: now,
+                    suspect_since_ms: 0,
+                    slots: []
+                )
+        (local_sum, peers) := self.build_gossip_payload()
+        self.queue_udp(norm_ip, bport, encode_gossip_envelope(GMSG_JOIN, local_sum, peers))
+        self.save_config() catch false
+        return true
+
+    # Execute `CLUSTER ADDSLOTS` (`add = true`) or `CLUSTER DELSLOTS` (`add = false`).
+    pub fn change_local_slots(slot_list: List[Int], add: Bool) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        locked self.state_mu:
+            if let ln = self.nodes.get(self.local_id):
+                if ln.is_replica:
+                    fail "ERR Can't change slots on a replica"
+            for sl in slot_list:
+                if sl < 0 or sl >= slots.SLOT_COUNT:
+                    fail "ERR Invalid or out of range slot {sl}"
+                owner := self.slot_owners[sl]
+                if add and not owner.is_empty():
+                    fail "ERR Slot {sl} is already busy"
+                if not add:
+                    if owner.is_empty():
+                        fail "ERR Slot {sl} is already unassigned"
+                    if owner != self.local_id:
+                        fail "ERR Slot {sl} is not owned by this node"
+            for sl in slot_list:
+                self.slot_owners[sl] = if add: self.local_id else: ""
+            self.config_epoch += 1
+            if let ln = self.nodes.get(self.local_id):
+                ln.config_epoch = self.config_epoch
+            rebuild_all_slot_lists(self.nodes, self.slot_owners)
+            self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+        self.broadcast_topology()
+        self.save_config() catch false
+        return true
+
+    # Execute `CLUSTER FORGET node-id`.
+    pub fn cluster_forget(node_id: String) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if not uuid.is_valid(node_id):
+            fail "ERR Invalid node ID"
+        if node_id == self.local_id:
+            fail "ERR I tried hard but I can't forget myself..."
+        now := time.mono_millis()
+        locked self.state_mu:
+            if not self.nodes.contains_key(node_id):
+                fail "ERR Unknown node ID"
+            self.nodes.remove(node_id)
+            for i in 0..slots.SLOT_COUNT:
+                if self.slot_owners[i] == node_id:
+                    self.slot_owners[i] = ""
+            rebuild_all_slot_lists(self.nodes, self.slot_owners)
+            self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+            self.forgotten[node_id] = now
+        self.save_config() catch false
+        return true
+
+    # Execute `CLUSTER SETSLOT slot IMPORTING source-node-id`.
+    pub fn setslot_importing(slot: Int, source_id: String) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if slot < 0 or slot >= slots.SLOT_COUNT:
+            fail "ERR Invalid or out of range slot {slot}"
+        if not uuid.is_valid(source_id):
+            fail "ERR Invalid node ID"
+        if source_id == self.local_id:
+            fail "ERR can't import from myself"
+        locked self.state_mu:
+            if not self.nodes.contains_key(source_id):
+                fail "ERR I don't know about node {source_id}"
+            if self.slot_owners[slot] == self.local_id:
+                fail "ERR I'm already the owner of hash slot {slot}"
+            self.importing[slot] = source_id
+            self.migrating.remove(slot)
+        return true
+
+    # Execute `CLUSTER SETSLOT slot MIGRATING target-node-id`.
+    pub fn setslot_migrating(slot: Int, target_id: String) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if slot < 0 or slot >= slots.SLOT_COUNT:
+            fail "ERR Invalid or out of range slot {slot}"
+        if not uuid.is_valid(target_id):
+            fail "ERR Invalid node ID"
+        if target_id == self.local_id:
+            fail "ERR can't migrate to myself"
+        locked self.state_mu:
+            if self.slot_owners[slot] != self.local_id:
+                fail "ERR I'm not the owner of hash slot {slot}"
+            if let tnode = self.nodes.get(target_id):
+                if tnode.is_replica:
+                    fail "ERR Target node is not a master"
+            else:
+                fail "ERR I don't know about node {target_id}"
+            self.migrating[slot] = target_id
+            self.importing.remove(slot)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+        return true
+
+    # Execute `CLUSTER SETSLOT slot NODE node-id`.
+    pub fn setslot_node(slot: Int, node_id: String) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if slot < 0 or slot >= slots.SLOT_COUNT:
+            fail "ERR Invalid or out of range slot {slot}"
+        if not uuid.is_valid(node_id):
+            fail "ERR Invalid node ID"
+        locked self.state_mu:
+            if let tnode = self.nodes.get(node_id):
+                if tnode.is_replica:
+                    fail "ERR Target node is not a master"
+            else:
+                fail "ERR I don't know about node {node_id}"
+            self.slot_owners[slot] = node_id
+            if node_id == self.local_id:
+                self.config_epoch += 1
+                if let ln = self.nodes.get(self.local_id):
+                    ln.config_epoch = self.config_epoch
+            self.importing.remove(slot)
+            self.migrating.remove(slot)
+            rebuild_all_slot_lists(self.nodes, self.slot_owners)
+            self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+        self.broadcast_topology()
+        self.save_config() catch false
+        return true
+
+    # Execute `CLUSTER SETSLOT slot STABLE`.
+    pub fn setslot_stable(slot: Int) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if slot < 0 or slot >= slots.SLOT_COUNT:
+            fail "ERR Invalid or out of range slot {slot}"
+        locked self.state_mu:
+            self.importing.remove(slot)
+            self.migrating.remove(slot)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+        return true
+
+    # Execute `CLUSTER REPLICAS node-id`.
+    pub fn cluster_replicas(node_id: String) -> List[String]!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if not uuid.is_valid(node_id):
+            fail "ERR Invalid node ID"
+        locked self.state_mu:
+            if let pnode = self.nodes.get(node_id):
+                if pnode.is_replica:
+                    fail "ERR The specified node is not a master"
+            else:
+                fail "ERR Unknown node ID"
+            mut out: List[String] := []
+            for nid in sorted_node_ids(self.nodes):
+                if let n = self.nodes.get(nid):
+                    if n.is_replica and n.replicates_id == node_id:
+                        out.push(format_node_line(n))
+            return out
+
+    # Execute `CLUSTER REPLICATE primary-node-id`.
+    pub fn cluster_replicate(primary_id: String) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        if not uuid.is_valid(primary_id):
+            fail "ERR Invalid node ID"
+        if primary_id == self.local_id:
+            fail "ERR Cannot replicate self"
+        mut prim_ip := ""
+        mut prim_port := 0
+        locked self.state_mu:
+            if let pnode = self.nodes.get(primary_id):
+                if pnode.is_replica:
+                    fail "ERR Target node is not a primary"
+                prim_ip = pnode.ip
+                prim_port = pnode.port
+            else:
+                fail "ERR Unknown node ID"
+            if not slots_for_owner(self.slot_owners, self.local_id).is_empty():
+                fail "ERR To set a master the node must be empty and without assigned slots."
+            if let ln = self.nodes.get(self.local_id):
+                ln.is_replica = true
+                ln.replicates_id = primary_id
+                self.local_incarnation += 1
+                ln.incarnation = self.local_incarnation
+            self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+        rport := compute_repl_port(prim_port, self.bus_port_offset)!
+        sec := self.clone_secret()
+        self.repl.start_replica_client(prim_ip, prim_port, rport, primary_id, sec)!
+        self.broadcast_topology()
+        self.save_config() catch false
+        return true
+
+    # Execute `CLUSTER FAILOVER [FORCE|TAKEOVER]` on a replica node.
+    pub fn cluster_failover(mode: FailoverMode) -> Bool!:
+        if not self.enabled:
+            fail "ERR This instance has cluster support disabled"
+        locked self.state_mu:
+            if let ln = self.nodes.get(self.local_id):
+                if not ln.is_replica:
+                    fail "ERR You should send CLUSTER FAILOVER to a replica"
+                if ln.replicates_id.is_empty():
+                    fail "ERR No primary configured for this replica"
+            else:
+                fail "ERR local node not found in cluster state"
+        if mode != FailoverMode.Takeover and self.repl.is_syncing():
+            fail "ERR Cannot failover while replica is syncing; use TAKEOVER to force"
+        if mode == FailoverMode.Default:
+            time.delay(FAILOVER_GRACE_MS)
+            if self.repl.is_syncing():
+                fail "ERR Cannot failover while replica is syncing; use TAKEOVER to force"
+        self.promote_self(0)!
+        return true
+
+    # Promote this replica to primary (at `explicit_epoch` if > 0, else `config_epoch + 1`).
+    fn promote_self(explicit_epoch: Int) -> Bool!:
+        if explicit_epoch > 0:
+            locked self.state_mu:
+                if explicit_epoch <= self.config_epoch or explicit_epoch > MAX_CONFIG_EPOCH:
+                    fail "election epoch {explicit_epoch} is stale (current {self.config_epoch})"
+        self.repl.promote_to_primary()
+        locked self.state_mu:
+            mut old_primary := ""
+            if let ln = self.nodes.get(self.local_id):
+                if not ln.is_replica or ln.replicates_id.is_empty():
+                    fail "node is no longer a replica"
+                old_primary = ln.replicates_id
+            else:
+                fail "local node missing"
+            new_epoch := if explicit_epoch > 0: explicit_epoch else: self.config_epoch + 1
+            if explicit_epoch > 0 and explicit_epoch <= self.config_epoch:
+                fail "election epoch became stale"
+            self.config_epoch = new_epoch
+            self.local_incarnation += 1
+            for i in 0..slots.SLOT_COUNT:
+                if self.slot_owners[i] == old_primary:
+                    self.slot_owners[i] = self.local_id
+            if let old_n = self.nodes.get(old_primary):
+                old_n.is_replica = true
+                old_n.replicates_id = self.local_id
+                old_n.slots = []
+                old_n.config_epoch = new_epoch
+            if let ln = self.nodes.get(self.local_id):
+                ln.is_replica = false
+                ln.replicates_id = ""
+                ln.config_epoch = new_epoch
+                ln.incarnation = self.local_incarnation
+            rebuild_all_slot_lists(self.nodes, self.slot_owners)
+            self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+            refresh_fast_slots_locked(
+                self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+            )
+        self.broadcast_topology()
+        self.save_config() catch false
+        return true
+
+    # ===============================================================
+    # SWIM Gossip Merge, Failure Detection & Automatic Failover
+    # ===============================================================
+
+    fn merge_peer_summary(p: PeerSummary, is_direct: Bool, now: Int) -> String:
+        if p.id.is_empty() or not uuid.is_valid(p.id):
+            return ""
+        mut failed_primary_to_elect := ""
+        mut changed := false
+        locked self.state_mu:
+            if p.id == self.local_id:
+                if p.pfail or p.failed:
+                    if p.incarnation >= self.local_incarnation:
+                        self.local_incarnation = p.incarnation + 1
+                        if let ln = self.nodes.get(self.local_id):
+                            ln.incarnation = self.local_incarnation
+                return ""
+            if let f_at = self.forgotten.get(p.id):
+                if now - f_at < FORGET_BAN_MS:
+                    return ""
+                self.forgotten.remove(p.id)
+
+            # Promote handshake placeholder matching (ip, port) to real UUID.
+            mut placeholder_id := ""
+            if not self.nodes.contains_key(p.id):
+                for nid, existing in self.nodes:
+                    if existing.handshake and existing.ip == p.ip and existing.port == p.port:
+                        placeholder_id = nid
+                        break
+                if not placeholder_id.is_empty():
+                    self.nodes.remove(placeholder_id)
+                if self.nodes.len() >= MAX_CLUSTER_NODES:
+                    return ""
+                self.nodes[p.id] = ClusterNode(
+                    id: p.id,
+                    ip: p.ip,
+                    port: p.port,
+                    bus_port: p.bus_port,
+                    is_replica: p.is_replica,
+                    replicates_id: p.replicates_id,
+                    myself: false,
+                    pfail: if is_direct: false else: p.pfail,
+                    failed: if is_direct: false else: p.failed,
+                    handshake: false,
+                    config_epoch: p.config_epoch,
+                    incarnation: p.incarnation,
+                    repl_offset: p.repl_offset,
+                    last_seen_ms: now,
+                    suspect_since_ms: if not is_direct and p.pfail: now else: 0,
+                    slots: []
+                )
+                changed = true
+            else:
+                if let cur = self.nodes.get(p.id):
+                    was_fail := cur.failed
+                    if is_direct:
+                        cur.handshake = false
+                        cur.pfail = false
+                        cur.failed = false
+                        cur.last_seen_ms = now
+                        cur.suspect_since_ms = 0
+                        if p.incarnation >= cur.incarnation:
+                            cur.incarnation = p.incarnation
+                            cur.is_replica = p.is_replica
+                            cur.replicates_id = p.replicates_id
+                            cur.repl_offset = p.repl_offset
+                    else:
+                        if p.incarnation > cur.incarnation:
+                            cur.incarnation = p.incarnation
+                            cur.is_replica = p.is_replica
+                            cur.replicates_id = p.replicates_id
+                            cur.repl_offset = p.repl_offset
+                            cur.pfail = p.pfail
+                            cur.failed = p.failed
+                            if not p.failed and not p.pfail:
+                                cur.last_seen_ms = now
+                                cur.suspect_since_ms = 0
+                        elif p.incarnation == cur.incarnation:
+                            if p.repl_offset > cur.repl_offset:
+                                cur.repl_offset = p.repl_offset
+                            if p.failed and not cur.failed:
+                                cur.failed = true
+                                cur.pfail = false
+                            elif p.pfail and not cur.failed and not cur.pfail:
+                                cur.pfail = true
+                                cur.suspect_since_ms = now
+                    if not was_fail and cur.failed:
+                        if let ln = self.nodes.get(self.local_id):
+                            if ln.is_replica and ln.replicates_id == p.id:
+                                failed_primary_to_elect = p.id
+
+            if not p.slots.is_empty() or (not p.is_replica and p.config_epoch > 0):
+                (sc_changed, new_ep) := apply_slot_claim_locked(
+                    self.nodes, self.slot_owners, p.id, p.slots, p.config_epoch, self.config_epoch
+                )
+                self.config_epoch = new_ep
+                if sc_changed:
+                    changed = true
+            if changed:
+                self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+                refresh_fast_slots_locked(
+                    self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+                )
+        if changed:
+            self.save_config() catch false
+        return failed_primary_to_elect
+
+    fn handle_gossip_packet(body: Bytes, from_ip: String, from_port: Int):
+        cur := pf.bin_cursor(body)
+        magic := cur.read_exact(4) catch:
+            return
+        if not bytes.eq(magic, bytes.from_string_utf8(GOSSIP_MAGIC)):
+            return
+        ver := cur.read_u8() catch:
+            return
+        if ver != GOSSIP_VERSION:
+            return
+        mtype := cur.read_u8() catch:
+            return
+        now := time.mono_millis()
+
+        if mtype == GMSG_PING or mtype == GMSG_ACK or mtype == GMSG_JOIN or mtype == GMSG_WELCOME:
+            sender := read_summary(cur) catch:
+                return
+            pcnt := cur.read_u16() catch:
+                return
+            if pcnt > MAX_CLUSTER_NODES:
+                return
+            mut elect_id := self.merge_peer_summary(sender, true, now)
+            for _ in 0..pcnt:
+                ps := read_summary(cur) catch:
+                    break
+                maybe_el := self.merge_peer_summary(ps, false, now)
+                if elect_id.is_empty() and not maybe_el.is_empty():
+                    elect_id = maybe_el
+            if mtype == GMSG_PING or mtype == GMSG_JOIN:
+                (local_sum, peers) := self.build_gossip_payload()
+                reply_tag := if mtype == GMSG_JOIN: GMSG_WELCOME else: GMSG_ACK
+                reply_ip := if sender.ip.is_empty(): from_ip else: sender.ip
+                reply_port := if sender.bus_port > 0: sender.bus_port else: from_port
+                self.queue_udp(reply_ip, reply_port, encode_gossip_envelope(reply_tag, local_sum, peers))
+            if not elect_id.is_empty():
+                self.trigger_election_async(elect_id)
+            return
+
+        if mtype == GMSG_SLOT_CLAIM:
+            cid := read_str(cur) catch:
+                return
+            ep := cur.read_i64() catch:
+                return
+            rcnt := cur.read_u16() catch:
+                return
+            if rcnt > slots.SLOT_COUNT:
+                return
+            mut ranges: List[SlotRange] := []
+            for _ in 0..rcnt:
+                s := cur.read_u16() catch:
+                    return
+                e := cur.read_u16() catch:
+                    return
+                if s > e or e >= slots.SLOT_COUNT:
+                    return
+                ranges.push(SlotRange(start: s, end: e))
+            mut changed := false
+            locked self.state_mu:
+                (sc_ch, new_ep) := apply_slot_claim_locked(
+                    self.nodes, self.slot_owners, cid, ranges, ep, self.config_epoch
+                )
+                self.config_epoch = new_ep
+                if sc_ch:
+                    changed = true
+                    self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+                    refresh_fast_slots_locked(
+                        self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+                    )
+            if changed:
+                self.save_config() catch false
+            return
+
+        if mtype == GMSG_VOTE_REQ:
+            cand_id := read_str(cur) catch:
+                return
+            failed_id := read_str(cur) catch:
+                return
+            req_ep := cur.read_i64() catch:
+                return
+            cand_off := cur.read_i64() catch:
+                return
+            self.handle_vote_request(cand_id, failed_id, req_ep, cand_off)
+            return
+
+        if mtype == GMSG_VOTE_GRANT:
+            voter_id := read_str(cur) catch:
+                return
+            cand_id := read_str(cur) catch:
+                return
+            grant_ep := cur.read_i64() catch:
+                return
+            self.handle_vote_granted(voter_id, cand_id, grant_ep)
+            return
+
+        if mtype == GMSG_PING_REQ:
+            req_id := read_str(cur) catch:
+                return
+            target_id := read_str(cur) catch:
+                return
+            target_ip := read_str(cur) catch:
+                return
+            target_bport := cur.read_u16() catch:
+                return
+            # Forward a ping directly to the suspected target, and reply if we recently heard from it.
+            mut recently_alive := false
+            mut target_inc := 0
+            locked self.state_mu:
+                if let tn = self.nodes.get(target_id):
+                    if not tn.failed and not tn.pfail and now - tn.last_seen_ms < self.node_timeout_ms / 2:
+                        recently_alive = true
+                        target_inc = tn.incarnation
+            if recently_alive:
+                self.queue_udp(from_ip, from_port, encode_ping_req_ack_msg(self.local_id, target_id, target_inc))
+            else:
+                (local_sum, peers) := self.build_gossip_payload()
+                self.queue_udp(target_ip, target_bport, encode_gossip_envelope(GMSG_PING, local_sum, peers))
+            req_id.len()
+            return
+
+        if mtype == GMSG_PING_REQ_ACK:
+            resp_id := read_str(cur) catch:
+                return
+            if resp_id.is_empty():
+                return
+            target_id := read_str(cur) catch:
+                return
+            target_inc := cur.read_i64() catch:
+                return
+            locked self.state_mu:
+                if let tn = self.nodes.get(target_id):
+                    if target_inc >= tn.incarnation and not tn.failed:
+                        tn.pfail = false
+                        tn.last_seen_ms = now
+                        tn.suspect_since_ms = 0
+                        self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+
+    fn handle_vote_request(candidate_id: String, failed_primary: String, req_epoch: Int, cand_offset: Int):
+        now := time.mono_millis()
+        cooldown_ms := max(self.node_timeout_ms * 2, 10000)
+        mut cand_ip := ""
+        mut cand_bport := 0
+        mut grant := false
+        locked self.state_mu:
+            # Decline zero-offset candidate if another live replica has data.
+            if cand_offset == 0:
+                for nid, n in self.nodes:
+                    if nid != candidate_id and not n.failed and n.replicates_id == failed_primary and n.repl_offset > 0:
+                        return
+            if let prev = self.failover_votes.get(failed_primary):
+                (chosen, at_ms) := prev
+                if chosen != candidate_id and now - at_ms < cooldown_ms:
+                    return
+            # Only voting primaries vote, only for known replicas of a failed slot-owning primary.
+            mut is_voter := false
+            if let ln = self.nodes.get(self.local_id):
+                is_voter = not ln.is_replica and not ln.handshake and not ln.slots.is_empty()
+            mut primary_failed := false
+            if let pn = self.nodes.get(failed_primary):
+                primary_failed = pn.failed and not pn.is_replica and not pn.slots.is_empty()
+            mut cand_ok := false
+            if let cn = self.nodes.get(candidate_id):
+                cand_ok = cn.is_replica and cn.replicates_id == failed_primary
+            if not (is_voter and primary_failed and cand_ok):
+                return
+            if req_epoch > self.config_epoch + MAX_VOTE_EPOCH_AHEAD:
+                return
+            if req_epoch <= self.last_vote_epoch:
+                return
+            self.last_vote_epoch = req_epoch
+            self.failover_votes[failed_primary] = (candidate_id, now)
+            if let cn = self.nodes.get(candidate_id):
+                cand_ip = cn.ip
+                cand_bport = cn.bus_port
+                grant = true
+        if not grant:
+            return
+        # Persist lastVoteEpoch before granting so a restart can never double-vote.
+        if (self.save_config()).is_err:
+            return
+        self.queue_udp(cand_ip, cand_bport, encode_vote_grant_msg(self.local_id, candidate_id, req_epoch))
+
+    fn handle_vote_granted(voter_id: String, candidate_id: String, grant_epoch: Int):
+        if candidate_id != self.local_id:
+            return
+        mut should_promote := false
+        mut notify_ch: Channel[Bool]? := none
+        locked self.state_mu:
+            if not self.election_promoted and self.election_epoch == grant_epoch and self.election_voters.contains(voter_id):
+                self.election_votes.add(voter_id)
+                total_primaries := self.election_voters.len() + 1
+                quorum := total_primaries / 2 + 1
+                if self.election_votes.len() >= quorum:
+                    self.election_promoted = true
+                    should_promote = true
+                    notify_ch = self.election_notify
+        if should_promote:
+            self.promote_self(grant_epoch) catch false
+            if let ch = notify_ch:
+                ch.try_send(true)
+
+    fn trigger_election_async(failed_primary: String):
+        if self.repl.is_syncing():
+            return
+        if not self.electing_flag.compare_set(0, 1):
+            return
+        spawn run_failover_election(self, failed_primary)
+
+    # Periodic SWIM tick: probe next peer and escalate unresponsive peers (`pfail` -> `fail`).
+    fn gossip_tick():
+        now := time.mono_millis()
+        suspect_after := max(400, self.node_timeout_ms / 2)
+        fail_after := max(800, self.node_timeout_ms)
+        mut probe_target: (String, Int)? := none
+        mut indirect_reqs: List[(String, Int, String, String, Int)] := []
+        mut failed_primary := ""
+        mut health_changed := false
+
+        locked self.state_mu:
+            mut peer_ids: List[String] := []
+            mut alive_helpers: List[(String, Int)] := []
+            for nid, n in self.nodes:
+                if nid == self.local_id:
+                    continue
+                peer_ids.push(nid)
+                if not n.failed and not n.pfail and not n.handshake:
+                    alive_helpers.push((n.ip, n.bus_port))
+
+            if not peer_ids.is_empty():
+                idx := self.rr_cursor.fetch_add(1) % peer_ids.len()
+                if let target = self.nodes.get(peer_ids[idx]):
+                    probe_target = (target.ip, target.bus_port)
+
+            for nid, n in self.nodes:
+                if nid == self.local_id or n.handshake:
+                    continue
+                silent := now - n.last_seen_ms
+                if not n.failed and silent >= fail_after:
+                    n.failed = true
+                    n.pfail = false
+                    health_changed = true
+                    if let ln = self.nodes.get(self.local_id):
+                        if ln.is_replica and ln.replicates_id == nid:
+                            failed_primary = nid
+                elif not n.failed and not n.pfail and silent >= suspect_after:
+                    n.pfail = true
+                    n.suspect_since_ms = now
+                    health_changed = true
+                    # Ask up to 2 healthy peers to indirectly probe this suspected peer.
+                    mut sent_h := 0
+                    for hp in alive_helpers:
+                        (hip, hbport) := hp
+                        if hip == n.ip and hbport == n.bus_port:
+                            continue
+                        indirect_reqs.push((hip, hbport, nid, n.ip, n.bus_port))
+                        sent_h += 1
+                        if sent_h >= 2:
+                            break
+            if health_changed:
+                self.healthy = compute_cluster_health(self.nodes, self.slot_owners)
+                refresh_fast_slots_locked(
+                    self.slot_fast, self.local_id, self.nodes, self.slot_owners, self.migrating, self.in_flight_keys
+                )
+
+        (local_sum, peers) := self.build_gossip_payload()
+        if let pt = probe_target:
+            (tip, tbport) := pt
+            self.queue_udp(tip, tbport, encode_gossip_envelope(GMSG_PING, local_sum, peers))
+        for req in indirect_reqs:
+            (hip, hbport, tid, tip, tbport) := req
+            self.queue_udp(hip, hbport, encode_ping_req_msg(self.local_id, tid, tip, tbport))
+        if health_changed:
+            self.broadcast_topology()
+        if not failed_primary.is_empty():
+            self.trigger_election_async(failed_primary)
+
+fn run_failover_election(coord: ClusterCoordinator, failed_primary: String) -> Int:
+    defer coord.electing_flag.store(0)
+    base_delay := min(500, max(100, coord.node_timeout_ms / 4))
+    rank_step := min(1000, max(200, coord.node_timeout_ms / 2))
+    jitter_max := max(50, min(300, base_delay))
+    round_timeout := min(5000, max(800, coord.node_timeout_ms))
+
+    for round in 1..=ELECTION_ROUNDS:
+        if shutdown.requested() or not coord.repl.is_replica():
+            return 0
+        # Compute replica rank among live replicas of `failed_primary` (higher offset -> smaller rank).
+        my_off := coord.repl.replica_applied_offset.load()
+        mut rank := 0
+        locked coord.state_mu:
+            for nid, n in coord.nodes:
+                if nid != coord.local_id and not n.failed and n.replicates_id == failed_primary:
+                    if n.repl_offset > my_off or (n.repl_offset == my_off and nid > coord.local_id):
+                        rank += 1
+        delay := base_delay + rank * rank_step + rand.int(0, jitter_max)
+        mut waited := 0
+        while waited < delay and not shutdown.requested():
+            step := min(50, delay - waited)
+            time.delay(step)
+            waited += step
+        if shutdown.requested() or not coord.repl.is_replica() or coord.repl.is_syncing():
+            return 0
+
+        cur_off := coord.repl.replica_applied_offset.load()
+        notify_ch := Channel[Bool](1)
+        mut epoch := 0
+        mut voter_targets: List[(String, Int)] := []
+        mut quorum_possible := false
+        mut still_failed := false
+
+        locked coord.state_mu:
+            if let pn = coord.nodes.get(failed_primary):
+                still_failed = pn.failed and not pn.slots.is_empty()
+            else:
+                still_failed = false
+            if still_failed:
+                epoch = coord.config_epoch + round
+                coord.election_epoch = epoch
+                coord.election_primary = failed_primary
+                coord.election_voters.clear()
+                coord.election_votes.clear()
+                coord.election_promoted = false
+                coord.election_notify = notify_ch
+                for nid, n in coord.nodes:
+                    if nid != failed_primary and not n.is_replica and not n.handshake and not n.slots.is_empty():
+                        coord.election_voters.add(nid)
+                        voter_targets.push((n.ip, n.bus_port))
+                total_primaries := coord.election_voters.len() + 1
+                quorum := total_primaries / 2 + 1
+                quorum_possible = coord.election_voters.len() >= quorum
+
+        if not still_failed or not quorum_possible:
+            return 0
+
+        req_body := encode_vote_req_msg(coord.local_id, failed_primary, epoch, cur_off)
+        for vt in voter_targets:
+            (vip, vbport) := vt
+            coord.queue_udp(vip, vbport, req_body)
+
+        select:
+            _ := notify_ch.recv() =>
+                return 0
+            timeout round_timeout =>
+                locked coord.state_mu:
+                    if coord.election_promoted:
+                        return 0
+                    coord.election_epoch = 0
+                    coord.election_notify = none
+    return 0
+
+fn run_gossip_sender(sock: udp.UdpSocket, coord: ClusterCoordinator, secret: ClusterSecret?) -> Int:
+    while not shutdown.requested():
+        select:
+            msg_opt := coord.out_ch.recv() =>
+                if let msg = msg_opt:
+                    wire := seal_gossip_body(msg.payload, secret)
+                    sock.send_to(msg.ip, msg.port, wire) catch 0
+            timeout 200 =>
+                continue
+    return 0
+
+fn run_gossip_ticker(coord: ClusterCoordinator) -> Int:
+    while not shutdown.wait_requested(GOSSIP_TICK_MS):
+        coord.gossip_tick()
+    return 0
+
+fn run_gossip_receiver(sock: udp.UdpSocket, coord: ClusterCoordinator, secret: ClusterSecret?) -> Int:
+    sock.set_timeout(250)
+    while not shutdown.requested():
+        dgram := sock.recv_from(65536) catch:
+            continue
+        if let body = open_gossip_packet(dgram.data, secret):
+            coord.handle_gossip_packet(body, dgram.addr.host, dgram.addr.port)
+    sock.close()
+    return 0
+
+# Start the UDP SWIM gossip receiver, sender, and periodic probe ticker tasks.
+pub fn start_cluster_bus(coord: ClusterCoordinator) -> Bool!:
+    if not coord.enabled:
+        return true
+    sock := udp.bind_reuse(coord.bind_host, coord.bus_port)!
+    sec_send := coord.clone_secret()
+    sec_recv := coord.clone_secret()
+    spawn run_gossip_sender(sock, coord, sec_send)
+    spawn run_gossip_receiver(sock, coord, sec_recv)
+    spawn run_gossip_ticker(coord)
+    return true
+
+test "nodes.conf round-trips primaries, replicas, slots, epochs, and rejects malformed files":
+    e := eng.new_engine(2, 0, EvictionPolicy.NoEviction)
+    hub := repl.new_replication_hub(e, "test-primary")
+    cfg := ClusterConfig(
+        enabled: true,
+        bootstrap: true,
+        node_id: "",
+        bind_host: "127.0.0.1",
+        announce_ip: "127.0.0.1",
+        data_port: 7001,
+        bus_port_offset: 10000,
+        node_timeout_ms: 5000,
+        data_dir: "",
+        secret: none
+    )
+    c := new_cluster_coordinator(cfg, hub)!
+    mut conf_text := ""
+    locked c.state_mu:
+        conf_text = format_nodes_conf_locked(c.nodes, c.config_epoch, 7, 3)
+    parsed := parse_nodes_conf(conf_text)!
+    assert_eq(parsed.local_id, c.local_id)
+    assert_eq(parsed.config_epoch, 1)
+    assert_eq(parsed.incarnation, 7)
+    assert_eq(parsed.last_vote_epoch, 3)
+    assert_eq(parsed.slot_owners[0], c.local_id)
+    assert_eq(parsed.slot_owners[16383], c.local_id)
+    assert(parse_nodes_conf("# empty\n").is_err)
+    assert(parse_nodes_conf("vars currentEpoch 1 lastIncarnation 2\n").is_err)
+
+test "cluster slot routing enforces MOVED, ASK, ASKING, CROSSSLOT, and TRYAGAIN":
+    e := eng.new_engine(2, 0, EvictionPolicy.NoEviction)
+    hub := repl.new_replication_hub(e, "n1")
+    cfg := ClusterConfig(
+        enabled: true,
+        bootstrap: false,
+        node_id: "",
+        bind_host: "127.0.0.1",
+        announce_ip: "127.0.0.1",
+        data_port: 7101,
+        bus_port_offset: 10000,
+        node_timeout_ms: 5000,
+        data_dir: "",
+        secret: none
+    )
+    c := new_cluster_coordinator(cfg, hub)!
+    peer_id := uuid.v4()!
+    locked c.state_mu:
+        c.nodes[peer_id] = ClusterNode(
+            id: peer_id,
+            ip: "127.0.0.1",
+            port: 7102,
+            bus_port: 17102,
+            is_replica: false,
+            replicates_id: "",
+            myself: false,
+            pfail: false,
+            failed: false,
+            handshake: false,
+            config_epoch: 1,
+            incarnation: 0,
+            repl_offset: 0,
+            last_seen_ms: time.mono_millis(),
+            suspect_since_ms: 0,
+            slots: []
+        )
+    foo := bytes.from_string_utf8("foo")
+    bar := bytes.from_string_utf8("bar")
+    foo_slot := slots.key_slot(foo)
+    bar_slot := slots.key_slot(bar)
+
+    # Unassigned slot -> CLUSTERDOWN.
+    match c.check_command([foo], false, false, false, false):
+        SlotCheck.Reply(msg) => assert(msg.starts_with("CLUSTERDOWN"))
+        _ => assert(false)
+
+    # Assign foo_slot locally, bar_slot to peer.
+    c.change_local_slots([foo_slot], true)!
+    c.setslot_node(bar_slot, peer_id)!
+
+    assert_eq(c.check_command([foo], true, false, false, false), SlotCheck.Local)
+    match c.check_command([bar], false, false, false, false):
+        SlotCheck.Reply(msg) => assert_eq(msg, "MOVED {bar_slot} 127.0.0.1:7102")
+        _ => assert(false)
+    match c.check_command([foo, bar], false, false, false, false):
+        SlotCheck.Reply(msg) => assert(msg.starts_with("CROSSSLOT"))
+        _ => assert(false)
+
+    # Migrating -> AskIfMissing; in-flight -> TRYAGAIN; Importing + ASKING -> Local.
+    c.setslot_migrating(foo_slot, peer_id)!
+    match c.check_command([foo], false, false, false, false):
+        SlotCheck.AskIfMissing(sl, addr) =>
+            assert_eq(sl, foo_slot)
+            assert_eq(addr, "127.0.0.1:7102")
+        _ => assert(false)
+    assert(c.begin_key_transfer(foo))
+    match c.check_command([foo], true, false, false, false):
+        SlotCheck.Reply(msg) => assert(msg.starts_with("TRYAGAIN"))
+        _ => assert(false)
+    c.end_key_transfer(foo)
+
+    c.setslot_importing(bar_slot, peer_id)!
+    assert_eq(c.check_command([bar], false, true, false, false), SlotCheck.Local)
+    match c.check_command([bar], false, false, false, false):
+        SlotCheck.Reply(msg) => assert_eq(msg, "MOVED {bar_slot} 127.0.0.1:7102")
+        _ => assert(false)

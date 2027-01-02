@@ -1,0 +1,287 @@
+# Integration tests for authentication, ACLs, Pub/Sub, and TLS/mTLS.
+
+import server as server
+import std.bytes as bytes
+import std.fs as fs
+import std.os.path as path
+import std.os.process as process
+import test_helpers as h
+from client import TlsOptions
+from resp import Frame
+from server import ServerConfig
+
+fn make_auth_cfg(port: Int, requirepass: String, acl_file: String) -> ServerConfig:
+    base := server.default_config()
+    return ServerConfig(
+        host: "127.0.0.1",
+        port: port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: base.persistence,
+        requirepass: requirepass,
+        acl_file: acl_file,
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+
+test "auth and ACL: requirepass, user switching, read-only & key/channel rules, live epoch revalidation, ACL LOG/SAVE/LOAD":
+    dir := fs.make_temp_dir("ember-acl-test-")!
+    defer fs.remove_tree(dir)
+    acl_path := path.join(dir, "users.acl")
+    port := h.pick_free_port()!
+
+    srv := h.start_server(make_auth_cfg(port, "supersecret", acl_path))!
+    defer srv.stop()
+
+    c := srv.connect()!
+    defer c.close()
+
+    # Unauthenticated commands rejected with NOAUTH; wrong password fails
+    assert(h.assert_err(c, ["SET", "k", "v"])!.starts_with("NOAUTH"))
+    assert(h.assert_err(c, ["AUTH", "wrong"])!.starts_with("WRONGPASS"))
+
+    # Valid password authenticates default user
+    h.assert_ok(c, ["AUTH", "supersecret"])!
+    assert_eq(h.req_str(c, ["ACL", "WHOAMI"])!, "default")
+    h.assert_ok(c, ["SET", "user:1", "alice"])!
+    h.assert_ok(c, ["SET", "secret:1", "hidden"])!
+
+    # Create read-only key-scoped user `reader`
+    h.assert_ok(c, ["ACL", "SETUSER", "reader", "on", ">readpw", "-@all", "+@read", "+ping", "~user:*", "&news.*"])!
+    assert(h.req_str_list(c, ["ACL", "USERS"])!.contains("reader"))
+
+    # Second connection authenticates as `reader` and switches users
+    c2 := srv.connect()!
+    defer c2.close()
+    h.assert_ok(c2, ["AUTH", "reader", "readpw"])!
+    assert_eq(h.req_str(c2, ["ACL", "WHOAMI"])!, "reader")
+    assert_eq(h.req_str(c2, ["GET", "user:1"])!, "alice")
+    assert(h.assert_err(c2, ["GET", "secret:1"])!.starts_with("NOPERM"))
+    assert(h.assert_err(c2, ["SET", "user:1", "bad"])!.starts_with("NOPERM"))
+    assert(h.assert_err(c2, ["MONITOR"])!.starts_with("NOPERM"))
+    assert(h.assert_err(c2, ["MULTI"])!.starts_with("NOPERM"))
+
+    # Channel rules limit PUBLISH
+    assert(h.assert_err(c2, ["PUBLISH", "private.chan", "hi"])!.starts_with("NOPERM"))
+
+    # Live ACL change reaches already-open connection `c2` immediately (epoch invalidation!)
+    h.assert_ok(c, ["ACL", "SETUSER", "reader", "+set"])!
+    h.assert_ok(c2, ["SET", "user:2", "allowed_now"])!
+    h.assert_ok(c, ["ACL", "SETUSER", "reader", "-set"])!
+    assert(h.assert_err(c2, ["SET", "user:2", "revoked"])!.starts_with("NOPERM"))
+
+    # AUTH on authenticated connection switches user
+    h.assert_ok(c2, ["AUTH", "default", "supersecret"])!
+    assert_eq(h.req_str(c2, ["ACL", "WHOAMI"])!, "default")
+
+    # AUTH inside MULTI does not mutate session prematurely
+    h.assert_ok(c2, ["MULTI"])!
+    assert_eq(h.req_str(c2, ["AUTH", "reader", "readpw"])!, "QUEUED")
+    h.assert_ok(c2, ["DISCARD"])!
+    assert_eq(h.req_str(c2, ["ACL", "WHOAMI"])!, "default")
+
+    # ACL LOG records denials, coalesces counts, and resets cleanly
+    log_entries := h.req_str_list(c, ["ACL", "LOG"])!
+    assert(not log_entries.is_empty())
+    h.assert_ok(c, ["ACL", "LOG", "RESET"])!
+    assert_eq(h.req_str_list(c, ["ACL", "LOG"])!.len(), 0)
+
+    # Directive injection rejected
+    h.assert_err(c, ["ACL", "SETUSER", "bad\nuser", "on"])!
+
+    # ACL SAVE & LOAD round-trip preserves users
+    h.assert_ok(c, ["ACL", "SAVE"])!
+    assert_eq(h.req_int(c, ["ACL", "DELUSER", "reader"])!, 1)
+    assert(not h.req_str_list(c, ["ACL", "USERS"])!.contains("reader"))
+    h.assert_ok(c, ["ACL", "LOAD"])!
+    assert(h.req_str_list(c, ["ACL", "USERS"])!.contains("reader"))
+
+test "ACL SAVE and LOAD fail cleanly when no --aclfile is configured":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+    h.assert_err(c, ["ACL", "SAVE"])!
+    h.assert_err(c, ["ACL", "LOAD"])!
+
+test "pubsub: exact and pattern subscribe, publish counts, dedup, and unsubscribe returns to normal mode":
+    srv := h.start_default()!
+    defer srv.stop()
+    sub := srv.connect()!
+    defer sub.close()
+    pub_c := srv.connect()!
+    defer pub_c.close()
+
+    # Zero subscribers initially
+    assert_eq(h.req_int(pub_c, ["PUBLISH", "news", "nobody"])!, 0)
+    assert_eq(h.req_int(pub_c, ["PUBSUB", "NUMPAT"])!, 0)
+
+    # Subscribe exact channel + pattern (subscribing twice to pattern counts once)
+    ack1 := h.req_str_list(sub, ["SUBSCRIBE", "news"])!
+    assert_eq(ack1, ["subscribe", "news", "1"])
+    ack2 := h.req_str_list(sub, ["PSUBSCRIBE", "alerts.*"])!
+    assert_eq(ack2, ["psubscribe", "alerts.*", "2"])
+    ack3 := h.req_str_list(sub, ["PSUBSCRIBE", "alerts.*"])!
+    assert_eq(ack3, ["psubscribe", "alerts.*", "2"])
+
+    assert_eq(h.req_int(pub_c, ["PUBSUB", "NUMPAT"])!, 1)
+    assert(h.req_str_list(pub_c, ["PUBSUB", "CHANNELS"])!.contains("news"))
+    assert_eq(h.req_str_list(pub_c, ["PUBSUB", "NUMSUB", "news", "empty"])!, ["news", "1", "empty", "0"])
+
+    # Publish to exact channel and pattern channel
+    assert_eq(h.req_int(pub_c, ["PUBLISH", "news", "hello"])!, 1)
+    ev1 := sub.read_frame()!
+    match ev1:
+        Frame.Array(xs) =>
+            assert_eq(xs.len(), 3)
+            if let Frame.Bulk(b) = xs[2]:
+                assert_eq(bytes.to_string_lossy(b), "hello")
+            else:
+                assert(false)
+        _ => assert(false)
+
+    assert_eq(h.req_int(pub_c, ["PUBLISH", "alerts.cpu", "hot"])!, 1)
+    ev2 := sub.read_frame()!
+    match ev2:
+        Frame.Array(xs) =>
+            assert_eq(xs.len(), 4)
+            if let Frame.Bulk(b) = xs[3]:
+                assert_eq(bytes.to_string_lossy(b), "hot")
+            else:
+                assert(false)
+        _ => assert(false)
+
+    # Unsubscribe from everything returns connection to normal command mode!
+    un1 := h.req_str_list(sub, ["UNSUBSCRIBE", "news"])!
+    assert_eq(un1, ["unsubscribe", "news", "1"])
+    un2 := h.req_str_list(sub, ["PUNSUBSCRIBE", "alerts.*"])!
+    assert_eq(un2, ["punsubscribe", "alerts.*", "0"])
+    h.assert_ok(sub, ["SET", "after_unsub", "works"])!
+    assert_eq(h.req_str(sub, ["GET", "after_unsub"])!, "works")
+
+fn gen_test_certs(dir: String) -> Bool:
+    # Generate CA + server cert (SAN=IP:127.0.0.1,DNS:localhost) + client cert via openssl.
+    script := (
+        "set -e\n"
+        + "openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=EmberTestCA' "
+        + "-keyout '{dir}/ca.key' -out '{dir}/ca.crt' 2>/dev/null\n"
+        + "openssl req -newkey rsa:2048 -nodes -subj '/CN=localhost' "
+        + "-keyout '{dir}/srv.key' -out '{dir}/srv.csr' 2>/dev/null\n"
+        + "printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' > '{dir}/ext.cnf'\n"
+        + "openssl x509 -req -in '{dir}/srv.csr' -CA '{dir}/ca.crt' -CAkey '{dir}/ca.key' "
+        + "-CAcreateserial -out '{dir}/srv.crt' -days 2 -extfile '{dir}/ext.cnf' 2>/dev/null\n"
+        + "openssl req -newkey rsa:2048 -nodes -subj '/CN=ember-client' "
+        + "-keyout '{dir}/cli.key' -out '{dir}/cli.csr' 2>/dev/null\n"
+        + "openssl x509 -req -in '{dir}/cli.csr' -CA '{dir}/ca.crt' -CAkey '{dir}/ca.key' "
+        + "-CAcreateserial -out '{dir}/cli.crt' -days 2 2>/dev/null\n"
+    )
+    code := process.command("sh").args(["-c", script]).run() catch -1
+    return code == 0
+
+test "TLS 1.3 and mTLS: encrypted KV ops, plain TCP rejected on TLS port, client cert enforced":
+    dir := fs.make_temp_dir("ember-tls-test-")!
+    defer fs.remove_tree(dir)
+    if not gen_test_certs(dir):
+        skip_test("openssl not available for ephemeral test cert generation")
+        return
+
+    tcp_port := h.pick_free_port(35000, 42000)!
+    tls_port := h.pick_free_port(42500, 50000)!
+    base := server.default_config()
+    cfg := ServerConfig(
+        host: "127.0.0.1",
+        port: tcp_port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: base.persistence,
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: tls_port,
+        tls_cert_file: path.join(dir, "srv.crt"),
+        tls_key_file: path.join(dir, "srv.key"),
+        tls_ca_cert_file: path.join(dir, "ca.crt"),
+        tls_auth_clients: true,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+    srv := h.start_server(cfg)!
+    defer srv.stop()
+
+    # 1. Valid mTLS client succeeds
+    mtls_opts := TlsOptions(
+        enabled: true,
+        ca_cert: path.join(dir, "ca.crt"),
+        client_cert: path.join(dir, "cli.crt"),
+        client_key: path.join(dir, "cli.key"),
+        server_name: "localhost",
+        insecure: false
+    )
+    tc := srv.connect_tls(mtls_opts)!
+    defer tc.close()
+    assert_eq(tc.ping()!, "PONG")
+    h.assert_ok(tc, ["SET", "tls:k", "encrypted"])!
+    assert_eq(h.req_str(tc, ["GET", "tls:k"])!, "encrypted")
+
+    # 2. TLS client without client cert is rejected under mTLS
+    no_cert_opts := TlsOptions(
+        enabled: true,
+        ca_cert: path.join(dir, "ca.crt"),
+        client_cert: "",
+        client_key: "",
+        server_name: "localhost",
+        insecure: false
+    )
+    bad_conn := srv.connect_tls(no_cert_opts)
+    if bad_conn.is_ok:
+        # TLS 1.3 delivers client-cert alert on first application read/write
+        c_bad := bad_conn.ok
+        ping_r := c_bad.send_str(["PING"])
+        c_bad.close()
+        assert(ping_r.is_err)
+
+    # 3. Plain TCP bytes on TLS port must fail cleanly (not receive +PONG)
+    plain_reply := h.raw_exchange_to_eof(tls_port, bytes.from_string_utf8("*1\r\n$4\r\nPING\r\n"), 500) catch bytes.empty()
+    assert(not bytes.to_string_lossy(plain_reply).contains("PONG"))

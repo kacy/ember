@@ -1,0 +1,551 @@
+# Hash collection backing Redis Hash keys (`HSET`, `HGET`, `HDEL`, `HSCAN`, etc.).
+#
+# Dual representation for Redis hash keys:
+# - Small hashes (<= 32 fields) stay packed in a single flat `Bytes` buffer on
+#   `KvEntry.data` (`ValueKind.CompactHash`):
+#     [count: u16 LE]([field_len: u16 LE][field bytes][val_len: u32 LE][val bytes])*
+#   This avoids per-hash struct, Map, and per-field allocations on the common
+#   small-object case and lets `HGET` scan without allocating.
+# - Larger hashes promote to `HashValue` backed by a Swiss-table `Map[Bytes, Bytes]`.
+
+import glob as glob
+import resp as resp
+import std.bytes as bytes
+import std.rand as rand
+
+# Maximum field count kept in compact packed encoding before promoting to `HashValue`.
+pub HASH_COMPACT_MAX_FIELDS := 32
+
+# Maximum field name length encodable in the 2-byte compact length header.
+pub HASH_COMPACT_MAX_FIELD_LEN := 65535
+
+# Maximum field value length encodable in the 4-byte compact length header.
+pub HASH_COMPACT_MAX_VAL_LEN := 2147483647
+
+# Per-field overhead estimate for a promoted hash-table entry (calibrated to OS VmRSS).
+pub HASH_FIELD_OVERHEAD := 128
+
+# Base memory overhead for a promoted `HashValue` (`Map` + struct wrapper).
+pub HASH_BASE_OVERHEAD := 384
+
+# Compare `a[a_off .. a_off + n]` against `b[b_off .. b_off + n]` via `std.bytes.eq_range` (`memcmp`).
+pub fn range_eq(a: Bytes, a_off: Int, b: Bytes, b_off: Int, n: Int) -> Bool:
+    return bytes.eq_range(a, a_off, b, b_off, n)
+
+# Format a finite float cleanly without `-0` or unnecessary `.0` suffix.
+pub fn format_float(val: Float) -> String:
+    if val == 0.0:
+        return "0"
+    if val == floor(val) and val >= -9007199254740992.0 and val <= 9007199254740992.0:
+        return val.to_int().to_string()
+    return val.to_string()
+
+# Return true when `x` is finite (neither NaN nor +/-Inf).
+pub fn is_finite(x: Float) -> Bool:
+    return x.is_finite()
+
+# True when a field/value pair can be encoded in the compact packed format.
+pub fn packed_can_fit(flen: Int, vlen: Int) -> Bool:
+    return flen <= HASH_COMPACT_MAX_FIELD_LEN and vlen <= HASH_COMPACT_MAX_VAL_LEN
+
+# Number of fields stored in a compact packed hash buffer.
+pub fn packed_len(buf: Bytes) -> Int:
+    if buf.len() < 2:
+        return 0
+    return bytes.read_word(buf, 0, 2)
+
+# Find `fbuf[fs..fe]` inside packed hash `buf`.
+# Returns `(val_start, val_end)` on hit, or `(-1, -1)` on miss (zero allocations).
+pub fn packed_find_val(buf: Bytes, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
+    blen := buf.len()
+    if blen < 2:
+        return (-1, -1)
+    want_len := fe - fs
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 2 > blen:
+            return (-1, -1)
+        flen := bytes.read_word(buf, pos, 2)
+        f_start := pos + 2
+        vlen_off := f_start + flen
+        if vlen_off + 4 > blen:
+            return (-1, -1)
+        vlen := bytes.read_word(buf, vlen_off, 4)
+        v_start := vlen_off + 4
+        v_end := v_start + vlen
+        if v_end > blen:
+            return (-1, -1)
+        if flen == want_len and range_eq(buf, f_start, fbuf, fs, flen):
+            return (v_start, v_end)
+        pos = v_end
+    return (-1, -1)
+
+# Locate the full entry span `(entry_start, entry_end)` of `fbuf[fs..fe]` in `buf`, or `(-1, -1)`.
+fn packed_find_entry(buf: Bytes, fbuf: Bytes, fs: Int, fe: Int) -> (Int, Int):
+    blen := buf.len()
+    if blen < 2:
+        return (-1, -1)
+    want_len := fe - fs
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 2 > blen:
+            return (-1, -1)
+        flen := bytes.read_word(buf, pos, 2)
+        f_start := pos + 2
+        vlen_off := f_start + flen
+        if vlen_off + 4 > blen:
+            return (-1, -1)
+        vlen := bytes.read_word(buf, vlen_off, 4)
+        v_end := vlen_off + 4 + vlen
+        if v_end > blen:
+            return (-1, -1)
+        if flen == want_len and range_eq(buf, f_start, fbuf, fs, flen):
+            return (pos, v_end)
+        pos = v_end
+    return (-1, -1)
+
+# Retrieve `field` from packed hash `buf`, or `none`.
+pub fn packed_get(buf: Bytes, field: Bytes) -> Bytes?:
+    (vs, ve) := packed_find_val(buf, field, 0, field.len())
+    if vs < 0:
+        return none
+    return buf.slice(vs, ve)
+
+# Return true when `field` exists in packed hash `buf`.
+pub fn packed_exists(buf: Bytes, field: Bytes) -> Bool:
+    (vs, _) := packed_find_val(buf, field, 0, field.len())
+    return vs >= 0
+
+# Create a 1-field packed hash from wire spans `fbuf[fs..fe]` and `vbuf[vs..ve]`.
+pub fn packed_new_one(fbuf: Bytes, fs: Int, fe: Int, vbuf: Bytes, vs: Int, ve: Int) -> Bytes:
+    flen := fe - fs
+    vlen := ve - vs
+    out := bytes.buffer_with_capacity(8 + flen + vlen)
+    out.write_word(1, 2)
+    out.write_word(flen, 2)
+    if flen > 0:
+        out.write_range(fbuf, fs, flen)
+    out.write_word(vlen, 4)
+    if vlen > 0:
+        out.write_range(vbuf, vs, vlen)
+    return out.take_bytes()
+
+# Upsert `fbuf[fs..fe] -> vbuf[vs..ve]` in packed hash `buf`.
+# Returns `(new_buf, status)`:
+#   1  = newly inserted in compact form
+#   0  = existing field updated in compact form
+#   -1 = needs promotion to `HashValue` (exceeds max fields or length limits)
+pub fn packed_set_range(
+    buf: Bytes,
+    fbuf: Bytes,
+    fs: Int,
+    fe: Int,
+    vbuf: Bytes,
+    vs: Int,
+    ve: Int
+) -> (Bytes, Int):
+    flen := fe - fs
+    vlen := ve - vs
+    if not packed_can_fit(flen, vlen):
+        return (buf, -1)
+    blen := buf.len()
+    if blen < 2:
+        return (packed_new_one(fbuf, fs, fe, vbuf, vs, ve), 1)
+    (es, ee) := packed_find_entry(buf, fbuf, fs, fe)
+    if es >= 0:
+        new_len := blen - (ee - es) + 6 + flen + vlen
+        out := bytes.buffer_with_capacity(new_len)
+        out.write_range(buf, 0, es)
+        out.write_word(flen, 2)
+        if flen > 0:
+            out.write_range(fbuf, fs, flen)
+        out.write_word(vlen, 4)
+        if vlen > 0:
+            out.write_range(vbuf, vs, vlen)
+        if ee < blen:
+            out.write_range(buf, ee, blen - ee)
+        return (out.take_bytes(), 0)
+    count := bytes.read_word(buf, 0, 2)
+    if count >= HASH_COMPACT_MAX_FIELDS:
+        return (buf, -1)
+    out := bytes.buffer_with_capacity(blen + 6 + flen + vlen)
+    out.write_word(count + 1, 2)
+    if blen > 2:
+        out.write_range(buf, 2, blen - 2)
+    out.write_word(flen, 2)
+    if flen > 0:
+        out.write_range(fbuf, fs, flen)
+    out.write_word(vlen, 4)
+    if vlen > 0:
+        out.write_range(vbuf, vs, vlen)
+    return (out.take_bytes(), 1)
+
+# Remove `field` from packed hash `buf`. Returns `(new_buf, removed)`.
+# When the last field is removed, `new_buf` is empty (`bytes.empty()`).
+pub fn packed_del(buf: Bytes, field: Bytes) -> (Bytes, Bool):
+    blen := buf.len()
+    if blen < 2:
+        return (buf, false)
+    (es, ee) := packed_find_entry(buf, field, 0, field.len())
+    if es < 0:
+        return (buf, false)
+    count := bytes.read_word(buf, 0, 2)
+    if count <= 1:
+        return (bytes.empty(), true)
+    new_len := blen - (ee - es)
+    out := bytes.buffer_with_capacity(new_len)
+    out.write_word(count - 1, 2)
+    if es > 2:
+        out.write_range(buf, 2, es - 2)
+    if ee < blen:
+        out.write_range(buf, ee, blen - ee)
+    return (out.take_bytes(), true)
+
+# Return all field names from packed hash `buf`.
+pub fn packed_keys(buf: Bytes) -> List[Bytes]:
+    mut out: List[Bytes] := []
+    blen := buf.len()
+    if blen < 2:
+        return out
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 2 > blen:
+            break
+        flen := bytes.read_word(buf, pos, 2)
+        f_start := pos + 2
+        vlen_off := f_start + flen
+        if vlen_off + 4 > blen:
+            break
+        vlen := bytes.read_word(buf, vlen_off, 4)
+        v_end := vlen_off + 4 + vlen
+        if v_end > blen:
+            break
+        out.push(buf.slice(f_start, vlen_off))
+        pos = v_end
+    return out
+
+# Return all field values from packed hash `buf`.
+pub fn packed_vals(buf: Bytes) -> List[Bytes]:
+    mut out: List[Bytes] := []
+    blen := buf.len()
+    if blen < 2:
+        return out
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 2 > blen:
+            break
+        flen := bytes.read_word(buf, pos, 2)
+        vlen_off := pos + 2 + flen
+        if vlen_off + 4 > blen:
+            break
+        vlen := bytes.read_word(buf, vlen_off, 4)
+        v_start := vlen_off + 4
+        v_end := v_start + vlen
+        if v_end > blen:
+            break
+        out.push(buf.slice(v_start, v_end))
+        pos = v_end
+    return out
+
+# Return interleaved `[field, val, ...]` pairs from packed hash `buf`.
+pub fn packed_pairs(buf: Bytes) -> List[Bytes]:
+    mut out: List[Bytes] := []
+    blen := buf.len()
+    if blen < 2:
+        return out
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 2 > blen:
+            break
+        flen := bytes.read_word(buf, pos, 2)
+        f_start := pos + 2
+        vlen_off := f_start + flen
+        if vlen_off + 4 > blen:
+            break
+        vlen := bytes.read_word(buf, vlen_off, 4)
+        v_start := vlen_off + 4
+        v_end := v_start + vlen
+        if v_end > blen:
+            break
+        out.push(buf.slice(f_start, vlen_off))
+        out.push(buf.slice(v_start, v_end))
+        pos = v_end
+    return out
+
+# Cursor-based HSCAN over a compact packed hash.
+pub fn packed_scan(buf: Bytes, cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+    pairs := packed_pairs(buf)
+    n := pairs.len() / 2
+    if n == 0:
+        return (0, [])
+    target := if count <= 0: 10 else: count
+    mut pos := if cursor <= 0 or cursor > n: n else: cursor
+    mut out: List[Bytes] := []
+    mut matched := 0
+    while pos > 0 and matched < target:
+        pos -= 1
+        k := pairs[pos * 2]
+        mut ok := true
+        if let pat = pattern:
+            ok = glob.glob_match(pat, k)
+        if ok:
+            out.push(k)
+            out.push(pairs[pos * 2 + 1])
+            matched += 1
+    return (pos, out)
+
+# Random field sampling over a compact packed hash.
+pub fn packed_rand_fields(buf: Bytes, count: Int) -> List[Bytes]:
+    keys := packed_keys(buf)
+    return sample_list(keys, count)
+
+# Promote a compact packed hash buffer into a full `HashValue`.
+pub fn packed_to_hash(buf: Bytes) -> HashValue:
+    h := new_hash()
+    blen := buf.len()
+    if blen < 2:
+        return h
+    count := bytes.read_word(buf, 0, 2)
+    mut pos := 2
+    for _ in 0..count:
+        if pos + 2 > blen:
+            break
+        flen := bytes.read_word(buf, pos, 2)
+        f_start := pos + 2
+        vlen_off := f_start + flen
+        if vlen_off + 4 > blen:
+            break
+        vlen := bytes.read_word(buf, vlen_off, 4)
+        v_start := vlen_off + 4
+        v_end := v_start + vlen
+        if v_end > blen:
+            break
+        h.set(buf.slice(f_start, vlen_off), buf.slice(v_start, v_end))
+        pos = v_end
+    return h
+
+fn sample_list(keys: List[Bytes], count: Int) -> List[Bytes]:
+    n := keys.len()
+    if n == 0 or count == 0:
+        return []
+    mut out: List[Bytes] := []
+    if count < 0:
+        reps := 0 - count
+        for _ in 0..reps:
+            out.push(keys[rand.int(0, n - 1)])
+        return out
+    want := min(count, n)
+    if want == n:
+        return keys.copy()
+    mut picked: Set[Int] := {}
+    while out.len() < want:
+        idx := rand.int(0, n - 1)
+        if not picked.contains(idx):
+            picked.add(idx)
+            out.push(keys[idx])
+    return out
+
+# Promoted Redis Hash data structure backed by a single `Map[Bytes, Bytes]`.
+pub struct HashValue:
+    fields: Map[Bytes, Bytes]
+    mut payload_bytes: Int
+
+# Create a new empty promoted `HashValue`.
+pub fn new_hash() -> HashValue:
+    return HashValue(fields: {}, payload_bytes: 0)
+
+impl HashValue:
+    # Number of fields in the hash.
+    pub fn len() -> Int:
+        return self.fields.len()
+
+    # True when the hash has zero fields.
+    pub fn is_empty() -> Bool:
+        return self.fields.len() == 0
+
+    # Estimated total memory usage in bytes.
+    pub fn memory_usage() -> Int:
+        return HASH_BASE_OVERHEAD + self.payload_bytes + self.fields.len() * HASH_FIELD_OVERHEAD
+
+    # Set `field` to `val`. Returns `true` if `field` was newly added, `false` if updated.
+    pub fn set(field: Bytes, val: Bytes) -> Bool:
+        if let old = self.fields.replace(field, val):
+            self.payload_bytes = self.payload_bytes - old.len() + val.len()
+            return false
+        self.payload_bytes += field.len() + val.len()
+        return true
+
+    # Set `field` only if absent (`HSETNX`). Returns true if added.
+    pub fn set_nx(field: Bytes, val: Bytes) -> Bool:
+        if self.fields.contains_key(field):
+            return false
+        return self.set(field, val)
+
+    # Retrieve the value stored at `field`, or `none`.
+    pub fn get(field: Bytes) -> Bytes?:
+        return self.fields.get(field)
+
+    # Zero-slice lookup for `fbuf[fs..fe]`, returning the stored value or `none`.
+    pub fn get_range(fbuf: Bytes, fs: Int, fe: Int) -> Bytes?:
+        return self.fields.get(fbuf.slice(fs, fe))
+
+    # Return true if `field` exists in the hash.
+    pub fn exists(field: Bytes) -> Bool:
+        return self.fields.contains_key(field)
+
+    # Remove `field`. Returns true if it existed.
+    pub fn remove(field: Bytes) -> Bool:
+        if let old = self.fields.pop(field):
+            self.payload_bytes -= field.len() + old.len()
+            return true
+        return false
+
+    # Increment integer field by `delta` with overflow checking.
+    pub fn incr_by(field: Bytes, delta: Int) -> Int!:
+        mut cur := 0
+        if let raw = self.fields.get(field):
+            cur = resp.parse_i64_bytes(raw, 0, raw.len()) catch:
+                fail "ERR hash value is not an integer"
+        if delta > 0 and cur > 9223372036854775807 - delta:
+            fail "ERR increment or decrement would overflow"
+        if delta < 0 and cur < (-9223372036854775807 - 1) - delta:
+            fail "ERR increment or decrement would overflow"
+        next_val := cur + delta
+        self.set(field, bytes.from_string_utf8(next_val.to_string()))
+        return next_val
+
+    # Increment floating-point field by `delta`, rejecting NaN/Infinity.
+    pub fn incr_by_float(field: Bytes, delta: Float) -> String!:
+        mut cur := 0.0
+        if let raw = self.fields.get(field):
+            text := bytes.to_string_utf8(raw) catch:
+                fail "ERR hash value is not a float"
+            cur = parse_float(text.trim()) catch:
+                fail "ERR hash value is not a float"
+            if not is_finite(cur):
+                fail "ERR hash value is not a float"
+        next_val := cur + delta
+        if not is_finite(next_val):
+            fail "ERR increment would produce NaN or Infinity"
+        formatted := format_float(next_val)
+        self.set(field, bytes.from_string_utf8(formatted))
+        return formatted
+
+    # Return all field names.
+    pub fn all_keys() -> List[Bytes]:
+        return self.fields.keys()
+
+    # Return all field values.
+    pub fn all_vals() -> List[Bytes]:
+        mut out: List[Bytes] := []
+        for _, v in self.fields:
+            out.push(v)
+        return out
+
+    # Return interleaved `[field, value, ...]` pairs.
+    pub fn all_pairs() -> List[Bytes]:
+        mut out: List[Bytes] := []
+        for k, v in self.fields:
+            out.push(k)
+            out.push(v)
+        return out
+
+    # Cursor-based HSCAN returning `(next_cursor, [field, val, ...])` via O(count) Swiss-table scan.
+    pub fn scan(cursor: Int, count: Int, pattern: Bytes?) -> (Int, List[Bytes]):
+        target := if count <= 0: 10 else: count
+        mut cur := if cursor < 0: 0 else: cursor
+        mut out: List[Bytes] := []
+        mut matched := 0
+        while matched < target:
+            (next_cur, batch) := self.fields.scan(cur, target - matched)
+            for pair in batch:
+                (k, v) := pair
+                mut ok := true
+                if let pat = pattern:
+                    ok = glob.glob_match(pat, k)
+                if ok:
+                    out.push(k)
+                    out.push(v)
+                    matched += 1
+            cur = next_cur
+            if cur == 0 or batch.is_empty():
+                break
+        return (cur, out)
+
+    # Return random fields (count > 0 distinct, count < 0 with replacement) via O(count) Swiss-table sampling.
+    pub fn rand_fields(count: Int) -> List[Bytes]:
+        if self.fields.is_empty() or count == 0:
+            return []
+        if count == 1:
+            if let k = self.fields.random_key():
+                return [k]
+            return []
+        if count > 0:
+            return self.fields.sample_keys(count)
+        reps := 0 - count
+        mut out: List[Bytes] := []
+        for _ in 0..reps:
+            if let k = self.fields.random_key():
+                out.push(k)
+        return out
+
+    # Deep-copy this hash (for COPY command).
+    pub fn clone() -> HashValue:
+        copy := new_hash()
+        for k, v in self.fields:
+            copy.set(k, v)
+        return copy
+
+test "packed hash supports upsert, overwrite, delete, scan, rand, and promotion":
+    f1 := bytes.from_string_utf8("f1")
+    v1 := bytes.from_string_utf8("val1")
+    f2 := bytes.from_string_utf8("f2")
+    v2 := bytes.from_string_utf8("value-two")
+    mut p := packed_new_one(f1, 0, f1.len(), v1, 0, v1.len())
+    assert_eq(packed_len(p), 1)
+    assert(bytes.eq(packed_get(p, f1).value(), v1))
+    (p2, st2) := packed_set_range(p, f2, 0, f2.len(), v2, 0, v2.len())
+    assert_eq(st2, 1)
+    p = p2
+    assert_eq(packed_len(p), 2)
+    v1b := bytes.from_string_utf8("updated")
+    (p3, st3) := packed_set_range(p, f1, 0, f1.len(), v1b, 0, v1b.len())
+    assert_eq(st3, 0)
+    p = p3
+    assert(bytes.eq(packed_get(p, f1).value(), v1b))
+    assert(bytes.eq(packed_get(p, f2).value(), v2))
+    (cur, pairs) := packed_scan(p, 0, 10, none)
+    assert_eq(cur, 0)
+    assert_eq(pairs.len(), 4)
+    assert_eq(packed_rand_fields(p, 2).len(), 2)
+    promoted := packed_to_hash(p)
+    assert_eq(promoted.len(), 2)
+    assert(bytes.eq(promoted.get(f1).value(), v1b))
+    (p4, del1) := packed_del(p, f1)
+    assert(del1)
+    assert_eq(packed_len(p4), 1)
+    assert(packed_get(p4, f1) == none)
+    (p5, del2) := packed_del(p4, f2)
+    assert(del2)
+    assert(p5.is_empty())
+
+test "hash supports set, get, del, incr, incr_float, scan, and rand_fields":
+    h := new_hash()
+    f1 := bytes.from_string_utf8("name")
+    f2 := bytes.from_string_utf8("score")
+    assert(h.set(f1, bytes.from_string_utf8("ada")))
+    assert(not h.set(f1, bytes.from_string_utf8("grace")))
+    assert(bytes.eq(h.get(f1).value(), bytes.from_string_utf8("grace")))
+    assert_eq(h.incr_by(f2, 10)!, 10)
+    assert_eq(h.incr_by_float(f2, 0.5)!, "10.5")
+    (cur, pairs) := h.scan(0, 10, none)
+    assert_eq(cur, 0)
+    assert_eq(pairs.len(), 4)
+    assert_eq(h.rand_fields(2).len(), 2)
+    assert(h.remove(f1))
+    assert_eq(h.len(), 1)

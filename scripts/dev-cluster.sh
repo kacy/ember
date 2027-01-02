@@ -10,8 +10,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SERVER="${REPO_ROOT}/target/release/ember-server"
-CLI="${REPO_ROOT}/target/release/ember-cli"
+SERVER="${REPO_ROOT}/bin/ember-server"
+CLI="${REPO_ROOT}/bin/ember-cli"
 
 DATA_DIR="${EMBER_DATA_DIR:-${REPO_ROOT}/data/cluster}"
 BASE_PORT="${EMBER_BASE_PORT:-6379}"
@@ -24,9 +24,7 @@ die() { echo "error: $*" >&2; exit 1; }
 ensure_binaries() {
     if [[ ! -x "$SERVER" || ! -x "$CLI" ]]; then
         echo "building release binaries..."
-        cargo build --release -p ember-server -p emberkv-cli \
-            --manifest-path "${REPO_ROOT}/Cargo.toml" \
-            || die "build failed"
+        make -C "${REPO_ROOT}" release || die "build failed"
     fi
 }
 

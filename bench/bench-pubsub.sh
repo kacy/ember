@@ -22,7 +22,7 @@ set -euo pipefail
 
 EMBER_PORT="${EMBER_PORT:-6379}"
 MESSAGES="${BENCH_MESSAGES:-10000}"
-EMBER_BIN="${EMBER_BIN:-./target/release/ember-server}"
+EMBER_BIN="${EMBER_BIN:-./bin/ember-server}"
 RESULTS_DIR="bench/results"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 BENCH_SCRIPT="bench/bench-pubsub.py"
@@ -52,7 +52,7 @@ trap cleanup EXIT
 
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN" >&2
-    echo "run: cargo build --release -p ember-server --features jemalloc" >&2
+    echo "run: make release" >&2
     exit 1
 fi
 

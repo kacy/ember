@@ -35,14 +35,14 @@ if ! protoc --version 2>/dev/null | grep -q "29"; then
 fi
 
 echo ""
-echo "=== installing rust ==="
+echo "=== installing pith ==="
 
-if command -v rustup &> /dev/null; then
-    echo "rust already installed"
-    rustup update stable
+if command -v pith &> /dev/null; then
+    echo "pith already installed"
+    pith version
 else
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-    source ~/.cargo/env
+    curl -fsSL https://pithlang.org/install.sh | sh
+    export PATH="$HOME/.pith/bin:$PATH"
 fi
 
 echo ""
@@ -114,27 +114,12 @@ fi
 echo ""
 echo "=== building ember ==="
 
-# detect available features
-FEATURES="jemalloc"
-if grep -q 'vector' crates/ember-server/Cargo.toml 2>/dev/null; then
-    FEATURES="$FEATURES,vector"
-fi
-if grep -q 'grpc' crates/ember-server/Cargo.toml 2>/dev/null; then
-    FEATURES="$FEATURES,grpc"
-fi
-if grep -q 'protobuf' crates/ember-server/Cargo.toml 2>/dev/null; then
-    FEATURES="$FEATURES,protobuf"
-fi
-if grep -q 'encryption' crates/ember-server/Cargo.toml 2>/dev/null; then
-    FEATURES="$FEATURES,encryption"
-fi
-echo "building with features: $FEATURES"
-cargo build --release -p ember-server --features "$FEATURES"
+make release
 
 echo ""
 echo "=== verifying ==="
 
-./target/release/ember-server --help | head -5
+./bin/ember-server --help | head -5
 redis-server --version
 redis-benchmark --version
 memtier_benchmark --version 2>/dev/null || echo "memtier_benchmark: not found"

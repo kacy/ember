@@ -1,0 +1,821 @@
+# Per-user Access Control List (ACL) and authentication (`AUTH`, `ACL *`).
+#
+# Redis-compatible ACL rules and authentication:
+# - SHA-256 hashed passwords compared in constant time via `std.crypto.subtle.equal`.
+# - Ordered command rules (`+cmd`, `-cmd`, `+@cat`, `-@cat`, `allcommands`, `nocommands`).
+# - Glob key patterns (`~pattern`, `allkeys`, `resetkeys`) and Pub/Sub channel patterns
+#   (`&pattern`, `allchannels`, `resetchannels`).
+# - Atomic credential epoch counter so full-access connections skip locking the ACL
+#   table on the hot path with a single integer compare.
+# - Bounded 128-entry `ACL LOG` ring buffer coalescing repeated security denials.
+
+import glob as glob
+import std.bytes as bytes
+import std.crypto.subtle as subtle
+import std.fs as fs
+import std.hash as hash
+import std.os.path as path
+import std.time as time
+
+# Command category bitmask flags (18 categories).
+pub CAT_ADMIN := 1
+pub CAT_CLUSTER := 2
+pub CAT_CONNECTION := 4
+pub CAT_DANGEROUS := 8
+pub CAT_FAST := 16
+pub CAT_HASH := 32
+pub CAT_HYPERLOGLOG := 64
+pub CAT_KEYSPACE := 128
+pub CAT_LIST := 256
+pub CAT_PUBSUB := 512
+pub CAT_READ := 1024
+pub CAT_SERVER := 2048
+pub CAT_SET := 4096
+pub CAT_SLOW := 8192
+pub CAT_SORTEDSET := 16384
+pub CAT_STRING := 32768
+pub CAT_TRANSACTION := 65536
+pub CAT_WRITE := 131072
+
+# Union of all 18 command categories.
+pub ALL_CATEGORIES := 262143
+
+# Maximum entries kept in `ACL LOG`.
+ACL_LOG_MAX_ENTRIES := 128
+
+# Maximum byte length of strings stored in `ACL LOG` entries.
+ACL_LOG_MAX_FIELD_LEN := 256
+
+# Resolve a case-insensitive category name to its bitmask, or `0` if unknown.
+pub fn category_from_name(name: String) -> Int:
+    low := name.to_lower()
+    if low == "admin":
+        return CAT_ADMIN
+    if low == "cluster":
+        return CAT_CLUSTER
+    if low == "connection":
+        return CAT_CONNECTION
+    if low == "dangerous":
+        return CAT_DANGEROUS
+    if low == "fast":
+        return CAT_FAST
+    if low == "hash":
+        return CAT_HASH
+    if low == "hyperloglog":
+        return CAT_HYPERLOGLOG
+    if low == "keyspace":
+        return CAT_KEYSPACE
+    if low == "list":
+        return CAT_LIST
+    if low == "pubsub":
+        return CAT_PUBSUB
+    if low == "read":
+        return CAT_READ
+    if low == "server":
+        return CAT_SERVER
+    if low == "set":
+        return CAT_SET
+    if low == "slow":
+        return CAT_SLOW
+    if low == "sortedset":
+        return CAT_SORTEDSET
+    if low == "string":
+        return CAT_STRING
+    if low == "transaction":
+        return CAT_TRANSACTION
+    if low == "write":
+        return CAT_WRITE
+    return 0
+
+# Return all 18 sorted ACL category names (for `ACL CAT`).
+pub fn all_category_names() -> List[String]:
+    return [
+        "admin", "cluster", "connection", "dangerous", "fast", "hash",
+        "hyperloglog", "keyspace", "list", "pubsub", "read", "server",
+        "set", "slow", "sortedset", "string", "transaction", "write"
+    ]
+
+enum CommandRule:
+    Category(Int, Bool)
+    Exact(String, Bool)
+
+struct AclUser:
+    mut enabled: Bool
+    mut nopass: Bool
+    mut password_hashes: List[String]
+    mut allcommands: Bool
+    mut allkeys: Bool
+    mut allchannels: Bool
+    mut rules: List[CommandRule]
+    mut key_patterns: List[Bytes]
+    mut channel_patterns: List[Bytes]
+    mut credential_epoch: Int
+
+# One security audit entry returned by `ACL LOG`.
+pub struct AclLogEntry:
+    pub mut count: Int
+    pub reason: String
+    pub context: String
+    pub object: String
+    pub username: String
+    pub mut last_seen_ms: Int
+    pub mut client_info: String
+
+# Thread-safe ACL user registry and audit log.
+pub struct AclStore:
+    # Monotonic version bumped on every credential/rule change for O(1) session caching.
+    pub frozen global_epoch: AtomicInt
+    frozen default_nopass: AtomicInt
+    guard mu:
+        users: Map[String, AclUser]
+        log_entries: List[AclLogEntry]
+        mut acl_file: String
+
+fn empty_user(epoch: Int) -> AclUser:
+    return AclUser(
+        enabled: false,
+        nopass: false,
+        password_hashes: [],
+        allcommands: false,
+        allkeys: false,
+        allchannels: false,
+        rules: [],
+        key_patterns: [],
+        channel_patterns: [],
+        credential_epoch: epoch
+    )
+
+fn default_user(requirepass: String, epoch: Int) -> AclUser:
+    mut hashes: List[String] := []
+    mut nopass := true
+    if not requirepass.is_empty():
+        hashes.push(hash.sha256_string(requirepass))
+        nopass = false
+    return AclUser(
+        enabled: true,
+        nopass: nopass,
+        password_hashes: hashes,
+        allcommands: true,
+        allkeys: true,
+        allchannels: true,
+        rules: [CommandRule.Category(ALL_CATEGORIES, true)],
+        key_patterns: [],
+        channel_patterns: [],
+        credential_epoch: epoch
+    )
+
+fn truncate_str(s: String, max_len: Int) -> String:
+    if s.len() <= max_len:
+        return s
+    return s.substring(0, max_len)
+
+fn is_valid_sha256_hex(hex: String) -> Bool:
+    if hex.len() != 64:
+        return false
+    raw := bytes.from_string_utf8(hex)
+    for i in 0..64:
+        c := bytes.get(raw, i)
+        ok := (c >= 48 and c <= 57) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+        if not ok:
+            return false
+    return true
+
+fn has_bad_chars(s: String) -> Bool:
+    raw := bytes.from_string_utf8(s)
+    for i in 0..raw.len():
+        c := bytes.get(raw, i)
+        if c <= 32 or c == 127:
+            return true
+    return false
+
+fn hash_matches_any(hashes: List[String], candidate_hex: String) -> Bool:
+    cand_b := bytes.from_string_utf8(candidate_hex)
+    mut matched := false
+    for h in hashes:
+        if subtle.equal(bytes.from_string_utf8(h), cand_b):
+            matched = true
+    return matched
+
+fn add_hash(user: AclUser, hex_lower: String):
+    for h in user.password_hashes:
+        if h == hex_lower:
+            return
+    user.password_hashes.push(hex_lower)
+    user.nopass = false
+
+fn remove_hash(user: AclUser, hex_lower: String):
+    for h, i in user.password_hashes:
+        if h == hex_lower:
+            user.password_hashes.remove(i)
+            return
+
+fn user_may_run(user: AclUser, cmd_name: String, cmd_cats: Int) -> Bool:
+    if user.allcommands:
+        return true
+    mut allowed := false
+    for rule in user.rules:
+        match rule:
+            CommandRule.Category(flags, allow) =>
+                if bit_and(cmd_cats, flags) != 0 or flags == ALL_CATEGORIES:
+                    allowed = allow
+            CommandRule.Exact(name, allow) =>
+                if name == cmd_name:
+                    allowed = allow
+    return allowed
+
+fn recompute_allcommands(user: AclUser):
+    if user.rules.is_empty():
+        user.allcommands = false
+        return
+    last := user.rules[user.rules.len() - 1]
+    match last:
+        CommandRule.Category(flags, allow) =>
+            user.allcommands = allow and flags == ALL_CATEGORIES
+        _ =>
+            user.allcommands = false
+
+fn apply_rule_to_user(user: AclUser, rule: String, new_epoch: Int) -> Bool!:
+    if rule == "on":
+        user.enabled = true
+        user.credential_epoch = new_epoch
+        return true
+    if rule == "off":
+        user.enabled = false
+        user.credential_epoch = new_epoch
+        return true
+    if rule == "nopass":
+        user.nopass = true
+        user.password_hashes.clear()
+        user.credential_epoch = new_epoch
+        return true
+    if rule == "resetpass":
+        user.nopass = false
+        user.password_hashes.clear()
+        user.credential_epoch = new_epoch
+        return true
+    if rule == "allcommands" or rule == "+@all":
+        user.rules.push(CommandRule.Category(ALL_CATEGORIES, true))
+        user.allcommands = true
+        return true
+    if rule == "nocommands" or rule == "-@all":
+        user.rules.push(CommandRule.Category(ALL_CATEGORIES, false))
+        user.allcommands = false
+        return true
+    if rule == "allkeys" or rule == "~*":
+        user.allkeys = true
+        user.key_patterns.clear()
+        return true
+    if rule == "resetkeys":
+        user.allkeys = false
+        user.key_patterns.clear()
+        return true
+    if rule == "allchannels" or rule == "&*":
+        user.allchannels = true
+        user.channel_patterns.clear()
+        return true
+    if rule == "resetchannels":
+        user.allchannels = false
+        user.channel_patterns.clear()
+        return true
+    if rule == "reset":
+        user.enabled = false
+        user.nopass = false
+        user.password_hashes.clear()
+        user.allcommands = false
+        user.allkeys = false
+        user.allchannels = false
+        user.rules.clear()
+        user.key_patterns.clear()
+        user.channel_patterns.clear()
+        user.credential_epoch = new_epoch
+        return true
+
+    if let pw = rule.strip_prefix(">"):
+        if pw.is_empty():
+            fail "ERR empty password is not allowed"
+        add_hash(user, hash.sha256_string(pw))
+        user.credential_epoch = new_epoch
+        return true
+    if let pw = rule.strip_prefix("<"):
+        remove_hash(user, hash.sha256_string(pw))
+        user.credential_epoch = new_epoch
+        return true
+    if let hex = rule.strip_prefix("#"):
+        if not is_valid_sha256_hex(hex):
+            fail "ERR invalid password hash '{hex}'"
+        add_hash(user, hex.to_lower())
+        user.credential_epoch = new_epoch
+        return true
+    if let hex = rule.strip_prefix("!"):
+        if not is_valid_sha256_hex(hex):
+            fail "ERR invalid password hash '{hex}'"
+        remove_hash(user, hex.to_lower())
+        user.credential_epoch = new_epoch
+        return true
+    if let target = rule.strip_prefix("+"):
+        if let cat_name = target.strip_prefix("@"):
+            if cat_name.to_lower() == "all":
+                user.rules.push(CommandRule.Category(ALL_CATEGORIES, true))
+                user.allcommands = true
+                return true
+            flag := category_from_name(cat_name)
+            if flag == 0:
+                fail "ERR unknown ACL category '{cat_name}'"
+            user.rules.push(CommandRule.Category(flag, true))
+            recompute_allcommands(user)
+            return true
+        if target.is_empty():
+            fail "ERR empty command name in ACL rule"
+        user.rules.push(CommandRule.Exact(target.to_lower(), true))
+        recompute_allcommands(user)
+        return true
+    if let target = rule.strip_prefix("-"):
+        if let cat_name = target.strip_prefix("@"):
+            if cat_name.to_lower() == "all":
+                user.rules.push(CommandRule.Category(ALL_CATEGORIES, false))
+                user.allcommands = false
+                return true
+            flag := category_from_name(cat_name)
+            if flag == 0:
+                fail "ERR unknown ACL category '{cat_name}'"
+            user.rules.push(CommandRule.Category(flag, false))
+            user.allcommands = false
+            return true
+        if target.is_empty():
+            fail "ERR empty command name in ACL rule"
+        user.rules.push(CommandRule.Exact(target.to_lower(), false))
+        user.allcommands = false
+        return true
+    if let pat = rule.strip_prefix("~"):
+        if pat.is_empty() or has_bad_chars(pat):
+            fail "ERR invalid key pattern '{pat}'"
+        if not user.allkeys:
+            pb := bytes.from_string_utf8(pat)
+            mut dup := false
+            for existing in user.key_patterns:
+                if bytes.eq(existing, pb):
+                    dup = true
+                    break
+            if not dup:
+                user.key_patterns.push(pb)
+        return true
+    if let pat = rule.strip_prefix("&"):
+        if pat.is_empty() or has_bad_chars(pat):
+            fail "ERR invalid channel pattern '{pat}'"
+        if not user.allchannels:
+            pb := bytes.from_string_utf8(pat)
+            mut dup := false
+            for existing in user.channel_patterns:
+                if bytes.eq(existing, pb):
+                    dup = true
+                    break
+            if not dup:
+                user.channel_patterns.push(pb)
+        return true
+    fail "ERR unrecognized ACL rule '{rule}'"
+
+fn format_user_line(name: String, user: AclUser) -> String:
+    mut parts: List[String] := ["user", name, if user.enabled: "on" else: "off"]
+    if user.nopass:
+        parts.push("nopass")
+    else:
+        for h in user.password_hashes:
+            parts.push("#{h}")
+    if user.allkeys:
+        parts.push("~*")
+    else:
+        for kp in user.key_patterns:
+            parts.push("~" + bytes.to_string_lossy(kp))
+    if user.allchannels:
+        parts.push("&*")
+    else:
+        for cp in user.channel_patterns:
+            parts.push("&" + bytes.to_string_lossy(cp))
+    if user.allcommands:
+        parts.push("+@all")
+    elif user.rules.is_empty():
+        parts.push("-@all")
+    else:
+        for rule in user.rules:
+            match rule:
+                CommandRule.Category(flags, allow) =>
+                    prefix := if allow: "+@" else: "-@"
+                    if flags == ALL_CATEGORIES:
+                        parts.push("{prefix}all")
+                    else:
+                        for cname in all_category_names():
+                            if bit_and(flags, category_from_name(cname)) != 0:
+                                parts.push("{prefix}{cname}")
+                CommandRule.Exact(cmd, allow) =>
+                    parts.push("{if allow: \"+\" else: \"-\"}{cmd}")
+    return parts.join(" ")
+
+fn clone_user(u: AclUser) -> AclUser:
+    return AclUser(
+        enabled: u.enabled,
+        nopass: u.nopass,
+        password_hashes: u.password_hashes.copy(),
+        allcommands: u.allcommands,
+        allkeys: u.allkeys,
+        allchannels: u.allchannels,
+        rules: u.rules.copy(),
+        key_patterns: u.key_patterns.copy(),
+        channel_patterns: u.channel_patterns.copy(),
+        credential_epoch: u.credential_epoch
+    )
+
+fn parse_acl_file_text(text: String, base_epoch: Int) -> Map[String, AclUser]!:
+    mut loaded: Map[String, AclUser] := {}
+    for raw_line in text.split("\n"):
+        line := raw_line.trim()
+        if line.is_empty() or line.starts_with("#"):
+            continue
+        tokens := line.split(" ")
+        if tokens.len() < 2 or tokens[0].to_lower() != "user":
+            fail "ERR invalid ACL file line: {line}"
+        uname := tokens[1]
+        if has_bad_chars(uname):
+            fail "ERR invalid ACL username '{uname}'"
+        user := if let ex = loaded.get(uname): ex else: empty_user(base_epoch)
+        mut i := 2
+        while i < tokens.len():
+            apply_rule_to_user(user, tokens[i], base_epoch)!
+            i += 1
+        loaded[uname] = user
+    return loaded
+
+# Create a new `AclStore` initialized with optional `requirepass` and `acl_file`.
+pub fn new_acl(requirepass: String, acl_file: String) -> AclStore!:
+    mut file_users: Map[String, AclUser] := {}
+    if not acl_file.is_empty():
+        if fs.exists(acl_file):
+            content := fs.read(acl_file) catch err:
+                fail "failed to read ACL file '{acl_file}': {err}"
+            file_users = parse_acl_file_text(content, 1)!
+    store := AclStore(
+        global_epoch: AtomicInt(1),
+        default_nopass: AtomicInt(1),
+        users: {},
+        log_entries: [],
+        acl_file: acl_file
+    )
+    mut def_nopass := false
+    locked store.mu:
+        store.users["default"] = default_user(requirepass, 1)
+        for uname, u in file_users:
+            store.users[uname] = clone_user(u)
+        if let d = store.users.get("default"):
+            def_nopass = d.enabled and d.nopass
+    store.default_nopass.store(if def_nopass: 1 else: 0)
+    return store
+
+# Result of checking whether a connection may execute a command.
+pub struct AclCheckResult:
+    pub allowed: Bool
+    pub fast_all_allowed: Bool
+    pub epoch: Int
+    pub error_msg: String
+    pub denial_reason: String
+    pub denial_object: String
+
+impl AclStore:
+    # True when the `default` user is enabled with `nopass` (no password required).
+    pub fn is_default_nopass() -> Bool:
+        return self.default_nopass.load() != 0
+
+    # Initial connection auth state: `(authenticated, fast_all_allowed, epoch)`.
+    pub fn initial_session() -> (Bool, Bool, Int):
+        ep := self.global_epoch.load()
+        locked self.mu:
+            if let def = self.users.get("default"):
+                if def.enabled and def.nopass:
+                    return (true, def.allcommands and def.allkeys and def.allchannels, ep)
+        return (false, false, ep)
+
+    # Authenticate `username` with `password` using constant-time SHA-256 checks.
+    # Returns `(ok, fast_all_allowed, epoch)`.
+    pub fn authenticate(username: String, password: String) -> (Bool, Bool, Int):
+        cand := hash.sha256_string(password)
+        ep := self.global_epoch.load()
+        locked self.mu:
+            if let user = self.users.get(username):
+                if not user.enabled:
+                    return (false, false, ep)
+                if user.nopass or hash_matches_any(user.password_hashes, cand):
+                    return (true, user.allcommands and user.allkeys and user.allchannels, ep)
+        return (false, false, ep)
+
+    # Check if `username` is allowed to run `cmd_name` (lowercase) with `cmd_cats`, `keys`, and `channels`.
+    pub fn check_permission(
+        username: String,
+        cmd_name: String,
+        cmd_cats: Int,
+        keys: List[Bytes],
+        channels: List[Bytes],
+        is_pattern_sub: Bool
+    ) -> AclCheckResult:
+        ep := self.global_epoch.load()
+        locked self.mu:
+            if let user = self.users.get(username):
+                if not user.enabled:
+                    return AclCheckResult(
+                        allowed: false,
+                        fast_all_allowed: false,
+                        epoch: ep,
+                        error_msg: "NOAUTH Authentication required.",
+                        denial_reason: "auth",
+                        denial_object: cmd_name
+                    )
+                fast_all := user.allcommands and user.allkeys and user.allchannels
+                if fast_all:
+                    return AclCheckResult(
+                        allowed: true,
+                        fast_all_allowed: true,
+                        epoch: ep,
+                        error_msg: "",
+                        denial_reason: "",
+                        denial_object: ""
+                    )
+                if not user_may_run(user, cmd_name, cmd_cats):
+                    return AclCheckResult(
+                        allowed: false,
+                        fast_all_allowed: false,
+                        epoch: ep,
+                        error_msg: "NOPERM this user has no permissions to run the '{cmd_name}' command",
+                        denial_reason: "command",
+                        denial_object: cmd_name
+                    )
+                if not user.allkeys:
+                    for key in keys:
+                        mut matched := false
+                        for pat in user.key_patterns:
+                            if glob.glob_match(pat, key):
+                                matched = true
+                                break
+                        if not matched:
+                            kstr := bytes.to_string_lossy(key)
+                            return AclCheckResult(
+                                allowed: false,
+                                fast_all_allowed: false,
+                                epoch: ep,
+                                error_msg: "NOPERM this user has no permissions to access the '{kstr}' key",
+                                denial_reason: "key",
+                                denial_object: kstr
+                            )
+                if not user.allchannels:
+                    for ch in channels:
+                        mut matched := false
+                        for pat in user.channel_patterns:
+                            if is_pattern_sub:
+                                if bytes.eq(pat, ch):
+                                    matched = true
+                                    break
+                            elif glob.glob_match(pat, ch):
+                                matched = true
+                                break
+                        if not matched:
+                            cstr := bytes.to_string_lossy(ch)
+                            return AclCheckResult(
+                                allowed: false,
+                                fast_all_allowed: false,
+                                epoch: ep,
+                                error_msg: "NOPERM this user has no permissions to access the '{cstr}' channel",
+                                denial_reason: "channel",
+                                denial_object: cstr
+                            )
+                return AclCheckResult(
+                    allowed: true,
+                    fast_all_allowed: false,
+                    epoch: ep,
+                    error_msg: "",
+                    denial_reason: "",
+                    denial_object: ""
+                )
+        return AclCheckResult(
+            allowed: false,
+            fast_all_allowed: false,
+            epoch: ep,
+            error_msg: "NOAUTH Authentication required.",
+            denial_reason: "auth",
+            denial_object: cmd_name
+        )
+
+    # Record a security denial in the bounded 128-entry `ACL LOG` ring buffer.
+    pub fn record_denial(
+        reason: String,
+        context: String,
+        object: String,
+        username: String,
+        client_info: String
+    ):
+        now := time.mono_millis()
+        obj := truncate_str(object, ACL_LOG_MAX_FIELD_LEN)
+        usr := truncate_str(username, ACL_LOG_MAX_FIELD_LEN)
+        cli := truncate_str(client_info, ACL_LOG_MAX_FIELD_LEN)
+        locked self.mu:
+            for e in self.log_entries:
+                if e.reason == reason and e.context == context and e.object == obj and e.username == usr:
+                    e.count += 1
+                    e.last_seen_ms = now
+                    e.client_info = cli
+                    return
+            if self.log_entries.len() >= ACL_LOG_MAX_ENTRIES:
+                self.log_entries.remove(0)
+            self.log_entries.push(
+                AclLogEntry(
+                    count: 1,
+                    reason: reason,
+                    context: context,
+                    object: obj,
+                    username: usr,
+                    last_seen_ms: now,
+                    client_info: cli
+                )
+            )
+
+    # Return newest-first `ACL LOG` entries (up to `count`, or all if `count <= 0`).
+    pub fn get_log(count: Int) -> List[AclLogEntry]:
+        mut out: List[AclLogEntry] := []
+        locked self.mu:
+            mut i := self.log_entries.len() - 1
+            while i >= 0:
+                if count > 0 and out.len() >= count:
+                    break
+                e := self.log_entries[i]
+                out.push(
+                    AclLogEntry(
+                        count: e.count,
+                        reason: e.reason,
+                        context: e.context,
+                        object: e.object,
+                        username: e.username,
+                        last_seen_ms: e.last_seen_ms,
+                        client_info: e.client_info
+                    )
+                )
+                i -= 1
+        return out
+
+    # Clear all `ACL LOG` entries (`ACL LOG RESET`).
+    pub fn reset_log():
+        locked self.mu:
+            self.log_entries.clear()
+
+    # Return sorted list of usernames (`ACL USERS`).
+    pub fn list_users() -> List[String]:
+        mut names: List[String] := []
+        locked self.mu:
+            names = self.users.keys()
+        return names.sort()
+
+    # Return Redis-format `user <name> ...` lines sorted by username (`ACL LIST`).
+    pub fn list_rules() -> List[String]:
+        mut lines: List[String] := []
+        locked self.mu:
+            for name in self.users.keys().sort():
+                if let u = self.users.get(name):
+                    lines.push(format_user_line(name, u))
+        return lines
+
+    # Return structured fields for `ACL GETUSER <name>`, or `none` if absent.
+    pub fn get_user_summary(name: String) -> (List[String], List[String], String, String, String)?:
+        locked self.mu:
+            if let u = self.users.get(name):
+                mut flags: List[String] := [if u.enabled: "on" else: "off"]
+                if u.nopass:
+                    flags.push("nopass")
+                if u.allkeys:
+                    flags.push("allkeys")
+                if u.allchannels:
+                    flags.push("allchannels")
+                if u.allcommands:
+                    flags.push("allcommands")
+                hashes := u.password_hashes.copy()
+                cmd_str := if u.allcommands: "+@all" else: "-@all"
+                key_str := if u.allkeys: "~*" else: ""
+                ch_str := if u.allchannels: "&*" else: ""
+                return (flags, hashes, cmd_str, key_str, ch_str)
+        return none
+
+    # Create or update user `username` with `rules` atomically (`ACL SETUSER`).
+    pub fn set_user(username: String, rules: List[String]) -> Bool!:
+        if username.is_empty() or has_bad_chars(username):
+            fail "ERR invalid ACL username"
+        new_ep := self.global_epoch.fetch_add(1) + 1
+        mut def_np := -1
+        mut err_msg := ""
+        locked self.mu:
+            staged := if let ex = self.users.get(username): clone_user(ex) else: empty_user(new_ep)
+            for r in rules:
+                res := apply_rule_to_user(staged, r, new_ep)
+                if res.is_err:
+                    err_msg = res.err
+                    break
+            if err_msg.is_empty():
+                self.users[username] = clone_user(staged)
+                if username == "default":
+                    def_np = if staged.enabled and staged.nopass: 1 else: 0
+        if not err_msg.is_empty():
+            fail err_msg
+        if def_np >= 0:
+            self.default_nopass.store(def_np)
+        return true
+
+    # Delete users in `usernames` (refusing `default`). Returns deleted count (`ACL DELUSER`).
+    pub fn del_users(usernames: List[String]) -> Int!:
+        for name in usernames:
+            if name == "default":
+                fail "ERR The 'default' user cannot be removed"
+        mut removed := 0
+        self.global_epoch.fetch_add(1)
+        locked self.mu:
+            for name in usernames:
+                if self.users.contains_key(name):
+                    self.users.remove(name)
+                    removed += 1
+        return removed
+
+    # Atomically persist all ACL users to the configured `--aclfile` (`ACL SAVE`).
+    pub fn save_to_file() -> Bool!:
+        mut target := ""
+        mut lines: List[String] := []
+        locked self.mu:
+            target = self.acl_file
+            for name in self.users.keys().sort():
+                if let u = self.users.get(name):
+                    lines.push(format_user_line(name, u))
+        if target.is_empty():
+            fail "ERR This Ember instance is not configured to use an ACL file"
+        payload := bytes.from_string_utf8(lines.join("\n") + "\n")
+        fs.write_bytes_atomic_mode(target, payload, 384)!
+        parent := path.dir(target)
+        if not parent.is_empty():
+            fs.sync_dir(parent) catch false
+        return true
+
+    # Reload ACL users from the configured `--aclfile` (`ACL LOAD`).
+    pub fn load_from_file() -> Bool!:
+        mut target := ""
+        locked self.mu:
+            target = self.acl_file
+        if target.is_empty():
+            fail "ERR This Ember instance is not configured to use an ACL file"
+        content := fs.read(target) catch err:
+            fail "ERR failed to read ACL file '{target}': {err}"
+        new_ep := self.global_epoch.fetch_add(1) + 1
+        loaded := parse_acl_file_text(content, new_ep)!
+        mut def_np := 0
+        locked self.mu:
+            mut keep_default: AclUser? := none
+            if not loaded.contains_key("default"):
+                if let old_def = self.users.get("default"):
+                    keep_default = clone_user(old_def)
+            self.users.clear()
+            for k, v in loaded:
+                self.users[k] = clone_user(v)
+            if let kd = keep_default:
+                self.users["default"] = kd
+            if let d = self.users.get("default"):
+                def_np = if d.enabled and d.nopass: 1 else: 0
+        self.default_nopass.store(def_np)
+        return true
+
+test "acl enforces passwords, command categories, key/channel globs, log, and save/load":
+    dir := fs.make_temp_dir("ember-acl-test-")!
+    defer fs.remove_tree(dir)
+    acl_path := "{dir}/users.acl"
+
+    store := new_acl("supersecret", acl_path)!
+    assert(not store.is_default_nopass())
+    (ok_bad, _, _) := store.authenticate("default", "wrong")
+    assert(not ok_bad)
+    (ok_good, fast_all, _) := store.authenticate("default", "supersecret")
+    assert(ok_good and fast_all)
+
+    store.set_user("reader", ["on", ">readpw", "+@read", "+@pubsub", "-@write", "~app:*", "&events.*"])!
+    (rok, rfast, _) := store.authenticate("reader", "readpw")
+    assert(rok and not rfast)
+
+    c1 := store.check_permission("reader", "get", CAT_READ + CAT_STRING, [bytes.from_string_utf8("app:1")], [], false)
+    assert(c1.allowed)
+    c2 := store.check_permission("reader", "set", CAT_WRITE + CAT_STRING, [bytes.from_string_utf8("app:1")], [], false)
+    assert(not c2.allowed and c2.denial_reason == "command")
+    c3 := store.check_permission("reader", "get", CAT_READ + CAT_STRING, [bytes.from_string_utf8("secret:1")], [], false)
+    assert(not c3.allowed and c3.denial_reason == "key")
+    c4 := store.check_permission("reader", "subscribe", CAT_PUBSUB, [], [bytes.from_string_utf8("events.login")], false)
+    assert(c4.allowed)
+    c5 := store.check_permission("reader", "subscribe", CAT_PUBSUB, [], [bytes.from_string_utf8("admin.audit")], false)
+    assert(not c5.allowed and c5.denial_reason == "channel")
+
+    store.record_denial("command", "toplevel", "set", "reader", "id=1")
+    store.record_denial("command", "toplevel", "set", "reader", "id=1")
+    log := store.get_log(10)
+    assert_eq(log.len(), 1)
+    assert_eq(log[0].count, 2)
+
+    store.save_to_file()!
+    reloaded := new_acl("", acl_path)!
+    (rok2, _, _) := reloaded.authenticate("reader", "readpw")
+    assert(rok2)
+    assert_eq(reloaded.del_users(["reader"])!, 1)
+    assert(reloaded.del_users(["default"]).is_err)

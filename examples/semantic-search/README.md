@@ -22,11 +22,11 @@ A repeated identical query reads straight from the string cache in microseconds,
 
 ## Running the example
 
-Build and start Ember with both `grpc` and `vector` enabled:
+Build and start Ember with the gRPC listener enabled (vector search and gRPC are built in by default):
 
 ```sh
-cargo build --release --features grpc,vector
-./target/release/ember-server
+make release
+./bin/ember-server --port 6379 --grpc-port 6380
 ```
 
 Then run the demo:

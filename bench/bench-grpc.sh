@@ -10,7 +10,7 @@
 #   bash bench/bench-grpc.sh --quick    # 10k requests instead of 100k
 #
 # requirements:
-#   - ember built with: cargo build --release -p ember-server --features jemalloc,grpc
+#   - ember built with: make release
 #   - python3 with redis and ember-py installed
 #
 # environment variables:
@@ -25,7 +25,7 @@ EMBER_PORT="${EMBER_PORT:-6379}"
 EMBER_GRPC_PORT="${EMBER_GRPC_PORT:-6380}"
 REQUESTS="${BENCH_REQUESTS:-100000}"
 VALUE_SIZE="${VALUE_SIZE:-64}"
-EMBER_BIN="${EMBER_BIN:-./target/release/ember-server}"
+EMBER_BIN="${EMBER_BIN:-./bin/ember-server}"
 RESULTS_DIR="bench/results"
 TIMESTAMP=$(date +%Y%m%d-%H%M%S)
 BENCH_SCRIPT="bench/bench-grpc.py"
@@ -55,7 +55,7 @@ trap cleanup EXIT
 
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN" >&2
-    echo "build with: cargo build --release -p ember-server --features jemalloc,grpc" >&2
+    echo "build with: make release" >&2
     exit 1
 fi
 

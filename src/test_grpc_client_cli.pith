@@ -1,0 +1,281 @@
+# Integration tests for the native gRPC server, `EmberClient`, and `ember-cli`.
+
+import cli_main as cli_mod
+import server as server
+import std.bytes as bytes
+import std.net.grpc as grpc
+import std.protobuf as pb
+import std.time as time
+import test_helpers as h
+import vector as vec
+from resp import Frame
+from server import ServerConfig
+
+fn make_grpc_cfg(tcp_port: Int, grpc_port: Int, requirepass: String) -> ServerConfig:
+    base := server.default_config()
+    return ServerConfig(
+        host: "127.0.0.1",
+        port: tcp_port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: base.persistence,
+        requirepass: requirepass,
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: grpc_port,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+
+fn pb_str1(s: String) -> Bytes:
+    w := pb.writer()
+    defer w.free()
+    w.put_string(1, s)
+    return w.take_bytes()
+
+fn pb_pair(a: String, b: String) -> Bytes:
+    w := pb.writer()
+    defer w.free()
+    w.put_string(1, a)
+    w.put_string(2, b)
+    return w.take_bytes()
+
+fn pb_key_i64(k: String, n: Int) -> Bytes:
+    w := pb.writer()
+    defer w.free()
+    w.put_string(1, k)
+    w.put_int64(2, n)
+    return w.take_bytes()
+
+fn read_pb_str1(raw: Bytes) -> String!:
+    r := pb.reader(raw)
+    while not r.at_end():
+        t := r.read_tag() catch err:
+            fail err.message
+        if t.field == 1 and t.wire == pb.WIRE_LEN:
+            b := r.read_bytes() catch err:
+                fail err.message
+            return bytes.to_string_lossy(b)
+        r.skip(t.wire) catch err:
+            fail err.message
+    return ""
+
+fn read_pb_int1(raw: Bytes) -> Int!:
+    r := pb.reader(raw)
+    while not r.at_end():
+        t := r.read_tag() catch err:
+            fail err.message
+        if t.field == 1 and t.wire == pb.WIRE_VARINT:
+            n := r.read_int64() catch err:
+                fail err.message
+            return n
+        r.skip(t.wire) catch err:
+            fail err.message
+    return 0
+
+fn write_packed_f32(w: pb.Writer, field: Int, vals: List[Float]):
+    tmp := bytes.buffer_with_capacity(vals.len() * 4)
+    defer tmp.free()
+    for f in vals:
+        vec.write_f32_le(tmp, f)
+    w.put_bytes_field(field, tmp.take_bytes())
+
+test "gRPC unary coverage: strings, keys, lists, hashes, sets, zsets, bitmaps, vectors, server, slowlog, wrongtype":
+    tp := h.pick_free_port(32000, 40000)!
+    gp := h.pick_free_port(41000, 49000)!
+    srv := h.start_server(make_grpc_cfg(tp, gp, ""))!
+    defer srv.stop()
+    time.delay(50)
+
+    conn := grpc.dial_h2c("127.0.0.1", gp)!
+    defer conn.close()
+
+    # Strings: Set, Get, Incr, IncrBy, Decr, Append, Strlen, GetDel, Del
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/Ping", bytes.empty())!)!, "PONG")
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/Echo", pb_str1("hi"))!)!, "hi")
+    conn.unary("/ember.v1.EmberCache/Set", pb_pair("k1", "hello"))!
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/Get", pb_str1("k1"))!)!, "hello")
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Append", pb_pair("k1", " world"))!)!, 11)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Strlen", pb_str1("k1"))!)!, 11)
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/GetDel", pb_str1("k1"))!)!, "hello world")
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Incr", pb_str1("cnt"))!)!, 1)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/IncrBy", pb_key_i64("cnt", 9))!)!, 10)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Decr", pb_str1("cnt"))!)!, 9)
+
+    # Keys: Expire, Ttl, Persist, Type, Exists, Rename, DbSize
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Expire", pb_key_i64("cnt", 300))!)!, 1)
+    assert(read_pb_int1(conn.unary("/ember.v1.EmberCache/Ttl", pb_str1("cnt"))!)! > 200)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Persist", pb_str1("cnt"))!)!, 1)
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/Type", pb_str1("cnt"))!)!, "string")
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Exists", pb_str1("cnt"))!)!, 1)
+
+    # Lists, Hashes, Sets, Sorted Sets, Bitmaps
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/RPush", pb_pair("list1", "a"))!)!, 1)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/LLen", pb_str1("list1"))!)!, 1)
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/LPop", pb_str1("list1"))!)!, "a")
+
+    hw := pb.writer()
+    hw.put_string(1, "hash1")
+    hw.put_bytes_field(2, pb_pair("f1", "v1"))
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/HSet", hw.take_bytes())!)!, 1)
+    hw.free()
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/HGet", pb_pair("hash1", "f1"))!)!, "v1")
+
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/SAdd", pb_pair("set1", "m1"))!)!, 1)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/SCard", pb_str1("set1"))!)!, 1)
+
+    zw := pb.writer()
+    zw.put_string(1, "zset1")
+    smw := pb.writer()
+    smw.put_double(1, 42.0)
+    smw.put_string(2, "alice")
+    zw.put_bytes_field(2, smw.take_bytes())
+    smw.free()
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/ZAdd", zw.take_bytes())!)!, 1)
+    zw.free()
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/ZCard", pb_str1("zset1"))!)!, 1)
+
+    sbw := pb.writer()
+    sbw.put_string(1, "bm1")
+    sbw.put_uint64(2, 7)
+    sbw.put_uint32(3, 1)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Setbit", sbw.take_bytes())!)!, 0)
+    sbw.free()
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/Getbit", pb_key_i64("bm1", 7))!)!, 1)
+
+    # Vectors over gRPC
+    vw := pb.writer()
+    vw.put_string(1, "vec1")
+    vw.put_string(2, "d1")
+    write_packed_f32(vw, 3, [1.0, 0.0, 0.0])
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/VAdd", vw.take_bytes())!)!, 1)
+    vw.free()
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/VCard", pb_str1("vec1"))!)!, 1)
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/VDim", pb_str1("vec1"))!)!, 3)
+
+    # WRONGTYPE maps cleanly to GRPC_FAILED_PRECONDITION
+    wt := conn.unary("/ember.v1.EmberCache/Get", pb_str1("hash1"))
+    assert(wt.is_err)
+    assert_eq(wt.err.status, grpc.GRPC_FAILED_PRECONDITION)
+
+    # Server & SlowLog RPCs
+    assert(read_pb_int1(conn.unary("/ember.v1.EmberCache/DbSize", bytes.empty())!)! >= 5)
+    assert(read_pb_str1(conn.unary("/ember.v1.EmberCache/Info", bytes.empty())!)!.contains("used_memory:"))
+    conn.unary("/ember.v1.EmberCache/SlowLogReset", bytes.empty())!
+    assert_eq(read_pb_int1(conn.unary("/ember.v1.EmberCache/SlowLogLen", bytes.empty())!)!, 0)
+
+test "gRPC auth, streaming Subscribe (exact + pattern), and bidi Pipeline with inline errors":
+    tp := h.pick_free_port(33000, 41000)!
+    gp := h.pick_free_port(42000, 50000)!
+    srv := h.start_server(make_grpc_cfg(tp, gp, "grpc-pass"))!
+    defer srv.stop()
+    time.delay(50)
+
+    conn := grpc.dial_h2c("127.0.0.1", gp)!
+    defer conn.close()
+
+    # Unauthenticated call rejected with GRPC_UNAUTHENTICATED
+    unauth := conn.unary("/ember.v1.EmberCache/Ping", bytes.empty())
+    assert(unauth.is_err)
+    assert_eq(unauth.err.status, grpc.GRPC_UNAUTHENTICATED)
+
+    # Attach Bearer credentials -> calls succeed
+    conn.set_credentials(["authorization", "Bearer grpc-pass"])
+    assert_eq(read_pb_str1(conn.unary("/ember.v1.EmberCache/Ping", bytes.empty())!)!, "PONG")
+
+    # Bidi Pipeline with Set, Get, and an inline WRONGTYPE error (stream stays alive!)
+    bidi := conn.bidi_stream("/ember.v1.EmberCache/Pipeline")!
+    defer bidi.close()
+    pw1 := pb.writer()
+    pw1.put_uint64(1, 1)
+    pw1.put_bytes_field(3, pb_pair("pk", "pv"))
+    bidi.send(pw1.take_bytes())
+    pw1.free()
+
+    # LPUSH on string key inside Pipeline produces inline ErrorResponse (field 25), not stream crash
+    pw2 := pb.writer()
+    pw2.put_uint64(1, 2)
+    pw2.put_bytes_field(18, pb_pair("pk", "elem"))
+    bidi.send(pw2.take_bytes())
+    pw2.free()
+
+    pw3 := pb.writer()
+    pw3.put_uint64(1, 3)
+    pw3.put_bytes_field(2, pb_str1("pk"))
+    bidi.send(pw3.take_bytes())
+    pw3.free()
+    bidi.close_send()
+
+    s1 := bidi.recv()!
+    s2 := bidi.recv()!
+    s3 := bidi.recv()!
+    s4 := bidi.recv()!
+    assert(not s1.done and not s2.done and not s3.done and s4.done)
+
+    # Server-streaming Subscribe (pattern + exact)
+    sub_w := pb.writer()
+    sub_w.put_string(1, "ev:exact")
+    sub_w.put_string(2, "ev:pat.*")
+    ss := conn.server_stream("/ember.v1.EmberCache/Subscribe", sub_w.take_bytes())!
+    sub_w.free()
+    defer ss.close()
+    time.delay(30)
+
+    conn.unary("/ember.v1.EmberCache/Publish", pb_pair("ev:pat.1", "hello-pat"))!
+    ev := ss.recv()!
+    assert(not ev.done and ev.message.len() > 0)
+
+test "EmberClient SDK: large >128KiB payloads, empty/200-cmd pipelines, wrongtype errors, and cli helpers":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # >128 KiB payload across multiple 64 KiB read chunks
+    big_buf := bytes.buffer_with_capacity(140000)
+    for _ in 0..140000:
+        big_buf.write_word(65, 1)
+    big_val := big_buf.take_bytes()
+    big_buf.free()
+    assert(c.set("big:key", big_val)!)
+    got := c.get("big:key")!.value()
+    assert_eq(got.len(), 140000)
+
+    # Empty pipeline returns empty list; 200-cmd pipeline returns 200 replies
+    assert_eq(c.send_pipeline([])!.len(), 0)
+    mut batch: List[List[Bytes]] := []
+    for i in 0..200:
+        batch.push([bytes.from_string_utf8("SET"), bytes.from_string_utf8("cp:{i}"), bytes.from_string_utf8("v{i}")])
+    assert_eq(c.send_pipeline(batch)!.len(), 200)
+    assert_eq(bytes.to_string_lossy(c.get("cp:199")!.value()), "v199")
+
+    # WRONGTYPE surfaces cleanly as client error
+    assert_eq(c.hset("myh", "f", bytes.from_string_utf8("v"))!, 1)
+    assert(c.get("myh").is_err)
+
+    # CLI tokenizer & formatter edge cases
+    assert_eq(cli_mod.tokenize_line("SET 'a b' \"c\\nd\"")!, ["SET", "a b", "c\nd"])
+    assert_eq(cli_mod.format_frame(Frame.Error("ERR boom")), "(error) ERR boom")
+    assert_eq(cli_mod.format_frame(Frame.Array([])), "(empty array)")

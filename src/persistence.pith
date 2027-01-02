@@ -1,0 +1,420 @@
+# Per-shard durability engine: two-pass recovery, atomic snapshots, and AOF compaction.
+#
+# Coordinates `shard-{id}.snap` (`ESNP` v6) and `shard-{id}.aof` (`EAOF` v6/v7):
+# - Startup recovery verifies snapshots, validates the AOF in a first pass (truncating
+#   any crash-torn tail cleanly before applying anything), and replays post-checkpoint
+#   mutations into each shard's `Keyspace`.
+# - Snapshots (`SAVE` / `BGSAVE`) write atomically via `.snap.tmp -> fsync -> rename`.
+# - AOF rewrites (`BGREWRITEAOF` / post-snapshot anchor / rekey) compact live state
+#   into `.aof.tmp -> fsync -> rename` under a fresh HKDF salt when encrypted.
+
+import crypto_store as crypto
+import keyspace as ks
+import persist_format as pf
+import std.bytes as bytes
+import std.fs as fs
+import std.os.path as path
+import zset as zs
+from crypto_store import EncryptionKey
+from keyspace import Keyspace
+from persist_format import AofRecord, FrameCodec, ReadFrameOutcome, SnapEntry, SnapValue
+from std.bytes import ByteBuffer
+from std.io import FileStream
+
+# Configurable AOF durability policy (`appendfsync`).
+pub enum FsyncPolicy:
+    Always
+    EverySec
+    No
+
+# Persistence configuration for the Ember engine.
+pub struct PersistenceConfig:
+    pub data_dir: String
+    pub append_only: Bool
+    pub fsync_policy: FsyncPolicy
+    pub encryption_key: EncryptionKey?
+    pub save_interval_secs: Int
+
+# Return a disabled persistence configuration (pure in-memory mode).
+pub fn disabled_config() -> PersistenceConfig:
+    return PersistenceConfig(
+        data_dir: "",
+        append_only: false,
+        fsync_policy: FsyncPolicy.EverySec,
+        encryption_key: none,
+        save_interval_secs: 0
+    )
+
+# Parse an `--appendfsync` value (`always`, `everysec`, `no`).
+pub fn parse_fsync_policy(raw: String) -> FsyncPolicy!:
+    norm := raw.trim().to_lower()
+    if norm == "always":
+        return FsyncPolicy.Always
+    if norm == "everysec":
+        return FsyncPolicy.EverySec
+    if norm == "no":
+        return FsyncPolicy.No
+    fail "invalid appendfsync policy '{raw}' (expected always, everysec, or no)"
+
+# Format `policy` for `INFO persistence`.
+pub fn fsync_policy_name(policy: FsyncPolicy) -> String:
+    return match policy:
+        FsyncPolicy.Always => "always"
+        FsyncPolicy.EverySec => "everysec"
+        FsyncPolicy.No => "no"
+
+# Path to shard `shard_id`'s AOF file inside `data_dir`.
+pub fn aof_path(data_dir: String, shard_id: Int) -> String:
+    return path.join(data_dir, "shard-{shard_id}.aof")
+
+# Path to shard `shard_id`'s snapshot file inside `data_dir`.
+pub fn snap_path(data_dir: String, shard_id: Int) -> String:
+    return path.join(data_dir, "shard-{shard_id}.snap")
+
+# Path to the exclusive advisory lock file (`data-dir/.lock`) that prevents two
+# server processes from opening the same persistence directory at once.
+pub fn lock_path(data_dir: String) -> String:
+    return path.join(data_dir, ".lock")
+
+# Summary returned by `recover_shard_into`.
+pub struct RecoveryResult:
+    pub loaded_snapshot: Bool
+    pub snapshot_id: Int
+    pub replayed_aof: Bool
+    pub replayed_records: Int
+    pub stale_aof: Bool
+    pub unanchored_aof: Bool
+    pub needs_fresh_aof: Bool
+    pub codec: FrameCodec
+
+fn is_all_zeros(data: Bytes) -> Bool:
+    for i in 0..data.len():
+        if bytes.get(data, i) != 0:
+            return false
+    return true
+
+fn truncate_torn_tail(file_path: String, valid_len: Int) -> Bool!:
+    cur_len := fs.size(file_path)!
+    if cur_len > valid_len:
+        stream := fs.open_read_write(file_path)!
+        defer stream.close()
+        stream.set_len(valid_len)!
+        stream.sync_all()!
+    return true
+
+# Decoded, verified snapshot entries and AOF records ready to apply to a `Keyspace`.
+pub struct PreparedRecovery:
+    pub snap_entries: List[SnapEntry]
+    pub records: List[AofRecord]
+    pub start: Int
+    pub stale: Bool
+    pub has_post_snap: Bool
+    pub result: RecoveryResult
+
+# Pass 1 (I/O + crypto + verification): read and validate shard `shard_id`'s snapshot
+# and AOF files without touching any `Keyspace` lock. Truncates any crash-torn tail.
+pub fn prepare_shard_recovery(
+    data_dir: String,
+    shard_id: Int,
+    key: EncryptionKey?
+) -> PreparedRecovery!:
+    journal := path.join(data_dir, pf.ROTATE_JOURNAL_FILE)
+    if fs.exists(journal):
+        fail "interrupted key rotation detected (found {journal})"
+
+    sp := snap_path(data_dir, shard_id)
+    ap := aof_path(data_dir, shard_id)
+
+    mut loaded_snapshot := false
+    mut snapshot_id := 0
+    mut snap_entries: List[SnapEntry] := []
+    if fs.exists(sp):
+        snap_bytes := fs.read_bytes(sp)!
+        decoded := pf.decode_snapshot_file(snap_bytes, shard_id, key)!
+        loaded_snapshot = true
+        snapshot_id = decoded.snapshot_id
+        snap_entries = decoded.entries
+
+    max_init_hdr := if key != none: pf.SHARD_BOUND_HEADER_LEN else: pf.HEADER_LEN
+    mut aof_present := fs.exists(ap)
+    mut aof_bytes := bytes.empty()
+    if aof_present:
+        aof_bytes = fs.read_bytes(ap)!
+        if aof_bytes.is_empty() or (aof_bytes.len() <= max_init_hdr and is_all_zeros(aof_bytes)):
+            aof_present = false
+
+    if not aof_present:
+        res := RecoveryResult(
+            loaded_snapshot: loaded_snapshot,
+            snapshot_id: snapshot_id,
+            replayed_aof: false,
+            replayed_records: 0,
+            stale_aof: false,
+            unanchored_aof: true,
+            needs_fresh_aof: true,
+            codec: pf.plain_codec()
+        )
+        return PreparedRecovery(
+            snap_entries: snap_entries,
+            records: [],
+            start: 0,
+            stale: false,
+            has_post_snap: false,
+            result: res
+        )
+
+    hdr := pf.parse_file_header(aof_bytes, pf.AOF_MAGIC, key, shard_id)!
+    codec := hdr.codec
+    mut pos := hdr.header_len
+    mut records: List[AofRecord] := []
+    mut start := 0
+    mut stale := false
+    mut anchored := false
+    mut last_non_ckpt := -1
+    mut index := 0
+    while true:
+        fr := pf.read_frame_at(aof_bytes, pos)!
+        match fr:
+            ReadFrameOutcome.Body(body, used) =>
+                plain := codec.open(body)!
+                rec := pf.decode_aof_record(plain)!
+                pos += used
+                match rec:
+                    AofRecord.Checkpoint(cid) =>
+                        if index == 0:
+                            anchored = true
+                        if loaded_snapshot and cid == snapshot_id:
+                            start = index + 1
+                            stale = false
+                        elif loaded_snapshot and index == 0:
+                            stale = true
+                    _ =>
+                        last_non_ckpt = index
+                records.push(rec)
+                index += 1
+            ReadFrameOutcome.End =>
+                break
+            ReadFrameOutcome.Torn =>
+                truncate_torn_tail(ap, pos)!
+                break
+
+    has_post_snap := (not stale) and last_non_ckpt >= start
+    mut replayed := 0
+    if not stale:
+        for rec, i in records:
+            if i >= start:
+                match rec:
+                    AofRecord.Checkpoint(_) =>
+                        replayed = replayed
+                    _ =>
+                        replayed += 1
+
+    needs_fresh := stale or (loaded_snapshot and not anchored)
+    res := RecoveryResult(
+        loaded_snapshot: loaded_snapshot,
+        snapshot_id: snapshot_id,
+        replayed_aof: replayed > 0,
+        replayed_records: replayed,
+        stale_aof: stale,
+        unanchored_aof: not anchored,
+        needs_fresh_aof: needs_fresh,
+        codec: codec
+    )
+    return PreparedRecovery(
+        snap_entries: snap_entries,
+        records: records,
+        start: start,
+        stale: stale,
+        has_post_snap: has_post_snap,
+        result: res
+    )
+
+# Pass 2 (pure in-memory, non-blocking): apply a `PreparedRecovery` into `store`.
+pub fn apply_prepared_recovery(prep: PreparedRecovery, store: Keyspace):
+    for e in prep.snap_entries:
+        store.restore_snap_entry(e, prep.has_post_snap)
+    if not prep.stale:
+        for rec, i in prep.records:
+            if i >= prep.start:
+                match rec:
+                    AofRecord.Checkpoint(_) =>
+                        continue
+                    _ =>
+                        store.apply_aof_record(rec)
+        if prep.has_post_snap:
+            store.purge_expired()
+
+# Recover shard `shard_id` from `shard-{id}.snap` and `shard-{id}.aof` into `store`.
+# Fails cleanly without modifying disk if any file is corrupt, wrong-shard, or
+# mismatches the configured encryption policy.
+pub fn recover_shard_into(
+    data_dir: String,
+    shard_id: Int,
+    key: EncryptionKey?,
+    store: Keyspace
+) -> RecoveryResult!:
+    prep := prepare_shard_recovery(data_dir, shard_id, key)!
+    apply_prepared_recovery(prep, store)
+    return prep.result
+
+# Atomically save `entries` as shard `shard_id`'s binary snapshot (`ESNP` v6) with `snap_id`.
+pub fn save_shard_snapshot_with_id(
+    data_dir: String,
+    shard_id: Int,
+    snap_id: Int,
+    entries: List[SnapEntry],
+    key: EncryptionKey?
+) -> Bool!:
+    snap_bytes := pf.encode_snapshot_file_with_id(shard_id, snap_id, entries, key)!
+    pf.write_atomic_private(snap_path(data_dir, shard_id), snap_bytes)!
+    return true
+
+# Atomically save `entries` as shard `shard_id`'s binary snapshot (`ESNP` v6).
+# Returns the generated non-zero 64-bit `snapshot_id`.
+pub fn save_shard_snapshot(
+    data_dir: String,
+    shard_id: Int,
+    entries: List[SnapEntry],
+    key: EncryptionKey?
+) -> Int!:
+    snap_id := pf.generate_snapshot_id()!
+    save_shard_snapshot_with_id(data_dir, shard_id, snap_id, entries, key)!
+    return snap_id
+
+fn append_snap_entry_as_aof(out: ByteBuffer, codec: FrameCodec, entry: SnapEntry) -> Bool!:
+    has_exp := entry.expires_at_ms > 0
+    match entry.value:
+        SnapValue.String(data) =>
+            rec := if has_exp: AofRecord.SetExpireAt(entry.key, data, entry.expires_at_ms) else: AofRecord.Set(entry.key, data, -1)
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(rec)!)!
+            return true
+        SnapValue.List(items) =>
+            if items.is_empty():
+                return true
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.RPush(entry.key, items))!)!
+        SnapValue.Hash(fields, vals) =>
+            if fields.is_empty():
+                return true
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.HSet(entry.key, fields, vals))!)!
+        SnapValue.Set(members) =>
+            if members.is_empty():
+                return true
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.SAdd(entry.key, members))!)!
+        SnapValue.SortedSet(scored) =>
+            if scored.is_empty():
+                return true
+            mut scores: List[Float] := []
+            mut members: List[Bytes] := []
+            for sm in scored:
+                scores.push(sm.score)
+                members.push(sm.member)
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.ZAdd(entry.key, scores, members))!)!
+        SnapValue.HyperLogLog(regs) =>
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.PfSetRegisters(entry.key, regs))!)!
+        SnapValue.Proto(tname, data) =>
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.ProtoSet(entry.key, tname, data, -1))!)!
+        SnapValue.Vector(metric, quant, conn, ef_add, _, elems) =>
+            for pair in elems:
+                (el, v) := pair
+                pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.VAdd(entry.key, el, v, metric, quant, conn, ef_add))!)!
+    if has_exp:
+        pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.PexpireAt(entry.key, entry.expires_at_ms))!)!
+    return true
+
+# Atomically create or replace shard `shard_id`'s AOF file with an optional leading
+# `Checkpoint(checkpoint_id)` and compacted `entries` (using a fresh HKDF salt when
+# encrypted), then open the replaced file for appending and return `(file, codec)`.
+pub fn write_fresh_aof(
+    data_dir: String,
+    shard_id: Int,
+    checkpoint_id: Int,
+    entries: List[SnapEntry],
+    key: EncryptionKey?
+) -> (FileStream, FrameCodec)!:
+    out := bytes.buffer_with_capacity(256 + entries.len() * 64)
+    codec := pf.write_file_header(out, pf.AOF_MAGIC, key, shard_id)!
+    if checkpoint_id != 0:
+        pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.Checkpoint(checkpoint_id))!)!
+    for entry in entries:
+        append_snap_entry_as_aof(out, codec, entry)!
+    ap := aof_path(data_dir, shard_id)
+    pf.write_atomic_private(ap, out.take_bytes())!
+    file := fs.open_append(ap)!
+    return (file, codec)
+
+# Open shard `shard_id`'s AOF for live appending after startup recovery.
+# Re-initializes the file atomically when absent, stale, or unanchored after a snapshot.
+pub fn open_aof_after_recovery(
+    data_dir: String,
+    shard_id: Int,
+    key: EncryptionKey?,
+    rec: RecoveryResult
+) -> (FileStream, FrameCodec)!:
+    if rec.needs_fresh_aof:
+        return write_fresh_aof(data_dir, shard_id, rec.snapshot_id, [], key)!
+    file := fs.open_append(aof_path(data_dir, shard_id))!
+    return (file, rec.codec)
+
+test "encrypted snapshot + post-snapshot AOF + torn tail + BGREWRITEAOF recovery":
+    dir := fs.make_temp_dir("ember-persist-test-")!
+    defer fs.remove_tree(dir)
+    key := crypto.key_from_bytes(bytes.from_string_utf8("0123456789abcdef0123456789abcdef"))!
+
+    # 1. Populate keyspace across all 6 data types and save encrypted snapshot.
+    s1 := ks.default_keyspace()
+    s1.set_raw(bytes.from_string_utf8("k:str"), 0, 5, bytes.from_string_utf8("hello"))
+    s1.list_push(bytes.from_string_utf8("k:list"), [bytes.from_string_utf8("a"), bytes.from_string_utf8("b")], false)!
+    s1.hset(bytes.from_string_utf8("k:hash"), [bytes.from_string_utf8("f1")], [bytes.from_string_utf8("v1")])!
+    s1.sadd(bytes.from_string_utf8("k:set"), [bytes.from_string_utf8("m1"), bytes.from_string_utf8("m2")])!
+    s1.zadd(bytes.from_string_utf8("k:zset"), [bytes.from_string_utf8("z1")], [42.5], zs.default_zadd_flags())!
+    s1.pfadd(bytes.from_string_utf8("k:hll"), [bytes.from_string_utf8("x"), bytes.from_string_utf8("y")])!
+
+    snap_id := save_shard_snapshot(dir, 0, s1.export_snap_entries(), key)!
+
+    # 2. Write a checkpointed AOF with one post-snapshot mutation + a simulated torn tail.
+    (af, codec) := write_fresh_aof(dir, 0, snap_id, [], key)!
+    pending := bytes.buffer_with_capacity(128)
+    pf.append_set_frame(pending, codec, bytes.from_string_utf8("k:after"), 0, 7, bytes.from_string_utf8("post-snap"), -1)!
+    af.write_all_bytes(pending.take_bytes())!
+    # Append 5 garbage/torn bytes simulating crash mid-write.
+    af.write_all_bytes(bytes.from_string_utf8("\0\0\0\0\0"))!
+    af.sync_all()!
+    af.close()
+
+    # 3. Recover into a fresh keyspace and verify snapshot + post-snapshot AOF + torn-tail repair.
+    s2 := ks.default_keyspace()
+    res := recover_shard_into(dir, 0, key, s2)!
+    assert(res.loaded_snapshot)
+    assert(res.replayed_aof)
+    assert_eq(res.replayed_records, 1)
+    assert(not res.stale_aof)
+    assert(bytes.eq(s2.get(bytes.from_string_utf8("k:str"))!.value(), bytes.from_string_utf8("hello")))
+    assert(bytes.eq(s2.get(bytes.from_string_utf8("k:after"))!.value(), bytes.from_string_utf8("post-snap")))
+    assert_eq(s2.llen(bytes.from_string_utf8("k:list"))!, 2)
+    assert(bytes.eq(s2.hget(bytes.from_string_utf8("k:hash"), bytes.from_string_utf8("f1"))!.value(), bytes.from_string_utf8("v1")))
+    assert_eq(s2.scard(bytes.from_string_utf8("k:set"))!, 2)
+    assert_eq(s2.zscore(bytes.from_string_utf8("k:zset"), bytes.from_string_utf8("z1"))!.value(), 42.5)
+    assert_eq(s2.pfcount_single(bytes.from_string_utf8("k:hll"))!, 2)
+
+    # 4. Compact via write_fresh_aof (BGREWRITEAOF) and verify recovery from compacted AOF alone.
+    fs.remove(snap_path(dir, 0))
+    (rf, _) := write_fresh_aof(dir, 0, 0, s2.export_snap_entries(), key)!
+    rf.close()
+    s3 := ks.default_keyspace()
+    res3 := recover_shard_into(dir, 0, key, s3)!
+    assert(not res3.loaded_snapshot)
+    assert(res3.replayed_aof)
+    assert(bytes.eq(s3.get(bytes.from_string_utf8("k:str"))!.value(), bytes.from_string_utf8("hello")))
+    assert(bytes.eq(s3.get(bytes.from_string_utf8("k:after"))!.value(), bytes.from_string_utf8("post-snap")))
+
+    # 5. Verify exclusive advisory lock on data directory using pure std.fs.
+    lp := lock_path(dir)
+    l1 := fs.open_read_write(lp)!
+    assert(l1.try_lock_exclusive()!)
+    l2 := fs.open_read_write(lp)!
+    assert(not l2.try_lock_exclusive()!)
+    l2.close()
+    l1.close()
+    l3 := fs.open_read_write(lp)!
+    assert(l3.try_lock_exclusive()!)
+    l3.close()

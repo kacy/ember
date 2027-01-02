@@ -1,4 +1,5 @@
 # build artifacts
+/bin
 /target
 debug/
 *.d
@@ -27,7 +28,6 @@ CLAUDE.md
 perf.data
 perf.data.old
 flamegraph.svg
-criterion/
 bench/results/*.csv
 bench/results/*.json
 .bench-venv/

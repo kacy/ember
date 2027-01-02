@@ -4,8 +4,8 @@
 
 <p align="center">
   <a href="https://github.com/kacy/ember/actions"><img src="https://github.com/kacy/ember/workflows/ci/badge.svg" alt="build status"></a>
-  <a href="https://crates.io/crates/ember-server"><img src="https://img.shields.io/crates/v/ember-server.svg" alt="crates.io"></a>
-  <img src="https://img.shields.io/badge/rust-1.93%2B-blue.svg" alt="rust version">
+  <img src="https://img.shields.io/badge/pith-0.2.21%2B-orange.svg" alt="pith version">
+  <img src="https://img.shields.io/badge/unsafe-0%20blocks-brightgreen.svg" alt="zero unsafe">
   <a href="https://github.com/kacy/ember/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="license"></a>
   <a href="https://charts.emberdb.com"><img src="https://img.shields.io/badge/helm-charts.emberdb.com-0f1689.svg" alt="helm chart"></a>
   <a href="https://github.com/kacy/homebrew-ember"><img src="https://img.shields.io/badge/homebrew-kacy%2Fember-f9a825.svg" alt="homebrew"></a>
@@ -13,13 +13,13 @@
 
 # Ember
 
-A low-latency, memory-efficient distributed cache written in Rust. Ember speaks RESP3, works with `redis-cli` and existing Redis client libraries, and includes optional gRPC, vector search, protobuf storage, and encryption at rest.
+Ember is a low-latency, memory-safe cache written in [Pith](https://pithlang.org). It speaks RESP3 on port `6379`, works with `redis-cli` and existing Redis client libraries, and compiles HTTP/2 gRPC, SIMD HNSW vector search, protobuf storage, and AES-256-GCM encryption at rest into a single binary with zero `unsafe` blocks.
 
 ## Overview
 
 ### Data types and commands
 
-- Strings: `GET`, `SET` (`NX`/`XX`/`EX`/`PX`), `MGET`, `MSET`, `MSETNX`, `INCR`/`DECR`, `INCRBY`/`DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `GETRANGE`/`SUBSTR`, `SETRANGE`, `GETSET`, `GETDEL`, `GETEX`
+- Strings: `GET`, `SET` (`NX`/`XX`/`EX`/`PX`), `MGET`, `MSET`, `MSETNX`, `INCR`/`DECR`, `INCRBY`/`DECRBY`, `INCRBYFLOAT`, `APPEND`, `STRLEN`, `GETRANGE`/`SUBSTR`, `SETRANGE`, `GETSET`, `GETDEL`, `GETEX`, `SETNX`, `SETEX`, `PSETEX`
 - Lists: `LPUSH`, `LPUSHX`, `RPUSH`, `RPUSHX`, `LPOP`, `RPOP`, `LRANGE`, `LLEN`, `LINDEX`, `LSET`, `LTRIM`, `LINSERT`, `LREM`, `LPOS`, `LMOVE`, `LMPOP`, `BLPOP`, `BRPOP`
 - Sorted sets: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZLEXCOUNT`, `ZINCRBY`, `ZCOUNT`, `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `BZPOPMAX`, `ZCARD`, `ZSCAN`, `ZUNION`, `ZINTER`, `ZDIFF`, `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, `ZMPOP`, `ZRANDMEMBER`
 - Hashes: `HSET`, `HMSET`, `HGET`, `HGETALL`, `HDEL`, `HEXISTS`, `HLEN`, `HINCRBY`, `HINCRBYFLOAT`, `HKEYS`, `HVALS`, `HMGET`, `HSCAN`, `HRANDFIELD`
@@ -32,13 +32,16 @@ A low-latency, memory-efficient distributed cache written in Rust. Ember speaks 
 
 ### Engine, durability, and security
 
-Ember uses a shared-nothing, thread-per-core engine with pipelined batch dispatch, lazy and active key expiration, per-shard memory tracking with approximate `allkeys-lru` eviction, and two-phase graceful shutdown draining on `SIGINT`/`SIGTERM`.
+Ember runs a sharded engine on Pith's M:N green-task scheduler, with compile-time guarded per-shard locks (`guard`/`locked`/`holding`) and zero `unsafe` blocks. It supports pipelined batch dispatch, lazy and active key expiration, per-shard memory accounting with approximate `allkeys-lru` eviction, and graceful shutdown draining on `SIGINT`/`SIGTERM`.
 
-Persistence writes per-shard append-only logs (AOF) and non-blocking forkless point-in-time snapshots (`BGSAVE`, `BGREWRITEAOF`, and `--save-interval`) with background disk and crypto I/O, AOF delta replay, parallel recovery on startup, and optional AES-256-GCM encryption at rest (`--features encryption`) with offline key rotation (`--rotate-key`).
+Persistence writes per-shard append-only logs (AOF v6/v7) and point-in-time snapshots (`BGSAVE`, `BGREWRITEAOF`, and `--save-interval`) with hardware CRC32 checksums and atomic file commits (`fsync`, atomic rename, and directory sync). Recovery runs across shards at startup, and AES-256-GCM encryption at rest (`--encryption-key-file`) stores master keys in zeroize-on-drop `SecretBytes`.
 
-For production deployments, Ember includes cluster mode (16,384 hash slots, SWIM gossip, epoch-based failover, live slot migration), `--requirepass` and `--aclfile` authentication, protected mode for public binds, TLS and mTLS (`--tls-port`), Prometheus `/metrics` and `/health` (`--metrics-port`), `ember-client` (async RESP3 Rust client with `Pool` connection pooling), and `ember-cli` (REPL with `COMMAND_TABLE`-driven autocomplete and hints, `doctor` health check, cluster subcommands, and a built-in benchmark tool).
+Everything compiles into one `~8.6 MB` binary with no compile-time feature flags:
 
-Optional compile-time features add HNSW vector similarity search (`--features vector`), schema-validated protobuf storage (`--features protobuf`), and a typed gRPC API (`--features grpc`) with Go, Python, and TypeScript clients covering all 130 RPCs, bidirectional streaming `Pipeline`, typed errors, and round-robin channel pooling.
+- **Cluster mode (`--cluster-enabled`):** 16,384 CRC16 hash slots, SWIM gossip over UDP with HMAC-SHA256 authentication, epoch-based failover, replication protocol v5, and live slot migration (`MIGRATE`/`RESTORE`/`ASKING`).
+- **Security and observability:** `--requirepass` / `--requirepass-file`, `--aclfile`, protected mode on public binds, TLS 1.3 and mTLS (`--tls-port`), and Prometheus `/metrics` plus `/health` (`--metrics-port`).
+- **Built-in extensions:** pure-Pith SIMD HNSW vector search (`VADD`, `VADD_BATCH`, `VSIM`, `VREM`, `VGET`, `VCARD`, `VDIM`, `VINFO`), schema-validated protobuf storage (`--protobuf`, `PROTO.*`), and a native HTTP/2 gRPC server (`--grpc-port 6380`) with Go, Python, and TypeScript SDKs covering all 130 RPCs, bidirectional `Pipeline`, typed errors, and channel pooling.
+- **`ember-cli`:** interactive REPL with autocomplete and help, `doctor` diagnostics, key `watch`, cluster subcommands, and a multi-client pipelined `benchmark` tool.
 
 ## Quickest start
 
@@ -74,7 +77,7 @@ See [docs/compatibility.md](docs/compatibility.md) for the full command support 
 - Transactions (`MULTI`/`EXEC`) are atomic within a single shard. Cross-shard transactions execute in order without global rollback, matching Redis Cluster.
 - HyperLogLog keys (`PFADD`, `PFCOUNT`, `PFMERGE`) are stored as a first-class type (`TYPE` returns `hyperloglog` instead of `string`), so string commands like `GET` return `WRONGTYPE` on HyperLogLog keys.
 - Geo commands (`GEOADD`, `GEOSEARCH`, etc.) are not implemented yet.
-- `redis-cli` connects on port `6379` (RESP3). When compiled with `--features grpc`, the typed gRPC API listens on port `6380` by default and switches to TLS automatically when `tls-port` is configured.
+- `redis-cli` connects on port `6379` (RESP3). Enable the typed gRPC API on port `6380` with `--grpc-port 6380` (or `EMBER_GRPC_PORT=6380`); it switches to TLS automatically whenever `--tls-port` is configured.
 
 ## Install
 
@@ -100,7 +103,7 @@ This installs the latest `ember-server` and `ember-cli` binaries to `/usr/local/
 curl -fsSL https://emberdb.com/install | bash -s -- --server-only
 
 # pin to a specific version
-curl -fsSL https://emberdb.com/install | bash -s -- --version v0.4.10
+curl -fsSL https://emberdb.com/install | bash -s -- --version v0.5.0
 
 # custom install directory
 curl -fsSL https://emberdb.com/install | bash -s -- --prefix ~/.local/bin
@@ -108,40 +111,48 @@ curl -fsSL https://emberdb.com/install | bash -s -- --prefix ~/.local/bin
 
 ### From source
 
+Install the [Pith](https://pithlang.org) toolchain (`0.2.21+`), then build:
+
 ```bash
+curl -fsSL https://pithlang.org/install.sh | sh
 git clone https://github.com/kacy/ember
 cd ember
-cargo build --release
+make release
 ```
+
+This compiles both `./bin/ember-server` and `./bin/ember-cli` in about 5 to 8 seconds with LLVM optimizations (`PITH_CPU=native` by default; pass `PITH_CPU=baseline` for portable binaries). Release builds require LLVM 19+ (`clang-19` / `llvm-19` on Debian/Ubuntu, `brew install llvm` on Apple silicon).
 
 ## Quickstart
 
 ```bash
 # build server and cli
-cargo build --release
+make release
 
 # run the server (defaults to 127.0.0.1:6379)
-./target/release/ember-server
+./bin/ember-server
 
 # with memory limit and eviction
-./target/release/ember-server --max-memory 256M --eviction-policy allkeys-lru
+./bin/ember-server --maxmemory 256M --eviction allkeys-lru
 
 # with persistence
-./target/release/ember-server --data-dir ./data --appendonly
+./bin/ember-server --data-dir ./data --appendonly
 
-# with encryption at rest (requires --features encryption)
-./target/release/ember-server --data-dir ./data --appendonly \
+# with AES-256-GCM encryption at rest (built in)
+./bin/ember-server --data-dir ./data --appendonly \
   --encryption-key-file /path/to/keyfile
 
-# with TLS alongside plain TCP (use a port other than 6380 if built with --features grpc)
-./target/release/ember-server --tls-port 6381 \
+# with TLS alongside plain TCP
+./bin/ember-server --tls-port 6381 \
   --tls-cert-file cert.pem --tls-key-file key.pem
+
+# with gRPC and protobuf storage enabled
+./bin/ember-server --grpc-port 6380 --protobuf
 ```
 
-Ember speaks RESP3, so `redis-cli` works directly, while `ember-cli` adds syntax highlighting, tab completion, inline hints, and auto-reconnect.
+Ember speaks RESP3, so `redis-cli` works directly, while `ember-cli` adds interactive REPL completion, `doctor` diagnostics, key `watch`, cluster subcommands, and a built-in benchmark tool.
 
 ```bash
-# ember-cli: interactive REPL with autocomplete and help
+# ember-cli: interactive REPL
 ember-cli                       # starts REPL at 127.0.0.1:6379>
 ember-cli -H 10.0.0.1 -p 6379   # connect to a different host
 ember-cli -a mypassword         # authenticate (or set EMBER_PASSWORD / --password-file)
@@ -180,8 +191,8 @@ ZRANGE board 0 -1 WITHSCORES
 HSET user:1 name alice age 30
 HGETALL user:1                  # => 1) "name" 2) "alice" 3) "age" 4) "30"
 
-SADD tags rust cache fast       # => (integer) 3
-SMEMBERS tags                   # => 1) "cache" 2) "fast" 3) "rust"
+SADD tags pith cache fast       # => (integer) 3
+SMEMBERS tags                   # => 1) "cache" 2) "fast" 3) "pith"
 
 PFADD visitors alice bob alice  # => (integer) 1
 PFCOUNT visitors                # => (integer) 2
@@ -220,13 +231,13 @@ make cluster
 
 This builds the release binaries if needed, starts three nodes on ports `6379`, `6380`, and `6381`, joins them, and divides all 16,384 hash slots evenly.
 
-To start a 3-node cluster manually (using ports `7001` through `7003` so nothing collides with the default gRPC port `6380` if `--features grpc` is enabled):
+To start a 3-node cluster manually:
 
 ```bash
 # start three cluster nodes without --cluster-bootstrap so slots stay unassigned
-./target/release/ember-server --port 7001 --cluster-enabled --data-dir ./data/node-a
-./target/release/ember-server --port 7002 --cluster-enabled --data-dir ./data/node-b
-./target/release/ember-server --port 7003 --cluster-enabled --data-dir ./data/node-c
+./bin/ember-server --port 7001 --cluster-enabled --data-dir ./data/node-a
+./bin/ember-server --port 7002 --cluster-enabled --data-dir ./data/node-b
+./bin/ember-server --port 7003 --cluster-enabled --data-dir ./data/node-c
 
 # join nodes B and C into A
 ember-cli -p 7002 cluster meet 127.0.0.1 7001
@@ -238,7 +249,7 @@ ember-cli -p 7002 cluster addslotsrange 5461 10922
 ember-cli -p 7003 cluster addslotsrange 10923 16383
 ```
 
-You can also replace the `meet` and `addslotsrange` steps with a single `ember-cli cluster create 127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003` call. `--cluster-bootstrap` is for spinning up a single-node cluster owning all 16,384 slots immediately.
+`--cluster-bootstrap` spins up a single-node cluster owning all 16,384 slots immediately.
 
 Verify the cluster:
 
@@ -284,11 +295,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for how clustering works under the hood (
 
 ## Protobuf storage
 
-Ember can store schema-validated protobuf messages and read or mutate individual fields server-side. Compile with `--features protobuf` and start the server with `--protobuf` (or `protobuf = true` in `ember.toml`):
+Ember can store schema-validated protobuf messages and read or mutate individual fields server-side. Start the server with `--protobuf` (or `EMBER_PROTOBUF=true`):
 
 ```bash
-cargo build --release --features protobuf
-./target/release/ember-server --protobuf
+./bin/ember-server --protobuf
 ```
 
 | Command | Description |
@@ -309,16 +319,12 @@ Field-level operations decode, mutate, and re-encode on the server, so clients d
 
 ## Vector similarity search
 
-Ember supports HNSW-backed approximate nearest neighbor search for recommendation systems, semantic search, and RAG pipelines. Compile with `--features vector` to enable:
-
-```bash
-cargo build --release --features vector
-```
+Ember includes a pure-Pith SIMD HNSW index (`std.math.simd` AVX-512F / AVX2+FMA / SSE2 / NEON) for approximate nearest neighbor search in recommendation systems, semantic search, and RAG pipelines. It compiles into every binary with no extra build flags.
 
 | Command | Description |
 |---------|-------------|
 | `VADD key element f32 [f32 ...] [METRIC COSINE\|L2\|IP] [QUANT F32\|F16\|Q8] [M n] [EF n]` | Add a vector to the set |
-| `VADD_BATCH key DIM n elem1 f32... elem2 f32... [METRIC\|QUANT\|M\|EF]` | Add multiple vectors in one command |
+| `VADD_BATCH key DIM n [BINARY] elem1 vec1 elem2 vec2 ... [METRIC\|QUANT\|M\|EF]` | Add multiple vectors in one command |
 | `VSIM key f32 [f32 ...] COUNT k [EF n] [WITHSCORES]` | Find `k` nearest neighbors |
 | `VREM key element` | Remove a vector |
 | `VGET key element` | Retrieve stored vector values |
@@ -343,74 +349,72 @@ VDIM docs                       # => (integer) 3
 VINFO docs                      # => metric, quantization, dim, count, M, ef
 ```
 
-Distance metrics are `COSINE` (default), `L2` (squared Euclidean), and `IP` (inner product). Quantization modes are `F32` (default), `F16` (half precision), and `Q8` (8-bit integer).
+Distance metrics are `COSINE` (default), `L2` (squared Euclidean), and `IP` (inner product). Quantization metadata accepts `F32` (default), `F16`, and `Q8`.
 
 ## Configuration
 
-Ember supports a TOML config file, environment variables (`EMBER_` prefix), and CLI flags. Settings resolve from lowest to highest priority: built-in defaults, config file, environment variables, and CLI flags.
+Ember is configured via environment variables (`EMBER_` prefix) and CLI flags, resolving from lowest to highest priority: built-in defaults, environment variables, and CLI flags.
 
 ```bash
-# generate a config file with all defaults
-ember-server --config-template > ember.toml
+# start with CLI flags
+ember-server --host 0.0.0.0 --port 6379 --maxmemory 256M --eviction allkeys-lru
 
-# start with a config file
-ember-server --config ember.toml
-
-# config file + CLI override
-ember-server --config ember.toml --port 7777
-
-# env vars use the EMBER_ prefix
-EMBER_PORT=8888 ember-server --config ember.toml
+# configure with EMBER_* environment variables (used by Docker Compose & Helm)
+EMBER_PORT=8888 EMBER_MAX_MEMORY=256M EMBER_EVICTION_POLICY=allkeys-lru ember-server
 ```
 
-See [ember.example.toml](ember.example.toml) for the full annotated config with all available options.
+Runtime changes via `CONFIG SET` apply immediately in memory (`maxmemory`, `maxmemory-policy`, `slowlog-log-slower-than`, `slowlog-max-len`, `notify-keyspace-events`).
 
-Runtime changes via `CONFIG SET` persist in memory; `CONFIG REWRITE` writes them back into the config file while preserving other settings.
+### Flags and environment variables
 
-### Common flags
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--config` / `-c` | none | Path to TOML config file |
-| `--config-template` | none | Print default config to stdout and exit |
-| `--host` | `127.0.0.1` | Address to bind to |
-| `--port` | `6379` | Plaintext RESP port (`0` disables when `--tls-port` is set) |
-| `--shards` | CPU cores | Number of worker threads (shards) |
-| `--max-memory` | unlimited | Memory limit (e.g., `256M`, `1G`) |
-| `--eviction-policy` | `noeviction` | `noeviction` or `allkeys-lru` |
-| `--data-dir` | none | Directory for persistence files |
-| `--appendonly` | `false` | Enable append-only file logging |
-| `--appendfsync` | `everysec` | Fsync policy: `always`, `everysec`, `no` |
-| `--save-interval` | `0` | Periodic background snapshot interval in seconds (`0` disables) |
-| `--metrics-port` | `0` | Prometheus `/metrics` and `/health` HTTP port (`0` disables) |
-| `--slowlog-log-slower-than` | `10000` | Log commands slower than N microseconds (`-1` disables) |
-| `--slowlog-max-len` | `128` | Max entries in slow log ring buffer |
-| `--requirepass` | none | Require `AUTH` password (prefer `--requirepass-file` in production) |
-| `--aclfile` | none | ACL file loaded at startup (`user <name> <rules...>` lines) |
-| `--protected-mode` | `yes` | Reject remote clients on public binds when the `default` user has no password |
-| `--tls-port` | `0` | Port for TLS RESP connections (must differ from `--grpc-port`) |
-| `--tls-cert-file` | none | Path to server certificate (PEM) |
-| `--tls-key-file` | none | Path to server private key (PEM) |
-| `--tls-ca-cert-file` | none | Path to CA certificate for client verification |
-| `--tls-auth-clients` | `auto` | Require client certificates (`auto`, `yes`, or `no`; `auto` enables mTLS when CA cert is set) |
-| `--encryption-key-file` | none | Path to 32-byte key file for AES-256-GCM encryption at rest (`--features encryption`) |
-| `--rotate-key` | `false` | Rotate at-rest encryption keys offline for `--data-dir` and exit (`--features encryption`) |
-| `--new-encryption-key-file` | none | Path to new 32-byte key file used with `--rotate-key` (`--features encryption`) |
-| `--protobuf` | `false` | Enable `PROTO.*` commands (`--features protobuf`) |
-| `--grpc-port` | `6380` | gRPC listener port (`--features grpc`; `0` or `--no-grpc` disables) |
-| `--cluster-enabled` | `false` | Enable cluster mode with gossip discovery and slot routing |
-| `--cluster-bootstrap` | `false` | Bootstrap a single-node cluster owning all 16,384 slots |
-| `--cluster-port-offset` | `10000` | Port offset for the cluster gossip bus (`port + offset`) |
-| `--cluster-node-timeout` | `5000` | Node timeout in milliseconds for failure detection |
-| `--cluster-auth-pass` | none | HMAC-SHA256 cluster secret (required off loopback; prefer `--cluster-auth-pass-file`) |
+| Flag | Env var | Default | Description |
+|------|---------|---------|-------------|
+| `--host` / `-b` | `EMBER_HOST` | `127.0.0.1` | Address to bind to |
+| `--port` / `-p` | `EMBER_PORT` | `6379` | Plaintext RESP port (`0` disables when `--tls-port` is set) |
+| `--shards` / `-s` | `EMBER_SHARDS` | CPU cores | Number of independent shards |
+| `--maxmemory` / `-m` | `EMBER_MAX_MEMORY` | `0` (unlimited) | Memory limit (e.g., `256M`, `1G`) |
+| `--eviction` / `-e` | `EMBER_EVICTION_POLICY` | `noeviction` | `noeviction` or `allkeys-lru` |
+| `--max-clients` / `-c` | `EMBER_MAX_CLIENTS` | `10000` | Maximum concurrent client connections |
+| `--data-dir` | `EMBER_DATA_DIR` | none | Directory for persistence files |
+| `--appendonly` | `EMBER_APPENDONLY` | `false` | Enable append-only file logging |
+| `--appendfsync` | `EMBER_APPENDFSYNC` | `everysec` | Fsync policy: `always`, `everysec`, `no` |
+| `--save-interval` | `EMBER_SAVE_INTERVAL` | `0` | Periodic background snapshot interval in seconds (`0` disables) |
+| `--encryption-key-file` | `EMBER_ENCRYPTION_KEY_FILE` | none | Path to 32-byte (or 64-hex) key file for AES-256-GCM encryption at rest |
+| `--metrics-port` | `EMBER_METRICS_PORT` | `0` | Prometheus `/metrics` and `/health` HTTP port (`0` disables) |
+| `--slowlog-log-slower-than` | `EMBER_SLOWLOG_LOG_SLOWER_THAN` | `10000` | Log commands slower than N microseconds (`-1` disables) |
+| `--slowlog-max-len` | `EMBER_SLOWLOG_MAX_LEN` | `128` | Max entries in slow log ring buffer |
+| `--requirepass` | `EMBER_REQUIREPASS` | none | Require `AUTH` password (prefer `--requirepass-file` in production) |
+| `--requirepass-file` | `EMBER_REQUIREPASS_FILE` | none | Read default user password from a file |
+| `--aclfile` | `EMBER_ACLFILE` | none | ACL file loaded at startup (`user <name> <rules...>` lines) |
+| `--protected-mode` | `EMBER_PROTECTED_MODE` | `yes` | Reject remote clients on public binds when the `default` user has no password |
+| `--tls-port` | `EMBER_TLS_PORT` | `0` | Port for TLS RESP connections (must differ from `--grpc-port`) |
+| `--tls-cert-file` | `EMBER_TLS_CERT_FILE` | none | Path to server certificate (PEM) |
+| `--tls-key-file` | `EMBER_TLS_KEY_FILE` | none | Path to server private key (PEM) |
+| `--tls-ca-cert-file` | `EMBER_TLS_CA_CERT_FILE` | none | Path to CA certificate for client verification |
+| `--tls-auth-clients` | `EMBER_TLS_AUTH_CLIENTS` | `auto` | Require client certificates (`auto`, `yes`, or `no`; `auto` enables mTLS when CA cert is set) |
+| `--grpc-port` | `EMBER_GRPC_PORT` | `0` | Native HTTP/2 gRPC listener port (e.g., `6380`; `0` disables) |
+| `--protobuf` | `EMBER_PROTOBUF` | `false` | Enable `PROTO.*` commands |
+| `--reuse-port` | `EMBER_REUSE_PORT` | `false` | Enable `SO_REUSEPORT` on the TCP listener |
+| `--cluster-enabled` | `EMBER_CLUSTER_ENABLED` | `false` | Enable cluster mode with SWIM gossip and slot routing |
+| `--cluster-bootstrap` | `EMBER_CLUSTER_BOOTSTRAP` | `false` | Bootstrap a single-node cluster owning all 16,384 slots |
+| `--cluster-port-offset` | `EMBER_CLUSTER_PORT_OFFSET` | `10000` | Port offset for the cluster gossip bus (`port + offset`) |
+| `--cluster-node-timeout` | `EMBER_CLUSTER_NODE_TIMEOUT` | `5000` | Node timeout in milliseconds for failure detection |
+| `--cluster-auth-pass` | `EMBER_CLUSTER_AUTH_PASS` | none | HMAC-SHA256 cluster secret (required off loopback; prefer `--cluster-auth-pass-file`) |
+| `--cluster-auth-pass-file` | `EMBER_CLUSTER_AUTH_PASS_FILE` | none | Read cluster secret from a `0600` file |
+| `--cluster-announce-ip` | `EMBER_CLUSTER_ANNOUNCE_IP` | none | IP address advertised to cluster peers |
+| `--repl-port` | `EMBER_REPL_PORT` | `0` | Standalone replication server TCP port (`0` = off unless cluster) |
+| `--replicaof` | `EMBER_REPLICAOF` | none | Replicate from primary at `host:port` |
+| `--healthcheck` | - | `false` | Probe local server with `PING` and exit `0` if healthy |
+| `--version` / `-V` | - | - | Print version and exit |
 
 ## Build and development
 
 ```bash
-make check          # fmt-check, clippy, tests
-make build          # debug build
-make release        # release build
-make test           # run workspace tests
+make check          # fmt-check, typecheck, lint, doc-check, and PITH_QUARANTINE=1 tests
+make build          # fast dev build (Cranelift) -> bin/ember-server, bin/ember-cli
+make release        # optimized LLVM build -> bin/ember-server, bin/ember-cli
+make test           # run all unit and integration tests under PITH_QUARANTINE=1
+make bench-micro    # run hot-path RESP3 and keyspace microbenchmarks
 make docker-build   # build docker image
 make helm-lint      # validate helm chart
 make helm-template  # render helm templates
@@ -446,40 +450,50 @@ See [helm/ember/values.yaml](helm/ember/values.yaml) for all configurable values
 ## Project structure
 
 ```text
-crates/
-  ember-server/       main server binary
-  ember-core/         core engine (keyspace, types, sharding)
-  ember-protocol/     RESP3 wire protocol
-  ember-persistence/  AOF and snapshot durability
-  ember-cluster/      gossip, failover, slot management, migration
-  ember-client/       async RESP3 client library with connection pooling (Pool)
-  ember-cli/          interactive CLI client (REPL, doctor, cluster subcommands, benchmark)
+pith.toml             package manifest (root = "src/main.pith")
+src/                  29 production modules (~26.2k LOC, 0 unsafe) + 9 integration test suites
+  main.pith           ember-server CLI, env config, healthcheck, signal handling
+  cli_main.pith       ember-cli (REPL, doctor, watch, cluster subcommands, benchmark)
+  server.pith         TCP/TLS listener, connection loop, pipeline batching, protected mode
+  engine.pith         sharded engine, {tag} FNV-1a routing, fan-out, active expiry
+  keyspace.pith       Swiss-table keyspace, TTLs, approximate LRU, WATCH versions
+  resp.pith           zero-copy RESP3 parser and serializer
+  command.pith        command decoder and static COMMAND_TABLE
+  grpc_server.pith    native HTTP/2 gRPC server (130 RPCs, bidirectional Pipeline)
+  vector.pith         pure-Pith SIMD HNSW index (Float32Buffer AVX-512F/AVX2/NEON)
+  persistence.pith    per-shard AOF v6/v7, snapshots, atomic commits, recovery
+  cluster.pith        16,384 CRC16 slots, SWIM gossip, epochs, failover, migration
+  replication.pith    primary/replica streaming replication v5
+  ...                 list_val, hash_val, set_val, zset, bitmap, hll, proto_store, acl, pubsub, ...
 clients/
   ember-go/           Go gRPC client (130/130 RPCs, Pipeline, typed errors, DialPool)
   ember-py/           Python gRPC client (130/130 RPCs, Pipeline, typed errors, EmberPool)
   ember-ts/           TypeScript gRPC client (npm: emberdb; 130/130 RPCs, Pipeline, typed errors, EmberPool)
-fuzz/                 cargo-fuzz targets for RESP, AOF, snapshot, and gossip codecs
+proto/                canonical ember.v1.EmberCache gRPC protobuf definitions
+helm/                 Kubernetes Helm chart
+bench/                head-to-head benchmark scripts and regression harness
+scripts/              test runner, dev-cluster helper, proto drift check, installer
 ```
 
 ## Benchmarks
 
-Tested locally head-to-head on an AMD Ryzen 9 9950X (16 cores / 32 threads, Linux 7.3) against Redis 7.4.12, Dragonfly 2.2.1 (`io_uring`), ChromaDB, pgvector (PostgreSQL 18), and Qdrant v1.20.4. See [bench/README.md](bench/README.md) for full tables, methodology, and Criterion micro-benchmarks.
+Tested sequentially on a quiet AMD Ryzen 9 9950X (16 cores / 32 threads, Linux 7.3.8) against Redis 7.4.12, Dragonfly 2.2.1 (`io_uring`), ChromaDB, pgvector (PostgreSQL 18), and Qdrant 1.20.4. See [bench/README.md](bench/README.md) for full tables, methodology, and microbenchmarks.
 
-| 64B, P=16 | vs Redis 7.4 | vs Dragonfly 2.2 (`io_uring`) |
-|-----------|-------------:|------------------------------:|
-| SET (`memtier_benchmark`, 48c, 5s) | 1.47x faster (`3.86M` vs `2.63M`) | 1.10x faster (`3.86M` vs `3.51M`) |
-| GET (`memtier_benchmark`, 48c, 5s) | 1.35x faster (`4.14M` vs `3.07M`) | 1.07x faster (`4.14M` vs `3.87M`) |
-| SET / GET (`ember-cli`, 50c, 32 shards) | 2.1x / 2.0x faster (`4.72M / 4.97M`) | 1.11x / 1.02x (`4.26M / 4.88M`) |
+| 64B, P=16 | vs Redis 7.4.12 | vs Dragonfly 2.2.1 (`io_uring`) |
+|-----------|----------------:|--------------------------------:|
+| SET (`memtier_benchmark`, 48c, 5s) | **2.91x faster** (`7.14M` vs `2.46M`, `0.18ms` vs `0.46ms` p99) | **2.05x faster** (`7.14M` vs `3.48M`, `0.18ms` vs `0.55ms` p99) |
+| GET (`memtier_benchmark`, 48c, 5s) | **2.76x faster** (`7.89M` vs `2.86M`, `0.17ms` vs `0.42ms` p99) | **2.07x faster** (`7.89M` vs `3.82M`, `0.17ms` vs `0.50ms` p99) |
+| SET / GET (`ember-cli`, 50c, 16 shards) | **3.71x / 3.65x faster** (`7.74M / 8.30M`) | **1.87x / 1.80x faster** (`4.13M / 4.60M`) |
 
-Take these comparisons with a grain of salt: Ember is a small indie project, whereas Redis and Dragonfly are mature systems built by large teams over many years (and Dragonfly pulls ahead at extreme pipeline depths P>=64). See [bench/README.md](bench/README.md) for full caveats.
+Ember is narrower than Redis and Dragonfly, which have years of production history, broader command sets, and lower per-key RAM footprints (Dragonfly's Dashtable and Redis's single-threaded encodings use 1.7x to 4.5x less memory per item). Dragonfly also leads `ZADD` (`4.17M` vs `3.27M`), and pgvector, ChromaDB, and Qdrant lead parts of the vector benchmark. See [bench/README.md](bench/README.md) for the complete breakdown.
 
-Summary from the local benchmark suite:
+Highlights from the quiet-host benchmark suite:
 
-- Throughput and latency: leads both Redis and Dragonfly on all 8 steady-state `memtier_benchmark` workloads (`3.86M` SET/s, `4.14M` GET/s, `4.09M` mixed 1:10/s at P=16 with `0.45-0.48ms` p99; `689k-696k` ops/s at P=1). Peaks at `6.96M` SET/s and `6.73M` GET/s (`11µs` p99) with `--shards 8` on `ember-cli benchmark`.
-- Data types and transactions: `4.10M-4.70M` ops/s across `LPUSH`, `SADD`, `ZADD`, `HSET`, and `HGET` at P=16 (2.4x to 6.4x Redis); `864k` `MULTI/SET/EXEC`/s at P=1 (6.4% overhead, 2.2x Redis).
-- Persistence and encryption: `4.58M` SET/s with plaintext AOF `everysec` (-2.9%) and `4.42M` SET/s with AES-256-GCM encrypted AOF (-3.5% vs plaintext AOF, 0% GET overhead, 3.7x Redis plaintext AOF).
-- Vector similarity (100k x 128-dim, cosine, k=10, M=16, ef=64): `4,066` queries/sec (`0.345ms` p99, gRPC) and `3,434` qps (RESP), which is 2.1x pgvector, 3.2x ChromaDB, and 6.1x Qdrant, in 111-112 MB loaded RSS (roughly 10x less than Qdrant's 1.11 GB).
-- Memory: `200 B/key` strings, `235 B/key` 5-field hashes, `115 B/member` sorted sets (Redis: `157 / 147 / 97 B`).
+- **Throughput and latency:** Leads both Redis and Dragonfly across all 8 steady-state `memtier_benchmark` workloads on ops/s and p99 latency (`7.14M` SET/s, `7.89M` GET/s, `8.03M` mixed 1:10/s at P=16 with `0.17ms` to `0.18ms` p99; `999k` SET/s and `1.05M` GET/s at P=1 with `0.09ms` p99). Throughput scales monotonically up to `7.96M` SET/s and `8.61M` GET/s (`12µs`/`9µs` p99) at 64 shards (P=16), and reaches `17.45M` SET/s and `20.41M` GET/s at 64 shards (P=256).
+- **Data types, transactions, and connection storms:** Sustains `5.41M` to `7.37M` ops/s across `LPUSH`, `SADD`, `HSET`, and `HGET` at P=16 (`3.4x` to `4.3x` Redis, ahead of Dragonfly on 6/7 types; `ZADD` `3.27M` = `5.3x` Redis). Runs `634k` `MULTI/SET/EXEC`/s at P=1 (`1.57x` Redis, edging out Dragonfly's `626k`) and sustains `7.63M` SET/s at 1,000 concurrent connections.
+- **Persistence and encryption:** Reaches `6.11M` SET/s with plaintext AOF `everysec` and `5.28M` SET/s with AES-256-GCM encrypted AOF on NVMe (`4.90x` Redis plaintext AOF, with ~0% overhead at P=1).
+- **Vector similarity (100k x 128-dim, cosine, k=10, M=16, ef=64):** Pure-Pith SIMD HNSW reaches `1,538` queries/sec (`0.86ms` p99, gRPC) and `1,482` qps (RESP) in `183` to `185 MB` RSS, faster than ChromaDB (`1,291` qps, `1.12ms` p99) and Qdrant (`671` qps, `1.95ms` p99, `1.11 GB` RAM). pgvector leads single-key query (`2,000` qps, `0.68ms` p99), while Qdrant and ChromaDB lead bulk insert.
+- **Memory:** Uses `250 B/key` for strings (`271 B` RSS delta), `246 B/key` for 5-field hashes, and `152 B/member` for sorted sets (Redis: `147 / 131 / 97 B`; Dragonfly: `48 / 64 / 54 B`).
 
 ```bash
 ./bench/bench-quick.sh       # quick sanity check
@@ -490,11 +504,9 @@ Summary from the local benchmark suite:
 ./bench/bench-all.sh         # run everything
 ```
 
-183 top-level commands (223 with subcommands), 2,443 workspace tests. See [bench/README.md](bench/README.md) for full methodology and results.
-
 ## Architecture
 
-Ember uses a thread-per-core architecture with channel-based routing. Each shard owns a partition of the keyspace with no cross-shard locking on the hot path.
+Ember runs a sharded architecture over Pith's M:N green-task runtime. Each shard owns an independent partition of the keyspace protected by a compile-time verified `guard` mutex with no cross-shard locking on single-key hot paths.
 
 In cluster mode (`--cluster-enabled`), multiple Ember nodes partition the keyspace across 16,384 CRC16 hash slots. SWIM gossip propagates membership, health, and slot ownership, config epochs resolve conflicting slot claims, and `MOVED`/`ASK` redirects route clients during normal operation and live slot migration.
 
@@ -509,14 +521,16 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 | [Performance tuning](docs/performance-tuning.md) | Shard count, pipeline depth, and memory tuning |
 | [Production checklist](docs/production-checklist.md) | OS tuning, memory limits, persistence, monitoring, and security |
 | [Troubleshooting](docs/troubleshooting.md) | Common issues and fixes |
-| [Client libraries](docs/clients.md) | Official gRPC and Rust SDKs, plus Redis clients (`ioredis`, `go-redis`, `redis-py`, etc.) |
+| [Client libraries](docs/clients.md) | Official gRPC SDKs plus Redis clients (`ioredis`, `go-redis`, `redis-py`, etc.) |
 | [Architecture](ARCHITECTURE.md) | Execution model, protocol layer, data model, persistence, and clustering |
-| [Changelog](CHANGELOG.md) | Release history and phase summaries |
-| [Security policy](SECURITY.md) | Vulnerability reporting and deployment hardening |
+| [Changelog](CHANGELOG.md) | Release history and rewrite summary |
+| [Security policy](SECURITY.md) | Vulnerability reporting, memory safety, and deployment hardening |
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for vulnerability reporting, deployment hardening, and encryption key management. Use `--requirepass` or `--aclfile` for authentication. Protected mode is active by default when the `default` user has no password on public binds, rejecting remote connections. For encryption at rest, back up your `--encryption-key-file` separately from your data directory; key loss means data loss. Live key rotation is not supported; stop the server and run `--rotate-key` to re-encrypt a data directory under a new key.
+See [SECURITY.md](SECURITY.md) for vulnerability reporting, memory-safety guarantees, deployment hardening, and encryption key management. Configure authentication with `--requirepass-file` or `--aclfile` before exposing Ember beyond loopback; protected mode rejects remote connections on public binds when the `default` user has no password.
+
+**Important:** If you enable encryption at rest, back up your `--encryption-key-file` separately from `--data-dir`. Losing the key means losing the data.
 
 ## License
 

@@ -14,79 +14,61 @@ permissions:
   contents: write
   packages: write
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   build:
-    name: build ${{ matrix.target }}
+    name: build ${{ matrix.artifact_suffix }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
+          - os: ubuntu-24.04
             artifact: ember-server-linux-amd64
             artifact_suffix: linux-amd64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
+          - os: ubuntu-24.04-arm
             artifact: ember-server-linux-arm64
             artifact_suffix: linux-arm64
-          - target: x86_64-apple-darwin
-            os: macos-latest
+          - os: macos-15-intel
             artifact: ember-server-darwin-amd64
             artifact_suffix: darwin-amd64
-          - target: aarch64-apple-darwin
-            os: macos-latest
+          - os: macos-latest
             artifact: ember-server-darwin-arm64
             artifact_suffix: darwin-arm64
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.93"
-          targets: ${{ matrix.target }}
-      - name: add target
-        run: rustup target add ${{ matrix.target }}
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '28.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      - name: install pith and llvm 19
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
-          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
-          echo "AR=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
-          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-
+          curl -fsSL https://pithlang.org/install.sh | sh
+          echo "$HOME/.pith/bin" >> "$GITHUB_PATH"
+          case "$(uname -s)-$(uname -m)" in
+            Darwin-x86_64)
+              name=LLVM-19.1.7-macOS-X64
+              curl -fsSL --retry 3 -o llvm.tar.xz \
+                "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/$name.tar.xz"
+              tar -xJf llvm.tar.xz -C "$RUNNER_TEMP" $name/bin/clang $name/bin/clang-19 $name/bin/opt $name/bin/llc
+              rm llvm.tar.xz
+              echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
+              ;;
+            Darwin-*)
+              HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+              echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+              ;;
+            *)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends clang-19 llvm-19
+              echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+              ;;
+          esac
       - name: build
         run: |
-          cargo build --release --target ${{ matrix.target }} -p ember-server --features grpc,encryption,protobuf,vector
-          cargo build --release --target ${{ matrix.target }} -p emberkv-cli
-
-      - name: package
-        run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/ember-server dist/${{ matrix.artifact }}
-          cp target/${{ matrix.target }}/release/ember-cli dist/ember-cli-${{ matrix.artifact_suffix }}
-
+          PITH_CPU=baseline pith build --release src/main.pith -o "dist/${{ matrix.artifact }}"
+          PITH_CPU=baseline pith build --release src/cli_main.pith -o "dist/ember-cli-${{ matrix.artifact_suffix }}"
       - name: upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
-
       - name: upload cli artifact
         uses: actions/upload-artifact@v4
         with:

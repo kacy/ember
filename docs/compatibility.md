@@ -2,7 +2,7 @@
 
 Ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. Clients that speak RESP2 also work out of the box.
 
-Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8 optional vector `V*` commands, and 11 optional protobuf `PROTO.*` commands; 223 distinct commands and subcommands).
+Ember registers 183 top-level commands in `COMMAND_TABLE` (164 Redis commands, 8 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`; 223 distinct commands and subcommands).
 
 Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
@@ -60,11 +60,11 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 | `OBJECT ENCODING` | ✓ | |
 | `OBJECT REFCOUNT` | ✓ | |
 | `WAIT` | ✓ | Waits for replica acknowledgements (capped at 300s) |
-| `RESTORE` | ~ | Used by cluster `MIGRATE` |
+| `RESTORE` | ✓ | Restores binary payloads from `DUMP` or cluster `MIGRATE` |
 | `MOVE` | ✗ | Single database only |
 | `SELECT` | ✗ | Single database only |
 | `SWAPDB` | ✗ | Single database only |
-| `DUMP` | ✗ | Not implemented |
+| `DUMP` | ✓ | Serializes a key in Ember's binary payload format for `RESTORE` and `MIGRATE` |
 
 ## Lists
 
@@ -217,8 +217,8 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `DBSIZE` | ✓ | |
 | `FLUSHDB` | ✓ | `ASYNC` mode supported |
 | `FLUSHALL` | ✓ | `ASYNC` mode supported; single-database, equivalent to `FLUSHDB` |
-| `BGSAVE` | ✓ | Non-blocking forkless point-in-time snapshot per shard; returns immediately (check `INFO persistence` or `LASTSAVE`) |
-| `BGREWRITEAOF` | ✓ | Non-blocking forkless background snapshot and AOF re-anchoring with post-snapshot delta replay; returns immediately (check `INFO persistence`) |
+| `BGSAVE` | ✓ | Non-blocking per-shard point-in-time snapshot; check `INFO persistence` or `LASTSAVE` |
+| `BGREWRITEAOF` | ✓ | Non-blocking per-shard snapshot and AOF re-anchoring; check `INFO persistence` |
 | `TIME` | ✓ | |
 | `LASTSAVE` | ✓ | Unix timestamp of last successful save |
 | `ROLE` | ✓ | Returns master/slave role and replication info |
@@ -228,7 +228,7 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `SLOWLOG RESET` | ✓ | |
 | `CONFIG GET` | ✓ | Glob pattern matching |
 | `CONFIG SET` | ✓ | Runtime-mutable: `slowlog-log-slower-than`, `slowlog-max-len`, `maxmemory`, `maxmemory-policy`, `notify-keyspace-events` |
-| `CONFIG REWRITE` | ✓ | Flushes runtime config back to file |
+| `CONFIG REWRITE` | ~ | Accepted (`OK`) for client compatibility; runtime settings are managed via CLI flags and `EMBER_*` env vars |
 | `CLIENT ID` | ✓ | |
 | `CLIENT SETNAME` | ✓ | |
 | `CLIENT GETNAME` | ✓ | |
@@ -241,7 +241,7 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `COMMAND LIST` | ✓ | |
 | `COMMAND GETKEYS` | ~ | Returns empty array |
 | `MEMORY USAGE` | ✓ | Estimated key memory in bytes; `SAMPLES` option accepted and ignored |
-| `SAVE` | ✗ | Use `BGSAVE` instead |
+| `SAVE` | ✓ | Synchronous per-shard snapshot; prefer `BGSAVE` in production |
 | `SHUTDOWN` | ✗ | Send `SIGTERM` to `ember-server` |
 | `DEBUG` | ✗ | Not implemented |
 | `CONFIG RESETSTAT` | ✗ | Not implemented |
@@ -253,8 +253,8 @@ Ember stores HyperLogLogs as a dedicated data type instead of encoding them insi
 | `MEMORY STATS` | ✗ | Not implemented |
 | `MEMORY DOCTOR` | ✗ | Not implemented |
 | `RESET` | ✗ | Not implemented |
-| `REPLICAOF` | ✗ | Use `CLUSTER REPLICATE` instead |
-| `SLAVEOF` | ✗ | Use `CLUSTER REPLICATE` instead |
+| `REPLICAOF` | ✓ | Stream from `host port`, or `REPLICAOF NO ONE` to promote |
+| `SLAVEOF` | ✓ | Alias for `REPLICAOF` |
 | `PSYNC` | ✗ | Internal replication protocol |
 
 ## Transactions
@@ -296,7 +296,7 @@ See [production-checklist.md](production-checklist.md#7-clustering) for setup an
 | `CLUSTER COUNTKEYSINSLOT` | ✓ | |
 | `CLUSTER GETKEYSINSLOT` | ✓ | |
 | `MIGRATE` | ✓ | Cluster mode only; targets known cluster nodes |
-| `RESTORE` | ~ | Used by `MIGRATE` |
+| `RESTORE` | ✓ | Restores payloads from `DUMP` or `MIGRATE` |
 | `ASKING` | ✓ | Allows access to importing slots during migration |
 | `CLUSTER SLAVES` | ✗ | Not implemented |
 | `CLUSTER RESET` | ✗ | Not implemented |

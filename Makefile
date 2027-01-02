@@ -1,36 +1,53 @@
-.PHONY: build release test fmt fmt-check clippy check clean docker-build docker-run \
+.PHONY: build release test fmt fmt-check lint doc-check typecheck check clean \
+       docker-build docker-run \
        release-patch release-minor release-major \
-       publish publish-dry-run bench bench-core bench-protocol bench-compare bench-quick \
-       bench-memory bench-full \
-       helm-lint helm-template proto-gen proto-go proto-py proto-ts \
+       bench bench-micro bench-compare bench-quick bench-memory bench-full \
+       helm-lint helm-template proto-go proto-py proto-ts \
        cluster cluster-stop cluster-status cluster-clean
 
-# extract the workspace version from the root Cargo.toml and Helm chart version
-VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+PITH ?= pith
+PITH_CPU ?= native
+BIN_DIR = bin
+
+# extract the package version from pith.toml and Helm chart version
+VERSION = $(shell sed -n 's/^version = "\(.*\)"/\1/p' pith.toml)
 CHART_VERSION = $(shell sed -n 's/^version: \(.*\)/\1/p' helm/ember/Chart.yaml)
 
 build:
-	cargo build
+	@mkdir -p $(BIN_DIR)
+	$(PITH) build src/main.pith -o $(BIN_DIR)/ember-server
+	$(PITH) build src/cli_main.pith -o $(BIN_DIR)/ember-cli
 
 release:
-	cargo build --release
+	@mkdir -p $(BIN_DIR)
+	PITH_CPU=$(PITH_CPU) $(PITH) build --release src/main.pith -o $(BIN_DIR)/ember-server
+	PITH_CPU=$(PITH_CPU) $(PITH) build --release src/cli_main.pith -o $(BIN_DIR)/ember-cli
 
 test:
-	cargo test --workspace --features protobuf,grpc,vector,encryption -- --test-threads=1
+	bash scripts/run-tests.sh
 
 fmt:
-	cargo fmt --all
+	$(PITH) fmt src/*.pith
 
 fmt-check:
-	cargo fmt --all --check
+	$(PITH) fmt --check src/*.pith
 
-clippy:
-	cargo clippy --workspace --features protobuf,grpc,vector,encryption -- -D warnings
+typecheck:
+	$(PITH) check --json
+	$(PITH) check --json src/cli_main.pith
+	$(PITH) check --json src/bench_micro.pith
+	@for f in src/test_*.pith; do $(PITH) check --json "$$f" >/dev/null || exit 1; done
 
-check: fmt-check clippy test
+lint:
+	$(PITH) lint --json src/*.pith
+
+doc-check:
+	$(PITH) doc --check src/*.pith
+
+check: fmt-check typecheck lint doc-check test
 
 clean:
-	cargo clean
+	rm -rf $(BIN_DIR)
 
 docker-build:
 	docker build -t ember:latest .
@@ -50,37 +67,31 @@ cluster-status: ## show cluster health
 cluster-clean:  ## stop cluster and remove all data
 	@bash scripts/dev-cluster.sh clean
 
-bench:
-	cargo bench --workspace
+bench-micro:
+	@mkdir -p $(BIN_DIR)
+	PITH_CPU=$(PITH_CPU) $(PITH) build --release src/bench_micro.pith -o $(BIN_DIR)/ember-bench-micro
+	./$(BIN_DIR)/ember-bench-micro
 
-bench-core:
-	cargo bench -p emberkv-core
+bench: bench-micro
 
-bench-protocol:
-	cargo bench -p ember-protocol
+bench-compare: release
+	EMBER_BIN=./$(BIN_DIR)/ember-server EMBER_CLI=./$(BIN_DIR)/ember-cli bash bench/bench.sh
 
-bench-compare:
-	cargo build --release -p ember-server --features jemalloc
-	bash bench/bench.sh
+bench-quick: release
+	EMBER_BIN=./$(BIN_DIR)/ember-server EMBER_CLI=./$(BIN_DIR)/ember-cli bash bench/bench-quick.sh
 
-bench-quick:
-	cargo build --release -p ember-server --features jemalloc
-	bash bench/bench-quick.sh
+bench-memory: release
+	EMBER_BIN=./$(BIN_DIR)/ember-server EMBER_CLI=./$(BIN_DIR)/ember-cli bash bench/bench-memory.sh
 
-bench-memory:
-	cargo build --release -p ember-server --features jemalloc
-	bash bench/bench-memory.sh
-
-bench-full:
-	cargo build --release -p ember-server --features jemalloc
-	bash bench/compare-redis.sh
+bench-full: release
+	EMBER_BIN=./$(BIN_DIR)/ember-server EMBER_CLI=./$(BIN_DIR)/ember-cli bash bench/compare-redis.sh
 
 # --- versioning & releases ---
 #
 # usage:
-#   make release-patch   # 0.1.0 -> 0.1.1
-#   make release-minor   # 0.1.0 -> 0.2.0
-#   make release-major   # 0.1.0 -> 1.0.0
+#   make release-patch   # 0.5.0 -> 0.5.1
+#   make release-minor   # 0.5.0 -> 0.6.0
+#   make release-major   # 0.5.0 -> 1.0.0
 #
 # pushing the v* tag triggers .github/workflows/release.yml to build release
 # binaries, publish multi-arch Docker images, create the GitHub Release,
@@ -90,16 +101,15 @@ define do-release
 	@git diff --quiet && git diff --cached --quiet || { echo "error: working tree has uncommitted changes; commit or stash them before releasing" >&2; exit 1; }
 	@branch=$$(git rev-parse --abbrev-ref HEAD); [ "$$branch" = "main" ] || { echo "error: releases must be cut from 'main' (currently on '$$branch')" >&2; exit 1; }
 	@echo "bumping version: $(VERSION) -> $(1) (helm chart: $(CHART_VERSION) -> $(2))"
-	@sed \
-		-e 's/^version = "[^"]*"/version = "$(1)"/' \
-		-e 's/^\([a-z0-9_-]* = { version = \)"[^"]*"\(, path = "crates\/\)/\1"$(1)"\2/' \
-		Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+	@sed -e 's/^version = "[^"]*"/version = "$(1)"/' pith.toml > pith.toml.tmp && mv pith.toml.tmp pith.toml
+	@sed -e 's/^pub EMBER_VERSION := "[^"]*"/pub EMBER_VERSION := "$(1)"/' src/main.pith > src/main.pith.tmp && mv src/main.pith.tmp src/main.pith
+	@sed -e 's/^EMBER_CLI_VERSION := "[^"]*"/EMBER_CLI_VERSION := "$(1)"/' src/cli_main.pith > src/cli_main.pith.tmp && mv src/cli_main.pith.tmp src/cli_main.pith
 	@sed \
 		-e 's/^version: .*/version: $(2)/' \
 		-e 's/^appVersion: "[^"]*"/appVersion: "$(1)"/' \
 		helm/ember/Chart.yaml > helm/ember/Chart.yaml.tmp && mv helm/ember/Chart.yaml.tmp helm/ember/Chart.yaml
 	@$(MAKE) check
-	git add Cargo.toml Cargo.lock helm/ember/Chart.yaml
+	git add pith.toml src/main.pith src/cli_main.pith helm/ember/Chart.yaml
 	git commit -m "release: v$(1)"
 	git tag -a "v$(1)" -m "v$(1)"
 	@echo ""
@@ -122,46 +132,7 @@ release-major:
 	$(eval CV := $(subst ., ,$(CHART_VERSION)))
 	$(call do-release,$(shell expr $(word 1,$(V)) + 1).0.0,$(shell expr $(word 1,$(CV)) + 1).0.0)
 
-# --- crates.io publishing ---
-#
-# usage:
-#   make publish-dry-run  # verify all crates can be packaged
-#   make publish          # publish all crates to crates.io (requires login)
-#
-# crates are published in dependency order:
-#   1. ember-persistence, ember-protocol (no internal deps)
-#   2. ember-cluster (depends on protocol)
-#   3. emberkv-core (depends on persistence, protocol)
-#   4. ember-server (depends on core, protocol, persistence, cluster)
-#   5. ember-client (depends on protocol)
-#   6. emberkv-cli (depends on protocol, client)
-
-CRATES_ORDER = ember-persistence ember-protocol ember-cluster emberkv-core ember-server ember-client emberkv-cli
-
-publish-dry-run:
-	@echo "dry run: checking all crates can be packaged..."
-	cargo publish --workspace --dry-run
-	cargo publish --workspace --dry-run --all-features
-	@echo "all crates passed dry run"
-
-publish:
-	@echo "publishing crates to crates.io..."
-	@echo "note: each crate needs time to index before dependents can be published"
-	@for crate in $(CRATES_ORDER); do \
-		echo ""; \
-		echo "publishing $$crate..."; \
-		cargo publish -p $$crate || exit 1; \
-		echo "waiting for crates.io to index $$crate..."; \
-		sleep 30; \
-	done
-	@echo ""
-	@echo "all crates published successfully"
-
 # --- proto ---
-
-proto-gen:
-	mkdir -p crates/ember-server/proto/ember/v1 && cp proto/ember/v1/ember.proto crates/ember-server/proto/ember/v1/ember.proto
-	cargo build -p ember-server --features grpc
 
 proto-go:
 	cd clients/ember-go && $(MAKE) proto-gen
@@ -179,4 +150,3 @@ helm-lint:
 
 helm-template:
 	helm template ember helm/ember
-

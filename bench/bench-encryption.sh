@@ -7,7 +7,7 @@
 #   bash bench/bench-encryption.sh
 #
 # requirements:
-#   - ember built with: cargo build --release -p ember-server --features jemalloc,encryption
+#   - ember built with: make release
 #   - redis-benchmark installed (redis 6+ for --threads)
 
 set -euo pipefail
@@ -22,7 +22,7 @@ THREADS="${BENCH_THREADS:-$CPU_CORES}"
 PLAINTEXT_PORT="${PLAINTEXT_PORT:-6390}"
 ENCRYPTED_PORT="${ENCRYPTED_PORT:-6391}"
 
-EMBER_BIN="${EMBER_BIN:-./target/release/ember-server}"
+EMBER_BIN="${EMBER_BIN:-./bin/ember-server}"
 
 PLAINTEXT_PID=""
 ENCRYPTED_PID=""
@@ -78,7 +78,7 @@ calc_overhead() {
 
 if [[ ! -x "$EMBER_BIN" ]]; then
     echo "error: ember-server not found at $EMBER_BIN" >&2
-    echo "build with: cargo build --release -p ember-server --features jemalloc,encryption" >&2
+    echo "build with: make release" >&2
     exit 1
 fi
 

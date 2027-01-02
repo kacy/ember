@@ -1,0 +1,1534 @@
+# Binary persistence codecs, framing, CRC32, and shard manifest.
+#
+# Binary persistence wire format (v6/v7):
+# - Headers:
+#     v6 plain:     [magic: 4B ("EAOF"|"ESNP")][6: 1B][0: 1B]
+#     v6 encrypted: [magic: 4B][6: 1B][1: 1B][salt: 16B]
+#     v7 AOF enc:   ["EAOF"][7: 1B][1: 1B][shard_id: 2B LE][salt: 16B]
+# - Frames:
+#     [len: 4B LE][!len: 4B LE][body: len B][crc32(body): 4B LE]
+#   Storing `len` alongside its bitwise inverse lets recovery tell a crash-torn
+#   final frame (which is truncated safely) apart from mid-file corruption.
+# - Snapshots (`ESNP` v6):
+#     [header][shard_id: 2B LE][entry frames...][empty frame][sealed 18B trailer]
+
+import crypto_store as crypto
+import hll as hll
+import std.bits as bits
+import std.bytes as bytes
+import std.checksum as checksum
+import std.crypto.random as random
+import std.fs as fs
+import std.os.path as path
+import vector as vec
+from crypto_store import EncryptionKey, FileCipher
+from std.bytes import ByteBuffer
+from zset import ScoredMember
+
+# File magic bytes (`"EAOF"` and `"ESNP"`).
+pub AOF_MAGIC := "EAOF"
+pub SNAP_MAGIC := "ESNP"
+
+# Default file layout version (v6) and shard-bound encrypted AOF version (v7).
+pub FORMAT_VERSION := 6
+pub FORMAT_VERSION_SHARD_BOUND := 7
+
+# Header flag bit indicating AES-256-GCM encrypted frame bodies.
+pub FLAG_ENCRYPTED := 1
+
+# Header lengths in bytes.
+pub HEADER_LEN := 6
+pub ENCRYPTED_HEADER_LEN := 22
+pub SHARD_BOUND_HEADER_LEN := 24
+
+# Maximum permitted field length (512 MiB) and frame length (513 MiB).
+pub MAX_FIELD_LEN := 536870912
+pub MAX_FRAME_LEN := 537919488
+MAX_SEAL_OVERHEAD := 64
+
+# Maximum collection element count accepted when decoding untrusted files.
+MAX_COLLECTION_COUNT := 16777216
+
+# Unsigned 32-bit mask (`0xFFFFFFFF`).
+U32_MASK := 4294967295
+
+# Signed 64-bit maximum for clamping unsigned duration/timestamp fields.
+I64_MAX := 9223372036854775807
+
+# Stable on-disk snapshot value type tags (append-only for forward compatibility).
+pub SNAP_TYPE_STRING := 0
+pub SNAP_TYPE_LIST := 1
+pub SNAP_TYPE_SORTED_SET := 2
+pub SNAP_TYPE_HASH := 3
+pub SNAP_TYPE_SET := 4
+pub SNAP_TYPE_PROTO := 5
+pub SNAP_TYPE_VECTOR := 6
+pub SNAP_TYPE_HLL := 7
+
+# Snapshot trailer lengths (18B with random 64-bit snapshot_id, 10B legacy).
+pub TRAILER_LEN := 18
+pub LEGACY_TRAILER_LEN := 10
+
+# Manifest and rotation journal filenames inside `data_dir`.
+pub MANIFEST_FILE := "shards"
+pub ROTATE_JOURNAL_FILE := ".rotate-commit.journal"
+
+# Stable on-disk AOF mutation tags (append-only; never reuse an existing number).
+pub TAG_SET := 1
+pub TAG_DEL := 2
+pub TAG_EXPIRE := 3
+pub TAG_LPUSH := 4
+pub TAG_RPUSH := 5
+pub TAG_LPOP := 6
+pub TAG_RPOP := 7
+pub TAG_ZADD := 8
+pub TAG_ZREM := 9
+pub TAG_PERSIST := 10
+pub TAG_PEXPIRE := 11
+pub TAG_INCR := 12
+pub TAG_DECR := 13
+pub TAG_HSET := 14
+pub TAG_HDEL := 15
+pub TAG_HINCRBY := 16
+pub TAG_SADD := 17
+pub TAG_SREM := 18
+pub TAG_INCRBY := 19
+pub TAG_DECRBY := 20
+pub TAG_APPEND := 21
+pub TAG_RENAME := 22
+pub TAG_PROTO_SET := 23
+pub TAG_PROTO_REGISTER := 24
+pub TAG_VADD := 25
+pub TAG_VREM := 26
+pub TAG_COPY := 27
+pub TAG_LSET := 28
+pub TAG_LTRIM := 29
+pub TAG_LINSERT := 30
+pub TAG_LREM := 31
+pub TAG_SETRANGE := 32
+pub TAG_SETBIT := 33
+pub TAG_BITOP := 34
+pub TAG_PEXPIREAT := 35
+pub TAG_FLUSH_ALL := 36
+pub TAG_RESTORE := 37
+pub TAG_SET_EXPIRE_AT := 38
+pub TAG_CHECKPOINT_LEGACY := 39
+pub TAG_CHECKPOINT := 40
+pub TAG_PFADD := 41
+pub TAG_PFSETREGISTERS := 42
+
+# ===============================================================
+# Durable Atomic Private Writes (`0600` + Parent Dir Sync)
+# ===============================================================
+
+# Atomically write `data` to `target_path` with `0600` permissions via `std.fs`,
+# flushing both the replacement file and its parent directory to stable storage.
+pub fn write_atomic_private(target_path: String, data: Bytes) -> Bool!:
+    fs.write_bytes_atomic_mode(target_path, data, 384)!
+    parent := path.dir(target_path)
+    if not parent.is_empty():
+        fs.sync_dir(parent) catch false
+    return true
+
+# ===============================================================
+# Frame Codec & Header I/O
+# ===============================================================
+
+# Per-file frame encoder/decoder tracking encryption state and 0-based frame position.
+pub struct FrameCodec:
+    pub encrypted: Bool
+    cipher: FileCipher?
+    pub mut next_pos: Int
+
+# Create a plaintext `FrameCodec`.
+pub fn plain_codec() -> FrameCodec:
+    return FrameCodec(encrypted: false, cipher: none, next_pos: 0)
+
+# Create an encrypted `FrameCodec` initialized at frame position 0.
+pub fn encrypted_codec(fc: FileCipher) -> FrameCodec:
+    return FrameCodec(encrypted: true, cipher: fc, next_pos: 0)
+
+impl FrameCodec:
+    # Return an unshared copy of this `FrameCodec` at the same frame position.
+    pub fn clone() -> FrameCodec!:
+        if let fc = self.cipher:
+            return FrameCodec(encrypted: self.encrypted, cipher: fc.clone()!, next_pos: self.next_pos)
+        return FrameCodec(encrypted: self.encrypted, cipher: none, next_pos: self.next_pos)
+
+    # True when an encrypted file has reached the soft rekey threshold (`2^29` frames).
+    pub fn needs_rekey() -> Bool:
+        return self.encrypted and self.next_pos >= crypto.REKEY_THRESHOLD_FRAMES
+
+    # Seal `plaintext` into a frame body (identity for plaintext; AES-256-GCM for encrypted).
+    pub fn seal(plaintext: Bytes) -> Bytes!:
+        if plaintext.len() > MAX_FRAME_LEN - MAX_SEAL_OVERHEAD:
+            fail "record of {plaintext.len()} bytes is too long for a frame"
+        if not self.encrypted:
+            return plaintext
+        if self.next_pos >= crypto.MAX_ENCRYPTED_FRAMES:
+            fail "encrypted file reached maximum frame limit; rewrite/rekey required"
+        if let fc = self.cipher:
+            sealed := fc.encrypt_frame(self.next_pos, plaintext)!
+            self.next_pos += 1
+            return sealed
+        fail "encrypted codec missing cipher"
+
+    # Open a frame body back into plaintext, advancing the frame position counter.
+    pub fn open(body: Bytes) -> Bytes!:
+        if not self.encrypted:
+            return body
+        if let fc = self.cipher:
+            plain := fc.decrypt_frame(self.next_pos, body)!
+            self.next_pos += 1
+            return plain
+        fail "encrypted codec missing cipher"
+
+    # Advance position counter without decrypting (used when scanning existing frames to append).
+    pub fn advance_pos():
+        if self.encrypted:
+            self.next_pos += 1
+
+# Build a file header into `out` and return the corresponding `FrameCodec`.
+# When `key != none` and `shard_id >= 0` with `magic == AOF_MAGIC`, emits the v7
+# shard-bound encrypted header (`[EAOF][7][1][shard_id: 2B][salt: 16B]`).
+pub fn write_file_header(out: ByteBuffer, magic: String, key: EncryptionKey?, shard_id: Int) -> FrameCodec!:
+    if let k = key:
+        if shard_id >= 0 and magic == AOF_MAGIC:
+            hdr := bytes.buffer_with_capacity(8)
+            hdr.write_string_utf8(magic) catch 0
+            hdr.write_word(FORMAT_VERSION_SHARD_BOUND, 1)
+            hdr.write_word(FLAG_ENCRYPTED, 1)
+            hdr.write_word(shard_id, 2)
+            bound := hdr.take_bytes()
+            (salt, fc) := k.new_file_cipher(bound)!
+            out.write(bound) catch 0
+            out.write(salt) catch 0
+            return encrypted_codec(fc)
+        hdr := bytes.buffer_with_capacity(6)
+        hdr.write_string_utf8(magic) catch 0
+        hdr.write_word(FORMAT_VERSION, 1)
+        hdr.write_word(FLAG_ENCRYPTED, 1)
+        bound := hdr.take_bytes()
+        (salt, fc) := k.new_file_cipher(bound)!
+        out.write(bound) catch 0
+        out.write(salt) catch 0
+        return encrypted_codec(fc)
+    out.write_string_utf8(magic) catch 0
+    out.write_word(FORMAT_VERSION, 1)
+    out.write_word(0, 1)
+    return plain_codec()
+
+# Result of parsing a persistence file header.
+pub struct ParsedHeader:
+    pub codec: FrameCodec
+    pub header_len: Int
+    pub file_shard_id: Int
+
+# Parse and validate a persistence file header from `data`, enforcing encryption policy
+# and (for v7 AOFs) verifying `expected_shard_id` when `>= 0`.
+pub fn parse_file_header(
+    data: Bytes,
+    expected_magic: String,
+    key: EncryptionKey?,
+    expected_shard_id: Int
+) -> ParsedHeader!:
+    if data.len() < HEADER_LEN:
+        fail "unexpected end of file in header"
+    want := bytes.from_string_utf8(expected_magic)
+    for i in 0..4:
+        if bytes.get(data, i) != bytes.get(want, i):
+            fail "invalid magic bytes"
+    version := bytes.get(data, 4)
+    mut is_shard_bound := false
+    if version == FORMAT_VERSION:
+        is_shard_bound = false
+    elif version == FORMAT_VERSION_SHARD_BOUND and expected_magic == AOF_MAGIC:
+        is_shard_bound = true
+    else:
+        fail "unsupported format version: {version}"
+    flags := bytes.get(data, 5)
+    if bit_and(flags, bit_xor(FLAG_ENCRYPTED, 255)) != 0:
+        fail "unknown header flags: {flags}"
+    encrypted := bit_and(flags, FLAG_ENCRYPTED) != 0
+    if not encrypted:
+        if key != none:
+            fail "file is not encrypted but an encryption key was provided"
+        if is_shard_bound:
+            fail "shard-bound AOF header must be encrypted"
+        return ParsedHeader(codec: plain_codec(), header_len: HEADER_LEN, file_shard_id: -1)
+    if key == none:
+        fail "file is encrypted but no encryption key was provided"
+    k := key.value()
+    if is_shard_bound:
+        if data.len() < SHARD_BOUND_HEADER_LEN:
+            fail "unexpected end of file in v7 encrypted header"
+        file_sid := bytes.read_word(data, 6, 2)
+        if expected_shard_id >= 0 and file_sid != expected_shard_id:
+            fail "AOF shard_id {file_sid} does not match expected {expected_shard_id}"
+        bound := data.slice(0, 8)
+        salt := data.slice(8, SHARD_BOUND_HEADER_LEN)
+        fc := k.file_cipher(salt, bound)!
+        return ParsedHeader(codec: encrypted_codec(fc), header_len: SHARD_BOUND_HEADER_LEN, file_shard_id: file_sid)
+    if data.len() < ENCRYPTED_HEADER_LEN:
+        fail "unexpected end of file in v6 encrypted header"
+    bound := data.slice(0, 6)
+    salt := data.slice(6, ENCRYPTED_HEADER_LEN)
+    fc := k.file_cipher(salt, bound)!
+    return ParsedHeader(codec: encrypted_codec(fc), header_len: ENCRYPTED_HEADER_LEN, file_shard_id: -1)
+
+# Append one framed `body` (`[len: 4B][!len: 4B][body][crc32: 4B]`) into `out`.
+pub fn write_raw_frame(out: ByteBuffer, body: Bytes) -> Bool!:
+    blen := body.len()
+    if blen > MAX_FRAME_LEN:
+        fail "frame body length {blen} exceeds max {MAX_FRAME_LEN}"
+    out.write_word(blen, 4)
+    out.write_word(bit_xor(blen, U32_MASK), 4)
+    if blen > 0:
+        out.write(body) catch 0
+    crc := checksum.crc32(body)
+    out.write_word(crc, 4)
+    return true
+
+# Seal `plaintext` through `codec` and append it as one frame into `out`.
+pub fn write_sealed_frame(out: ByteBuffer, codec: FrameCodec, plaintext: Bytes) -> Bytes!:
+    body := codec.seal(plaintext)!
+    write_raw_frame(out, body)!
+    return body
+
+# Outcome of reading one frame from a byte buffer.
+pub enum ReadFrameOutcome:
+    Body(Bytes, Int)
+    End
+    Torn
+
+fn all_zeros_from(data: Bytes, start: Int) -> Bool:
+    n := data.len()
+    mut i := start
+    while i + 8 <= n:
+        if bytes.read_word(data, i, 8) != 0:
+            return false
+        i += 8
+    while i < n:
+        if bytes.get(data, i) != 0:
+            return false
+        i += 1
+    return true
+
+fn is_zero_truncated_header(data: Bytes, pos: Int) -> Bool:
+    len := bytes.read_word(data, pos, 4)
+    inv := bit_xor(len, U32_MASK)
+    for cut in 0..8:
+        mut tail_zero := true
+        for k in cut..8:
+            if bytes.get(data, pos + k) != 0:
+                tail_zero = false
+                break
+        if not tail_zero:
+            continue
+        mut check_ok := true
+        for k in 4..cut:
+            want := bit_and(bits.shr(inv, (k - 4) * 8), 255)
+            if bytes.get(data, pos + k) != want:
+                check_ok = false
+                break
+        if check_ok:
+            return true
+    return false
+
+# Read one frame starting at `pos` in `data`, checking the inverted length
+# header, CRC32 checksum, and crash-safe torn-tail or zeroed-block endings.
+pub fn read_frame_at(data: Bytes, pos: Int) -> ReadFrameOutcome!:
+    total := data.len()
+    if pos >= total:
+        return ReadFrameOutcome.End
+    if total - pos < 8:
+        return ReadFrameOutcome.Torn
+    blen := bytes.read_word(data, pos, 4)
+    check := bytes.read_word(data, pos + 4, 4)
+    if check != bit_xor(blen, U32_MASK):
+        if is_zero_truncated_header(data, pos) and all_zeros_from(data, pos + 8):
+            return ReadFrameOutcome.Torn
+        fail "frame length failed its check"
+    if blen > MAX_FRAME_LEN:
+        fail "frame length {blen} exceeds maximum of {MAX_FRAME_LEN}"
+    body_start := pos + 8
+    body_end := body_start + blen
+    crc_end := body_end + 4
+    if crc_end > total:
+        return ReadFrameOutcome.Torn
+    stored_crc := bytes.read_word(data, body_end, 4)
+    computed_crc := if blen == 0: 0 else: checksum.crc32_update_range(0, data, body_start, body_end)
+    if computed_crc != stored_crc:
+        extra_zeros := total - crc_end
+        tail_zero := all_zeros_from(data, crc_end)
+        last_body_zero := blen > 0 and bytes.get(data, body_end - 1) == 0
+        last_crc_zero := bytes.get(data, crc_end - 1) == 0
+        looks_zeroed := (stored_crc == 0 and (extra_zeros > 0 or last_body_zero)) or (extra_zeros > 0 and last_crc_zero)
+        if tail_zero and looks_zeroed:
+            return ReadFrameOutcome.Torn
+        fail "crc32 mismatch (expected {stored_crc}, got {computed_crc})"
+    body := if blen == 0: bytes.empty() else: data.slice(body_start, body_end)
+    return ReadFrameOutcome.Body(body, 8 + blen + 4)
+
+# ===============================================================
+# Binary TLV Reader / Writer Helpers
+# ===============================================================
+
+# Sequential binary cursor over an immutable `Bytes` payload.
+pub struct BinCursor:
+    data: Bytes
+    pub mut pos: Int
+
+# Create a cursor positioned at offset 0 of `data`.
+pub fn bin_cursor(data: Bytes) -> BinCursor:
+    return BinCursor(data: data, pos: 0)
+
+impl BinCursor:
+    # Remaining unread bytes.
+    pub fn remaining() -> Int:
+        return self.data.len() - self.pos
+
+    # Read 1 unsigned byte.
+    pub fn read_u8() -> Int!:
+        if self.pos + 1 > self.data.len():
+            fail "unexpected end of record"
+        v := bytes.get(self.data, self.pos)
+        self.pos += 1
+        return v
+
+    # Read a 2-byte little-endian unsigned integer.
+    pub fn read_u16() -> Int!:
+        if self.pos + 2 > self.data.len():
+            fail "unexpected end of record"
+        v := bytes.read_word(self.data, self.pos, 2)
+        self.pos += 2
+        return v
+
+    # Read a 4-byte little-endian unsigned integer.
+    pub fn read_u32() -> Int!:
+        if self.pos + 4 > self.data.len():
+            fail "unexpected end of record"
+        v := bytes.read_word(self.data, self.pos, 4)
+        self.pos += 4
+        return v
+
+    # Read an 8-byte little-endian signed/unsigned 64-bit integer.
+    pub fn read_i64() -> Int!:
+        if self.pos + 8 > self.data.len():
+            fail "unexpected end of record"
+        v := bytes.read_word(self.data, self.pos, 8)
+        self.pos += 8
+        return v
+
+    # Read an 8-byte little-endian IEEE-754 float64.
+    pub fn read_f64() -> Float!:
+        raw := self.read_i64()!
+        return float_from_bits(raw)
+
+    # Read `n` raw bytes from the cursor, failing on unexpected EOF.
+    pub fn read_exact(n: Int) -> Bytes!:
+        if n < 0 or self.pos + n > self.data.len():
+            fail "unexpected end of record"
+        if n == 0:
+            return bytes.empty()
+        out := self.data.slice(self.pos, self.pos + n)
+        self.pos += n
+        return out
+
+    # Read a `[len: u32 LE][bytes]` field with `MAX_FIELD_LEN` enforcement.
+    pub fn read_bytes() -> Bytes!:
+        blen := self.read_u32()!
+        if blen > MAX_FIELD_LEN:
+            fail "field length {blen} exceeds maximum of {MAX_FIELD_LEN}"
+        if self.pos + blen > self.data.len():
+            fail "unexpected end of record in byte field"
+        out := if blen == 0: bytes.empty() else: self.data.slice(self.pos, self.pos + blen)
+        self.pos += blen
+        return out
+
+    # Read a validated count-prefixed list of byte blobs.
+    pub fn read_bytes_list() -> List[Bytes]!:
+        cnt := self.read_u32()!
+        if cnt > MAX_COLLECTION_COUNT:
+            fail "collection count {cnt} exceeds maximum"
+        mut out: List[Bytes] := []
+        for _ in 0..cnt:
+            out.push(self.read_bytes()!)
+        return out
+
+# Append `[len: u32 LE][data]` to `out`.
+pub fn write_len_bytes(out: ByteBuffer, data: Bytes):
+    out.write_word(data.len(), 4)
+    if data.len() > 0:
+        out.write(data) catch 0
+
+# Append `[len: u32 LE][src[s..e]]` to `out` without slicing `src`.
+pub fn write_len_range(out: ByteBuffer, src: Bytes, s: Int, e: Int):
+    n := e - s
+    out.write_word(n, 4)
+    if n > 0:
+        out.write_range(src, s, n)
+
+# ===============================================================
+# AOF Record Representation & Binary Codec
+# ===============================================================
+
+# A single decoded mutation record stored in an AOF file.
+pub enum AofRecord:
+    Set(Bytes, Bytes, Int)
+    SetExpireAt(Bytes, Bytes, Int)
+    Del(Bytes)
+    Expire(Bytes, Int)
+    Pexpire(Bytes, Int)
+    PexpireAt(Bytes, Int)
+    Persist(Bytes)
+    Incr(Bytes)
+    Decr(Bytes)
+    IncrBy(Bytes, Int)
+    DecrBy(Bytes, Int)
+    Append(Bytes, Bytes)
+    SetRange(Bytes, Int, Bytes)
+    SetBit(Bytes, Int, Int)
+    BitOp(Int, Bytes, List[Bytes])
+    LPush(Bytes, List[Bytes])
+    RPush(Bytes, List[Bytes])
+    LPop(Bytes)
+    RPop(Bytes)
+    LSet(Bytes, Int, Bytes)
+    LTrim(Bytes, Int, Int)
+    LInsert(Bytes, Bool, Bytes, Bytes)
+    LRem(Bytes, Int, Bytes)
+    HSet(Bytes, List[Bytes], List[Bytes])
+    HDel(Bytes, List[Bytes])
+    HIncrBy(Bytes, Bytes, Int)
+    SAdd(Bytes, List[Bytes])
+    SRem(Bytes, List[Bytes])
+    ZAdd(Bytes, List[Float], List[Bytes])
+    ZRem(Bytes, List[Bytes])
+    Rename(Bytes, Bytes)
+    Copy(Bytes, Bytes, Bool)
+    FlushAll
+    Checkpoint(Int)
+    Restore(Bytes, Int, Bytes)
+    PfAdd(Bytes, List[Bytes])
+    PfSetRegisters(Bytes, Bytes)
+    VAdd(Bytes, Bytes, List[Float], Int, Int, Int, Int)
+    VRem(Bytes, Bytes)
+    ProtoSet(Bytes, String, Bytes, Int)
+    ProtoRegister(String, Bytes)
+
+# Encode `rec` into raw record bytes (`[tag][payload...]`, without framing).
+pub fn encode_aof_record(rec: AofRecord) -> Bytes!:
+    out := bytes.buffer_with_capacity(96)
+    match rec:
+        AofRecord.Set(key, val, exp_ms) =>
+            out.write_word(TAG_SET, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, val)
+            out.write_word(exp_ms, 8)
+        AofRecord.SetExpireAt(key, val, ts_ms) =>
+            out.write_word(TAG_SET_EXPIRE_AT, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, val)
+            out.write_word(ts_ms, 8)
+        AofRecord.Del(key) =>
+            out.write_word(TAG_DEL, 1)
+            write_len_bytes(out, key)
+        AofRecord.Expire(key, secs) =>
+            out.write_word(TAG_EXPIRE, 1)
+            write_len_bytes(out, key)
+            out.write_word(secs, 8)
+        AofRecord.Pexpire(key, ms) =>
+            out.write_word(TAG_PEXPIRE, 1)
+            write_len_bytes(out, key)
+            out.write_word(ms, 8)
+        AofRecord.PexpireAt(key, ts_ms) =>
+            out.write_word(TAG_PEXPIREAT, 1)
+            write_len_bytes(out, key)
+            out.write_word(ts_ms, 8)
+        AofRecord.Persist(key) =>
+            out.write_word(TAG_PERSIST, 1)
+            write_len_bytes(out, key)
+        AofRecord.Incr(key) =>
+            out.write_word(TAG_INCR, 1)
+            write_len_bytes(out, key)
+        AofRecord.Decr(key) =>
+            out.write_word(TAG_DECR, 1)
+            write_len_bytes(out, key)
+        AofRecord.IncrBy(key, delta) =>
+            out.write_word(TAG_INCRBY, 1)
+            write_len_bytes(out, key)
+            out.write_word(delta, 8)
+        AofRecord.DecrBy(key, delta) =>
+            out.write_word(TAG_DECRBY, 1)
+            write_len_bytes(out, key)
+            out.write_word(delta, 8)
+        AofRecord.Append(key, val) =>
+            out.write_word(TAG_APPEND, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, val)
+        AofRecord.SetRange(key, offset, val) =>
+            out.write_word(TAG_SETRANGE, 1)
+            write_len_bytes(out, key)
+            out.write_word(offset, 8)
+            write_len_bytes(out, val)
+        AofRecord.SetBit(key, offset, bit) =>
+            out.write_word(TAG_SETBIT, 1)
+            write_len_bytes(out, key)
+            out.write_word(offset, 8)
+            out.write_word(bit, 1)
+        AofRecord.BitOp(op, dest, keys) =>
+            out.write_word(TAG_BITOP, 1)
+            out.write_word(op, 1)
+            write_len_bytes(out, dest)
+            out.write_word(keys.len(), 4)
+            for k in keys:
+                write_len_bytes(out, k)
+        AofRecord.LPush(key, vals) =>
+            out.write_word(TAG_LPUSH, 1)
+            write_len_bytes(out, key)
+            out.write_word(vals.len(), 4)
+            for v in vals:
+                write_len_bytes(out, v)
+        AofRecord.RPush(key, vals) =>
+            out.write_word(TAG_RPUSH, 1)
+            write_len_bytes(out, key)
+            out.write_word(vals.len(), 4)
+            for v in vals:
+                write_len_bytes(out, v)
+        AofRecord.LPop(key) =>
+            out.write_word(TAG_LPOP, 1)
+            write_len_bytes(out, key)
+        AofRecord.RPop(key) =>
+            out.write_word(TAG_RPOP, 1)
+            write_len_bytes(out, key)
+        AofRecord.LSet(key, idx, val) =>
+            out.write_word(TAG_LSET, 1)
+            write_len_bytes(out, key)
+            out.write_word(idx, 8)
+            write_len_bytes(out, val)
+        AofRecord.LTrim(key, start, stop) =>
+            out.write_word(TAG_LTRIM, 1)
+            write_len_bytes(out, key)
+            out.write_word(start, 8)
+            out.write_word(stop, 8)
+        AofRecord.LInsert(key, before, pivot, val) =>
+            out.write_word(TAG_LINSERT, 1)
+            write_len_bytes(out, key)
+            out.write_word(if before: 1 else: 0, 1)
+            write_len_bytes(out, pivot)
+            write_len_bytes(out, val)
+        AofRecord.LRem(key, count, val) =>
+            out.write_word(TAG_LREM, 1)
+            write_len_bytes(out, key)
+            out.write_word(count, 8)
+            write_len_bytes(out, val)
+        AofRecord.HSet(key, fields, vals) =>
+            out.write_word(TAG_HSET, 1)
+            write_len_bytes(out, key)
+            out.write_word(fields.len(), 4)
+            for f, i in fields:
+                write_len_bytes(out, f)
+                write_len_bytes(out, vals[i])
+        AofRecord.HDel(key, fields) =>
+            out.write_word(TAG_HDEL, 1)
+            write_len_bytes(out, key)
+            out.write_word(fields.len(), 4)
+            for f in fields:
+                write_len_bytes(out, f)
+        AofRecord.HIncrBy(key, field, delta) =>
+            out.write_word(TAG_HINCRBY, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, field)
+            out.write_word(delta, 8)
+        AofRecord.SAdd(key, members) =>
+            out.write_word(TAG_SADD, 1)
+            write_len_bytes(out, key)
+            out.write_word(members.len(), 4)
+            for m in members:
+                write_len_bytes(out, m)
+        AofRecord.SRem(key, members) =>
+            out.write_word(TAG_SREM, 1)
+            write_len_bytes(out, key)
+            out.write_word(members.len(), 4)
+            for m in members:
+                write_len_bytes(out, m)
+        AofRecord.ZAdd(key, scores, members) =>
+            out.write_word(TAG_ZADD, 1)
+            write_len_bytes(out, key)
+            out.write_word(members.len(), 4)
+            for m, i in members:
+                out.write_word(float_to_bits(scores[i]), 8)
+                write_len_bytes(out, m)
+        AofRecord.ZRem(key, members) =>
+            out.write_word(TAG_ZREM, 1)
+            write_len_bytes(out, key)
+            out.write_word(members.len(), 4)
+            for m in members:
+                write_len_bytes(out, m)
+        AofRecord.Rename(key, newkey) =>
+            out.write_word(TAG_RENAME, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, newkey)
+        AofRecord.Copy(src, dst, replace) =>
+            out.write_word(TAG_COPY, 1)
+            write_len_bytes(out, src)
+            write_len_bytes(out, dst)
+            out.write_word(if replace: 1 else: 0, 1)
+        AofRecord.FlushAll =>
+            out.write_word(TAG_FLUSH_ALL, 1)
+        AofRecord.Checkpoint(snap_id) =>
+            out.write_word(TAG_CHECKPOINT, 1)
+            out.write_word(snap_id, 8)
+        AofRecord.Restore(key, ttl_ms, payload) =>
+            out.write_word(TAG_RESTORE, 1)
+            write_len_bytes(out, key)
+            out.write_word(ttl_ms, 8)
+            write_len_bytes(out, payload)
+        AofRecord.PfAdd(key, elems) =>
+            out.write_word(TAG_PFADD, 1)
+            write_len_bytes(out, key)
+            out.write_word(elems.len(), 4)
+            for e in elems:
+                write_len_bytes(out, e)
+        AofRecord.PfSetRegisters(key, regs) =>
+            if regs.len() != hll.HLL_DENSE_SIZE:
+                fail "hyperloglog registers length {regs.len()} != {hll.HLL_DENSE_SIZE}"
+            out.write_word(TAG_PFSETREGISTERS, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, regs)
+        AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add) =>
+            out.write_word(TAG_VADD, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, elem)
+            out.write_word(v.len(), 4)
+            for f in v:
+                vec.write_f32_le(out, f)
+            out.write_word(metric, 1)
+            out.write_word(quant, 1)
+            out.write_word(conn, 4)
+            out.write_word(ef_add, 4)
+        AofRecord.VRem(key, elem) =>
+            out.write_word(TAG_VREM, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, elem)
+        AofRecord.ProtoSet(key, tname, data, exp_ms) =>
+            out.write_word(TAG_PROTO_SET, 1)
+            write_len_bytes(out, key)
+            write_len_bytes(out, bytes.from_string_utf8(tname))
+            write_len_bytes(out, data)
+            out.write_word(exp_ms, 8)
+        AofRecord.ProtoRegister(name, desc) =>
+            out.write_word(TAG_PROTO_REGISTER, 1)
+            write_len_bytes(out, bytes.from_string_utf8(name))
+            write_len_bytes(out, desc)
+    return out.take_bytes()
+
+# Decode one raw AOF record payload, rejecting unknown tags or trailing bytes.
+pub fn decode_aof_record(raw: Bytes) -> AofRecord!:
+    cur := bin_cursor(raw)
+    tag := cur.read_u8()!
+    mut rec := AofRecord.FlushAll
+    if tag == TAG_SET:
+        key := cur.read_bytes()!
+        val := cur.read_bytes()!
+        exp_ms := cur.read_i64()!
+        rec = AofRecord.Set(key, val, exp_ms)
+    elif tag == TAG_SET_EXPIRE_AT:
+        key := cur.read_bytes()!
+        val := cur.read_bytes()!
+        ts_ms := cur.read_i64()!
+        if ts_ms < 0:
+            fail "negative timestamp_ms in SetExpireAt"
+        rec = AofRecord.SetExpireAt(key, val, ts_ms)
+    elif tag == TAG_DEL:
+        rec = AofRecord.Del(cur.read_bytes()!)
+    elif tag == TAG_EXPIRE:
+        key := cur.read_bytes()!
+        secs := cur.read_i64()!
+        if secs < 0:
+            fail "negative seconds in Expire"
+        rec = AofRecord.Expire(key, secs)
+    elif tag == TAG_PEXPIRE:
+        key := cur.read_bytes()!
+        ms := cur.read_i64()!
+        if ms < 0:
+            fail "negative milliseconds in Pexpire"
+        rec = AofRecord.Pexpire(key, ms)
+    elif tag == TAG_PEXPIREAT:
+        key := cur.read_bytes()!
+        ts_ms := cur.read_i64()!
+        if ts_ms < 0:
+            fail "negative timestamp_ms in PexpireAt"
+        rec = AofRecord.PexpireAt(key, ts_ms)
+    elif tag == TAG_PERSIST:
+        rec = AofRecord.Persist(cur.read_bytes()!)
+    elif tag == TAG_INCR:
+        rec = AofRecord.Incr(cur.read_bytes()!)
+    elif tag == TAG_DECR:
+        rec = AofRecord.Decr(cur.read_bytes()!)
+    elif tag == TAG_INCRBY:
+        key := cur.read_bytes()!
+        rec = AofRecord.IncrBy(key, cur.read_i64()!)
+    elif tag == TAG_DECRBY:
+        key := cur.read_bytes()!
+        rec = AofRecord.DecrBy(key, cur.read_i64()!)
+    elif tag == TAG_APPEND:
+        key := cur.read_bytes()!
+        rec = AofRecord.Append(key, cur.read_bytes()!)
+    elif tag == TAG_SETRANGE:
+        key := cur.read_bytes()!
+        off := cur.read_i64()!
+        if off < 0:
+            fail "negative offset in SetRange"
+        rec = AofRecord.SetRange(key, off, cur.read_bytes()!)
+    elif tag == TAG_SETBIT:
+        key := cur.read_bytes()!
+        off := cur.read_i64()!
+        if off < 0:
+            fail "negative offset in SetBit"
+        bit := cur.read_u8()!
+        if bit != 0 and bit != 1:
+            fail "invalid bit value in SetBit: {bit}"
+        rec = AofRecord.SetBit(key, off, bit)
+    elif tag == TAG_BITOP:
+        op := cur.read_u8()!
+        dest := cur.read_bytes()!
+        keys := cur.read_bytes_list()!
+        rec = AofRecord.BitOp(op, dest, keys)
+    elif tag == TAG_LPUSH:
+        key := cur.read_bytes()!
+        rec = AofRecord.LPush(key, cur.read_bytes_list()!)
+    elif tag == TAG_RPUSH:
+        key := cur.read_bytes()!
+        rec = AofRecord.RPush(key, cur.read_bytes_list()!)
+    elif tag == TAG_LPOP:
+        rec = AofRecord.LPop(cur.read_bytes()!)
+    elif tag == TAG_RPOP:
+        rec = AofRecord.RPop(cur.read_bytes()!)
+    elif tag == TAG_LSET:
+        key := cur.read_bytes()!
+        idx := cur.read_i64()!
+        rec = AofRecord.LSet(key, idx, cur.read_bytes()!)
+    elif tag == TAG_LTRIM:
+        key := cur.read_bytes()!
+        s := cur.read_i64()!
+        e := cur.read_i64()!
+        rec = AofRecord.LTrim(key, s, e)
+    elif tag == TAG_LINSERT:
+        key := cur.read_bytes()!
+        before := cur.read_u8()! != 0
+        pivot := cur.read_bytes()!
+        val := cur.read_bytes()!
+        rec = AofRecord.LInsert(key, before, pivot, val)
+    elif tag == TAG_LREM:
+        key := cur.read_bytes()!
+        cnt := cur.read_i64()!
+        rec = AofRecord.LRem(key, cnt, cur.read_bytes()!)
+    elif tag == TAG_HSET:
+        key := cur.read_bytes()!
+        cnt := cur.read_u32()!
+        if cnt > MAX_COLLECTION_COUNT:
+            fail "hash count {cnt} exceeds maximum"
+        mut fields: List[Bytes] := []
+        mut vals: List[Bytes] := []
+        for _ in 0..cnt:
+            fields.push(cur.read_bytes()!)
+            vals.push(cur.read_bytes()!)
+        rec = AofRecord.HSet(key, fields, vals)
+    elif tag == TAG_HDEL:
+        key := cur.read_bytes()!
+        rec = AofRecord.HDel(key, cur.read_bytes_list()!)
+    elif tag == TAG_HINCRBY:
+        key := cur.read_bytes()!
+        field := cur.read_bytes()!
+        rec = AofRecord.HIncrBy(key, field, cur.read_i64()!)
+    elif tag == TAG_SADD:
+        key := cur.read_bytes()!
+        rec = AofRecord.SAdd(key, cur.read_bytes_list()!)
+    elif tag == TAG_SREM:
+        key := cur.read_bytes()!
+        rec = AofRecord.SRem(key, cur.read_bytes_list()!)
+    elif tag == TAG_ZADD:
+        key := cur.read_bytes()!
+        cnt := cur.read_u32()!
+        if cnt > MAX_COLLECTION_COUNT:
+            fail "zset count {cnt} exceeds maximum"
+        mut scores: List[Float] := []
+        mut members: List[Bytes] := []
+        for _ in 0..cnt:
+            sc := cur.read_f64()!
+            if sc != sc:
+                fail "NaN score in ZAdd AOF record"
+            scores.push(sc)
+            members.push(cur.read_bytes()!)
+        rec = AofRecord.ZAdd(key, scores, members)
+    elif tag == TAG_ZREM:
+        key := cur.read_bytes()!
+        rec = AofRecord.ZRem(key, cur.read_bytes_list()!)
+    elif tag == TAG_RENAME:
+        key := cur.read_bytes()!
+        rec = AofRecord.Rename(key, cur.read_bytes()!)
+    elif tag == TAG_COPY:
+        src := cur.read_bytes()!
+        dst := cur.read_bytes()!
+        rep := cur.read_u8()! != 0
+        rec = AofRecord.Copy(src, dst, rep)
+    elif tag == TAG_FLUSH_ALL:
+        rec = AofRecord.FlushAll
+    elif tag == TAG_CHECKPOINT:
+        rec = AofRecord.Checkpoint(cur.read_i64()!)
+    elif tag == TAG_CHECKPOINT_LEGACY:
+        rec = AofRecord.Checkpoint(cur.read_u32()!)
+    elif tag == TAG_RESTORE:
+        key := cur.read_bytes()!
+        ttl_ms := cur.read_i64()!
+        if ttl_ms < 0:
+            fail "negative ttl_ms in Restore"
+        rec = AofRecord.Restore(key, ttl_ms, cur.read_bytes()!)
+    elif tag == TAG_PFADD:
+        key := cur.read_bytes()!
+        rec = AofRecord.PfAdd(key, cur.read_bytes_list()!)
+    elif tag == TAG_PFSETREGISTERS:
+        key := cur.read_bytes()!
+        regs := cur.read_bytes()!
+        if regs.len() != hll.HLL_DENSE_SIZE:
+            fail "invalid HLL registers length: {regs.len()}"
+        rec = AofRecord.PfSetRegisters(key, regs)
+    elif tag == TAG_VADD:
+        key := cur.read_bytes()!
+        elem := cur.read_bytes()!
+        dim := cur.read_u32()!
+        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
+            fail "invalid vector dim in VAdd AOF record: {dim}"
+        raw_v := cur.read_exact(dim * 4)!
+        v := vec.decode_f32_blob(raw_v, dim)!
+        metric := cur.read_u8()!
+        quant := cur.read_u8()!
+        conn := cur.read_u32()!
+        ef_add := cur.read_u32()!
+        rec = AofRecord.VAdd(key, elem, v, metric, quant, conn, ef_add)
+    elif tag == TAG_VREM:
+        key := cur.read_bytes()!
+        rec = AofRecord.VRem(key, cur.read_bytes()!)
+    elif tag == TAG_PROTO_SET:
+        key := cur.read_bytes()!
+        tname := bytes.to_string_utf8(cur.read_bytes()!) catch:
+            fail "invalid UTF-8 type_name in ProtoSet"
+        data := cur.read_bytes()!
+        exp_ms := cur.read_i64()!
+        rec = AofRecord.ProtoSet(key, tname, data, exp_ms)
+    elif tag == TAG_PROTO_REGISTER:
+        name := bytes.to_string_utf8(cur.read_bytes()!) catch:
+            fail "invalid UTF-8 schema name in ProtoRegister"
+        rec = AofRecord.ProtoRegister(name, cur.read_bytes()!)
+    else:
+        fail "unknown AOF record tag: {tag}"
+    if cur.remaining() != 0:
+        fail "trailing bytes in AOF record (tag={tag})"
+    return rec
+
+# Hot-path direct SET frame encoder (skips `AofRecord` enum & key slicing).
+pub fn append_set_frame(
+    out: ByteBuffer,
+    codec: FrameCodec,
+    kbuf: Bytes,
+    ks: Int,
+    ke: Int,
+    val: Bytes,
+    expire_ms: Int
+) -> Bool!:
+    klen := ke - ks
+    tmp := bytes.buffer_with_capacity(17 + klen + val.len())
+    tmp.write_word(TAG_SET, 1)
+    write_len_range(tmp, kbuf, ks, ke)
+    write_len_bytes(tmp, val)
+    tmp.write_word(expire_ms, 8)
+    write_sealed_frame(out, codec, tmp.take_bytes())!
+    return true
+
+# Hot-path direct DEL frame encoder.
+pub fn append_del_frame(out: ByteBuffer, codec: FrameCodec, kbuf: Bytes, ks: Int, ke: Int) -> Bool!:
+    tmp := bytes.buffer_with_capacity(5 + (ke - ks))
+    tmp.write_word(TAG_DEL, 1)
+    write_len_range(tmp, kbuf, ks, ke)
+    write_sealed_frame(out, codec, tmp.take_bytes())!
+    return true
+
+# Hot-path direct INCR/DECR/INCRBY frame encoder.
+pub fn append_incr_frame(out: ByteBuffer, codec: FrameCodec, kbuf: Bytes, ks: Int, ke: Int, delta: Int) -> Bool!:
+    tmp := bytes.buffer_with_capacity(13 + (ke - ks))
+    if delta == 1:
+        tmp.write_word(TAG_INCR, 1)
+        write_len_range(tmp, kbuf, ks, ke)
+    elif delta == -1:
+        tmp.write_word(TAG_DECR, 1)
+        write_len_range(tmp, kbuf, ks, ke)
+    else:
+        tmp.write_word(TAG_INCRBY, 1)
+        write_len_range(tmp, kbuf, ks, ke)
+        tmp.write_word(delta, 8)
+    write_sealed_frame(out, codec, tmp.take_bytes())!
+    return true
+
+# Hot-path direct single-element LPUSH/RPUSH frame encoder.
+pub fn append_lpush_one_frame(
+    out: ByteBuffer,
+    codec: FrameCodec,
+    kbuf: Bytes,
+    ks: Int,
+    ke: Int,
+    val: Bytes,
+    left: Bool
+) -> Bool!:
+    tmp := bytes.buffer_with_capacity(13 + (ke - ks) + val.len())
+    tmp.write_word(if left: TAG_LPUSH else: TAG_RPUSH, 1)
+    write_len_range(tmp, kbuf, ks, ke)
+    tmp.write_word(1, 4)
+    write_len_bytes(tmp, val)
+    write_sealed_frame(out, codec, tmp.take_bytes())!
+    return true
+
+# Hot-path direct single-field HSET frame encoder.
+pub fn append_hset_one_frame(
+    out: ByteBuffer,
+    codec: FrameCodec,
+    buf: Bytes,
+    ks: Int,
+    ke: Int,
+    fs: Int,
+    fe: Int,
+    vs: Int,
+    ve: Int
+) -> Bool!:
+    tmp := bytes.buffer_with_capacity(17 + (ke - ks) + (fe - fs) + (ve - vs))
+    tmp.write_word(TAG_HSET, 1)
+    write_len_range(tmp, buf, ks, ke)
+    tmp.write_word(1, 4)
+    write_len_range(tmp, buf, fs, fe)
+    write_len_range(tmp, buf, vs, ve)
+    write_sealed_frame(out, codec, tmp.take_bytes())!
+    return true
+
+# Hot-path direct single-member SADD frame encoder.
+pub fn append_sadd_one_frame(
+    out: ByteBuffer,
+    codec: FrameCodec,
+    buf: Bytes,
+    ks: Int,
+    ke: Int,
+    ms: Int,
+    me: Int
+) -> Bool!:
+    tmp := bytes.buffer_with_capacity(13 + (ke - ks) + (me - ms))
+    tmp.write_word(TAG_SADD, 1)
+    write_len_range(tmp, buf, ks, ke)
+    tmp.write_word(1, 4)
+    write_len_range(tmp, buf, ms, me)
+    write_sealed_frame(out, codec, tmp.take_bytes())!
+    return true
+
+# Hot-path direct single-member ZADD frame encoder.
+pub fn append_zadd_one_frame(
+    out: ByteBuffer,
+    codec: FrameCodec,
+    buf: Bytes,
+    ks: Int,
+    ke: Int,
+    score: Float,
+    ms: Int,
+    me: Int
+) -> Bool!:
+    tmp := bytes.buffer_with_capacity(21 + (ke - ks) + (me - ms))
+    tmp.write_word(TAG_ZADD, 1)
+    write_len_range(tmp, buf, ks, ke)
+    tmp.write_word(1, 4)
+    tmp.write_word(float_to_bits(score), 8)
+    write_len_range(tmp, buf, ms, me)
+    write_sealed_frame(out, codec, tmp.take_bytes())!
+    return true
+
+# ===============================================================
+# Zero-Alloc Staged AOF Batch Format (`[rec_len: 4B][raw_record]`)
+# ===============================================================
+
+# Stage pre-encoded raw AOF record bytes into an in-memory staging buffer.
+pub fn stage_raw_record(pending: ByteBuffer, raw: Bytes):
+    pending.write_word(raw.len(), 4)
+    if raw.len() > 0:
+        pending.write(raw) catch 0
+
+# Zero-alloc staging of an unconditional SET record directly from the TCP buffer.
+pub fn stage_set_record(pending: ByteBuffer, kbuf: Bytes, ks: Int, ke: Int, val: Bytes, exp_ms: Int):
+    klen := ke - ks
+    vlen := val.len()
+    pending.write_word(17 + klen + vlen, 4)
+    pending.write_word(TAG_SET, 1)
+    write_len_range(pending, kbuf, ks, ke)
+    write_len_bytes(pending, val)
+    pending.write_word(exp_ms, 8)
+
+# Zero-alloc staging of a single-key DEL record directly from the TCP buffer.
+pub fn stage_del_record(pending: ByteBuffer, kbuf: Bytes, ks: Int, ke: Int):
+    pending.write_word(5 + (ke - ks), 4)
+    pending.write_word(TAG_DEL, 1)
+    write_len_range(pending, kbuf, ks, ke)
+
+# Zero-alloc staging of INCR/DECR/INCRBY directly from the TCP buffer.
+pub fn stage_incr_record(pending: ByteBuffer, kbuf: Bytes, ks: Int, ke: Int, delta: Int):
+    klen := ke - ks
+    if delta == 1:
+        pending.write_word(5 + klen, 4)
+        pending.write_word(TAG_INCR, 1)
+        write_len_range(pending, kbuf, ks, ke)
+    elif delta == -1:
+        pending.write_word(5 + klen, 4)
+        pending.write_word(TAG_DECR, 1)
+        write_len_range(pending, kbuf, ks, ke)
+    else:
+        pending.write_word(13 + klen, 4)
+        pending.write_word(TAG_INCRBY, 1)
+        write_len_range(pending, kbuf, ks, ke)
+        pending.write_word(delta, 8)
+
+# Zero-alloc staging of single-element LPUSH/RPUSH directly from the TCP buffer.
+pub fn stage_lpush_one_record(pending: ByteBuffer, kbuf: Bytes, ks: Int, ke: Int, val: Bytes, left: Bool):
+    pending.write_word(13 + (ke - ks) + val.len(), 4)
+    pending.write_word(if left: TAG_LPUSH else: TAG_RPUSH, 1)
+    write_len_range(pending, kbuf, ks, ke)
+    pending.write_word(1, 4)
+    write_len_bytes(pending, val)
+
+# Zero-alloc staging of single-field HSET directly from the TCP buffer.
+pub fn stage_hset_one_record(
+    pending: ByteBuffer,
+    buf: Bytes,
+    ks: Int,
+    ke: Int,
+    fs: Int,
+    fe: Int,
+    vs: Int,
+    ve: Int
+):
+    pending.write_word(17 + (ke - ks) + (fe - fs) + (ve - vs), 4)
+    pending.write_word(TAG_HSET, 1)
+    write_len_range(pending, buf, ks, ke)
+    pending.write_word(1, 4)
+    write_len_range(pending, buf, fs, fe)
+    write_len_range(pending, buf, vs, ve)
+
+# Zero-alloc staging of single-member SADD directly from the TCP buffer.
+pub fn stage_sadd_one_record(pending: ByteBuffer, buf: Bytes, ks: Int, ke: Int, ms: Int, me: Int):
+    pending.write_word(13 + (ke - ks) + (me - ms), 4)
+    pending.write_word(TAG_SADD, 1)
+    write_len_range(pending, buf, ks, ke)
+    pending.write_word(1, 4)
+    write_len_range(pending, buf, ms, me)
+
+# Zero-alloc staging of single-member ZADD directly from the TCP buffer.
+pub fn stage_zadd_one_record(
+    pending: ByteBuffer,
+    buf: Bytes,
+    ks: Int,
+    ke: Int,
+    score: Float,
+    ms: Int,
+    me: Int
+):
+    pending.write_word(21 + (ke - ks) + (me - ms), 4)
+    pending.write_word(TAG_ZADD, 1)
+    write_len_range(pending, buf, ks, ke)
+    pending.write_word(1, 4)
+    pending.write_word(float_to_bits(score), 8)
+    write_len_range(pending, buf, ms, me)
+
+# Seal every staged `[len: 4B][raw]` record in `staged` into framed on-disk bytes in `out`.
+pub fn seal_staged_batch(out: ByteBuffer, codec: FrameCodec, staged: Bytes) -> Bool!:
+    total := staged.len()
+    mut pos := 0
+    while pos + 4 <= total:
+        rlen := bytes.read_word(staged, pos, 4)
+        pos += 4
+        if pos + rlen > total:
+            fail "truncated staged AOF batch"
+        raw := if rlen == 0: bytes.empty() else: staged.slice(pos, pos + rlen)
+        pos += rlen
+        write_sealed_frame(out, codec, raw)!
+    return true
+
+# ===============================================================
+# Snapshot Entry & Trailer Codec (`ESNP` v6)
+# ===============================================================
+
+# A value stored inside a binary snapshot entry.
+pub enum SnapValue:
+    String(Bytes)
+    List(List[Bytes])
+    SortedSet(List[ScoredMember])
+    Hash(List[Bytes], List[Bytes])
+    Set(List[Bytes])
+    HyperLogLog(Bytes)
+    Proto(String, Bytes)
+    Vector(Int, Int, Int, Int, Int, List[(Bytes, List[Float])])
+
+# A single entry in a binary snapshot file (`expires_at_ms` is Unix ms, or 0 for none).
+pub struct SnapEntry:
+    pub key: Bytes
+    pub value: SnapValue
+    pub expires_at_ms: Int
+
+# Generate a random non-zero 64-bit snapshot identifier.
+pub fn generate_snapshot_id() -> Int!:
+    while true:
+        raw := random.bytes(8)!
+        id := bytes.read_word(raw, 0, 8)
+        if id != 0:
+            return id
+    return 1
+
+# Encode `[type_tag: 1B][payload]` for a `SnapValue`.
+pub fn encode_snap_value(out: ByteBuffer, val: SnapValue) -> Bool!:
+    match val:
+        SnapValue.String(data) =>
+            out.write_word(SNAP_TYPE_STRING, 1)
+            write_len_bytes(out, data)
+        SnapValue.List(items) =>
+            out.write_word(SNAP_TYPE_LIST, 1)
+            out.write_word(items.len(), 4)
+            for item in items:
+                write_len_bytes(out, item)
+        SnapValue.SortedSet(members) =>
+            out.write_word(SNAP_TYPE_SORTED_SET, 1)
+            out.write_word(members.len(), 4)
+            for sm in members:
+                out.write_word(float_to_bits(sm.score), 8)
+                write_len_bytes(out, sm.member)
+        SnapValue.Hash(fields, vals) =>
+            out.write_word(SNAP_TYPE_HASH, 1)
+            out.write_word(fields.len(), 4)
+            for f, i in fields:
+                write_len_bytes(out, f)
+                write_len_bytes(out, vals[i])
+        SnapValue.Set(members) =>
+            out.write_word(SNAP_TYPE_SET, 1)
+            out.write_word(members.len(), 4)
+            for m in members:
+                write_len_bytes(out, m)
+        SnapValue.HyperLogLog(regs) =>
+            if regs.len() != hll.HLL_DENSE_SIZE:
+                fail "hyperloglog registers length {regs.len()} != {hll.HLL_DENSE_SIZE}"
+            out.write_word(SNAP_TYPE_HLL, 1)
+            write_len_bytes(out, regs)
+        SnapValue.Proto(tname, data) =>
+            out.write_word(SNAP_TYPE_PROTO, 1)
+            write_len_bytes(out, bytes.from_string_utf8(tname))
+            write_len_bytes(out, data)
+        SnapValue.Vector(metric, quant, conn, ef_add, dim, elems) =>
+            out.write_word(SNAP_TYPE_VECTOR, 1)
+            out.write_word(metric, 1)
+            out.write_word(quant, 1)
+            out.write_word(conn, 4)
+            out.write_word(ef_add, 4)
+            out.write_word(dim, 4)
+            out.write_word(elems.len(), 4)
+            for pair in elems:
+                (el, v) := pair
+                write_len_bytes(out, el)
+                for f in v:
+                    vec.write_f32_le(out, f)
+    return true
+
+# Decode `[type_tag: 1B][payload]` from `cur`.
+pub fn decode_snap_value(cur: BinCursor) -> SnapValue!:
+    tag := cur.read_u8()!
+    if tag == SNAP_TYPE_STRING:
+        return SnapValue.String(cur.read_bytes()!)
+    if tag == SNAP_TYPE_LIST:
+        return SnapValue.List(cur.read_bytes_list()!)
+    if tag == SNAP_TYPE_SORTED_SET:
+        cnt := cur.read_u32()!
+        if cnt > MAX_COLLECTION_COUNT:
+            fail "sorted set count {cnt} exceeds maximum"
+        mut members: List[ScoredMember] := []
+        for _ in 0..cnt:
+            sc := cur.read_f64()!
+            if sc != sc:
+                fail "sorted set score is NaN"
+            members.push(ScoredMember(member: cur.read_bytes()!, score: sc))
+        return SnapValue.SortedSet(members)
+    if tag == SNAP_TYPE_HASH:
+        cnt := cur.read_u32()!
+        if cnt > MAX_COLLECTION_COUNT:
+            fail "hash count {cnt} exceeds maximum"
+        mut fields: List[Bytes] := []
+        mut vals: List[Bytes] := []
+        for _ in 0..cnt:
+            fields.push(cur.read_bytes()!)
+            vals.push(cur.read_bytes()!)
+        return SnapValue.Hash(fields, vals)
+    if tag == SNAP_TYPE_SET:
+        return SnapValue.Set(cur.read_bytes_list()!)
+    if tag == SNAP_TYPE_HLL:
+        regs := cur.read_bytes()!
+        if regs.len() != hll.HLL_DENSE_SIZE:
+            fail "hyperloglog registers length {regs.len()} != {hll.HLL_DENSE_SIZE}"
+        return SnapValue.HyperLogLog(regs)
+    if tag == SNAP_TYPE_PROTO:
+        tname := bytes.to_string_utf8(cur.read_bytes()!) catch:
+            fail "invalid UTF-8 proto type_name in snapshot"
+        return SnapValue.Proto(tname, cur.read_bytes()!)
+    if tag == SNAP_TYPE_VECTOR:
+        metric := cur.read_u8()!
+        quant := cur.read_u8()!
+        conn := cur.read_u32()!
+        ef_add := cur.read_u32()!
+        dim := cur.read_u32()!
+        if dim == 0 or dim > vec.MAX_VECTOR_DIMS:
+            fail "invalid vector dim in snapshot: {dim}"
+        cnt := cur.read_u32()!
+        if cnt == 0 or cnt > MAX_COLLECTION_COUNT:
+            fail "invalid vector count in snapshot: {cnt}"
+        mut elems: List[(Bytes, List[Float])] := []
+        for _ in 0..cnt:
+            el := cur.read_bytes()!
+            raw_v := cur.read_exact(dim * 4)!
+            v := vec.decode_f32_blob(raw_v, dim)!
+            elems.push((el, v))
+        return SnapValue.Vector(metric, quant, conn, ef_add, dim, elems)
+    fail "unknown snapshot value type tag: {tag}"
+
+# Encode one `SnapEntry` as `[key][type_tag][payload][expires_at_ms: 8B]`.
+pub fn encode_snap_entry(entry: SnapEntry) -> Bytes!:
+    out := bytes.buffer_with_capacity(64 + entry.key.len())
+    write_len_bytes(out, entry.key)
+    encode_snap_value(out, entry.value)!
+    out.write_word(entry.expires_at_ms, 8)
+    return out.take_bytes()
+
+# Decode one `SnapEntry` from a frame plaintext payload.
+pub fn decode_snap_entry(raw: Bytes) -> SnapEntry!:
+    cur := bin_cursor(raw)
+    key := cur.read_bytes()!
+    val := decode_snap_value(cur)!
+    expires_at_ms := cur.read_i64()!
+    if cur.remaining() != 0:
+        fail "snapshot entry has trailing bytes"
+    return SnapEntry(key: key, value: val, expires_at_ms: expires_at_ms)
+
+# Encode a full snapshot file (`ESNP` v6) using a pre-generated `snap_id`.
+pub fn encode_snapshot_file_with_id(
+    shard_id: Int,
+    snap_id: Int,
+    entries: List[SnapEntry],
+    key: EncryptionKey?
+) -> Bytes!:
+    out := bytes.buffer_with_capacity(256 + entries.len() * 64)
+    codec := write_file_header(out, SNAP_MAGIC, key, -1)!
+    out.write_word(shard_id, 2)
+    crc := checksum.crc32_hasher()
+    for entry in entries:
+        plain := encode_snap_entry(entry)!
+        body := write_sealed_frame(out, codec, plain)!
+        crc.update(body)
+    # Empty sentinel frame (unsealed, does not advance encrypted frame position).
+    write_raw_frame(out, bytes.empty())!
+    # Sealed 18-byte trailer: [count: 4B][crc: 4B][shard_id: 2B][snapshot_id: 8B].
+    tr := bytes.buffer_with_capacity(TRAILER_LEN)
+    tr.write_word(entries.len(), 4)
+    tr.write_word(crc.finalize(), 4)
+    tr.write_word(shard_id, 2)
+    tr.write_word(snap_id, 8)
+    write_sealed_frame(out, codec, tr.take_bytes())!
+    return out.take_bytes()
+
+# Encode a full snapshot file (`ESNP` v6) into `Bytes` and return `(file_bytes, snapshot_id)`.
+pub fn encode_snapshot_file(
+    shard_id: Int,
+    entries: List[SnapEntry],
+    key: EncryptionKey?
+) -> (Bytes, Int)!:
+    snap_id := generate_snapshot_id()!
+    data := encode_snapshot_file_with_id(shard_id, snap_id, entries, key)!
+    return (data, snap_id)
+
+# Decoded snapshot payload with verified trailer metadata.
+pub struct DecodedSnapshot:
+    pub shard_id: Int
+    pub snapshot_id: Int
+    pub entries: List[SnapEntry]
+
+# Decode and verify a full snapshot file (`ESNP` v6), checking header, shard_id,
+# entry count, per-frame CRCs/AEAD tags, and the sealed trailer CRC32.
+pub fn decode_snapshot_file(
+    data: Bytes,
+    expected_shard_id: Int,
+    key: EncryptionKey?
+) -> DecodedSnapshot!:
+    hdr := parse_file_header(data, SNAP_MAGIC, key, -1)!
+    mut pos := hdr.header_len
+    if pos + 2 > data.len():
+        fail "unexpected end of snapshot header (missing shard_id)"
+    file_sid := bytes.read_word(data, pos, 2)
+    pos += 2
+    if expected_shard_id >= 0 and file_sid != expected_shard_id:
+        fail "snapshot shard_id {file_sid} does not match expected {expected_shard_id}"
+    codec := hdr.codec
+    crc := checksum.crc32_hasher()
+    mut entries: List[SnapEntry] := []
+    mut saw_sentinel := false
+    while true:
+        fr := read_frame_at(data, pos)!
+        match fr:
+            ReadFrameOutcome.Body(body, used) =>
+                pos += used
+                if body.is_empty():
+                    saw_sentinel = true
+                    break
+                crc.update(body)
+                plain := codec.open(body)!
+                entries.push(decode_snap_entry(plain)!)
+            ReadFrameOutcome.End =>
+                fail "snapshot ended before trailer sentinel"
+            ReadFrameOutcome.Torn =>
+                fail "snapshot file is truncated"
+    if not saw_sentinel:
+        fail "missing snapshot sentinel"
+    tr_fr := read_frame_at(data, pos)!
+    mut trailer_raw := bytes.empty()
+    match tr_fr:
+        ReadFrameOutcome.Body(body, used) =>
+            pos += used
+            trailer_raw = codec.open(body)!
+        _ => fail "missing or truncated snapshot trailer"
+    if pos != data.len():
+        fail "trailing bytes after snapshot trailer"
+    tlen := trailer_raw.len()
+    if tlen != TRAILER_LEN and tlen != LEGACY_TRAILER_LEN:
+        fail "snapshot trailer has invalid length: {tlen}"
+    stored_count := bytes.read_word(trailer_raw, 0, 4)
+    stored_crc := bytes.read_word(trailer_raw, 4, 4)
+    trailer_sid := bytes.read_word(trailer_raw, 8, 2)
+    if trailer_sid != file_sid:
+        fail "snapshot header and trailer name different shards"
+    if stored_count != entries.len():
+        fail "snapshot entry count mismatch ({entries.len()} vs {stored_count})"
+    computed_crc := crc.finalize()
+    if computed_crc != stored_crc:
+        fail "snapshot trailer crc32 mismatch (expected {stored_crc}, got {computed_crc})"
+    mut snap_id := stored_crc
+    if tlen == TRAILER_LEN:
+        snap_id = bytes.read_word(trailer_raw, 10, 8)
+        if snap_id == 0:
+            fail "snapshot trailer has zero snapshot_id"
+    return DecodedSnapshot(shard_id: file_sid, snapshot_id: snap_id, entries: entries)
+
+# ===============================================================
+# Shard-Count Manifest (`<data_dir>/shards`)
+# ===============================================================
+
+fn infer_shard_count_from_dir(data_dir: String) -> Int?:
+    names := fs.list(data_dir)
+    mut highest := -1
+    for name in names:
+        if let rest = name.strip_prefix("shard-"):
+            mut id_str := ""
+            if let s = rest.strip_suffix(".aof"):
+                id_str = s
+            elif let s = rest.strip_suffix(".snap"):
+                id_str = s
+            if not id_str.is_empty():
+                id := parse_int(id_str) catch -1
+                if id > highest:
+                    highest = id
+    if highest >= 0:
+        return highest + 1
+    return none
+
+# Verify that `data_dir` matches `shard_count` (refusing mismatched shard counts or
+# interrupted key rotations) and persist `<data_dir>/shards` atomically on first use.
+pub fn check_shard_manifest(data_dir: String, shard_count: Int) -> Bool!:
+    if not fs.exists(data_dir):
+        if not fs.make_dirs(data_dir):
+            fail "failed to create data directory '{data_dir}'"
+    journal := path.join(data_dir, ROTATE_JOURNAL_FILE)
+    if fs.exists(journal):
+        fail "interrupted key rotation detected (found {journal}); resume key rotation before starting"
+    manifest := path.join(data_dir, MANIFEST_FILE)
+    if fs.exists(manifest):
+        raw := fs.read(manifest)!
+        expected := parse_int(raw.trim()) catch:
+            fail "manifest '{manifest}' does not hold a valid shard count"
+        if expected != shard_count:
+            fail "{data_dir} holds data for {expected} shards, but server is configured for {shard_count}; set --shards {expected}"
+        return true
+    if let inferred = infer_shard_count_from_dir(data_dir):
+        if inferred != shard_count:
+            fail "{data_dir} holds data for {inferred} shards, but server is configured for {shard_count}; set --shards {inferred}"
+    write_atomic_private(manifest, bytes.from_string_utf8("{shard_count}\n"))!
+    return true
+
+test "streaming hardware crc32 matches one-shot std.checksum.crc32 across multi-chunk inputs":
+    a := bytes.from_string_utf8("hello ")
+    b := bytes.from_string_utf8("world 123456789")
+    s := checksum.crc32_hasher()
+    s.update(a)
+    s.update(b)
+    assert_eq(s.finalize(), checksum.crc32(a.concat(b)))
+
+test "encrypted and plaintext AOF frames, torn tails, snapshots, and manifest round-trip":
+    key := crypto.key_from_bytes(random.bytes(32)!)!
+    out := bytes.buffer_with_capacity(256)
+    codec := write_file_header(out, AOF_MAGIC, key, 3)!
+    append_set_frame(out, codec, bytes.from_string_utf8("foo"), 0, 3, bytes.from_string_utf8("bar"), -1)!
+    r2 := AofRecord.HSet(bytes.from_string_utf8("h"), [bytes.from_string_utf8("f")], [bytes.from_string_utf8("v")])
+    write_sealed_frame(out, codec, encode_aof_record(r2)!)!
+    aof_bytes := out.take_bytes()
+
+    # Plaintext open of encrypted AOF must fail; wrong shard_id must fail.
+    assert(parse_file_header(aof_bytes, AOF_MAGIC, none, 3).is_err)
+    assert(parse_file_header(aof_bytes, AOF_MAGIC, key, 2).is_err)
+
+    # Valid read + torn tail detection.
+    torn := aof_bytes.concat(bytes.from_string_utf8("\0\0\0\0\0"))
+    hdr := parse_file_header(torn, AOF_MAGIC, key, 3)!
+    mut pos := hdr.header_len
+    f1 := read_frame_at(torn, pos)!
+    match f1:
+        ReadFrameOutcome.Body(body, used) =>
+            pos += used
+            dec1 := decode_aof_record(hdr.codec.open(body)!)!
+            match dec1:
+                AofRecord.Set(k, v, exp) =>
+                    assert(bytes.eq(k, bytes.from_string_utf8("foo")))
+                    assert(bytes.eq(v, bytes.from_string_utf8("bar")))
+                    assert_eq(exp, -1)
+                _ => assert(false)
+        _ => assert(false)
+    f2 := read_frame_at(torn, pos)!
+    match f2:
+        ReadFrameOutcome.Body(body, used) =>
+            pos += used
+            hdr.codec.open(body)!
+        _ => assert(false)
+    f3 := read_frame_at(torn, pos)!
+    assert_eq(f3, ReadFrameOutcome.Torn)
+
+    # Encrypted snapshot round-trip covering every supported value type.
+    entries := [
+        SnapEntry(key: bytes.from_string_utf8("s"), value: SnapValue.String(bytes.from_string_utf8("hello")), expires_at_ms: 0),
+        SnapEntry(key: bytes.from_string_utf8("z"), value: SnapValue.SortedSet([ScoredMember(member: bytes.from_string_utf8("a"), score: 1.5)]), expires_at_ms: 0),
+        SnapEntry(key: bytes.from_string_utf8("h"), value: SnapValue.Hash([bytes.from_string_utf8("k")], [bytes.from_string_utf8("v")]), expires_at_ms: 0)
+    ]
+    (snap_bytes, snap_id) := encode_snapshot_file(2, entries, key)!
+    decoded := decode_snapshot_file(snap_bytes, 2, key)!
+    assert_eq(decoded.shard_id, 2)
+    assert_eq(decoded.snapshot_id, snap_id)
+    assert_eq(decoded.entries.len(), 3)
+    assert(decode_snapshot_file(snap_bytes, 1, key).is_err)
+    assert(decode_snapshot_file(snap_bytes, 2, none).is_err)
+
+    dir := fs.make_temp_dir("ember-manifest-test-")!
+    defer fs.remove_tree(dir)
+    assert(check_shard_manifest(dir, 4)!)
+    assert(check_shard_manifest(dir, 4)!)
+    assert(check_shard_manifest(dir, 8).is_err)

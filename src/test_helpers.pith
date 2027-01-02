@@ -1,0 +1,317 @@
+# Shared live integration-test harness for `src/test_*.pith`.
+#
+# Starts real in-process `server.listen_and_serve` instances on ephemeral ports
+# with fast graceful shutdown, providing concise RESP3 assertion helpers,
+# raw TCP exchange helpers, and Protobuf `FileDescriptorSet` test fixtures.
+
+import client as client
+import server as server
+import std.bytes as bytes
+import std.net.tcp as tcp
+import std.protobuf as pb
+import std.rand as rand
+import std.shutdown as shutdown
+import std.time as time
+from client import EmberClient, TlsOptions
+from resp import Frame
+from server import ServerConfig
+
+# A running in-process Ember server instance for integration tests.
+pub struct TestServer:
+    pub host: String
+    pub port: Int
+    pub tls_port: Int
+    pub grpc_port: Int
+    pub repl_port: Int
+    task: Task[Int!]
+
+# Allocate an unused TCP port on `127.0.0.1` by binding and immediately closing.
+pub fn pick_free_port(low: Int = 31000, high: Int = 55000) -> Int!:
+    base := rand.int(low, high - 200)
+    for off in 0..200:
+        p := base + off
+        l := tcp.listen("127.0.0.1", p) catch:
+            continue
+        tcp.close(l)
+        return p
+    fail "could not find a free TCP port in {low}..{high}"
+
+# Wait until `127.0.0.1:port` accepts connections and responds `PONG` to `PING`
+# (or responds `NOAUTH` when `requirepass` is set).
+pub fn wait_server_ready(port: Int, timeout_ms: Int = 3000) -> Bool!:
+    deadline := time.mono_millis() + timeout_ms
+    while time.mono_millis() < deadline:
+        c_res := client.connect("127.0.0.1", port, 500)
+        if c_res.is_ok:
+            c := c_res.ok
+            fr := c.send_str(["PING"]) catch Frame.Null
+            c.close()
+            match fr:
+                Frame.Simple(_) => return true
+                Frame.Error(msg) =>
+                    if msg.starts_with("NOAUTH"):
+                        return true
+                _ => time.delay(10)
+        time.delay(10)
+    fail "server on 127.0.0.1:{port} did not become ready within {timeout_ms}ms"
+
+fn run_srv_task(cfg: ServerConfig) -> Int!:
+    return server.listen_and_serve(cfg)!
+
+# Start a live Ember server with `cfg`, waiting until its TCP listener responds.
+pub fn start_server(cfg: ServerConfig) -> TestServer!:
+    shutdown.reset()
+    shutdown.set_drain_deadline(400)
+    return start_peer_server(cfg)!
+
+# Start an additional live Ember server in the same test process (without resetting `std.shutdown`).
+pub fn start_peer_server(cfg: ServerConfig) -> TestServer!:
+    port := cfg.port
+    tport := cfg.tls_port
+    gport := cfg.grpc_port
+    rport := cfg.repl_port
+    host := cfg.host
+    t := spawn run_srv_task(cfg)
+    wait_server_ready(port, 4000)!
+    return TestServer(
+        host: host,
+        port: port,
+        tls_port: tport,
+        grpc_port: gport,
+        repl_port: rport,
+        task: t
+    )
+
+# Start a default 4-shard in-memory Ember server on an ephemeral port.
+pub fn start_default() -> TestServer!:
+    p := pick_free_port()!
+    base := server.default_config()
+    cfg := ServerConfig(
+        host: "127.0.0.1",
+        port: p,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: base.persistence,
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+    return start_server(cfg)!
+
+impl TestServer:
+    # Open a plain TCP `EmberClient` connected to this test server.
+    pub fn connect(timeout_ms: Int = 5000) -> EmberClient!:
+        return client.connect(self.host, self.port, timeout_ms)!
+
+    # Open a TLS `EmberClient` connected to this server's TLS port.
+    pub fn connect_tls(opts: TlsOptions, timeout_ms: Int = 5000) -> EmberClient!:
+        return client.connect_tls(self.host, self.tls_port, opts, timeout_ms)!
+
+    # Request graceful shutdown and wait for the server task to finish cleanly.
+    pub fn stop():
+        shutdown.request()
+        _res := await self.task
+        shutdown.reset()
+
+# Send `args` and assert the server returns `+OK`.
+pub fn assert_ok(c: EmberClient, args: List[String]) -> Bool!:
+    fr := c.send_str(args)!
+    match fr:
+        Frame.Simple(s) =>
+            if s != "OK":
+                fail "expected +OK for {args.join(\" \")}, got +{s}"
+            return true
+        Frame.Error(msg) => fail "expected +OK for {args.join(\" \")}, got -{msg}"
+        _ => fail "expected +OK for {args.join(\" \")}"
+
+# Send `args` and assert the server returns a RESP error, returning its message.
+pub fn assert_err(c: EmberClient, args: List[String]) -> String!:
+    fr := c.send_str(args)!
+    return match fr:
+        Frame.Error(msg) => msg
+        _ => fail "expected error for {args.join(\" \")}"
+
+# Send `args` and return the integer reply (failing on any other frame type).
+pub fn req_int(c: EmberClient, args: List[String]) -> Int!:
+    fr := c.send_str(args)!
+    return match fr:
+        Frame.Integer(n) => n
+        Frame.Error(msg) => fail "unexpected error for {args.join(\" \")}: {msg}"
+        _ => fail "expected integer reply for {args.join(\" \")}"
+
+# Send `args` and return the bulk/simple string reply (failing on null/error).
+pub fn req_str(c: EmberClient, args: List[String]) -> String!:
+    fr := c.send_str(args)!
+    return match fr:
+        Frame.Bulk(b) => bytes.to_string_lossy(b)
+        Frame.Simple(s) => s
+        Frame.Error(msg) => fail "unexpected error for {args.join(\" \")}: {msg}"
+        _ => fail "expected string reply for {args.join(\" \")}"
+
+# Send `args` and assert the server returns Null (`_` / `$-1`).
+pub fn assert_null(c: EmberClient, args: List[String]) -> Bool!:
+    fr := c.send_str(args)!
+    return match fr:
+        Frame.Null => true
+        Frame.Error(msg) => fail "expected null for {args.join(\" \")}, got -{msg}"
+        _ => fail "expected null for {args.join(\" \")}"
+
+# Send `args` and return a string list from a RESP array reply (null items as `""`).
+pub fn req_str_list(c: EmberClient, args: List[String]) -> List[String]!:
+    fr := c.send_str(args)!
+    items := match fr:
+        Frame.Array(xs) => xs
+        Frame.Error(msg) => fail "unexpected error for {args.join(\" \")}: {msg}"
+        _ => fail "expected array reply for {args.join(\" \")}"
+    mut out: List[String] := []
+    for item in items:
+        match item:
+            Frame.Bulk(b) => out.push(bytes.to_string_lossy(b))
+            Frame.Simple(s) => out.push(s)
+            Frame.Integer(n) => out.push(n.to_string())
+            Frame.Null => out.push("<nil>")
+            Frame.Error(e) => out.push("ERR:{e}")
+            Frame.Array(_) => out.push("<array>")
+    return out
+
+# Send raw bytes over TCP, read until EOF (or timeout), and return all received bytes.
+pub fn raw_exchange_to_eof(port: Int, wire: Bytes, timeout_ms: Int = 2000) -> Bytes!:
+    fd := tcp.connect("127.0.0.1", port)!
+    defer tcp.close(fd)
+    tcp.set_timeout(fd, timeout_ms)
+    tcp.write_all_bytes(fd, wire)!
+    buf := bytes.buffer_with_capacity(256)
+    defer buf.free()
+    while true:
+        chunk := tcp.read_bytes(fd, 4096) catch bytes.empty()
+        if chunk.is_empty():
+            break
+        buf.write(chunk) catch 0
+    return buf.take_bytes()
+
+# Build a binary `google.protobuf.FileDescriptorSet` defining `acme.User` (name, age, active, score, addr: acme.Address { city }).
+pub fn make_user_descriptor() -> Bytes!:
+    fw1 := pb.writer()
+    fw1.put_string(1, "name")
+    fw1.put_int32(3, 1)
+    fw1.put_enum(4, 1)
+    fw1.put_enum(5, 9)
+    f1 := fw1.take_bytes()
+    fw1.free()
+
+    fw2 := pb.writer()
+    fw2.put_string(1, "age")
+    fw2.put_int32(3, 2)
+    fw2.put_enum(4, 1)
+    fw2.put_enum(5, 3)
+    f2 := fw2.take_bytes()
+    fw2.free()
+
+    fw3 := pb.writer()
+    fw3.put_string(1, "active")
+    fw3.put_int32(3, 3)
+    fw3.put_enum(4, 1)
+    fw3.put_enum(5, 8)
+    f3 := fw3.take_bytes()
+    fw3.free()
+
+    fw4 := pb.writer()
+    fw4.put_string(1, "addr")
+    fw4.put_int32(3, 4)
+    fw4.put_enum(4, 1)
+    fw4.put_enum(5, 11)
+    fw4.put_string(6, ".acme.Address")
+    f4 := fw4.take_bytes()
+    fw4.free()
+
+    fw5 := pb.writer()
+    fw5.put_string(1, "city")
+    fw5.put_int32(3, 1)
+    fw5.put_enum(4, 1)
+    fw5.put_enum(5, 9)
+    f5 := fw5.take_bytes()
+    fw5.free()
+
+    addr_w := pb.writer()
+    addr_w.put_string(1, "Address")
+    addr_w.write_message(2, f5) catch err:
+        fail err.message
+    addr_msg := addr_w.take_bytes()
+    addr_w.free()
+
+    user_w := pb.writer()
+    user_w.put_string(1, "User")
+    user_w.write_message(2, f1) catch err:
+        fail err.message
+    user_w.write_message(2, f2) catch err:
+        fail err.message
+    user_w.write_message(2, f3) catch err:
+        fail err.message
+    user_w.write_message(2, f4) catch err:
+        fail err.message
+    user_msg := user_w.take_bytes()
+    user_w.free()
+
+    file_w := pb.writer()
+    file_w.put_string(1, "user.proto")
+    file_w.put_string(2, "acme")
+    file_w.write_message(4, addr_msg) catch err:
+        fail err.message
+    file_w.write_message(4, user_msg) catch err:
+        fail err.message
+    file_bytes := file_w.take_bytes()
+    file_w.free()
+
+    fds := pb.writer()
+    fds.write_message(1, file_bytes) catch err:
+        fail err.message
+    res := fds.take_bytes()
+    fds.free()
+    return res
+
+# Encode an `acme.User` wire payload matching `make_user_descriptor()`.
+pub fn encode_user_msg(name: String, age: Int, active: Bool, city: String) -> Bytes!:
+    aw := pb.writer()
+    if not city.is_empty():
+        aw.put_string(1, city)
+    addr_b := aw.take_bytes()
+    aw.free()
+
+    uw := pb.writer()
+    if not name.is_empty():
+        uw.put_string(1, name)
+    if age != 0:
+        uw.put_int64(2, age)
+    if active:
+        uw.put_bool(3, true)
+    if not addr_b.is_empty():
+        uw.write_message(4, addr_b) catch err:
+            fail err.message
+    res := uw.take_bytes()
+    uw.free()
+    return res

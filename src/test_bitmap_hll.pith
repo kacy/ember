@@ -1,0 +1,183 @@
+# Integration tests for bitmap and HyperLogLog commands.
+
+import server as server
+import std.fs as fs
+import test_helpers as h
+from persistence import FsyncPolicy, PersistenceConfig
+from server import ServerConfig
+
+test "bitmaps: setbit/getbit auto-extend and big-endian ordering, bitcount, bitpos, bitop":
+    srv := h.start_default()!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    # Missing key returns 0; SETBIT auto-extends and uses big-endian bit order
+    assert_eq(h.req_int(c, ["GETBIT", "bm:miss", "10"])!, 0)
+    assert_eq(h.req_int(c, ["SETBIT", "bm:a", "0", "1"])!, 0)
+    assert_eq(h.req_int(c, ["SETBIT", "bm:a", "7", "1"])!, 0)
+    assert_eq(h.req_int(c, ["SETBIT", "bm:a", "0", "1"])!, 1)
+    assert_eq(h.req_int(c, ["GETBIT", "bm:a", "0"])!, 1)
+    assert_eq(h.req_int(c, ["GETBIT", "bm:a", "1"])!, 0)
+    assert_eq(h.req_int(c, ["GETBIT", "bm:a", "7"])!, 1)
+    assert_eq(h.req_int(c, ["STRLEN", "bm:a"])!, 1)
+
+    # Auto-extend to byte 2
+    assert_eq(h.req_int(c, ["SETBIT", "bm:a", "15", "1"])!, 0)
+    assert_eq(h.req_int(c, ["STRLEN", "bm:a"])!, 2)
+
+    # BITCOUNT: all, byte range, bit range, missing key
+    assert_eq(h.req_int(c, ["BITCOUNT", "bm:miss"])!, 0)
+    assert_eq(h.req_int(c, ["BITCOUNT", "bm:a"])!, 3)
+    assert_eq(h.req_int(c, ["BITCOUNT", "bm:a", "0", "0"])!, 2)
+    assert_eq(h.req_int(c, ["BITCOUNT", "bm:a", "1", "1"])!, 1)
+    assert_eq(h.req_int(c, ["BITCOUNT", "bm:a", "0", "7", "BIT"])!, 2)
+    assert_eq(h.req_int(c, ["BITCOUNT", "bm:a", "8", "15", "BIT"])!, 1)
+
+    # BITPOS: first set bit, first clear bit, missing key clear, byte range
+    assert_eq(h.req_int(c, ["BITPOS", "bm:a", "1"])!, 0)
+    assert_eq(h.req_int(c, ["BITPOS", "bm:a", "0"])!, 1)
+    assert_eq(h.req_int(c, ["BITPOS", "bm:a", "1", "1", "1"])!, 15)
+    assert_eq(h.req_int(c, ["BITPOS", "bm:miss", "0"])!, 0)
+    assert_eq(h.req_int(c, ["BITPOS", "bm:miss", "1"])!, -1)
+
+    # BITOP: AND, OR, XOR, NOT, longest-source padding, missing sources -> deletes dest
+    h.assert_ok(c, ["SET", "op:a", "foobar"])!
+    h.assert_ok(c, ["SET", "op:b", "abcdef"])!
+    assert_eq(h.req_int(c, ["BITOP", "AND", "op:and", "op:a", "op:b"])!, 6)
+    assert_eq(h.req_str(c, ["GET", "op:and"])!, "`bc`ab")
+    assert_eq(h.req_int(c, ["BITOP", "OR", "op:or", "op:a", "op:b"])!, 6)
+    assert_eq(h.req_int(c, ["BITOP", "XOR", "op:xor", "op:a", "op:a"])!, 6)
+    assert_eq(h.req_int(c, ["BITCOUNT", "op:xor"])!, 0)
+    assert_eq(h.req_int(c, ["BITOP", "NOT", "op:not", "op:xor"])!, 6)
+    assert_eq(h.req_int(c, ["BITCOUNT", "op:not"])!, 48)
+
+    # BITOP on missing sources deletes existing destination
+    h.assert_ok(c, ["SET", "op:dst", "old"])!
+    assert_eq(h.req_int(c, ["BITOP", "OR", "op:dst", "op:missing1", "op:missing2"])!, 0)
+    assert_eq(h.req_int(c, ["EXISTS", "op:dst"])!, 0)
+
+test "hyperloglog: pfadd, pfcount multi/cross-shard, pfmerge, type/encoding/memory/wrongtype, restart survival":
+    dir := fs.make_temp_dir("ember-hll-test-")!
+    defer fs.remove_tree(dir)
+    port := h.pick_free_port()!
+    base := server.default_config()
+    pcfg := PersistenceConfig(
+        data_dir: dir,
+        append_only: true,
+        fsync_policy: FsyncPolicy.EverySec,
+        encryption_key: none,
+        save_interval_secs: 0
+    )
+    cfg1 := ServerConfig(
+        host: "127.0.0.1",
+        port: port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: pcfg,
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+    srv1 := h.start_server(cfg1)!
+    c1 := srv1.connect()!
+
+    # PFADD zero, one, many, duplicates
+    assert_eq(h.req_int(c1, ["PFADD", "hll:empty"])!, 1)
+    assert_eq(h.req_int(c1, ["PFCOUNT", "hll:empty"])!, 0)
+    assert_eq(h.req_int(c1, ["PFADD", "hll:a", "u1", "u2", "u3"])!, 1)
+    assert_eq(h.req_int(c1, ["PFADD", "hll:a", "u1", "u2"])!, 0)
+    assert_eq(h.req_int(c1, ["PFADD", "hll:b", "u3", "u4", "u5", "u6"])!, 1)
+    assert_eq(h.req_int(c1, ["PFCOUNT", "hll:missing"])!, 0)
+    assert_eq(h.req_int(c1, ["PFCOUNT", "hll:a"])!, 3)
+    assert_eq(h.req_int(c1, ["PFCOUNT", "hll:a", "hll:b"])!, 6)
+
+    # Type, encoding, memory, WRONGTYPE
+    assert_eq(h.req_str(c1, ["TYPE", "hll:a"])!, "hyperloglog")
+    enc := h.req_str(c1, ["OBJECT", "ENCODING", "hll:a"])!
+    assert(enc == "sparse" or enc == "dense")
+    assert(h.req_int(c1, ["MEMORY", "USAGE", "hll:a"])! > 0)
+    h.assert_ok(c1, ["SET", "hll:str", "nope"])!
+    assert(h.assert_err(c1, ["PFADD", "hll:str", "x"])!.starts_with("WRONGTYPE"))
+    assert(h.assert_err(c1, ["PFCOUNT", "hll:a", "hll:str"])!.starts_with("WRONGTYPE"))
+
+    # Cross-shard PFMERGE & SAVE + restart recovery
+    h.assert_ok(c1, ["PFMERGE", "hll:merged", "hll:a", "hll:b"])!
+    assert_eq(h.req_int(c1, ["PFCOUNT", "hll:merged"])!, 6)
+    h.assert_ok(c1, ["SAVE"])!
+    c1.close()
+    srv1.stop()
+
+    # Restart on same data_dir and verify HLL keys survived!
+    cfg2 := ServerConfig(
+        host: "127.0.0.1",
+        port: port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: PersistenceConfig(
+            data_dir: dir,
+            append_only: true,
+            fsync_policy: FsyncPolicy.EverySec,
+            encryption_key: none,
+            save_interval_secs: 0
+        ),
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: "",
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+    srv2 := h.start_server(cfg2)!
+    defer srv2.stop()
+    c2 := srv2.connect()!
+    defer c2.close()
+    assert_eq(h.req_int(c2, ["PFCOUNT", "hll:merged"])!, 6)
+    assert_eq(h.req_int(c2, ["PFCOUNT", "hll:a", "hll:b"])!, 6)

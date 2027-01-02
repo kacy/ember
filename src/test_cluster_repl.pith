@@ -1,0 +1,340 @@
+# Integration tests for cluster routing, live migration, and primary/replica failover.
+#
+# Covers cluster admin/validation commands, slot routing (MOVED/CROSSSLOT/ASK/
+# ASKING), DUMP/RESTORE, live MIGRATE (normal, COPY, SSRF guard), standalone
+# Primary -> Replica v5 streaming (HMAC auth, WAIT, ROLE, READONLY, promotion,
+# expired-key reuse, full-sync catch-up), SWIM UDP gossip forged-packet drop,
+# and multi-node cluster failover.
+
+import server as server
+import slots as slots
+import std.bytes as bytes
+import std.fs as fs
+import std.net.udp as udp
+import std.shutdown as shutdown
+import std.time as time
+import test_helpers as h
+from persistence import FsyncPolicy, PersistenceConfig
+from resp import Frame
+from server import ServerConfig
+
+fn make_repl_cfg(
+    port: Int,
+    repl_port: Int,
+    replicaof_host: String,
+    replicaof_port: Int,
+    secret: String
+) -> ServerConfig:
+    base := server.default_config()
+    return ServerConfig(
+        host: "127.0.0.1",
+        port: port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: base.persistence,
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: false,
+        cluster_bootstrap: false,
+        cluster_port_offset: base.cluster_port_offset,
+        cluster_node_timeout_ms: base.cluster_node_timeout_ms,
+        cluster_auth_pass: secret,
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "",
+        repl_port: repl_port,
+        replicaof_host: replicaof_host,
+        replicaof_port: replicaof_port,
+        grpc_port: 0,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+
+fn make_cluster_cfg(port: Int, offset: Int, dir: String, bootstrap: Bool, secret: String) -> ServerConfig:
+    base := server.default_config()
+    return ServerConfig(
+        host: "127.0.0.1",
+        port: port,
+        shards: 4,
+        max_memory: 0,
+        eviction: base.eviction,
+        max_clients: 1000,
+        read_timeout_ms: 0,
+        write_timeout_ms: 10000,
+        persistence: PersistenceConfig(
+            data_dir: dir,
+            append_only: false,
+            fsync_policy: FsyncPolicy.EverySec,
+            encryption_key: none,
+            save_interval_secs: 0
+        ),
+        requirepass: "",
+        acl_file: "",
+        protected_mode: false,
+        slowlog_threshold_us: 10000,
+        slowlog_max_len: 128,
+        metrics_port: 0,
+        tls_port: 0,
+        tls_cert_file: "",
+        tls_key_file: "",
+        tls_ca_cert_file: "",
+        tls_auth_clients: false,
+        cluster_enabled: true,
+        cluster_bootstrap: bootstrap,
+        cluster_port_offset: offset,
+        cluster_node_timeout_ms: 1500,
+        cluster_auth_pass: secret,
+        cluster_auth_pass_file: "",
+        cluster_announce_ip: "127.0.0.1",
+        repl_port: 0,
+        replicaof_host: "",
+        replicaof_port: 0,
+        grpc_port: 0,
+        protobuf_enabled: false,
+        reuse_port: false
+    )
+
+fn find_key_for_slot(target_slot: Int) -> String:
+    for i in 0..200000:
+        cand := "k{i}"
+        if slots.key_slot(bytes.from_string_utf8(cand)) == target_slot:
+            return cand
+    return "k0"
+
+test "cluster admin validation: standalone disabled, ADDSLOTS/ADDSLOTSRANGE/DELSLOTS/SETSLOT/REPLICATE/FAILOVER errors":
+    # Standalone mode rejects CLUSTER REPLICAS and reports cluster_enabled:0
+    standalone := h.start_default()!
+    sc := standalone.connect()!
+    assert(h.req_str(sc, ["CLUSTER", "INFO"])!.contains("cluster_enabled:0"))
+    h.assert_err(sc, ["CLUSTER", "REPLICAS", "00000000-0000-0000-0000-000000000000"])!
+    sc.close()
+    standalone.stop()
+
+    # Empty cluster node (no bootstrap) rejects data writes with CLUSTERDOWN until slots assigned
+    dir := fs.make_temp_dir("ember-cl-admin-")!
+    defer fs.remove_tree(dir)
+    port := h.pick_free_port(31000, 39000)!
+    srv := h.start_server(make_cluster_cfg(port, 10000, dir, false, ""))!
+    defer srv.stop()
+    c := srv.connect()!
+    defer c.close()
+
+    myid := h.req_str(c, ["CLUSTER", "MYID"])!
+    assert_eq(myid.len(), 36)
+    assert(h.assert_err(c, ["SET", "a", "1"])!.contains("CLUSTERDOWN"))
+    assert_eq(h.req_int(c, ["CLUSTER", "KEYSLOT", "foo"])!, 12182)
+    assert_eq(h.req_int(c, ["CLUSTER", "KEYSLOT", "{{foo}}:bar"])!, 12182)
+
+    # Validation errors on ADDSLOTSRANGE, FORGET, REPLICATE, FAILOVER, MEET
+    h.assert_err(c, ["CLUSTER", "ADDSLOTSRANGE", "10"])!
+    h.assert_err(c, ["CLUSTER", "ADDSLOTSRANGE", "100", "50"])!
+    h.assert_err(c, ["CLUSTER", "ADDSLOTSRANGE", "0", "20000"])!
+    h.assert_err(c, ["CLUSTER", "FORGET", "11111111-1111-4111-8111-111111111111"])!
+    h.assert_err(c, ["CLUSTER", "REPLICATE", myid])!
+    h.assert_err(c, ["CLUSTER", "REPLICATE", "not-a-uuid"])!
+    h.assert_err(c, ["CLUSTER", "REPLICATE", "11111111-1111-4111-8111-111111111111"])!
+    h.assert_err(c, ["CLUSTER", "FAILOVER"])!
+    h.assert_err(c, ["CLUSTER", "MEET", "127.0.0.1", "99999"])!
+
+    # Assign all 16,384 slots across two ranges -> cluster_state:ok
+    h.assert_ok(c, ["CLUSTER", "ADDSLOTSRANGE", "0", "8191", "8192", "16383"])!
+    assert(h.req_str(c, ["CLUSTER", "INFO"])!.contains("cluster_state:ok"))
+    assert(h.req_str(c, ["CLUSTER", "NODES"])!.contains("myself,master"))
+    assert_eq(h.req_str_list(c, ["CLUSTER", "SLOTS"])!.len(), 1)
+
+    # Slot key counting, GETKEYSINSLOT, DUMP/RESTORE, DELSLOTS, MIGRATE missing & SSRF refusal
+    k10 := find_key_for_slot(10)
+    h.assert_ok(c, ["SET", k10, "val10"])!
+    assert_eq(h.req_int(c, ["CLUSTER", "COUNTKEYSINSLOT", "10"])!, 1)
+    assert_eq(h.req_str_list(c, ["CLUSTER", "GETKEYSINSLOT", "10", "5"])!, [k10])
+
+    # DUMP + RESTORE round-trip
+    dump_fr := c.send_str(["DUMP", k10])!
+    mut dump_bytes := bytes.empty()
+    if let Frame.Bulk(b) = dump_fr:
+        dump_bytes = b
+    else:
+        assert(false)
+    restored := c.send([
+        bytes.from_string_utf8("RESTORE"),
+        bytes.from_string_utf8(k10),
+        bytes.from_string_utf8("0"),
+        dump_bytes,
+        bytes.from_string_utf8("REPLACE")
+    ])!
+    if let Frame.Simple(s) = restored:
+        assert_eq(s, "OK")
+    else:
+        assert(false)
+
+    # MIGRATE rejects unknown/non-cluster host (SSRF guard) and returns NOKEY on missing key
+    h.assert_err(c, ["MIGRATE", "127.0.0.1", "6399", k10, "0", "1000"])!
+    h.assert_ok(c, ["CLUSTER", "DELSLOTS", "10"])!
+    assert(h.assert_err(c, ["GET", k10])!.contains("CLUSTERDOWN"))
+    h.assert_ok(c, ["CLUSTER", "ADDSLOTS", "10"])!
+    assert_eq(h.req_str(c, ["GET", k10])!, "val10")
+
+test "replication v5: HMAC auth, full sync + live writes, WAIT, READONLY, expired-key reuse, and REPLICAOF NO ONE promotion":
+    p_port := h.pick_free_port(32000, 36000)!
+    p_repl := h.pick_free_port(36500, 40000)!
+    r_port := h.pick_free_port(40500, 44000)!
+
+    shutdown.reset()
+    shutdown.set_drain_deadline(400)
+    primary := h.start_peer_server(make_repl_cfg(p_port, p_repl, "", 0, "repl-hmac-secret"))!
+    pc := primary.connect()!
+
+    # Seed pre-sync data across types + an expiring key
+    h.assert_ok(pc, ["SET", "pre:str", "alpha"])!
+    h.assert_ok(pc, ["SET", "pre:exp", "old", "PX", "60"])!
+    assert_eq(h.req_int(pc, ["RPUSH", "pre:list", "x", "y"])!, 2)
+    assert_eq(h.req_int(pc, ["HSET", "pre:hash", "f1", "v1"])!, 1)
+    assert_eq(h.req_int(pc, ["SADD", "pre:set", "m1", "m2"])!, 2)
+    assert_eq(h.req_int(pc, ["ZADD", "pre:zset", "9.5", "z1"])!, 1)
+    assert_eq(h.req_int(pc, ["PFADD", "pre:hll", "e1", "e2"])!, 1)
+    assert_eq(h.req_int(pc, ["VADD", "pre:vec", "d1", "1.0", "0.0", "0.0"])!, 1)
+
+    # Start replica with matching HMAC secret
+    replica := h.start_peer_server(make_repl_cfg(r_port, 0, "127.0.0.1", p_repl, "repl-hmac-secret"))!
+    rc := replica.connect()!
+
+    # Live writes while replica connects & syncs
+    for i in 0..40:
+        h.assert_ok(pc, ["SET", "live:{i}", "val:{i}"])!
+    time.delay(80)
+    h.assert_ok(pc, ["SET", "pre:exp", "reborn"])!
+
+    # WAIT 1 confirms replica caught up to exact primary offset
+    acked := h.req_int(pc, ["WAIT", "1", "3000"])!
+    assert_eq(acked, 1)
+
+    # Replica rejects writes until promoted; READONLY allows reads
+    assert(h.assert_err(rc, ["SET", "nope", "1"])!.starts_with("READONLY"))
+    h.assert_ok(rc, ["READONLY"])!
+    assert_eq(h.req_str(rc, ["GET", "pre:str"])!, "alpha")
+    assert_eq(h.req_str(rc, ["GET", "pre:exp"])!, "reborn")
+    assert_eq(h.req_str(rc, ["GET", "live:39"])!, "val:39")
+    assert_eq(h.req_str_list(rc, ["LRANGE", "pre:list", "0", "-1"])!, ["x", "y"])
+    assert_eq(h.req_str(rc, ["HGET", "pre:hash", "f1"])!, "v1")
+    assert_eq(h.req_int(rc, ["SCARD", "pre:set"])!, 2)
+    assert_eq(h.req_str(rc, ["ZSCORE", "pre:zset", "z1"])!, "9.5")
+    assert_eq(h.req_int(rc, ["PFCOUNT", "pre:hll"])!, 2)
+    assert_eq(h.req_int(rc, ["VCARD", "pre:vec"])!, 1)
+
+    # Promote replica with REPLICAOF NO ONE -> accepts writes cleanly
+    h.assert_ok(rc, ["REPLICAOF", "NO", "ONE"])!
+    assert(h.req_str(rc, ["INFO", "replication"])!.contains("role:master"))
+    h.assert_ok(rc, ["SET", "promoted:k", "writable"])!
+    assert_eq(h.req_str(rc, ["GET", "promoted:k"])!, "writable")
+
+    pc.close()
+    rc.close()
+    shutdown.request()
+    primary.stop()
+    replica.stop()
+
+test "multi-node cluster: MEET, MOVED, CROSSSLOT, live MIGRATE + COPY + ASK/ASKING, forged gossip drop, failover":
+    dir1 := fs.make_temp_dir("ember-cl-n1-")!
+    defer fs.remove_tree(dir1)
+    dir2 := fs.make_temp_dir("ember-cl-n2-")!
+    defer fs.remove_tree(dir2)
+    dir3 := fs.make_temp_dir("ember-cl-n3-")!
+    defer fs.remove_tree(dir3)
+
+    p1 := h.pick_free_port(31000, 34000)!
+    p2 := p1 + 20
+    p3 := p1 + 40
+    off := 10000
+
+    shutdown.reset()
+    shutdown.set_drain_deadline(400)
+    n1 := h.start_peer_server(make_cluster_cfg(p1, off, dir1, false, "cl-secret"))!
+    n2 := h.start_peer_server(make_cluster_cfg(p2, off, dir2, false, "cl-secret"))!
+    n3 := h.start_peer_server(make_cluster_cfg(p3, off, dir3, false, "cl-secret"))!
+
+    c1 := n1.connect()!
+    c2 := n2.connect()!
+    c3 := n3.connect()!
+
+    id1 := h.req_str(c1, ["CLUSTER", "MYID"])!
+    id2 := h.req_str(c2, ["CLUSTER", "MYID"])!
+
+    # Mesh cluster via CLUSTER MEET and split slots across n1 & n2; n3 replicates n1
+    h.assert_ok(c1, ["CLUSTER", "ADDSLOTSRANGE", "0", "8191"])!
+    h.assert_ok(c2, ["CLUSTER", "ADDSLOTSRANGE", "8192", "16383"])!
+    h.assert_ok(c1, ["CLUSTER", "MEET", "127.0.0.1", p2.to_string()])!
+    h.assert_ok(c1, ["CLUSTER", "MEET", "127.0.0.1", p3.to_string()])!
+    h.assert_ok(c2, ["CLUSTER", "MEET", "127.0.0.1", p3.to_string()])!
+
+    # Wait for gossip convergence (all 3 nodes known)
+    for _ in 0..80:
+        if h.req_str(c1, ["CLUSTER", "INFO"])!.contains("cluster_known_nodes:3"):
+            if h.req_str(c3, ["CLUSTER", "INFO"])!.contains("cluster_known_nodes:3"):
+                break
+        time.delay(50)
+    assert(h.req_str(c1, ["CLUSTER", "INFO"])!.contains("cluster_known_nodes:3"))
+
+    # Forged unauthenticated UDP gossip packet to n1 bus port is dropped cleanly
+    rogue := udp.bind("127.0.0.1", 0)!
+    rogue.send_to("127.0.0.1", p1 + off, bytes.from_string_utf8("ECGP\0\0\0\0forged-epoch-9999")) catch 0
+    rogue.close()
+    time.delay(40)
+    assert(h.req_str(c1, ["CLUSTER", "INFO"])!.contains("cluster_known_nodes:3"))
+
+    # MOVED redirect + CROSSSLOT check
+    k_n1 := find_key_for_slot(100)
+    k_n2 := find_key_for_slot(9000)
+    h.assert_ok(c1, ["SET", k_n1, "on-n1"])!
+    h.assert_ok(c2, ["SET", k_n2, "on-n2"])!
+    moved_err := h.assert_err(c1, ["GET", k_n2])!
+    assert(moved_err.starts_with("MOVED 9000 "))
+    assert(h.assert_err(c1, ["MGET", k_n1, k_n2])!.starts_with("CROSSSLOT"))
+
+    # Live slot migration with COPY, MIGRATE, ASK/ASKING, and SETSLOT NODE
+    h.assert_ok(c2, ["CLUSTER", "SETSLOT", "100", "IMPORTING", id1])!
+    h.assert_ok(c1, ["CLUSTER", "SETSLOT", "100", "MIGRATING", id2])!
+    # Un-ASKING read on importing node returns MOVED; with ASKING it succeeds
+    assert(h.assert_err(c2, ["GET", k_n1])!.starts_with("MOVED 100 "))
+    # MIGRATE COPY keeps local key on n1 and copies to n2
+    h.assert_ok(c1, ["MIGRATE", "127.0.0.1", p2.to_string(), k_n1, "0", "2000", "COPY", "REPLACE"])!
+    assert_eq(h.req_str(c1, ["GET", k_n1])!, "on-n1")
+    # Real MIGRATE deletes from n1 -> n1 now answers ASK 100 for missing key in migrating slot!
+    h.assert_ok(c1, ["MIGRATE", "127.0.0.1", p2.to_string(), k_n1, "0", "2000", "REPLACE"])!
+    assert(h.assert_err(c1, ["GET", k_n1])!.starts_with("ASK 100 "))
+    h.assert_ok(c2, ["ASKING"])!
+    assert_eq(h.req_str(c2, ["GET", k_n1])!, "on-n1")
+    h.assert_ok(c1, ["CLUSTER", "SETSLOT", "100", "NODE", id2])!
+    h.assert_ok(c2, ["CLUSTER", "SETSLOT", "100", "NODE", id2])!
+    assert_eq(h.req_str(c2, ["GET", k_n1])!, "on-n1")
+
+    # Attach n3 as replica of n1, verify replication, then run manual CLUSTER FAILOVER FORCE!
+    h.assert_ok(c3, ["CLUSTER", "REPLICATE", id1])!
+    k_rep := find_key_for_slot(200)
+    h.assert_ok(c1, ["SET", k_rep, "replicated"])!
+    assert_eq(h.req_int(c1, ["WAIT", "1", "3000"])!, 1)
+    assert(h.req_str_list(c1, ["CLUSTER", "REPLICAS", id1])!.len() >= 1)
+
+    h.assert_ok(c3, ["CLUSTER", "FAILOVER", "FORCE"])!
+    time.delay(150)
+    assert(h.req_str(c3, ["CLUSTER", "NODES"])!.contains("myself,master"))
+    assert_eq(h.req_str(c3, ["GET", k_rep])!, "replicated")
+
+    c1.close()
+    c2.close()
+    c3.close()
+    shutdown.request()
+    n1.stop()
+    n2.stop()
+    n3.stop()

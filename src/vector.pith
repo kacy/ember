@@ -1,0 +1,642 @@
+# Pure-Pith HNSW + Exact Vector Similarity Index (`VADD`, `VADD_BATCH`, `VSIM`,
+# `VREM`, `VGET`, `VCARD`, `VDIM`, `VINFO`).
+#
+# Stores embeddings in packed 32-bit `Float32Buffer`s (`4 B/dim`) and computes
+# COSINE, L2 (squared Euclidean), and IP (inner product) distances using
+# runtime-dispatched AVX-512F / AVX2+FMA / SSE2 / NEON kernels in `std.math.simd`.
+# Uses exact linear scan for small sets (`<= 128` vectors, 100% recall with zero
+# graph overhead) and a multi-layer HNSW graph as cardinality grows.
+
+import std.binary as binary
+import std.bytes as bytes
+import std.collections as collections
+import std.math as math
+import std.math.simd as simd
+import std.rand as rand
+from std.bytes import ByteBuffer
+from std.math.simd import Float32Buffer
+
+# Distance metric codes (kept aligned with `proto/ember/v1/ember.proto`).
+pub METRIC_COSINE := 0
+pub METRIC_L2 := 1
+pub METRIC_IP := 2
+
+# Quantization codes (kept aligned with `proto/ember/v1/ember.proto`).
+pub QUANT_F32 := 0
+pub QUANT_F16 := 1
+pub QUANT_I8 := 2
+
+# Maximum allowed vector dimensionality (65,536).
+pub MAX_VECTOR_DIMS := 65536
+
+# Maximum HNSW M / EF parameter.
+pub MAX_HNSW_PARAM := 1024
+
+# Exact linear scan threshold before using HNSW graph navigation.
+EXACT_SCAN_THRESHOLD := 128
+
+# Estimated base overhead for a `VectorSet` keyspace value.
+pub VECTOR_BASE_OVERHEAD := 256
+
+# Format a metric code as its Redis/Ember display name.
+pub fn metric_name(code: Int) -> String:
+    if code == METRIC_L2:
+        return "l2"
+    if code == METRIC_IP:
+        return "ip"
+    return "cosine"
+
+# Format a quantization code as its Redis/Ember display name.
+pub fn quantization_name(code: Int) -> String:
+    if code == QUANT_F16:
+        return "f16"
+    if code == QUANT_I8:
+        return "i8"
+    return "f32"
+
+# Decode one IEEE-754 single-precision (32-bit) little-endian float from `buf[off..off+4]`.
+pub fn read_f32_le(buf: Bytes, off: Int) -> Float!:
+    val := binary.read_f32_le_at(buf, off) catch err:
+        fail err.message
+    if not val.is_finite():
+        fail "vector contains non-finite float (NaN/infinity)"
+    return val
+
+# Encode a finite `Float` as IEEE-754 single-precision (32-bit) little-endian bytes into `out`.
+pub fn write_f32_le(out: ByteBuffer, v: Float):
+    binary.write_f32_le(out, v) catch 0
+
+# Decode a binary blob of `dim * 4` little-endian f32 values into `List[Float]`.
+pub fn decode_f32_blob(data: Bytes, dim: Int) -> List[Float]!:
+    if data.len() != dim * 4:
+        fail "binary vector blob length {data.len()} != {dim * 4}"
+    mut vec: List[Float] := []
+    mut off := 0
+    for _ in 0..dim:
+        vec.push(read_f32_le(data, off)!)
+        off += 4
+    return vec
+
+# Compute SIMD distance between equal-length `Float32Buffer` vectors under `metric` (smaller = closer).
+fn vector_distance_f32(a: Float32Buffer, b: Float32Buffer, metric: Int) -> Float:
+    if metric == METRIC_L2:
+        return simd.l2_sq_f32(a, b)
+    if metric == METRIC_IP:
+        return 1.0 - simd.dot_f32(a, b)
+    d := simd.cosine_distance_f32(a, b)
+    return if d < 0.0: 0.0 else: d
+
+# Compute distance between equal-length vectors `a` and `b` under `metric` (smaller = closer).
+pub fn vector_distance(a: List[Float], b: List[Float], metric: Int) -> Float:
+    fa := simd.f32_from_list(a)
+    fb := simd.f32_from_list(b)
+    defer fa.free()
+    defer fb.free()
+    return vector_distance_f32(fa, fb, metric)
+
+# One similarity search hit (`element`, `distance`).
+pub struct VectorHit:
+    pub element: Bytes
+    pub distance: Float
+
+# Metadata snapshot returned by `VINFO`.
+pub struct VectorInfo:
+    pub dim: Int
+    pub count: Int
+    pub metric: Int
+    pub quantization: Int
+    pub connectivity: Int
+    pub expansion_add: Int
+
+# One node in the index-based HNSW graph.
+# Storing layer-0 neighbors directly avoids a second heap indirection on ~94% of
+# nodes (which have level 0) where nearly all search hops happen.
+struct HnswNode:
+    mut alive: Bool
+    mut element: Bytes
+    mut vec: Float32Buffer
+    mut level: Int
+    mut neighbors0: List[Int]
+    mut upper: List[List[Int]]
+
+# Vector set storing named embeddings with HNSW graph search.
+# `visit_marks` + `visit_gen` replace per-query `Set[Int]` allocations with an
+# O(1) generation check, and parallel heap lists (`cand_*`, `res_*`) avoid
+# heap-boxing `(Float, Int)` candidate tuples during graph traversal.
+pub struct VectorSet:
+    pub dim: Int
+    pub metric: Int
+    pub quantization: Int
+    pub connectivity: Int
+    pub expansion_add: Int
+    name_to_id: Map[Bytes, Int]
+    nodes: List[HnswNode]
+    free_ids: List[Int]
+    visit_marks: List[Int]
+    cand_d: List[Float]
+    cand_id: List[Int]
+    res_d: List[Float]
+    res_id: List[Int]
+    mut visit_gen: Int
+    mut live_count: Int
+    mut entry_id: Int
+    mut max_level: Int
+    mut mem_bytes: Int
+
+# Create a new empty `VectorSet` with the given parameters.
+pub fn new_vector_set(
+    dim: Int,
+    metric: Int,
+    quantization: Int,
+    connectivity: Int,
+    expansion_add: Int
+) -> VectorSet:
+    m := if connectivity < 4: 16 elif connectivity > MAX_HNSW_PARAM: MAX_HNSW_PARAM else: connectivity
+    ef := if expansion_add < 8: 64 elif expansion_add > MAX_HNSW_PARAM: MAX_HNSW_PARAM else: expansion_add
+    return VectorSet(
+        dim: dim,
+        metric: metric,
+        quantization: quantization,
+        connectivity: m,
+        expansion_add: ef,
+        name_to_id: {},
+        nodes: [],
+        free_ids: [],
+        visit_marks: [],
+        cand_d: [],
+        cand_id: [],
+        res_d: [],
+        res_id: [],
+        visit_gen: 0,
+        live_count: 0,
+        entry_id: -1,
+        max_level: -1,
+        mem_bytes: VECTOR_BASE_OVERHEAD
+    )
+
+fn random_hnsw_level(m: Int) -> Int:
+    mut lvl := 0
+    # Geometric level distribution p = 1/M, capped at 12 layers.
+    while lvl < 12 and rand.int(1, m) == 1:
+        lvl += 1
+    return lvl
+
+fn sort_candidates(cands: List[(Float, Int)]) -> List[(Float, Int)]:
+    return collections.sorted_by(cands, fn(a: (Float, Int), b: (Float, Int)) -> Bool:
+        if a.0 < b.0:
+            return true
+        if a.0 > b.0:
+            return false
+        return a.1 < b.1
+    )
+
+fn min_heap_push(ds: List[Float], ids: List[Int], d: Float, id: Int):
+    mut i := ds.len()
+    ds.push(d)
+    ids.push(id)
+    while i > 0:
+        parent := (i - 1) / 2
+        if ds[parent] <= d:
+            break
+        ds[i] = ds[parent]
+        ids[i] = ids[parent]
+        i = parent
+    ds[i] = d
+    ids[i] = id
+
+fn min_heap_pop_sift(ds: List[Float], ids: List[Int]):
+    last_d := ds.pop().unwrap_or(0.0)
+    last_id := ids.pop().unwrap_or(-1)
+    n := ds.len()
+    if n == 0:
+        return
+    mut i := 0
+    while true:
+        left := i * 2 + 1
+        if left >= n:
+            break
+        right := left + 1
+        mut smallest := left
+        if right < n and ds[right] < ds[left]:
+            smallest = right
+        if last_d <= ds[smallest]:
+            break
+        ds[i] = ds[smallest]
+        ids[i] = ids[smallest]
+        i = smallest
+    ds[i] = last_d
+    ids[i] = last_id
+
+fn max_heap_push(ds: List[Float], ids: List[Int], d: Float, id: Int):
+    mut i := ds.len()
+    ds.push(d)
+    ids.push(id)
+    while i > 0:
+        parent := (i - 1) / 2
+        if ds[parent] >= d:
+            break
+        ds[i] = ds[parent]
+        ids[i] = ids[parent]
+        i = parent
+    ds[i] = d
+    ids[i] = id
+
+fn max_heap_sift_down(ds: List[Float], ids: List[Int], d: Float, id: Int):
+    n := ds.len()
+    mut i := 0
+    while true:
+        left := i * 2 + 1
+        if left >= n:
+            break
+        right := left + 1
+        mut largest := left
+        if right < n and ds[right] > ds[left]:
+            largest = right
+        if d >= ds[largest]:
+            break
+        ds[i] = ds[largest]
+        ids[i] = ids[largest]
+        i = largest
+    ds[i] = d
+    ids[i] = id
+
+fn max_heap_pop_sift(ds: List[Float], ids: List[Int]):
+    last_d := ds.pop().unwrap_or(0.0)
+    last_id := ids.pop().unwrap_or(-1)
+    if ds.is_empty():
+        return
+    max_heap_sift_down(ds, ids, last_d, last_id)
+
+fn node_neighbors_at(node: HnswNode, layer: Int) -> List[Int]:
+    if layer == 0:
+        return node.neighbors0
+    return node.upper[layer - 1]
+
+fn set_node_neighbors_at(node: HnswNode, layer: Int, nbs: List[Int]):
+    if layer == 0:
+        node.neighbors0 = nbs
+    else:
+        node.upper[layer - 1] = nbs
+
+impl VectorSet:
+    # Number of live vectors in this set (`VCARD`).
+    pub fn len() -> Int:
+        return self.live_count
+
+    # True when this vector set has zero live elements.
+    pub fn is_empty() -> Bool:
+        return self.live_count == 0
+
+    # Estimated heap footprint in bytes.
+    pub fn memory_usage() -> Int:
+        return self.mem_bytes
+
+    # Return `VINFO` metadata snapshot.
+    pub fn info() -> VectorInfo:
+        return VectorInfo(
+            dim: self.dim,
+            count: self.live_count,
+            metric: self.metric,
+            quantization: self.quantization,
+            connectivity: self.connectivity,
+            expansion_add: self.expansion_add
+        )
+
+    # Return the stored vector for `element`, or `none` if absent (`VGET`).
+    pub fn get(element: Bytes) -> List[Float]?:
+        if let id = self.name_to_id.get(element):
+            return self.nodes[id].vec.to_list()
+        return none
+
+    # Export all `(element, vector)` pairs (for snapshots / `DUMP` / `COPY`).
+    pub fn all_entries() -> List[(Bytes, List[Float])]:
+        mut out: List[(Bytes, List[Float])] := []
+        for n in self.nodes:
+            if n.alive:
+                out.push((n.element, n.vec.to_list()))
+        return out
+
+    # Clone this `VectorSet` into an independent instance.
+    pub fn clone() -> VectorSet:
+        dst := new_vector_set(self.dim, self.metric, self.quantization, self.connectivity, self.expansion_add)
+        for n in self.nodes:
+            if n.alive:
+                dst.add_f32(n.element, n.vec.copy()) catch false
+        return dst
+
+    fn greedy_layer(query: Float32Buffer, start_id: Int, layer: Int) -> Int:
+        nodes := self.nodes
+        metric := self.metric
+        mut cur := start_id
+        mut cur_d := vector_distance_f32(query, nodes[cur].vec, metric)
+        mut improved := true
+        while improved:
+            improved = false
+            node := nodes[cur]
+            if layer <= node.level:
+                nbs := node_neighbors_at(node, layer)
+                for nb in nbs:
+                    nb_node := nodes[nb]
+                    if nb_node.alive:
+                        d := vector_distance_f32(query, nb_node.vec, metric)
+                        if d < cur_d:
+                            cur = nb
+                            cur_d = d
+                            improved = true
+        return cur
+
+    # Search `layer` from `entry`, leaving top-`ef` results in `self.res_d`/`self.res_id` (max-heap).
+    fn search_layer_raw(query: Float32Buffer, entry: Int, ef: Int, layer: Int):
+        self.visit_gen += 1
+        gen := self.visit_gen
+        marks := self.visit_marks
+        nodes := self.nodes
+        metric := self.metric
+        cand_d := self.cand_d
+        cand_id := self.cand_id
+        res_d := self.res_d
+        res_id := self.res_id
+        cand_d.clear()
+        cand_id.clear()
+        res_d.clear()
+        res_id.clear()
+
+        marks[entry] = gen
+        d0 := vector_distance_f32(query, nodes[entry].vec, metric)
+        cand_d.push(d0)
+        cand_id.push(entry)
+        res_d.push(d0)
+        res_id.push(entry)
+
+        while not cand_d.is_empty():
+            cur_d := cand_d[0]
+            cur_id := cand_id[0]
+            min_heap_pop_sift(cand_d, cand_id)
+            if res_d.len() >= ef and cur_d > res_d[0]:
+                break
+            node := nodes[cur_id]
+            if layer <= node.level:
+                nbs := node_neighbors_at(node, layer)
+                for nb in nbs:
+                    if marks[nb] == gen:
+                        continue
+                    marks[nb] = gen
+                    nb_node := nodes[nb]
+                    if not nb_node.alive:
+                        continue
+                    nd := vector_distance_f32(query, nb_node.vec, metric)
+                    if res_d.len() < ef:
+                        min_heap_push(cand_d, cand_id, nd, nb)
+                        max_heap_push(res_d, res_id, nd, nb)
+                    elif nd < res_d[0]:
+                        min_heap_push(cand_d, cand_id, nd, nb)
+                        max_heap_sift_down(res_d, res_id, nd, nb)
+
+    # Drain `self.res_d`/`self.res_id` into ascending distance order (closest first).
+    fn drain_results_sorted(out_d: List[Float], out_id: List[Int]):
+        res_d := self.res_d
+        res_id := self.res_id
+        while not res_d.is_empty():
+            out_d.push(res_d[0])
+            out_id.push(res_id[0])
+            max_heap_pop_sift(res_d, res_id)
+        out_d.reverse()
+        out_id.reverse()
+
+    fn prune_neighbors(node_id: Int, layer: Int, max_deg: Int):
+        nodes := self.nodes
+        node := nodes[node_id]
+        if layer > node.level:
+            return
+        nbs := node_neighbors_at(node, layer)
+        n := nbs.len()
+        if n <= max_deg:
+            return
+        metric := self.metric
+        nvec := node.vec
+        if n == max_deg + 1:
+            # Incremental inserts add one edge at a time, so drop the single
+            # farthest neighbor in O(max_deg) without sorting or allocating.
+            mut w_idx := 0
+            mut w_d := -1.0
+            for nb, i in nbs:
+                nb_node := nodes[nb]
+                d := if nb_node.alive: vector_distance_f32(nvec, nb_node.vec, metric) else: 1.0e30
+                if d > w_d:
+                    w_d = d
+                    w_idx = i
+            last := nbs.pop().unwrap_or(-1)
+            if w_idx < nbs.len():
+                nbs[w_idx] = last
+            return
+        mut scored: List[(Float, Int)] := []
+        for nb in nbs:
+            if nodes[nb].alive:
+                scored.push((vector_distance_f32(nvec, nodes[nb].vec, metric), nb))
+        ordered := sort_candidates(scored)
+        mut kept: List[Int] := []
+        for pair in ordered:
+            kept.push(pair.1)
+            if kept.len() >= max_deg:
+                break
+        set_node_neighbors_at(node, layer, kept)
+
+    fn add_f32(element: Bytes, vec_buf: Float32Buffer) -> Bool!:
+        if vec_buf.len() != self.dim:
+            fail "ERR dimension mismatch: expected {self.dim}, got {vec_buf.len()}"
+        mut existed := false
+        if self.name_to_id.contains_key(element):
+            self.remove(element)
+            existed = true
+
+        lvl := random_hnsw_level(self.connectivity)
+        mut upper: List[List[Int]] := []
+        for _ in 0..lvl:
+            upper.push([])
+
+        mut id := 0
+        if let reused = self.free_ids.pop():
+            id = reused
+            self.nodes[id] = HnswNode(
+                alive: true,
+                element: element,
+                vec: vec_buf,
+                level: lvl,
+                neighbors0: [],
+                upper: upper
+            )
+            self.visit_marks[id] = 0
+        else:
+            id = self.nodes.len()
+            self.nodes.push(HnswNode(
+                alive: true,
+                element: element,
+                vec: vec_buf,
+                level: lvl,
+                neighbors0: [],
+                upper: upper
+            ))
+            self.visit_marks.push(0)
+        self.name_to_id[element] = id
+        self.live_count += 1
+        self.mem_bytes += 96 + element.len() + self.dim * 4 + (lvl + 1) * self.connectivity * 8
+
+        if self.entry_id < 0:
+            self.entry_id = id
+            self.max_level = lvl
+            return not existed
+
+        qvec := self.nodes[id].vec
+        mut cur := self.entry_id
+        mut l := self.max_level
+        while l > lvl:
+            cur = self.greedy_layer(qvec, cur, l)
+            l -= 1
+
+        top_connect := min(lvl, self.max_level)
+        mut lc := top_connect
+        mut found_d: List[Float] := []
+        mut found_id: List[Int] := []
+        while lc >= 0:
+            self.search_layer_raw(qvec, cur, self.expansion_add, lc)
+            found_d.clear()
+            found_id.clear()
+            self.drain_results_sorted(found_d, found_id)
+            max_deg := if lc == 0: self.connectivity * 2 else: self.connectivity
+            mut chosen: List[Int] := []
+            for fid in found_id:
+                if fid != id:
+                    chosen.push(fid)
+                    if chosen.len() >= max_deg:
+                        break
+            set_node_neighbors_at(self.nodes[id], lc, chosen)
+            for nb in chosen:
+                nb_node := self.nodes[nb]
+                if lc <= nb_node.level:
+                    node_neighbors_at(nb_node, lc).push(id)
+                    self.prune_neighbors(nb, lc, max_deg)
+            if not found_id.is_empty():
+                cur = found_id[0]
+            lc -= 1
+
+        if lvl > self.max_level:
+            self.entry_id = id
+            self.max_level = lvl
+        return not existed
+
+    # Insert or update `element` with embedding `vec`. Returns `true` if newly added, `false` if updated.
+    pub fn add(element: Bytes, vec: List[Float]) -> Bool!:
+        if vec.len() != self.dim:
+            fail "ERR dimension mismatch: expected {self.dim}, got {vec.len()}"
+        return self.add_f32(element, simd.f32_from_list(vec))!
+
+    # Remove `element` from this vector set (`VREM`). Returns `true` if removed.
+    pub fn remove(element: Bytes) -> Bool:
+        if let id = self.name_to_id.pop(element):
+            node := self.nodes[id]
+            for lc in 0..=node.level:
+                layer_nbs := node_neighbors_at(node, lc)
+                for nb in layer_nbs:
+                    if nb < self.nodes.len() and lc <= self.nodes[nb].level:
+                        nb_list := node_neighbors_at(self.nodes[nb], lc)
+                        for cand, ci in nb_list:
+                            if cand == id:
+                                last := nb_list.pop().unwrap_or(-1)
+                                if ci < nb_list.len():
+                                    nb_list[ci] = last
+                                break
+            node.alive = false
+            node.vec.free()
+            node.vec = simd.f32_buffer()
+            node.neighbors0 = []
+            node.upper = []
+            self.free_ids.push(id)
+            self.live_count -= 1
+            est := 96 + element.len() + self.dim * 4 + (node.level + 1) * self.connectivity * 8
+            self.mem_bytes = max(VECTOR_BASE_OVERHEAD, self.mem_bytes - est)
+            if self.entry_id == id:
+                self.entry_id = -1
+                self.max_level = -1
+                for n, ni in self.nodes:
+                    if n.alive and n.level > self.max_level:
+                        self.entry_id = ni
+                        self.max_level = n.level
+            return true
+        return false
+
+    # Find up to `count` nearest neighbors to `query` (`VSIM`).
+    pub fn search(query: List[Float], count: Int, ef_search: Int) -> List[VectorHit]!:
+        if query.len() != self.dim:
+            fail "ERR dimension mismatch: expected {self.dim}, got {query.len()}"
+        if count <= 0 or self.live_count == 0 or self.entry_id < 0:
+            return []
+
+        qbuf := simd.f32_from_list(query)
+        defer qbuf.free()
+
+        if self.live_count <= EXACT_SCAN_THRESHOLD:
+            mut all: List[(Float, Int)] := []
+            for n, i in self.nodes:
+                if n.alive:
+                    all.push((vector_distance_f32(qbuf, n.vec, self.metric), i))
+            ordered := sort_candidates(all)
+            mut out: List[VectorHit] := []
+            for pair in ordered:
+                out.push(VectorHit(element: self.nodes[pair.1].element, distance: pair.0))
+                if out.len() >= count:
+                    break
+            return out
+
+        mut cur := self.entry_id
+        mut l := self.max_level
+        while l > 0:
+            cur = self.greedy_layer(qbuf, cur, l)
+            l -= 1
+        ef := max(count, if ef_search > 0: ef_search else: max(self.expansion_add, count * 2))
+        self.search_layer_raw(qbuf, cur, ef, 0)
+        mut found_d: List[Float] := []
+        mut found_id: List[Int] := []
+        self.drain_results_sorted(found_d, found_id)
+        mut out: List[VectorHit] := []
+        for fid, i in found_id:
+            out.push(VectorHit(element: self.nodes[fid].element, distance: found_d[i]))
+            if out.len() >= count:
+                break
+        return out
+
+test "VectorSet cosine/L2/IP exact and HNSW search, update, remove, and f32 blob codec":
+    buf := bytes.buffer_with_capacity(16)
+    write_f32_le(buf, 1.0)
+    write_f32_le(buf, -0.5)
+    write_f32_le(buf, 2.25)
+    blob := buf.take_bytes()
+    dec := decode_f32_blob(blob, 3)!
+    assert_eq(dec.len(), 3)
+    assert(math.abs_float(dec[0] - 1.0) < 0.0001)
+    assert(math.abs_float(dec[1] - (-0.5)) < 0.0001)
+    assert(math.abs_float(dec[2] - 2.25) < 0.0001)
+
+    vs := new_vector_set(3, METRIC_COSINE, QUANT_F32, 16, 64)
+    assert(vs.add(bytes.from_string_utf8("x"), [1.0, 0.0, 0.0])!)
+    assert(vs.add(bytes.from_string_utf8("y"), [0.0, 1.0, 0.0])!)
+    assert(vs.add(bytes.from_string_utf8("xy"), [0.707, 0.707, 0.0])!)
+    assert(not vs.add(bytes.from_string_utf8("x"), [0.99, 0.1, 0.0])!)
+    assert_eq(vs.len(), 3)
+    assert(vs.add(bytes.from_string_utf8("bad"), [1.0, 2.0]).is_err)
+
+    hits := vs.search([1.0, 0.0, 0.0], 2, 0)!
+    assert_eq(hits.len(), 2)
+    assert(bytes.eq(hits[0].element, bytes.from_string_utf8("x")))
+    assert(bytes.eq(hits[1].element, bytes.from_string_utf8("xy")))
+    assert(vs.remove(bytes.from_string_utf8("x")))
+    assert_eq(vs.len(), 2)
+
+    # Exercise HNSW graph mode (> 128 vectors) under L2 metric.
+    big := new_vector_set(4, METRIC_L2, QUANT_F32, 12, 48)
+    for i in 0..180:
+        fi := i.to_float()
+        big.add(bytes.from_string_utf8("v:{i}"), [fi, fi * 0.5, 1.0, 0.0])!
+    bh := big.search([100.0, 50.0, 1.0, 0.0], 3, 64)!
+    assert_eq(bh.len(), 3)
+    assert(bytes.eq(bh[0].element, bytes.from_string_utf8("v:100")))
+    assert(bh[0].distance < 0.001)

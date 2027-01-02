@@ -296,12 +296,10 @@ def ensure_release_binaries(
         missing = [str(p) for p in (server_bin, cli_bin) if not p.is_file()]
         raise RuntimeError(
             f"missing release binaries ({', '.join(missing)}); "
-            "run `cargo build --release -p ember-server -p emberkv-cli` or omit --no-build"
+            "run `make release` or omit --no-build"
         )
     env = os.environ.copy()
-    if target_dir is not None:
-        env["CARGO_TARGET_DIR"] = str(target_dir)
-    cmd = ["cargo", "build", "--release", "-p", "ember-server", "-p", "emberkv-cli"]
+    cmd = ["make", "release"]
     print(f"Building release binaries: {' '.join(cmd)}", file=sys.stderr)
     subprocess.run(cmd, cwd=repo_root, env=env, check=True)
     if not server_bin.is_file() or not cli_bin.is_file():
@@ -565,10 +563,10 @@ def collect_report(args: argparse.Namespace) -> dict[str, Any]:
 
     effective_target = target_dir or (repo_root / "target")
     server_bin = Path(args.server_bin).resolve() if args.server_bin else (
-        effective_target / "release" / "ember-server"
+        (target_dir / "release" / "ember-server") if target_dir else (repo_root / "bin" / "ember-server")
     )
     cli_bin = Path(args.cli_bin).resolve() if args.cli_bin else (
-        effective_target / "release" / "ember-cli"
+        (target_dir / "release" / "ember-cli") if target_dir else (repo_root / "bin" / "ember-cli")
     )
 
     metrics: dict[str, dict[str, Any]] = {}
@@ -915,8 +913,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     cmp_group = parser.add_argument_group("comparison and output")
     cmp_group.add_argument(
-        "--suite", choices=("all", "criterion", "throughput"), default="all",
-        help="Which benchmark suite(s) to run (default: all).",
+        "--suite", choices=("all", "criterion", "throughput"), default="throughput",
+        help="Which benchmark suite(s) to run (default: throughput).",
     )
     cmp_group.add_argument(
         "--max-regression-pct", type=float, default=15.0,

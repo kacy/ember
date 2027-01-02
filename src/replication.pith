@@ -1,0 +1,1099 @@
+# Binary Primary → Replica replication engine (Ember v5 wire protocol).
+#
+# Wire protocol overview:
+# - Handshake: `[version=5: 1B][num_shards: 2B][replica_nonce: 16B]`
+# - Mutual HMAC-SHA256 challenge-response authentication (`ClusterSecret`)
+# - Chunked `ESNP` v6 full-sync snapshots per shard (`MSG_SHARD_SYNC_START`,
+#   `MSG_SHARD_SYNC_CHUNK`, `MSG_SHARD_SYNC_END`, `MSG_FULL_SYNC_END`)
+# - Live batched incremental `AofRecord` streaming (`MSG_RECORD`), replica
+#   acknowledgements (`MSG_ACK`), backpressure resync (`MSG_RESYNC`), and
+#   keepalive heartbeats (`MSG_PING`), driving `WAIT`, `ROLE`, `REPLICAOF`,
+#   and `INFO replication`.
+
+import engine as eng
+import keyspace as ks
+import persist_format as pf
+import std.bytes as bytes
+import std.crypto.hmac as hmac
+import std.crypto.random as random
+import std.crypto.secret as secret
+import std.fs as fs
+import std.net.tcp as tcp
+import std.shutdown as shutdown
+import std.time as time
+from engine import Engine
+from keyspace import EvictionPolicy
+from persist_format import SnapEntry
+from std.bytes import ByteBuffer
+from std.crypto.secret import SecretBytes
+
+# Replication wire protocol version.
+pub REPL_VERSION := 5
+
+# Handshake and authentication status codes.
+STATUS_OK := 0
+STATUS_SHARD_MISMATCH := 1
+STATUS_AUTH_FAILED := 2
+
+# Cryptographic nonce and HMAC-SHA256 tag lengths.
+NONCE_LEN := 16
+pub TAG_LEN := 32
+
+# Replication stream message tags.
+MSG_RECORD := 4
+MSG_RESYNC := 5
+MSG_ACK := 6
+MSG_PING := 7
+MSG_SCHEMA := 8
+MSG_SHARD_SYNC_START := 9
+MSG_SHARD_SYNC_CHUNK := 10
+MSG_SHARD_SYNC_END := 11
+MSG_FULL_SYNC_END := 12
+
+# Role domain separation prefixes for mutual challenge-response HMAC.
+PRIMARY_ROLE := "ember replication primary"
+REPLICA_ROLE := "ember replication replica"
+
+# Target uncompressed payload bytes per full-sync snapshot chunk (4 MiB).
+REPL_SYNC_CHUNK_BYTES := 4194304
+
+# Maximum allowed frame body size over replication stream (513 MiB).
+MAX_REPL_BODY_BYTES := 537919488
+
+# Maximum buffered record bytes per replica before forcing `MSG_RESYNC` (256 MiB).
+REPLICA_QUEUE_LIMIT := 268435456
+
+# Maximum concurrent connected replicas served by one primary.
+MAX_ACTIVE_REPLICAS := 64
+
+# Maximum password file size for `ClusterSecret` (4 KiB).
+MAX_PASSWORD_FILE_LEN := 4096
+
+# Keepalive interval and idle read timeout (milliseconds).
+HEARTBEAT_INTERVAL_MS := 10000
+REPL_TIMEOUT_MS := 60000
+HANDSHAKE_TIMEOUT_MS := 10000
+
+# Shared secret used to authenticate cluster gossip UDP and replication TCP traffic.
+# Stored in a zeroize-on-drop `SecretBytes` buffer.
+pub struct ClusterSecret:
+    key: SecretBytes
+
+impl ClusterSecret:
+    # Compute a 32-byte HMAC-SHA256 tag over `payload`.
+    pub fn sign(payload: Bytes) -> Bytes:
+        return hmac.sha256_secret(self.key, payload) catch bytes.empty()
+
+    # Verify a 32-byte HMAC-SHA256 tag over `payload` in constant time.
+    pub fn verify(payload: Bytes, tag: Bytes) -> Bool:
+        if tag.len() != TAG_LEN:
+            return false
+        return hmac.verify_sha256_secret(self.key, payload, tag)
+
+    # Clone this secret into an independent zeroize-on-drop buffer (for spawned tasks).
+    pub fn clone_secret() -> ClusterSecret!:
+        return ClusterSecret(key: self.key.copy_secret()!)
+
+# Create a `ClusterSecret` from an in-memory password string.
+pub fn secret_from_password(password: String) -> ClusterSecret!:
+    raw := bytes.from_string_utf8(password)
+    if raw.is_empty():
+        fail "cluster auth password cannot be empty"
+    return ClusterSecret(key: secret.from_bytes(raw)!)
+
+# Load a `ClusterSecret` from `file_path`, rejecting overly permissive modes (`mode & 0o077 != 0`),
+# files larger than 4 KiB, and empty/whitespace-only files.
+pub fn secret_from_file(file_path: String) -> ClusterSecret!:
+    info := fs.info(file_path) catch err:
+        fail "failed to stat cluster auth password file '{file_path}': {err}"
+    if bit_and(info.mode, 63) != 0:
+        fail "cluster auth password file '{file_path}' has overly permissive mode; must be 0600"
+    if info.size > MAX_PASSWORD_FILE_LEN:
+        fail "cluster auth password file '{file_path}' is too large ({info.size} bytes, max {MAX_PASSWORD_FILE_LEN})"
+    raw := fs.read(file_path) catch err:
+        fail "failed to read cluster auth password file '{file_path}': {err}"
+    trimmed := trim_trailing_ws(raw)
+    if trimmed.is_empty():
+        fail "cluster auth password file '{file_path}' is empty"
+    return secret_from_password(trimmed)!
+
+fn trim_trailing_ws(s: String) -> String:
+    mut end := s.len()
+    b := bytes.from_string_utf8(s)
+    while end > 0:
+        ch := bytes.get(b, end - 1)
+        if ch == 32 or ch == 9 or ch == 10 or ch == 13:
+            end -= 1
+        else:
+            break
+    if end == s.len():
+        return s
+    return s.substring(0, end)
+
+# Clone an optional `ClusterSecret` for moving into a spawned task.
+pub fn clone_opt_secret(secret: ClusterSecret?) -> ClusterSecret?!:
+    if let s = secret:
+        return s.clone_secret()!
+    return none
+
+fn auth_tag(secret: ClusterSecret?, role: String, nonce: Bytes) -> Bytes:
+    if let s = secret:
+        msg := bytes.from_string_utf8(role).concat(nonce)
+        return s.sign(msg)
+    out := bytes.buffer_with_capacity(TAG_LEN)
+    for _ in 0..TAG_LEN:
+        out.write_word(0, 1)
+    return out.take_bytes()
+
+fn auth_ok(secret: ClusterSecret?, role: String, nonce: Bytes, tag: Bytes) -> Bool:
+    if let s = secret:
+        msg := bytes.from_string_utf8(role).concat(nonce)
+        return s.verify(msg, tag)
+    return tag.len() == TAG_LEN
+
+# Buffered TCP byte reader for binary replication frames.
+struct TcpReader:
+    fd: Int
+    mut buf: Bytes
+    mut pos: Int
+
+fn new_tcp_reader(fd: Int) -> TcpReader:
+    return TcpReader(fd: fd, buf: bytes.empty(), pos: 0)
+
+impl TcpReader:
+    fn has_buffered() -> Bool:
+        return self.pos < self.buf.len()
+
+    fn ensure(n: Int) -> Bool!:
+        if self.buf.len() - self.pos >= n:
+            return true
+        acc := bytes.buffer_with_capacity(max(n, 4096))
+        if self.pos < self.buf.len():
+            acc.write_range(self.buf, self.pos, self.buf.len() - self.pos)
+        while acc.len() < n:
+            got := tcp.read_into(self.fd, acc, 65536)!
+            if got == 0:
+                fail "unexpected EOF on replication stream"
+        self.buf = acc.take_bytes()
+        self.pos = 0
+        return true
+
+    fn read_u8() -> Int!:
+        self.ensure(1)!
+        v := bytes.get(self.buf, self.pos)
+        self.pos += 1
+        return v
+
+    fn read_u16_le() -> Int!:
+        self.ensure(2)!
+        v := bytes.read_word(self.buf, self.pos, 2)
+        self.pos += 2
+        return v
+
+    fn read_u32_le() -> Int!:
+        self.ensure(4)!
+        v := bytes.read_word(self.buf, self.pos, 4)
+        self.pos += 4
+        return v
+
+    fn read_u64_le() -> Int!:
+        self.ensure(8)!
+        v := bytes.read_word(self.buf, self.pos, 8)
+        self.pos += 8
+        return v
+
+    fn read_exact(n: Int) -> Bytes!:
+        if n == 0:
+            return bytes.empty()
+        self.ensure(n)!
+        out := self.buf.slice(self.pos, self.pos + n)
+        self.pos += n
+        return out
+
+# One batched shard mutation payload queued for replica streaming.
+struct ReplChunk:
+    shard_id: Int
+    staged: Bytes
+
+# Immutable fanout handle for one subscribed replica connection.
+struct SubSink:
+    frozen id: Int
+    frozen ch: Channel[ReplChunk]
+    frozen queued_bytes: AtomicInt
+    frozen overflowed: AtomicInt
+
+# Per-replica metadata and acknowledged offsets tracked for `WAIT` / `ROLE`.
+struct ReplicaMeta:
+    peer_addr: String
+    acked: List[Int]
+    has_acked: List[Bool]
+
+# Snapshot of one connected replica for `ROLE` and `INFO replication`.
+pub struct ReplicaPeerInfo:
+    pub addr: String
+    pub total_acked: Int
+
+# Central replication state coordinator shared across the server, cluster, and
+# replication tasks.
+pub struct ReplicationHub:
+    pub frozen engine: Engine
+    pub frozen primary_id: String
+    # `1` when this node is acting as a read-only replica, `0` when primary.
+    pub frozen is_replica_flag: AtomicInt
+    # `1` while a replica full resync is in progress.
+    pub frozen syncing_flag: AtomicInt
+    # Sum of replication offsets applied on this node as a replica.
+    pub frozen replica_applied_offset: AtomicInt
+    # Number of currently connected replicas.
+    pub frozen connected_replicas: AtomicInt
+    # Cumulative full syncs served since startup.
+    pub frozen full_syncs: AtomicInt
+    # Generation counter incremented to stop/replace an active replica client task.
+    pub frozen client_gen: AtomicInt
+    guard mu:
+        mut primary_host: String
+        mut primary_port: Int
+        mut primary_repl_port: Int
+        mut primary_link_up: Bool
+        mut expected_primary_id: String
+        mut next_sub_id: Int
+        sinks: Map[Int, SubSink]
+        metas: Map[Int, ReplicaMeta]
+        mut next_waiter_id: Int
+        waiters: Map[Int, Channel[Bool]]
+        mut client_done: Channel[Bool]?
+
+# Create a new `ReplicationHub` in primary mode attached to `engine`.
+pub fn new_replication_hub(engine: Engine, primary_id: String) -> ReplicationHub:
+    return ReplicationHub(
+        engine: engine,
+        primary_id: primary_id,
+        is_replica_flag: AtomicInt(0),
+        syncing_flag: AtomicInt(0),
+        replica_applied_offset: AtomicInt(0),
+        connected_replicas: AtomicInt(0),
+        full_syncs: AtomicInt(0),
+        client_gen: AtomicInt(0),
+        primary_host: "",
+        primary_port: 0,
+        primary_repl_port: 0,
+        primary_link_up: false,
+        expected_primary_id: "",
+        next_sub_id: 1,
+        sinks: {},
+        metas: {},
+        next_waiter_id: 1,
+        waiters: {},
+        client_done: none
+    )
+
+impl ReplicationHub:
+    # Fast lock-free check used on the hot TCP path (`true` when primary).
+    pub fn is_primary_fast() -> Bool:
+        return self.is_replica_flag.load() == 0
+
+    # Fast lock-free check whether this node is currently configured as a replica.
+    pub fn is_replica() -> Bool:
+        return self.is_replica_flag.load() != 0
+
+    # Fast lock-free check whether a full sync is currently in progress.
+    pub fn is_syncing() -> Bool:
+        return self.syncing_flag.load() != 0
+
+    # Register a replica subscriber and activate engine replication staging on the first one.
+    fn register_subscriber(peer_addr: String) -> SubSink:
+        shards := self.engine.shard_count()
+        mut acked: List[Int] := []
+        mut has_acked: List[Bool] := []
+        for _ in 0..shards:
+            acked.push(0)
+            has_acked.push(false)
+        mut sid := 0
+        mut first := false
+        mut ch := Channel[ReplChunk](16384)
+        qb := AtomicInt(0)
+        ov := AtomicInt(0)
+        locked self.mu:
+            sid = self.next_sub_id
+            self.next_sub_id += 1
+            first = self.sinks.is_empty()
+            self.sinks[sid] = SubSink(id: sid, ch: ch, queued_bytes: qb, overflowed: ov)
+            self.metas[sid] = ReplicaMeta(peer_addr: peer_addr, acked: acked, has_acked: has_acked)
+        self.connected_replicas.fetch_add(1)
+        if first:
+            self.engine.set_repl_active(true)
+        return SubSink(id: sid, ch: ch, queued_bytes: qb, overflowed: ov)
+
+    # Remove a replica subscriber, waking any `WAIT` callers and turning off staging if last.
+    fn unregister_subscriber(sub_id: Int):
+        mut last := false
+        mut wake: List[Channel[Bool]] := []
+        locked self.mu:
+            self.sinks.remove(sub_id)
+            self.metas.remove(sub_id)
+            last = self.sinks.is_empty()
+            for _, wch in self.waiters:
+                wake.push(wch)
+        self.connected_replicas.fetch_sub(1)
+        if last:
+            self.engine.set_repl_active(false)
+        for wch in wake:
+            wch.try_send(true)
+
+    # Record a replica's acknowledged offset for `shard_id` and wake `WAIT` callers.
+    fn record_ack(sub_id: Int, shard_id: Int, offset: Int):
+        mut wake: List[Channel[Bool]] := []
+        locked self.mu:
+            if let meta = self.metas.get(sub_id):
+                if shard_id >= 0 and shard_id < meta.acked.len():
+                    if not meta.has_acked[shard_id] or offset > meta.acked[shard_id]:
+                        meta.acked[shard_id] = offset
+                        meta.has_acked[shard_id] = true
+                        for _, wch in self.waiters:
+                            wake.push(wch)
+        for wch in wake:
+            wch.try_send(true)
+
+    # Fan out one shard's drained staged batch to every active replica subscriber.
+    fn broadcast_shard_batch(shard_id: Int, staged: Bytes):
+        if staged.is_empty():
+            return
+        mut targets: List[SubSink] := []
+        locked self.mu:
+            for _, sink in self.sinks:
+                targets.push(sink)
+        if targets.is_empty():
+            return
+        chunk := ReplChunk(shard_id: shard_id, staged: staged)
+        sz := staged.len()
+        for sink in targets:
+            if sink.overflowed.load() != 0:
+                continue
+            cur := sink.queued_bytes.fetch_add(sz) + sz
+            if cur > REPLICA_QUEUE_LIMIT:
+                sink.overflowed.store(1)
+                continue
+            if not sink.ch.try_send(chunk):
+                sink.overflowed.store(1)
+
+    # Count how many connected replicas have acknowledged at least `targets[s]` on every shard.
+    pub fn count_caught_up(targets: List[Int]) -> Int:
+        mut count := 0
+        locked self.mu:
+            for _, meta in self.metas:
+                mut ok := true
+                for target, i in targets:
+                    if i >= meta.acked.len() or not meta.has_acked[i] or meta.acked[i] < target:
+                        ok = false
+                        break
+                if ok:
+                    count += 1
+        return count
+
+    # Wait up to `timeout_ms` (`0` = wait indefinitely) for `num_replicas` replicas to catch up
+    # to the current per-shard replication offsets (`WAIT numreplicas timeout`).
+    pub fn wait_replicas(num_replicas: Int, timeout_ms: Int) -> Int:
+        if num_replicas <= 0:
+            return self.connected_replicas.load()
+        targets := self.engine.shard_repl_offsets()
+        initial := self.count_caught_up(targets)
+        if initial >= num_replicas:
+            return initial
+        wch := Channel[Bool](1)
+        mut wid := 0
+        locked self.mu:
+            wid = self.next_waiter_id
+            self.next_waiter_id += 1
+            self.waiters[wid] = wch
+        defer self.remove_waiter(wid)
+        deadline := if timeout_ms > 0: time.mono_millis() + timeout_ms else: 0
+        while not shutdown.requested():
+            cur := self.count_caught_up(targets)
+            if cur >= num_replicas:
+                return cur
+            mut step := 50
+            if deadline > 0:
+                rem := deadline - time.mono_millis()
+                if rem <= 0:
+                    return cur
+                step = min(rem, 50)
+            select:
+                _ := wch.recv() =>
+                    step = step
+                timeout step =>
+                    step = step
+        return self.count_caught_up(targets)
+
+    fn remove_waiter(wid: Int):
+        locked self.mu:
+            self.waiters.remove(wid)
+
+    # List currently connected replicas and their summed acked offsets (for `ROLE`).
+    pub fn list_replicas() -> List[ReplicaPeerInfo]:
+        mut out: List[ReplicaPeerInfo] := []
+        locked self.mu:
+            for _, meta in self.metas:
+                mut total := 0
+                for a in meta.acked:
+                    total += a
+                out.push(ReplicaPeerInfo(addr: meta.peer_addr, total_acked: total))
+        return out
+
+    # Return `(is_replica, primary_host, primary_port, link_up, applied_offset)`.
+    pub fn replica_status() -> (Bool, String, Int, Bool, Int):
+        is_rep := self.is_replica()
+        off := self.replica_applied_offset.load()
+        locked self.mu:
+            return (is_rep, self.primary_host, self.primary_port, self.primary_link_up, off)
+
+    # Format the `# Replication` section for `INFO replication`.
+    pub fn format_info() -> String:
+        mut lines: List[String] := ["# Replication"]
+        if self.is_replica():
+            (_, phost, pport, up, off) := self.replica_status()
+            lines.push("role:slave")
+            lines.push("master_host:{phost}")
+            lines.push("master_port:{pport}")
+            lines.push("master_link_status:{if up: \"up\" else: \"down\"}")
+            lines.push("master_sync_in_progress:{if self.is_syncing(): 1 else: 0}")
+            lines.push("slave_repl_offset:{off}")
+            lines.push("slave_read_only:1")
+        else:
+            conns := self.connected_replicas.load()
+            off := self.engine.total_repl_offset()
+            fs_cnt := self.full_syncs.load()
+            lines.push("role:master")
+            lines.push("connected_slaves:{conns}")
+            lines.push("master_replid:{self.primary_id}")
+            lines.push("master_repl_offset:{off}")
+            lines.push("repl_full_syncs:{fs_cnt}")
+        lines.push("")
+        return lines.join("\r\n")
+
+    # Stop any active replica pull stream and promote this node to writable primary.
+    pub fn promote_to_primary():
+        self.stop_replica_client()
+        self.is_replica_flag.store(0)
+        self.syncing_flag.store(0)
+        locked self.mu:
+            self.primary_host = ""
+            self.primary_port = 0
+            self.primary_repl_port = 0
+            self.primary_link_up = false
+            self.expected_primary_id = ""
+
+    # Stop any active replica pull task and wait briefly for it to exit cleanly.
+    pub fn stop_replica_client():
+        self.client_gen.fetch_add(1)
+        mut done_ch: Channel[Bool]? := none
+        locked self.mu:
+            done_ch = self.client_done
+            self.client_done = none
+            self.primary_link_up = false
+        if let ch = done_ch:
+            select:
+                _ := ch.recv() =>
+                    self.syncing_flag.store(0)
+                timeout 500 =>
+                    self.syncing_flag.store(0)
+        self.syncing_flag.store(0)
+
+    # Start replicating from `(primary_host, primary_repl_port)` (advertising `primary_data_port`
+    # in `INFO`/`ROLE`). Stops any previous replica stream before starting the new one.
+    pub fn start_replica_client(
+        primary_host: String,
+        primary_data_port: Int,
+        primary_repl_port: Int,
+        expected_primary_id: String,
+        secret: ClusterSecret?
+    ) -> Bool!:
+        self.stop_replica_client()
+        gen := self.client_gen.fetch_add(1) + 1
+        done_ch := Channel[Bool](1)
+        self.is_replica_flag.store(1)
+        self.syncing_flag.store(1)
+        self.replica_applied_offset.store(0)
+        locked self.mu:
+            self.primary_host = primary_host
+            self.primary_port = primary_data_port
+            self.primary_repl_port = primary_repl_port
+            self.primary_link_up = false
+            self.expected_primary_id = expected_primary_id
+            self.client_done = done_ch
+        self.engine.drop_blocked_waiters()
+        sec_copy := clone_opt_secret(secret)!
+        spawn run_replica_client_loop(self, gen, primary_host, primary_repl_port, expected_primary_id, sec_copy, done_ch)
+        return true
+
+# Background dispatcher draining staged shard replication batches and fanning them out.
+pub fn run_repl_dispatcher(hub: ReplicationHub) -> Int:
+    engine := hub.engine
+    while not shutdown.requested():
+        mut got_sid := -1
+        select:
+            sid_opt := engine.repl_notify.recv() =>
+                got_sid = sid_opt.unwrap_or(-1)
+            timeout 250 =>
+                got_sid = -1
+        if got_sid >= 0:
+            engine.clear_repl_notified(got_sid)
+            staged := engine.drain_shard_repl(got_sid)
+            if not staged.is_empty():
+                hub.broadcast_shard_batch(got_sid, staged)
+            while let more_sid = engine.repl_notify.try_recv():
+                engine.clear_repl_notified(more_sid)
+                more := engine.drain_shard_repl(more_sid)
+                if not more.is_empty():
+                    hub.broadcast_shard_batch(more_sid, more)
+        elif engine.repl_active.load() != 0:
+            # Periodic sweep ensures no tail batch ever stalls.
+            for sid in 0..engine.shard_count():
+                engine.clear_repl_notified(sid)
+                staged := engine.drain_shard_repl(sid)
+                if not staged.is_empty():
+                    hub.broadcast_shard_batch(sid, staged)
+    return 0
+
+# ===============================================================
+# Primary-side Replication Server (`ReplicationServer`)
+# ===============================================================
+
+fn write_snapshot_chunk(fd: Int, shard_id: Int, entries: List[SnapEntry]) -> Bool!:
+    (snap_bytes, _) := pf.encode_snapshot_file(shard_id, entries, none)!
+    if snap_bytes.len() > MAX_REPL_BODY_BYTES:
+        fail "snapshot chunk exceeds maximum replication frame size"
+    hdr := bytes.buffer_with_capacity(7)
+    hdr.write_word(MSG_SHARD_SYNC_CHUNK, 1)
+    hdr.write_word(shard_id, 2)
+    hdr.write_word(snap_bytes.len(), 4)
+    tcp.write_all_bytes(fd, hdr.take_bytes())!
+    tcp.write_all_bytes(fd, snap_bytes)!
+    return true
+
+fn server_handshake(
+    fd: Int,
+    reader: TcpReader,
+    hub: ReplicationHub,
+    secret: ClusterSecret?
+) -> Bool!:
+    tcp.set_read_deadline(fd, HANDSHAKE_TIMEOUT_MS)
+    tcp.set_write_deadline(fd, HANDSHAKE_TIMEOUT_MS)
+    ver := reader.read_u8()!
+    if ver != REPL_VERSION:
+        fail "unsupported replication version: {ver}"
+    rep_shards := reader.read_u16_le()!
+    rep_nonce := reader.read_exact(NONCE_LEN)!
+
+    our_shards := hub.engine.shard_count()
+    id_bytes := bytes.from_string_utf8(hub.primary_id)
+    out := bytes.buffer_with_capacity(64 + id_bytes.len())
+    out.write_word(REPL_VERSION, 1)
+    out.write_word(our_shards, 2)
+    out.write_word(id_bytes.len(), 1)
+    out.write(id_bytes)!
+    if rep_shards != our_shards:
+        out.write_word(STATUS_SHARD_MISMATCH, 1)
+        tcp.write_all_bytes(fd, out.take_bytes()) catch 0
+        fail "shard count mismatch: replica={rep_shards} primary={our_shards}"
+    out.write_word(STATUS_OK, 1)
+
+    prim_nonce := random.bytes(NONCE_LEN)!
+    prim_tag := auth_tag(secret, PRIMARY_ROLE, rep_nonce)
+    out.write(prim_nonce)!
+    out.write(prim_tag)!
+    tcp.write_all_bytes(fd, out.take_bytes())!
+
+    rep_tag := reader.read_exact(TAG_LEN)!
+    status_buf := bytes.buffer_with_capacity(1)
+    if not auth_ok(secret, REPLICA_ROLE, prim_nonce, rep_tag):
+        status_buf.write_word(STATUS_AUTH_FAILED, 1)
+        tcp.write_all_bytes(fd, status_buf.take_bytes()) catch 0
+        fail "replica failed cluster authentication"
+    status_buf.write_word(STATUS_OK, 1)
+    tcp.write_all_bytes(fd, status_buf.take_bytes())!
+    tcp.set_read_deadline(fd, 0)
+    tcp.set_write_deadline(fd, 0)
+    return true
+
+fn server_send_full_sync(fd: Int, hub: ReplicationHub) -> List[Int]!:
+    hub.full_syncs.fetch_add(1)
+    shard_count := hub.engine.shard_count()
+    mut snap_offsets: List[Int] := []
+    tcp.set_write_deadline(fd, REPL_TIMEOUT_MS)
+    for sid in 0..shard_count:
+        (off, entries) := hub.engine.snapshot_shard_for_repl(sid)
+        snap_offsets.push(off)
+        start_buf := bytes.buffer_with_capacity(11)
+        start_buf.write_word(MSG_SHARD_SYNC_START, 1)
+        start_buf.write_word(sid, 2)
+        start_buf.write_word(off, 8)
+        tcp.write_all_bytes(fd, start_buf.take_bytes())!
+
+        mut chunk: List[SnapEntry] := []
+        mut est := 0
+        for e in entries:
+            e_sz := 64 + e.key.len()
+            if not chunk.is_empty() and est + e_sz > REPL_SYNC_CHUNK_BYTES:
+                write_snapshot_chunk(fd, sid, chunk)!
+                chunk = []
+                est = 0
+            chunk.push(e)
+            est += e_sz
+        if not chunk.is_empty():
+            write_snapshot_chunk(fd, sid, chunk)!
+
+        end_buf := bytes.buffer_with_capacity(3)
+        end_buf.write_word(MSG_SHARD_SYNC_END, 1)
+        end_buf.write_word(sid, 2)
+        tcp.write_all_bytes(fd, end_buf.take_bytes())!
+
+    # Send per-shard catch-up offsets covering writes queued during full sync.
+    cur_offsets := hub.engine.shard_repl_offsets()
+    full_end := bytes.buffer_with_capacity(3 + shard_count * 8)
+    full_end.write_word(MSG_FULL_SYNC_END, 1)
+    full_end.write_word(shard_count, 2)
+    for i in 0..shard_count:
+        catchup := max(snap_offsets[i], cur_offsets[i])
+        full_end.write_word(catchup, 8)
+    tcp.write_all_bytes(fd, full_end.take_bytes())!
+    tcp.set_write_deadline(fd, 0)
+    return snap_offsets
+
+fn run_server_ack_reader(
+    fd: Int,
+    reader: TcpReader,
+    hub: ReplicationHub,
+    sub_id: Int,
+    stop_flag: AtomicInt
+) -> Int:
+    tcp.set_timeout(fd, REPL_TIMEOUT_MS)
+    while not shutdown.requested() and stop_flag.load() == 0:
+        tag := reader.read_u8() catch:
+            break
+        if tag == MSG_ACK:
+            sid := reader.read_u16_le() catch:
+                break
+            off := reader.read_u64_le() catch:
+                break
+            hub.record_ack(sub_id, sid, off)
+        elif tag == MSG_PING:
+            continue
+        else:
+            break
+    stop_flag.store(1)
+    return 0
+
+fn append_wire_records(out: ByteBuffer, shard_id: Int, staged: Bytes, min_offset: Int):
+    total := staged.len()
+    mut pos := 0
+    while pos + 12 <= total:
+        off := bytes.read_word(staged, pos, 8)
+        rlen := bytes.read_word(staged, pos + 8, 4)
+        pos += 12
+        if pos + rlen > total:
+            break
+        if off > min_offset:
+            out.write_word(MSG_RECORD, 1)
+            out.write_word(shard_id, 2)
+            out.write_word(off, 8)
+            out.write_word(rlen, 4)
+            if rlen > 0:
+                out.write_range(staged, pos, rlen)
+        pos += rlen
+
+fn serve_replica_conn(fd: Int, hub: ReplicationHub, secret: ClusterSecret?) -> Int:
+    defer shutdown.leave()
+    defer tcp.close(fd)
+    peer := tcp.peer_address(fd)
+    reader := new_tcp_reader(fd)
+    if (server_handshake(fd, reader, hub, secret)).is_err:
+        return 0
+
+    # Subscribe BEFORE snapshotting so no mutations between T0 and streaming are missed.
+    sink := hub.register_subscriber(peer)
+    defer hub.unregister_subscriber(sink.id)
+
+    snap_res := server_send_full_sync(fd, hub)
+    if snap_res.is_err:
+        return 0
+    snap_offsets := snap_res.ok
+
+    stop_flag := AtomicInt(0)
+    ack_task := spawn run_server_ack_reader(fd, reader, hub, sink.id, stop_flag)
+
+    wire_buf := bytes.buffer_with_capacity(65536)
+    defer wire_buf.free()
+    mut last_send_ms := time.mono_millis()
+
+    while not shutdown.requested() and stop_flag.load() == 0:
+        if sink.overflowed.load() != 0:
+            resync := bytes.buffer_with_capacity(1)
+            resync.write_word(MSG_RESYNC, 1)
+            tcp.write_all_bytes(fd, resync.take_bytes()) catch 0
+            break
+        mut got: ReplChunk? := none
+        select:
+            c := sink.ch.recv() =>
+                got = c
+            timeout 200 =>
+                got = none
+        if let chunk = got:
+            sink.queued_bytes.fetch_sub(chunk.staged.len())
+            append_wire_records(wire_buf, chunk.shard_id, chunk.staged, snap_offsets[chunk.shard_id])
+            while wire_buf.len() < 65536:
+                if let more = sink.ch.try_recv():
+                    sink.queued_bytes.fetch_sub(more.staged.len())
+                    append_wire_records(wire_buf, more.shard_id, more.staged, snap_offsets[more.shard_id])
+                else:
+                    break
+            if wire_buf.len() > 0:
+                tcp.set_write_deadline(fd, REPL_TIMEOUT_MS)
+                wrote := tcp.write_all_bytes(fd, wire_buf.take_bytes())
+                tcp.set_write_deadline(fd, 0)
+                if wrote.is_err:
+                    break
+                last_send_ms = time.mono_millis()
+        else:
+            now := time.mono_millis()
+            if now - last_send_ms >= HEARTBEAT_INTERVAL_MS:
+                ping := bytes.buffer_with_capacity(1)
+                ping.write_word(MSG_PING, 1)
+                tcp.set_write_deadline(fd, REPL_TIMEOUT_MS)
+                wrote := tcp.write_all_bytes(fd, ping.take_bytes())
+                tcp.set_write_deadline(fd, 0)
+                if wrote.is_err:
+                    break
+                last_send_ms = now
+
+    stop_flag.store(1)
+    tcp.shutdown(fd)
+    await ack_task
+    return 0
+
+# Run the binary v5 replication server listener on `host:port` until graceful shutdown.
+pub fn run_replication_server(
+    host: String,
+    port: Int,
+    hub: ReplicationHub,
+    secret: ClusterSecret?
+) -> Int:
+    lfd := tcp.listen(host, port) catch err:
+        print_err("ember: failed to start replication server on {host}:{port}: {err}")
+        return 1
+    shutdown.register_listener(lfd)
+    defer shutdown.close_listener(lfd)
+    mut failures := 0
+    while not shutdown.requested():
+        accepted := tcp.accept(lfd)
+        if accepted.is_err:
+            if shutdown.requested():
+                break
+            failures += 1
+            tcp.back_off_after_accept_failure(failures, accepted.err) catch:
+                break
+            continue
+        failures = 0
+        cfd := accepted.ok
+        if hub.connected_replicas.load() >= MAX_ACTIVE_REPLICAS:
+            tcp.close(cfd)
+            continue
+        sec_copy := clone_opt_secret(secret) catch none
+        shutdown.enter()
+        spawn serve_replica_conn(cfd, hub, sec_copy)
+    shutdown.close_listener(lfd)
+    return 0
+
+# ===============================================================
+# Replica-side Replication Client (`ReplicationClient`)
+# ===============================================================
+
+fn send_ack_frame(fd: Int, shard_id: Int, offset: Int) -> Bool!:
+    buf := bytes.buffer_with_capacity(11)
+    buf.write_word(MSG_ACK, 1)
+    buf.write_word(shard_id, 2)
+    buf.write_word(offset, 8)
+    tcp.write_all_bytes(fd, buf.take_bytes())!
+    return true
+
+fn replica_session(
+    hub: ReplicationHub,
+    gen: Int,
+    host: String,
+    repl_port: Int,
+    expected_primary_id: String,
+    secret: ClusterSecret?
+) -> Bool!:
+    fd := tcp.connect_timeout(host, repl_port, HANDSHAKE_TIMEOUT_MS)!
+    defer tcp.close(fd)
+    tcp.set_timeout(fd, HANDSHAKE_TIMEOUT_MS)
+    tcp.set_write_deadline(fd, HANDSHAKE_TIMEOUT_MS)
+
+    our_shards := hub.engine.shard_count()
+    rep_nonce := random.bytes(NONCE_LEN)!
+    hs := bytes.buffer_with_capacity(19)
+    hs.write_word(REPL_VERSION, 1)
+    hs.write_word(our_shards, 2)
+    hs.write(rep_nonce)!
+    tcp.write_all_bytes(fd, hs.take_bytes())!
+
+    reader := new_tcp_reader(fd)
+    srv_ver := reader.read_u8()!
+    if srv_ver != REPL_VERSION:
+        fail "primary replication version {srv_ver} != {REPL_VERSION}"
+    srv_shards := reader.read_u16_le()!
+    id_len := reader.read_u8()!
+    prim_id_raw := reader.read_exact(id_len)!
+    prim_id := bytes.to_string_utf8(prim_id_raw) catch ""
+    status := reader.read_u8()!
+    if status != STATUS_OK:
+        fail "primary rejected replication handshake (status={status}, shards={srv_shards})"
+    if not expected_primary_id.is_empty() and prim_id != expected_primary_id:
+        fail "primary node id mismatch (expected '{expected_primary_id}', got '{prim_id}')"
+
+    prim_nonce := reader.read_exact(NONCE_LEN)!
+    prim_tag := reader.read_exact(TAG_LEN)!
+    if not auth_ok(secret, PRIMARY_ROLE, rep_nonce, prim_tag):
+        fail "primary failed cluster authentication"
+    rep_tag := auth_tag(secret, REPLICA_ROLE, prim_nonce)
+    tcp.write_all_bytes(fd, rep_tag)!
+    auth_status := reader.read_u8()!
+    if auth_status != STATUS_OK:
+        fail "replica rejected by primary authentication (status={auth_status})"
+
+    # Full sync phase.
+    hub.syncing_flag.store(1)
+    tcp.set_timeout(fd, REPL_TIMEOUT_MS)
+    tcp.set_write_deadline(fd, REPL_TIMEOUT_MS)
+
+    mut applied: List[Int] := []
+    for _ in 0..our_shards:
+        applied.push(0)
+
+    mut first_tag := reader.read_u8()!
+    # Skip schema announcement frames when the primary has protobuf enabled.
+    while first_tag == MSG_SCHEMA:
+        nlen := reader.read_u32_le()!
+        if nlen > MAX_REPL_BODY_BYTES:
+            fail "schema name exceeds max frame size"
+        reader.read_exact(nlen)!
+        dlen := reader.read_u32_le()!
+        if dlen > MAX_REPL_BODY_BYTES:
+            fail "schema descriptor exceeds max frame size"
+        reader.read_exact(dlen)!
+        first_tag = reader.read_u8()!
+
+    for sid_idx in 0..our_shards:
+        if hub.client_gen.load() != gen or shutdown.requested():
+            return true
+        tag := if sid_idx == 0: first_tag else: reader.read_u8()!
+        if tag != MSG_SHARD_SYNC_START:
+            fail "expected MSG_SHARD_SYNC_START ({MSG_SHARD_SYNC_START}), got {tag}"
+        sid := reader.read_u16_le()!
+        snap_off := reader.read_u64_le()!
+        if sid != sid_idx:
+            fail "unexpected shard id {sid} during full sync (expected {sid_idx})"
+        hub.engine.clear_shard_for_sync(sid)
+        while true:
+            ctag := reader.read_u8()!
+            if ctag == MSG_SHARD_SYNC_CHUNK:
+                csid := reader.read_u16_le()!
+                clen := reader.read_u32_le()!
+                if csid != sid or clen > MAX_REPL_BODY_BYTES:
+                    fail "invalid shard sync chunk header (sid={csid}, len={clen})"
+                chunk_bytes := reader.read_exact(clen)!
+                decoded := pf.decode_snapshot_file(chunk_bytes, sid, none)!
+                hub.engine.load_shard_sync_entries(sid, decoded.entries, true)
+            elif ctag == MSG_SHARD_SYNC_END:
+                esid := reader.read_u16_le()!
+                if esid != sid:
+                    fail "mismatched shard id {esid} on MSG_SHARD_SYNC_END"
+                break
+            else:
+                fail "unexpected tag {ctag} inside shard snapshot stream"
+        applied[sid] = snap_off
+
+    fend_tag := reader.read_u8()!
+    if fend_tag != MSG_FULL_SYNC_END:
+        fail "expected MSG_FULL_SYNC_END ({MSG_FULL_SYNC_END}), got {fend_tag}"
+    fend_shards := reader.read_u16_le()!
+    if fend_shards != our_shards:
+        fail "MSG_FULL_SYNC_END shard count mismatch ({fend_shards} vs {our_shards})"
+    mut catchup: List[Int] := []
+    for _ in 0..our_shards:
+        catchup.push(reader.read_u64_le()!)
+
+    mut total_off := 0
+    for sid in 0..our_shards:
+        hub.engine.finish_shard_sync(sid, catchup[sid] <= applied[sid])
+        total_off += applied[sid]
+        send_ack_frame(fd, sid, applied[sid])!
+    hub.replica_applied_offset.store(total_off)
+    hub.syncing_flag.store(0)
+    locked hub.mu:
+        hub.primary_link_up = true
+
+    # Incremental streaming loop with coalesced per-batch ACK flushing.
+    tcp.set_timeout(fd, 500)
+    mut last_rx_ms := time.mono_millis()
+    mut ack_dirty: List[Bool] := []
+    for _ in 0..our_shards:
+        ack_dirty.push(false)
+    mut unacked_count := 0
+    ack_buf := bytes.buffer_with_capacity(our_shards * 16)
+    defer ack_buf.free()
+
+    while not shutdown.requested() and hub.client_gen.load() == gen:
+        if unacked_count > 0 and (not reader.has_buffered() or unacked_count >= 2048):
+            ack_buf.clear()
+            for s in 0..our_shards:
+                if ack_dirty[s]:
+                    ack_buf.write_word(MSG_ACK, 1)
+                    ack_buf.write_word(s, 2)
+                    ack_buf.write_word(applied[s], 8)
+                    ack_dirty[s] = false
+            if ack_buf.len() > 0:
+                tcp.write_all_bytes(fd, ack_buf.take_bytes())!
+            unacked_count = 0
+
+        tag_res := reader.read_u8()
+        if tag_res.is_err:
+            if hub.client_gen.load() != gen or shutdown.requested():
+                return true
+            if time.mono_millis() - last_rx_ms >= REPL_TIMEOUT_MS:
+                fail "replication stream timed out"
+            continue
+        last_rx_ms = time.mono_millis()
+        tag := tag_res.ok
+        if tag == MSG_RECORD:
+            sid := reader.read_u16_le()!
+            off := reader.read_u64_le()!
+            rlen := reader.read_u32_le()!
+            if sid < 0 or sid >= our_shards or rlen > MAX_REPL_BODY_BYTES:
+                fail "invalid MSG_RECORD header (sid={sid}, len={rlen})"
+            raw := reader.read_exact(rlen)!
+            if off > applied[sid]:
+                hub.engine.apply_replicated_record(sid, raw)!
+                delta := off - applied[sid]
+                applied[sid] = off
+                total_off += delta
+                hub.replica_applied_offset.store(total_off)
+                if catchup[sid] > 0 and off >= catchup[sid]:
+                    hub.engine.finish_shard_sync(sid, true)
+                    catchup[sid] = 0
+                ack_dirty[sid] = true
+                unacked_count += 1
+        elif tag == MSG_PING:
+            pbuf := bytes.buffer_with_capacity(1)
+            pbuf.write_word(MSG_PING, 1)
+            tcp.write_all_bytes(fd, pbuf.take_bytes())!
+        elif tag == MSG_RESYNC:
+            fail "primary requested full resync"
+        else:
+            fail "unexpected replication message tag: {tag}"
+    return true
+
+fn run_replica_client_loop(
+    hub: ReplicationHub,
+    gen: Int,
+    host: String,
+    repl_port: Int,
+    expected_primary_id: String,
+    secret: ClusterSecret?,
+    done_ch: Channel[Bool]
+) -> Int:
+    defer done_ch.try_send(true)
+    mut backoff_ms := 100
+    while not shutdown.requested() and hub.client_gen.load() == gen:
+        res := replica_session(hub, gen, host, repl_port, expected_primary_id, secret)
+        locked hub.mu:
+            hub.primary_link_up = false
+        if hub.client_gen.load() != gen or shutdown.requested():
+            break
+        if res.is_ok:
+            backoff_ms = 100
+        mut waited := 0
+        while waited < backoff_ms and not shutdown.requested() and hub.client_gen.load() == gen:
+            step := min(50, backoff_ms - waited)
+            time.delay(step)
+            waited += step
+        backoff_ms = min(backoff_ms * 2, 2000)
+    return 0
+
+test "ClusterSecret signs, verifies, and rejects weak file permissions":
+    sec1 := secret_from_password("cluster-secret-key")!
+    sec2 := secret_from_password("other-secret")!
+    payload := bytes.from_string_utf8("gossip frame")
+    tag := sec1.sign(payload)
+    assert_eq(tag.len(), TAG_LEN)
+    assert(sec1.verify(payload, tag))
+    assert(not sec2.verify(payload, tag))
+    assert(not sec1.verify(bytes.from_string_utf8("tampered"), tag))
+
+    dir := fs.make_temp_dir("ember-csec-test-")!
+    defer fs.remove_tree(dir)
+    p := "{dir}/pass.txt"
+    fs.write_bytes_atomic_mode(p, bytes.from_string_utf8("cluster-secret-key\n"), 384)!
+    from_f := secret_from_file(p)!
+    assert(from_f.verify(payload, tag))
+    fs.write_bytes_atomic_mode(p, bytes.from_string_utf8("cluster-secret-key\n"), 420)!
+    assert(secret_from_file(p).is_err)
+
+test "primary to replica full sync, incremental stream, HMAC auth, and WAIT":
+    shutdown.reset()
+    primary_eng := eng.new_engine(4, 0, EvictionPolicy.NoEviction)
+    replica_eng := eng.new_engine(4, 0, EvictionPolicy.NoEviction)
+    primary_eng.set_raw(bytes.from_string_utf8("k:snap"), 0, 6, bytes.from_string_utf8("initial"))
+    primary_eng.hset_one_range(
+        bytes.from_string_utf8("h:1f1v1"), 0, 3, 3, 5, 5, 7
+    )!
+
+    phub := new_replication_hub(primary_eng, "primary-node-1")
+    rhub := new_replication_hub(replica_eng, "replica-node-1")
+    sec := secret_from_password("repl-shared-pass")!
+
+    mut rport := 24800
+    for p in 24800..24860:
+        probe := tcp.listen("127.0.0.1", p) catch:
+            continue
+        tcp.close(probe)
+        rport = p
+        break
+
+    spawn run_repl_dispatcher(phub)
+    srv_sec := sec.clone_secret()!
+    spawn run_replication_server("127.0.0.1", rport, phub, srv_sec)
+    time.delay(50)
+
+    rhub.start_replica_client("127.0.0.1", 6379, rport, "primary-node-1", sec)!
+    assert(rhub.is_replica())
+
+    # Wait for full sync + initial ACKs.
+    mut synced := false
+    for _ in 0..60:
+        if not rhub.is_syncing() and phub.connected_replicas.load() == 1:
+            synced = true
+            break
+        time.delay(25)
+    assert(synced)
+
+    out := bytes.buffer_with_capacity(128)
+    defer out.free()
+    assert_eq(replica_eng.get_into(bytes.from_string_utf8("k:snap"), 0, 6, out), 1)
+    assert_eq(out.string(), "$7\r\ninitial\r\n")
+
+    # Live incremental writes + WAIT confirmation.
+    primary_eng.set_raw(bytes.from_string_utf8("k:live"), 0, 6, bytes.from_string_utf8("streamed"))
+    primary_eng.incr_range(bytes.from_string_utf8("k:cnt"), 0, 5, 42)!
+    caught := phub.wait_replicas(1, 3000)
+    assert_eq(caught, 1)
+
+    out.clear()
+    assert_eq(replica_eng.get_into(bytes.from_string_utf8("k:live"), 0, 6, out), 1)
+    assert_eq(replica_eng.get_into(bytes.from_string_utf8("k:cnt"), 0, 5, out), 1)
+    assert_eq(out.string(), "$8\r\nstreamed\r\n$2\r\n42\r\n")
+
+    rhub.promote_to_primary()
+    assert(not rhub.is_replica())
+    shutdown.request()
+    time.delay(80)
+    shutdown.reset()
