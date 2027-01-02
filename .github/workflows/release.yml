@@ -45,8 +45,30 @@ jobs:
               name=LLVM-19.1.7-macOS-X64
               curl -fsSL --retry 3 -o llvm.tar.xz \
                 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/$name.tar.xz"
+              echo "49405e75fbe7ad6f8139a33f59ec8c5112b75b3027405c7b92d19f4c6f02c78a  llvm.tar.xz" | shasum -a 256 -c
               tar -xJf llvm.tar.xz -C "$RUNNER_TEMP" $name/bin/clang $name/bin/clang-19 $name/bin/opt $name/bin/llc
               rm llvm.tar.xz
+              # Upstream LLVM-19.1.7-macOS-X64/bin/llc aborts on macOS 15 dyld
+              # ("unknown imports format"); delegate llc calls to clang -S -fPIC.
+              if ! "$RUNNER_TEMP/$name/bin/llc" --version >/dev/null 2>&1; then
+                cat <<'SHIM' > "$RUNNER_TEMP/$name/bin/llc"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          dir="$(cd "$(dirname "$0")" && pwd)"
+          args=(-S -fPIC -Wno-override-module)
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -O0|-O1|-O2|-O3) args+=("$1"); shift ;;
+              -optimize-regalloc) args+=(-mllvm -optimize-regalloc); shift ;;
+              -relocation-model=pic|-filetype=asm) shift ;;
+              -o) args+=(-o "$2"); shift 2 ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec "$dir/clang" "${args[@]}"
+          SHIM
+                chmod +x "$RUNNER_TEMP/$name/bin/llc"
+              fi
               echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
               ;;
             Darwin-*)
