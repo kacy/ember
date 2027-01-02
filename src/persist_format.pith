@@ -65,6 +65,7 @@ pub SNAP_TYPE_PROTO := 5
 pub SNAP_TYPE_VECTOR := 6
 pub SNAP_TYPE_HLL := 7
 pub SNAP_TYPE_VECTOR_ATTRS := 8
+pub SNAP_TYPE_HASH_EXPIRY := 9
 
 # Snapshot trailer lengths (18B with random 64-bit snapshot_id, 10B legacy).
 pub TRAILER_LEN := 18
@@ -118,6 +119,8 @@ pub TAG_CHECKPOINT := 40
 pub TAG_PFADD := 41
 pub TAG_PFSETREGISTERS := 42
 pub TAG_VSETATTR := 43
+pub TAG_HPEXPIREAT := 44
+pub TAG_HPERSIST := 45
 
 # ===============================================================
 # Durable Atomic Private Writes (`0600` + Parent Dir Sync)
@@ -503,6 +506,8 @@ pub enum AofRecord:
     HSet(Bytes, List[Bytes], List[Bytes])
     HDel(Bytes, List[Bytes])
     HIncrBy(Bytes, Bytes, Int)
+    HPexpireAt(Bytes, List[Bytes], Int)
+    HPersist(Bytes, List[Bytes])
     SAdd(Bytes, List[Bytes])
     SRem(Bytes, List[Bytes])
     ZAdd(Bytes, List[Float], List[Bytes])
@@ -645,6 +650,19 @@ pub fn encode_aof_record(rec: AofRecord) -> Bytes!:
             write_len_bytes(out, key)
             write_len_bytes(out, field)
             out.write_word(delta, 8)
+        AofRecord.HPexpireAt(key, fields, ts_ms) =>
+            out.write_word(TAG_HPEXPIREAT, 1)
+            write_len_bytes(out, key)
+            out.write_word(ts_ms, 8)
+            out.write_word(fields.len(), 4)
+            for f in fields:
+                write_len_bytes(out, f)
+        AofRecord.HPersist(key, fields) =>
+            out.write_word(TAG_HPERSIST, 1)
+            write_len_bytes(out, key)
+            out.write_word(fields.len(), 4)
+            for f in fields:
+                write_len_bytes(out, f)
         AofRecord.SAdd(key, members) =>
             out.write_word(TAG_SADD, 1)
             write_len_bytes(out, key)
@@ -926,6 +944,13 @@ pub fn decode_aof_record(raw: Bytes) -> AofRecord!:
         key := cur.read_bytes()!
         elem := cur.read_bytes()!
         rec = AofRecord.VSetAttr(key, elem, cur.read_bytes()!)
+    elif tag == TAG_HPEXPIREAT:
+        key := cur.read_bytes()!
+        ts_ms := cur.read_i64()!
+        rec = AofRecord.HPexpireAt(key, cur.read_bytes_list()!, ts_ms)
+    elif tag == TAG_HPERSIST:
+        key := cur.read_bytes()!
+        rec = AofRecord.HPersist(key, cur.read_bytes_list()!)
     elif tag == TAG_PROTO_SET:
         key := cur.read_bytes()!
         tname := bytes.to_string_utf8(cur.read_bytes()!) catch:
@@ -1181,6 +1206,7 @@ pub enum SnapValue:
     List(List[Bytes])
     SortedSet(List[ScoredMember])
     Hash(List[Bytes], List[Bytes])
+    HashExpiry(List[Bytes], List[Bytes], List[Int])
     Set(List[Bytes])
     HyperLogLog(Bytes)
     Proto(String, Bytes)
@@ -1258,6 +1284,13 @@ pub fn encode_snap_value(out: ByteBuffer, val: SnapValue) -> Bool!:
             for f, i in fields:
                 write_len_bytes(out, f)
                 write_len_bytes(out, vals[i])
+        SnapValue.HashExpiry(fields, vals, exps) =>
+            out.write_word(SNAP_TYPE_HASH_EXPIRY, 1)
+            out.write_word(fields.len(), 4)
+            for f, i in fields:
+                write_len_bytes(out, f)
+                write_len_bytes(out, vals[i])
+                out.write_word(exps[i], 8)
         SnapValue.Set(members) =>
             out.write_word(SNAP_TYPE_SET, 1)
             out.write_word(members.len(), 4)
@@ -1320,6 +1353,18 @@ pub fn decode_snap_value(cur: BinCursor) -> SnapValue!:
             fields.push(cur.read_bytes()!)
             vals.push(cur.read_bytes()!)
         return SnapValue.Hash(fields, vals)
+    if tag == SNAP_TYPE_HASH_EXPIRY:
+        cnt := cur.read_u32()!
+        if cnt > MAX_COLLECTION_COUNT:
+            fail "hash count {cnt} exceeds maximum"
+        mut fields: List[Bytes] := []
+        mut vals: List[Bytes] := []
+        mut exps: List[Int] := []
+        for _ in 0..cnt:
+            fields.push(cur.read_bytes()!)
+            vals.push(cur.read_bytes()!)
+            exps.push(cur.read_i64()!)
+        return SnapValue.HashExpiry(fields, vals, exps)
     if tag == SNAP_TYPE_SET:
         return SnapValue.Set(cur.read_bytes_list()!)
     if tag == SNAP_TYPE_HLL:

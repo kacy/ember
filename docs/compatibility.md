@@ -2,7 +2,7 @@
 
 Ember speaks RESP3 on port `6379` by default, so existing Redis clients work without code changes. Clients that speak RESP2 also work out of the box.
 
-Ember supports 203 top-level commands (181 Redis and drop-in commands, 11 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`).
+Ember supports 215 top-level commands (193 Redis and drop-in commands, 11 built-in vector `V*` commands, and 11 protobuf `PROTO.*` commands enabled with `--protobuf`).
 
 Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported.
 
@@ -95,20 +95,33 @@ Status legend: `✓` supported, `~` partial or with caveats, `✗` not supported
 
 | Command | Status | Notes |
 |---------|--------|-------|
-| `HSET` | ✓ | Multi-field |
+| `HSET` | ✓ | Multi-field; clears any existing per-field TTL on overwritten fields |
+| `HSETNX` | ✓ | Sets field only if absent or expired |
 | `HMSET` | ✓ | Multi-field; returns `OK` (legacy alias for `HSET`) |
 | `HGET` | ✓ | |
 | `HGETALL` | ✓ | |
 | `HDEL` | ✓ | Multi-field |
 | `HEXISTS` | ✓ | |
 | `HLEN` | ✓ | |
-| `HINCRBY` | ✓ | |
-| `HINCRBYFLOAT` | ✓ | |
+| `HINCRBY` | ✓ | Preserves existing per-field TTL |
+| `HINCRBYFLOAT` | ✓ | Preserves existing per-field TTL |
 | `HKEYS` | ✓ | |
 | `HVALS` | ✓ | |
 | `HMGET` | ✓ | |
 | `HSCAN` | ✓ | |
 | `HRANDFIELD` | ✓ | Optional count with `WITHVALUES` |
+| `HEXPIRE` | ✓ | Per-field TTL in seconds (`NX`, `XX`, `GT`, `LT`, `FIELDS n ...`) |
+| `HPEXPIRE` | ✓ | Per-field TTL in milliseconds (`NX`, `XX`, `GT`, `LT`, `FIELDS n ...`) |
+| `HEXPIREAT` | ✓ | Per-field Unix timestamp in seconds (`NX`, `XX`, `GT`, `LT`, `FIELDS n ...`) |
+| `HPEXPIREAT` | ✓ | Per-field Unix timestamp in milliseconds (`NX`, `XX`, `GT`, `LT`, `FIELDS n ...`) |
+| `HTTL` | ✓ | Per-field remaining TTL in seconds (`FIELDS n ...`) |
+| `HPTTL` | ✓ | Per-field remaining TTL in milliseconds (`FIELDS n ...`) |
+| `HEXPIRETIME` | ✓ | Per-field Unix expiration timestamp in seconds (`FIELDS n ...`) |
+| `HPEXPIRETIME` | ✓ | Per-field Unix expiration timestamp in milliseconds (`FIELDS n ...`) |
+| `HPERSIST` | ✓ | Removes per-field TTL (`FIELDS n ...`) |
+| `HSETEX` | ✓ | Atomic conditional set with optional field TTL (`FNX`, `FXX`, `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `FIELDS n ...`) |
+| `HGETEX` | ✓ | Fetch fields and optionally set or clear field TTL (`EX`, `PX`, `EXAT`, `PXAT`, `PERSIST`, `FIELDS n ...`) |
+| `HGETDEL` | ✓ | Atomically fetch and delete hash fields (`FIELDS n ...`) |
 
 ## Sets
 

@@ -43,7 +43,7 @@ from vector_filter import FilterProgram
 from zset import LexBound, ScoreBound, ScoredMember
 
 # Total number of top-level commands supported by Ember.
-pub COMMAND_COUNT := 203
+pub COMMAND_COUNT := 215
 
 # Server version reported in `INFO server` and `HELLO`.
 pub EMBER_SERVER_VERSION := "0.5.0"
@@ -2184,6 +2184,216 @@ impl Engine:
         else:
             write_bytes_array(out, res.ok)
 
+    fn exec_hexpire(key: Bytes, val: Int, unit: Int, cond: ExpireCondition, fields: List[Bytes], out: ByteBuffer):
+        mut dl := 0
+        if val > 0:
+            if unit == 0:
+                dl = if val > 9223372036854775: 9223372036854775807 else: ks.deadline_from_rel_ms(val * 1000)
+            elif unit == 1:
+                dl = ks.deadline_from_rel_ms(val)
+            elif unit == 2:
+                dl = if val > 9223372036854775: 9223372036854775807 else: ks.deadline_from_unix_ms(val * 1000)
+            else:
+                dl = ks.deadline_from_unix_ms(val)
+        expired_now := val <= 0
+        mut explicit_unix_ms := -1
+        if unit == 2:
+            explicit_unix_ms = if val > 9223372036854775: 9223372036854775807 else: val * 1000
+        elif unit == 3:
+            explicit_unix_ms = val
+        shard := self.shard_for(key)
+        mut res: (List[Int], List[Bytes], List[Bytes])! := ([], [], [])
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.hexpire_fields(key, fields, dl, expired_now, cond)
+            if res.is_ok:
+                (_, updated, deleted) := res.ok
+                if not updated.is_empty() or not deleted.is_empty():
+                    wrote = true
+                    if shard.log.active:
+                        if not updated.is_empty():
+                            aof_ts := if explicit_unix_ms >= 0: explicit_unix_ms else: time.now() + max(0, dl - ks.now_ms())
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HPexpireAt(key, updated, aof_ts)
+                            )
+                        if not deleted.is_empty():
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HDel(key, deleted)
+                            )
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        (codes, _, _) := res.ok
+        resp.write_array_header(out, codes.len())
+        for code in codes:
+            resp.write_integer(out, code)
+
+    fn exec_hpersist(key: Bytes, fields: List[Bytes], out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: (List[Int], List[Bytes])! := ([], [])
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.hpersist_fields(key, fields)
+            if res.is_ok:
+                (_, persisted) := res.ok
+                if not persisted.is_empty():
+                    wrote = true
+                    if shard.log.active:
+                        pending_len = log_shard_write(
+                            shard.log,
+                            shard.latest_seq,
+                            shard.repl_offset,
+                            AofRecord.HPersist(key, persisted)
+                        )
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        (codes, _) := res.ok
+        resp.write_array_header(out, codes.len())
+        for code in codes:
+            resp.write_integer(out, code)
+
+    fn exec_hsetex(key: Bytes, fields: List[Bytes], vals: List[Bytes], cond: Int, exp: SetExpire, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: (Bool, Int)! := (false, 0)
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.hsetex(key, fields, vals, cond, exp)
+            if res.is_ok:
+                (applied, aof_ts) := res.ok
+                if applied:
+                    wrote = true
+                    if shard.log.active:
+                        if aof_ts == -2:
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HDel(key, fields)
+                            )
+                        else:
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HSet(key, fields, vals)
+                            )
+                            if aof_ts > 0:
+                                pending_len = log_shard_write(
+                                    shard.log,
+                                    shard.latest_seq,
+                                    shard.repl_offset,
+                                    AofRecord.HPexpireAt(key, fields, aof_ts)
+                                )
+                            elif aof_ts == -1:
+                                # Preserve individual remaining field TTLs across AOF replay for KEEPTTL.
+                                et_res := shard.store.httl_fields(key, fields, 3) catch []
+                                for f, i in fields:
+                                    if i < et_res.len() and et_res[i] > 0:
+                                        pending_len = log_shard_write(
+                                            shard.log,
+                                            shard.latest_seq,
+                                            shard.repl_offset,
+                                            AofRecord.HPexpireAt(key, [f], et_res[i])
+                                        )
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        (applied, _) := res.ok
+        resp.write_integer(out, if applied: 1 else: 0)
+
+    fn exec_hgetex(key: Bytes, fields: List[Bytes], exp: SetExpire, clear_ttl: Bool, out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: (List[Bytes?], List[Bytes], Int)! := ([], [], 0)
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.hgetex(key, fields, exp, clear_ttl)
+            if res.is_ok:
+                (_, changed, aof_action) := res.ok
+                if not changed.is_empty():
+                    wrote = true
+                    if shard.log.active:
+                        if aof_action == -1:
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HPersist(key, changed)
+                            )
+                        elif aof_action == -2:
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HDel(key, changed)
+                            )
+                        elif aof_action > 0:
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HPexpireAt(key, changed, aof_action)
+                            )
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        (items, _, _) := res.ok
+        resp.write_array_header(out, items.len())
+        for item in items:
+            if let v = item:
+                resp.write_bulk(out, v)
+            else:
+                resp.write_null(out)
+
+    fn exec_hgetdel(key: Bytes, fields: List[Bytes], out: ByteBuffer):
+        shard := self.shard_for(key)
+        mut res: (List[Bytes?], List[Bytes])! := ([], [])
+        mut wrote := false
+        mut pending_len := 0
+        locked shard.mu:
+            res = shard.store.hgetdel(key, fields)
+            if res.is_ok:
+                (_, deleted) := res.ok
+                if not deleted.is_empty():
+                    wrote = true
+                    if shard.log.active:
+                        pending_len = log_shard_write(
+                            shard.log,
+                            shard.latest_seq,
+                            shard.repl_offset,
+                            AofRecord.HDel(key, deleted)
+                        )
+        if wrote and self.has_write_hooks():
+            self.notify_write(shard, pending_len)
+        if res.is_err:
+            resp.write_error(out, res.err)
+            return
+        (items, _) := res.ok
+        resp.write_array_header(out, items.len())
+        for item in items:
+            if let v = item:
+                resp.write_bulk(out, v)
+            else:
+                resp.write_null(out)
+
     fn exec_pfcount(keys: List[Bytes], out: ByteBuffer):
         if keys.len() == 1:
             shard := self.shard_for(keys[0])
@@ -3129,6 +3339,14 @@ impl Engine:
                         pending_len = log_shard_write(shard.log, shard.latest_seq, shard.repl_offset,
                             AofRecord.HSet(key, [field], [bytes.from_string_utf8(res.ok)])
                         )
+                        et_res := shard.store.httl_fields(key, [field], 3) catch []
+                        if not et_res.is_empty() and et_res[0] > 0:
+                            pending_len = log_shard_write(
+                                shard.log,
+                                shard.latest_seq,
+                                shard.repl_offset,
+                                AofRecord.HPexpireAt(key, [field], et_res[0])
+                            )
                 if res.is_ok and self.has_write_hooks():
                     self.notify_write(shard, pending_len)
                 if res.is_err:
@@ -3162,6 +3380,27 @@ impl Engine:
                         resp.write_bulk(out, res.ok[0])
                 else:
                     write_bytes_array(out, res.ok)
+            Command.HExpire(key, val, unit, cond, fields) =>
+                self.exec_hexpire(key, val, unit, cond, fields, out)
+            Command.HTtl(key, mode, fields) =>
+                shard := self.shard_for(key)
+                mut res: List[Int]! := []
+                locked shard.mu:
+                    res = shard.store.httl_fields(key, fields, mode)
+                if res.is_err:
+                    resp.write_error(out, res.err)
+                else:
+                    resp.write_array_header(out, res.ok.len())
+                    for v in res.ok:
+                        resp.write_integer(out, v)
+            Command.HPersist(key, fields) =>
+                self.exec_hpersist(key, fields, out)
+            Command.HSetEx(key, fields, vals, cond, exp) =>
+                self.exec_hsetex(key, fields, vals, cond, exp, out)
+            Command.HGetEx(key, fields, exp, clear_ttl) =>
+                self.exec_hgetex(key, fields, exp, clear_ttl, out)
+            Command.HGetDel(key, fields) =>
+                self.exec_hgetdel(key, fields, out)
             # Sets
             Command.SAdd(key, members) =>
                 shard := self.shard_for(key)

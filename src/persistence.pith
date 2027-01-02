@@ -296,6 +296,13 @@ fn append_snap_entry_as_aof(out: ByteBuffer, codec: FrameCodec, entry: SnapEntry
             if fields.is_empty():
                 return true
             pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.HSet(entry.key, fields, vals))!)!
+        SnapValue.HashExpiry(fields, vals, exps) =>
+            if fields.is_empty():
+                return true
+            pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.HSet(entry.key, fields, vals))!)!
+            for f, i in fields:
+                if exps[i] > 0:
+                    pf.write_sealed_frame(out, codec, pf.encode_aof_record(AofRecord.HPexpireAt(entry.key, [f], exps[i]))!)!
         SnapValue.Set(members) =>
             if members.is_empty():
                 return true

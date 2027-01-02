@@ -147,6 +147,12 @@ pub enum Command:
     HIncrByFloat(Bytes, Bytes, Float)
     HScan(Bytes, Int, Int, Bytes?)
     HRandField(Bytes, Int?, Bool)
+    HExpire(Bytes, Int, Int, ExpireCondition, List[Bytes])
+    HTtl(Bytes, Int, List[Bytes])
+    HPersist(Bytes, List[Bytes])
+    HSetEx(Bytes, List[Bytes], List[Bytes], Int, SetExpire)
+    HGetEx(Bytes, List[Bytes], SetExpire, Bool)
+    HGetDel(Bytes, List[Bytes])
     # Sets
     SAdd(Bytes, List[Bytes])
     SRem(Bytes, List[Bytes])
@@ -1266,6 +1272,157 @@ fn parse_list_command(name: String, items: List[Frame]) -> Command?!:
         return Command.LMPop(keys, left, count)
     return none
 
+fn parse_fields_clause(items: List[Frame], start: Int, pairs: Bool) -> (List[Bytes], List[Bytes])!:
+    argc := items.len()
+    if start >= argc or frame_keyword(items[start])! != "FIELDS":
+        fail "ERR Mandatory argument FIELDS is missing or not at the right position"
+    if start + 1 >= argc:
+        fail "ERR syntax error"
+    n := parse_i64_arg(items[start + 1])!
+    if n <= 0 or n > 1048576:
+        fail "ERR Parameter `numfields` should be greater than 0"
+    rem := argc - (start + 2)
+    expected := if pairs: n * 2 else: n
+    if rem != expected:
+        fail "ERR The `numfields` parameter doesn't match the number of arguments"
+    mut fields: List[Bytes] := []
+    mut vals: List[Bytes] := []
+    mut i := start + 2
+    if pairs:
+        while i < argc:
+            fields.push(frame_bytes(items[i])!)
+            vals.push(frame_bytes(items[i + 1])!)
+            i += 2
+    else:
+        while i < argc:
+            fields.push(frame_bytes(items[i])!)
+            i += 1
+    return (fields, vals)
+
+fn parse_hexpire(items: List[Frame], unit: Int, cmd_name: String) -> Command!:
+    argc := items.len()
+    if argc < 6:
+        fail wrong_arity(cmd_name)
+    key := frame_bytes(items[1])!
+    val := parse_i64_arg(items[2])!
+    mut nx := false
+    mut xx := false
+    mut gt := false
+    mut lt := false
+    mut i := 3
+    while i < argc:
+        kw := frame_keyword(items[i])!
+        if kw == "FIELDS":
+            break
+        if kw == "NX":
+            nx = true
+        elif kw == "XX":
+            xx = true
+        elif kw == "GT":
+            gt = true
+        elif kw == "LT":
+            lt = true
+        else:
+            fail "ERR Unsupported option {kw}"
+        i += 1
+    if nx and (xx or gt or lt):
+        fail "ERR NX and XX, GT or LT options at the same time are not compatible"
+    if gt and lt:
+        fail "ERR GT and LT options at the same time are not compatible"
+    mut cond := ExpireCondition.Always
+    if nx:
+        cond = ExpireCondition.Nx
+    elif gt:
+        cond = ExpireCondition.Gt
+    elif xx and lt:
+        cond = ExpireCondition.XxLt
+    elif lt:
+        cond = ExpireCondition.Lt
+    elif xx:
+        cond = ExpireCondition.Xx
+    (fields, _) := parse_fields_clause(items, i, false)!
+    return Command.HExpire(key, val, unit, cond, fields)
+
+fn parse_hsetex(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 6:
+        fail wrong_arity("hsetex")
+    key := frame_bytes(items[1])!
+    mut cond := 0
+    mut exp := SetExpire.None
+    mut has_exp := false
+    mut i := 2
+    while i < argc:
+        kw := frame_keyword(items[i])!
+        if kw == "FIELDS":
+            break
+        if kw == "FNX":
+            if cond != 0:
+                fail "ERR Only one of FNX or FXX can be specified"
+            cond = 1
+            i += 1
+        elif kw == "FXX":
+            if cond != 0:
+                fail "ERR Only one of FNX or FXX can be specified"
+            cond = 2
+            i += 1
+        elif kw == "KEEPTTL":
+            if has_exp:
+                fail "ERR syntax error"
+            exp = SetExpire.KeepTtl
+            has_exp = true
+            i += 1
+        elif kw == "EX" or kw == "PX" or kw == "EXAT" or kw == "PXAT":
+            if has_exp or i + 1 >= argc:
+                fail "ERR syntax error"
+            n := parse_positive_ttl(items[i + 1], "hsetex")!
+            exp = match kw:
+                "EX" => SetExpire.Ex(n)
+                "PX" => SetExpire.Px(n)
+                "EXAT" => SetExpire.ExAt(n)
+                _ => SetExpire.PxAt(n)
+            has_exp = true
+            i += 2
+        else:
+            fail "ERR syntax error"
+    (fields, vals) := parse_fields_clause(items, i, true)!
+    return Command.HSetEx(key, fields, vals, cond, exp)
+
+fn parse_hgetex(items: List[Frame]) -> Command!:
+    argc := items.len()
+    if argc < 5:
+        fail wrong_arity("hgetex")
+    key := frame_bytes(items[1])!
+    mut exp := SetExpire.None
+    mut clear_ttl := false
+    mut has_exp := false
+    mut i := 2
+    while i < argc:
+        kw := frame_keyword(items[i])!
+        if kw == "FIELDS":
+            break
+        if kw == "PERSIST":
+            if has_exp:
+                fail "ERR syntax error"
+            clear_ttl = true
+            has_exp = true
+            i += 1
+        elif kw == "EX" or kw == "PX" or kw == "EXAT" or kw == "PXAT":
+            if has_exp or i + 1 >= argc:
+                fail "ERR syntax error"
+            n := parse_positive_ttl(items[i + 1], "hgetex")!
+            exp = match kw:
+                "EX" => SetExpire.Ex(n)
+                "PX" => SetExpire.Px(n)
+                "EXAT" => SetExpire.ExAt(n)
+                _ => SetExpire.PxAt(n)
+            has_exp = true
+            i += 2
+        else:
+            fail "ERR syntax error"
+    (fields, _) := parse_fields_clause(items, i, false)!
+    return Command.HGetEx(key, fields, exp, clear_ttl)
+
 fn parse_hash_command(name: String, items: List[Frame]) -> Command?!:
     argc := items.len()
     if name == "HSET" or name == "HMSET":
@@ -1337,6 +1494,34 @@ fn parse_hash_command(name: String, items: List[Frame]) -> Command?!:
                 fail "ERR syntax error"
             with_vals = true
         return Command.HRandField(key, cnt, with_vals)
+    if name == "HEXPIRE":
+        return parse_hexpire(items, 0, "hexpire")!
+    if name == "HPEXPIRE":
+        return parse_hexpire(items, 1, "hpexpire")!
+    if name == "HEXPIREAT":
+        return parse_hexpire(items, 2, "hexpireat")!
+    if name == "HPEXPIREAT":
+        return parse_hexpire(items, 3, "hpexpireat")!
+    if name == "HTTL" or name == "HPTTL" or name == "HEXPIRETIME" or name == "HPEXPIRETIME":
+        if argc < 5:
+            fail wrong_arity(name.to_lower())
+        (fields, _) := parse_fields_clause(items, 2, false)!
+        mode := if name == "HTTL": 0 elif name == "HPTTL": 1 elif name == "HEXPIRETIME": 2 else: 3
+        return Command.HTtl(frame_bytes(items[1])!, mode, fields)
+    if name == "HPERSIST":
+        if argc < 5:
+            fail wrong_arity("hpersist")
+        (fields, _) := parse_fields_clause(items, 2, false)!
+        return Command.HPersist(frame_bytes(items[1])!, fields)
+    if name == "HSETEX":
+        return parse_hsetex(items)!
+    if name == "HGETEX":
+        return parse_hgetex(items)!
+    if name == "HGETDEL":
+        if argc < 5:
+            fail wrong_arity("hgetdel")
+        (fields, _) := parse_fields_clause(items, 2, false)!
+        return Command.HGetDel(frame_bytes(items[1])!, fields)
     return none
 
 fn parse_set_command(name: String, items: List[Frame]) -> Command?!:
@@ -2647,6 +2832,16 @@ pub fn command_meta(cmd: Command) -> (String, Int):
         Command.HIncrByFloat(_, _, _) => ("hincrbyfloat", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
         Command.HScan(_, _, _, _) => ("hscan", acl.CAT_READ + acl.CAT_HASH + acl.CAT_SLOW)
         Command.HRandField(_, _, _) => ("hrandfield", acl.CAT_READ + acl.CAT_HASH + acl.CAT_SLOW)
+        Command.HExpire(_, _, unit, _, _) =>
+            n := if unit == 0: "hexpire" elif unit == 1: "hpexpire" elif unit == 2: "hexpireat" else: "hpexpireat"
+            return (n, acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HTtl(_, mode, _) =>
+            n := if mode == 0: "httl" elif mode == 1: "hpttl" elif mode == 2: "hexpiretime" else: "hpexpiretime"
+            return (n, acl.CAT_READ + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HPersist(_, _) => ("hpersist", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HSetEx(_, _, _, _, _) => ("hsetex", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HGetEx(_, _, _, _) => ("hgetex", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
+        Command.HGetDel(_, _) => ("hgetdel", acl.CAT_WRITE + acl.CAT_HASH + acl.CAT_FAST)
         Command.SAdd(_, _) => ("sadd", acl.CAT_WRITE + acl.CAT_SET + acl.CAT_FAST)
         Command.SRem(_, _) => ("srem", acl.CAT_WRITE + acl.CAT_SET + acl.CAT_FAST)
         Command.SMembers(_) => ("smembers", acl.CAT_READ + acl.CAT_SET + acl.CAT_SLOW)
@@ -2869,6 +3064,12 @@ pub fn command_keys(cmd: Command) -> List[Bytes]:
         Command.HIncrByFloat(k, _, _) => [k]
         Command.HScan(k, _, _, _) => [k]
         Command.HRandField(k, _, _) => [k]
+        Command.HExpire(k, _, _, _, _) => [k]
+        Command.HTtl(k, _, _) => [k]
+        Command.HPersist(k, _) => [k]
+        Command.HSetEx(k, _, _, _, _) => [k]
+        Command.HGetEx(k, _, _, _) => [k]
+        Command.HGetDel(k, _) => [k]
         Command.SAdd(k, _) => [k]
         Command.SRem(k, _) => [k]
         Command.SMembers(k) => [k]
@@ -2966,9 +3167,11 @@ pub fn all_command_names() -> List[String]:
         "blmove", "blpop", "brpop", "bzpopmax", "bzpopmin", "client", "cluster", "command", "config",
         "copy", "dbsize", "decr", "decrby", "del", "delex", "discard", "dump", "echo", "exec",
         "exists", "expire", "expireat", "expiretime", "flushall", "flushdb", "get", "getbit",
-        "getdel", "getex", "getrange", "getset", "hdel", "hello", "hexists", "hget", "hgetall",
-        "hincrby", "hincrbyfloat", "hkeys", "hlen", "hmget", "hmset", "hrandfield", "hscan", "hset",
-        "hsetnx", "hvals", "incr", "incrby", "incrbyfloat", "info", "keys", "lastsave", "lindex",
+        "getdel", "getex", "getrange", "getset", "hdel", "hello", "hexists", "hexpire", "hexpireat",
+        "hexpiretime", "hget", "hgetall", "hgetdel", "hgetex", "hincrby", "hincrbyfloat", "hkeys",
+        "hlen", "hmget", "hmset", "hpersist", "hpexpire", "hpexpireat", "hpexpiretime", "hpttl",
+        "hrandfield", "hscan", "hset", "hsetex", "hsetnx", "httl", "hvals", "incr", "incrby",
+        "incrbyfloat", "info", "keys", "lastsave", "lindex",
         "linsert", "llen", "lmove", "lmpop", "lpop", "lpos", "lpush", "lpushx", "lrange", "lrem",
         "lset", "ltrim", "memory", "mget", "migrate", "monitor", "mset", "msetnx", "multi", "object",
         "persist", "pexpire", "pexpireat", "pexpiretime", "pfadd", "pfcount", "pfmerge", "ping",
@@ -3029,7 +3232,7 @@ test "parse_command decodes SET, ZADD, BITOP, and rejects bad options":
         Frame.Bulk(bytes.from_string_utf8("b"))
     ])).is_err)
     cmds := all_command_names()
-    assert_eq(cmds.len(), 203)
+    assert_eq(cmds.len(), 215)
     mut seen_cmds: Set[String] := {}
     for cn in cmds:
         assert(not seen_cmds.contains(cn))

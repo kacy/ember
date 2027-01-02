@@ -313,6 +313,7 @@ pub struct Keyspace:
     expiring: List[Bytes]
     expiring_dl: List[Int]
     expiring_pos: Map[Bytes, Int]
+    hash_expiring: Map[Bytes, Int]
     mut rng_state: Int
     mut cached_sec: Int
     mut used_bytes: Int
@@ -336,6 +337,7 @@ pub fn new_keyspace(cfg: KeyspaceConfig) -> Keyspace:
         expiring: [],
         expiring_dl: [],
         expiring_pos: {},
+        hash_expiring: {},
         rng_state: 88172645463325252,
         cached_sec: 0,
         used_bytes: 0,
@@ -444,8 +446,19 @@ impl Keyspace:
         self.rng_state = s
         return bit_and(bit_shr(s, 33), 2147483647) % bound
 
+    fn sync_hash_expiring(key: Bytes, h: HashValue):
+        if h.has_expiries():
+            self.hash_expiring[key] = 1
+        elif not self.hash_expiring.is_empty():
+            self.hash_expiring.remove(key)
+
+    fn clear_hash_expiring(key: Bytes):
+        if not self.hash_expiring.is_empty():
+            self.hash_expiring.remove(key)
+
     fn remove_entry(key: Bytes, entry: KvEntry, payload_size: Int, had_expiry: Bool):
         self.entries.remove(key)
+        self.clear_hash_expiring(key)
         self.sub_used(entry_mem(key.len(), payload_size))
         if had_expiry:
             self.track_expiring_remove(key)
@@ -474,7 +487,7 @@ impl Keyspace:
             return s
         return none
 
-    # Return a live `KvEntry` for `key`, lazily expiring if past deadline.
+    # Return a live `KvEntry` for `key`, lazily expiring if past whole-key or all-field deadline.
     fn live_entry(key: Bytes) -> KvEntry?:
         if self.entries.is_empty():
             return none
@@ -482,6 +495,14 @@ impl Keyspace:
             if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
                 self.remove_expired_entry(key, entry, entry_payload_bytes(entry), true)
                 return none
+            if entry.kind == ValueKind.Hash and not self.hash_expiring.is_empty() and self.hash_expiring.contains_key(key):
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            if h.all_fields_expired(now_ms()):
+                                self.remove_expired_entry(key, entry, h.memory_usage(), entry.expires_at_ms != NO_EXPIRY)
+                                return none
+                        _ => self.hits = self.hits
             return entry
         return none
 
@@ -529,6 +550,7 @@ impl Keyspace:
             mut had_exp := false
             if not self.entries.is_empty():
                 if let old_e = self.entries.pop(key):
+                    self.clear_hash_expiring(key)
                     old_mem = entry_mem(key.len(), entry_payload_bytes(old_e))
                     had_exp = old_e.expires_at_ms != NO_EXPIRY
             pr := self.slab.put_inline(key, slab_kind_from_value(kind), data, access, has_exp, self.track_lru)
@@ -547,6 +569,7 @@ impl Keyspace:
             had_exp = sr.had_expiry
         new_mem := entry_mem(key.len(), data.len())
         if let existing = self.entries.get(key):
+            self.clear_hash_expiring(key)
             old_mem = entry_mem(key.len(), entry_payload_bytes(existing))
             had_exp = existing.expires_at_ms != NO_EXPIRY
             existing.kind = kind
@@ -687,12 +710,21 @@ impl Keyspace:
                 self.hits += 1
                 return 1
         if not self.entries.is_empty():
-            if let entry = self.entries.get(buf.slice(ks, ke)):
+            key := buf.slice(ks, ke)
+            if let entry = self.entries.get(key):
                 if entry.expires_at_ms != NO_EXPIRY and now_ms() >= entry.expires_at_ms:
-                    key := buf.slice(ks, ke)
                     self.remove_expired_entry(key, entry, entry_payload_bytes(entry), true)
                     self.misses += 1
                     return 0
+                if entry.kind == ValueKind.Hash and not self.hash_expiring.is_empty() and self.hash_expiring.contains_key(key):
+                    if let col = entry.collection:
+                        match col:
+                            Collection.Hash(h) =>
+                                if h.all_fields_expired(now_ms()):
+                                    self.remove_expired_entry(key, entry, h.memory_usage(), entry.expires_at_ms != NO_EXPIRY)
+                                    self.misses += 1
+                                    return 0
+                            _ => self.hits = self.hits
                 if entry.kind != ValueKind.String:
                     return -1
                 if self.track_lru:
@@ -750,7 +782,9 @@ impl Keyspace:
             mut old_ent_mem := 0
             mut old_ent_exp := false
             if not self.entries.is_empty():
-                if let old_e = self.entries.pop(buf.slice(ks, ke)):
+                ek := buf.slice(ks, ke)
+                if let old_e = self.entries.pop(ek):
+                    self.clear_hash_expiring(ek)
                     old_ent_mem = entry_mem(klen, entry_payload_bytes(old_e))
                     old_ent_exp = old_e.expires_at_ms != NO_EXPIRY
             now_s := if self.track_lru: self.lru_now() else: 0
@@ -792,7 +826,9 @@ impl Keyspace:
             mut old_ent_mem := 0
             mut old_ent_exp := false
             if not self.entries.is_empty():
-                if let old_e = self.entries.pop(buf.slice(ks, ke)):
+                ek := buf.slice(ks, ke)
+                if let old_e = self.entries.pop(ek):
+                    self.clear_hash_expiring(ek)
                     old_ent_mem = entry_mem(klen, entry_payload_bytes(old_e))
                     old_ent_exp = old_e.expires_at_ms != NO_EXPIRY
             now_s := if self.track_lru: self.lru_now() else: 0
@@ -1572,6 +1608,7 @@ impl Keyspace:
                             old_mem := h.memory_usage()
                             added := h.set(buf.slice(fs, fe), buf.slice(vs, ve))
                             self.adjust_used(old_mem, h.memory_usage())
+                            self.sync_hash_expiring(key, h)
                             if self.track_lru:
                                 entry.last_access_sec = self.lru_now()
                             return if added: 1 else: 0
@@ -1649,6 +1686,7 @@ impl Keyspace:
                                 if h.set(f, vals[i]):
                                     added += 1
                             self.adjust_used(old_mem, h.memory_usage())
+                            self.sync_hash_expiring(key, h)
                             if self.track_lru:
                                 entry.last_access_sec = self.lru_now()
                             return added
@@ -1794,6 +1832,7 @@ impl Keyspace:
                                 self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
                             else:
                                 self.adjust_used(old_mem, h.memory_usage())
+                                self.sync_hash_expiring(key, h)
                             return removed
                         _ => fail WRONGTYPE_ERR
         return 0
@@ -2029,6 +2068,459 @@ impl Keyspace:
                             return out
                         _ => fail WRONGTYPE_ERR
         return []
+
+    fn expire_cond_code(cond: ExpireCondition) -> Int:
+        return match cond:
+            ExpireCondition.Always => 0
+            ExpireCondition.Nx => 1
+            ExpireCondition.Xx => 2
+            ExpireCondition.Gt => 3
+            ExpireCondition.Lt => 4
+            ExpireCondition.XxLt => 5
+
+    fn promote_compact_hash(key: Bytes, v: InlineView) -> (KvEntry, HashValue):
+        h := hv.packed_to_hash(view_bytes(v))
+        old_mem := self.clear_for_promotion(key)
+        access := if self.track_lru: self.lru_now() else: 0
+        entry := make_col_entry(ValueKind.Hash, Collection.Hash(h), v.deadline_ms, access)
+        self.entries[key] = entry
+        self.adjust_used(old_mem, entry_mem(key.len(), h.memory_usage()))
+        return (entry, h)
+
+    # Resolve a field-level `SetExpire` into `(deadline_ms, delete_now, aof_unix_ms)`.
+    # `aof_unix_ms` is `0` for `None`, `-1` for `KeepTtl`, `-2` when already expired, or Unix ms `> 0`.
+    fn resolve_field_expire(exp: SetExpire) -> (Int, Bool, Int):
+        return match exp:
+            SetExpire.None => (NO_EXPIRY, false, 0)
+            SetExpire.KeepTtl => (NO_EXPIRY, false, -1)
+            SetExpire.Ex(secs) =>
+                if secs > INT64_MAX / 1000:
+                    return (INT64_MAX, false, INT64_MAX)
+                ms := secs * 1000
+                return (deadline_from_rel_ms(ms), false, time.now() + ms)
+            SetExpire.Px(ms) => (deadline_from_rel_ms(ms), false, time.now() + ms)
+            SetExpire.ExAt(unix_secs) =>
+                if unix_secs > INT64_MAX / 1000:
+                    return (INT64_MAX, false, INT64_MAX)
+                ts := unix_secs * 1000
+                if ts <= time.now():
+                    return (now_ms(), true, -2)
+                return (deadline_from_unix_ms(ts), false, ts)
+            SetExpire.PxAt(unix_ms) =>
+                if unix_ms <= time.now():
+                    return (now_ms(), true, -2)
+                return (deadline_from_unix_ms(unix_ms), false, unix_ms)
+
+    # Apply conditional per-field expiration (`HEXPIRE`/`HPEXPIRE`/`HEXPIREAT`/`HPEXPIREAT`).
+    # Returns `(result_codes, updated_fields, deleted_fields)`.
+    pub fn hexpire_fields(
+        key: Bytes,
+        fields: List[Bytes],
+        deadline_ms: Int,
+        delete_now: Bool,
+        cond: ExpireCondition
+    ) -> (List[Int], List[Bytes], List[Bytes])!:
+        mut codes: List[Int] := []
+        mut updated: List[Bytes] := []
+        mut deleted: List[Bytes] := []
+        if let v = self.live_inline(key):
+            if v.kind != ValueKind.CompactHash and v.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            cc := self.expire_cond_code(cond)
+            now := now_ms()
+            if v.kind == ValueKind.CompactHash:
+                # Only promote if at least one requested field exists in the compact hash.
+                mut any_hit := false
+                for f in fields:
+                    (vs, _) := hv.packed_find_val_in(v.buf, v.start, v.end, f, 0, f.len())
+                    if vs >= 0:
+                        any_hit = true
+                        break
+                if not any_hit:
+                    for _ in fields:
+                        codes.push(-2)
+                    return (codes, updated, deleted)
+                (entry, h) := self.promote_compact_hash(key, v)
+                old_mem := h.memory_usage()
+                for f in fields:
+                    rc := h.set_field_expiry(f, deadline_ms, delete_now, cc, now)
+                    codes.push(rc)
+                    if rc == 1:
+                        updated.push(f)
+                    elif rc == 2:
+                        deleted.push(f)
+                if h.is_empty():
+                    self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                else:
+                    self.adjust_used(old_mem, h.memory_usage())
+                    self.sync_hash_expiring(key, h)
+                return (codes, updated, deleted)
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            old_mem := h.memory_usage()
+                            for f in fields:
+                                rc := h.set_field_expiry(f, deadline_ms, delete_now, cc, now)
+                                codes.push(rc)
+                                if rc == 1:
+                                    updated.push(f)
+                                elif rc == 2:
+                                    deleted.push(f)
+                            if h.is_empty():
+                                self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                            else:
+                                self.adjust_used(old_mem, h.memory_usage())
+                                self.sync_hash_expiring(key, h)
+                            return (codes, updated, deleted)
+                        _ => fail WRONGTYPE_ERR
+        for _ in fields:
+            codes.push(-2)
+        return (codes, updated, deleted)
+
+    # Return per-field remaining TTLs or absolute timestamps (`HTTL`/`HPTTL`/`HEXPIRETIME`/`HPEXPIRETIME`).
+    # `mode`: 0=HTTL (secs), 1=HPTTL (ms), 2=HEXPIRETIME (unix secs), 3=HPEXPIRETIME (unix ms).
+    pub fn httl_fields(key: Bytes, fields: List[Bytes], mode: Int) -> List[Int]!:
+        mut out: List[Int] := []
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactHash:
+                if self.track_lru:
+                    if v.in_slab:
+                        self.slab.touch(key, self.lru_now())
+                    elif let e = v.entry:
+                        e.last_access_sec = self.lru_now()
+                for f in fields:
+                    (vs, _) := hv.packed_find_val_in(v.buf, v.start, v.end, f, 0, f.len())
+                    out.push(if vs >= 0: -1 else: -2)
+                return out
+            if v.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if self.track_lru:
+                    entry.last_access_sec = self.lru_now()
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            now := now_ms()
+                            wall := if mode >= 2: time.now() else: 0
+                            old_mem := if h.has_expiries(): h.memory_usage() else: 0
+                            for f in fields:
+                                rem := h.field_pttl(f, now)
+                                if rem < 0:
+                                    out.push(rem)
+                                elif mode == 0:
+                                    out.push(rem / 1000)
+                                elif mode == 1:
+                                    out.push(rem)
+                                elif mode == 2:
+                                    out.push((wall + rem) / 1000)
+                                else:
+                                    out.push(wall + rem)
+                            if old_mem > 0:
+                                self.adjust_used(old_mem, h.memory_usage())
+                                self.sync_hash_expiring(key, h)
+                            return out
+                        _ => fail WRONGTYPE_ERR
+        for _ in fields:
+            out.push(-2)
+        return out
+
+    # Remove per-field expirations (`HPERSIST`). Returns `(codes, persisted_fields)`.
+    pub fn hpersist_fields(key: Bytes, fields: List[Bytes]) -> (List[Int], List[Bytes])!:
+        mut codes: List[Int] := []
+        mut persisted: List[Bytes] := []
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactHash:
+                for f in fields:
+                    (vs, _) := hv.packed_find_val_in(v.buf, v.start, v.end, f, 0, f.len())
+                    codes.push(if vs >= 0: -1 else: -2)
+                return (codes, persisted)
+            if v.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            now := now_ms()
+                            old_mem := h.memory_usage()
+                            for f in fields:
+                                rc := h.persist_field(f, now)
+                                codes.push(rc)
+                                if rc == 1:
+                                    persisted.push(f)
+                            self.adjust_used(old_mem, h.memory_usage())
+                            self.sync_hash_expiring(key, h)
+                            return (codes, persisted)
+                        _ => fail WRONGTYPE_ERR
+        for _ in fields:
+            codes.push(-2)
+        return (codes, persisted)
+
+    # Atomic conditional hash set with optional per-field expiry (`HSETEX`, Redis 8.0).
+    # `cond`: 0=none, 1=FNX (none of the fields exist), 2=FXX (all fields exist).
+    # Returns `(applied, aof_exp_ts)` where `aof_exp_ts` is `0` (no TTL), `-1` (KEEPTTL),
+    # `-2` (immediately expired/deleted), or positive Unix ms timestamp.
+    pub fn hsetex(
+        key: Bytes,
+        fields: List[Bytes],
+        vals: List[Bytes],
+        cond: Int,
+        exp: SetExpire
+    ) -> (Bool, Int)!:
+        (dl, delete_now, aof_ts) := self.resolve_field_expire(exp)
+        has_new_ttl := dl != NO_EXPIRY and not delete_now
+        keep_ttl := exp == SetExpire.KeepTtl
+        if let v = self.live_inline(key):
+            if v.kind != ValueKind.CompactHash and v.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if v.kind == ValueKind.CompactHash:
+                if cond == 1:
+                    for f in fields:
+                        (vs, _) := hv.packed_find_val_in(v.buf, v.start, v.end, f, 0, f.len())
+                        if vs >= 0:
+                            return (false, 0)
+                elif cond == 2:
+                    for f in fields:
+                        (vs, _) := hv.packed_find_val_in(v.buf, v.start, v.end, f, 0, f.len())
+                        if vs < 0:
+                            return (false, 0)
+                if delete_now:
+                    self.hdel(key, fields)!
+                    return (true, -2)
+                if not has_new_ttl:
+                    self.hset(key, fields, vals)!
+                    return (true, if keep_ttl: -1 else: 0)
+                mut map_est := hv.HASH_BASE_OVERHEAD
+                for f, i in fields:
+                    map_est += f.len() + vals[i].len() + hv.HASH_FIELD_OVERHEAD + 64
+                if not self.enforce_memory(key, map_est):
+                    fail OOM_ERR
+                (entry, h) := self.promote_compact_hash(key, v)
+                old_mem := h.memory_usage()
+                now := now_ms()
+                for f, i in fields:
+                    h.set(f, vals[i])
+                    h.set_field_expiry(f, dl, false, 0, now)
+                self.adjust_used(old_mem, h.memory_usage())
+                self.sync_hash_expiring(key, h)
+                if self.track_lru:
+                    entry.last_access_sec = self.lru_now()
+                return (true, aof_ts)
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            if cond == 1:
+                                for f in fields:
+                                    if h.exists(f):
+                                        return (false, 0)
+                            elif cond == 2:
+                                for f in fields:
+                                    if not h.exists(f):
+                                        return (false, 0)
+                            if delete_now:
+                                old_mem := h.memory_usage()
+                                for f in fields:
+                                    h.remove(f)
+                                if h.is_empty():
+                                    self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                                else:
+                                    self.adjust_used(old_mem, h.memory_usage())
+                                    self.sync_hash_expiring(key, h)
+                                return (true, -2)
+                            mut map_est := 0
+                            for f, i in fields:
+                                map_est += f.len() + vals[i].len() + hv.HASH_FIELD_OVERHEAD + (if has_new_ttl: 64 else: 0)
+                            if not self.enforce_memory(key, map_est):
+                                fail OOM_ERR
+                            old_mem := h.memory_usage()
+                            now := now_ms()
+                            for f, i in fields:
+                                if keep_ttl:
+                                    h.set_keep_ttl(f, vals[i])
+                                else:
+                                    h.set(f, vals[i])
+                                if has_new_ttl:
+                                    h.set_field_expiry(f, dl, false, 0, now)
+                            self.adjust_used(old_mem, h.memory_usage())
+                            self.sync_hash_expiring(key, h)
+                            if self.track_lru:
+                                entry.last_access_sec = self.lru_now()
+                            return (true, aof_ts)
+                        _ => fail WRONGTYPE_ERR
+        # Key does not exist yet.
+        if cond == 2:
+            return (false, 0)
+        if delete_now:
+            return (true, -2)
+        if not has_new_ttl:
+            self.hset(key, fields, vals)!
+            return (true, if keep_ttl: -1 else: 0)
+        mut map_est := hv.HASH_BASE_OVERHEAD + 128
+        for f, i in fields:
+            map_est += f.len() + vals[i].len() + hv.HASH_FIELD_OVERHEAD + 64
+        if not self.enforce_memory(key, entry_mem(key.len(), map_est)):
+            fail OOM_ERR
+        h := hv.new_hash()
+        now := now_ms()
+        for f, i in fields:
+            h.set(f, vals[i])
+            h.set_field_expiry(f, dl, false, 0, now)
+        access := if self.track_lru: self.lru_now() else: 0
+        self.entries[key] = make_col_entry(ValueKind.Hash, Collection.Hash(h), NO_EXPIRY, access)
+        self.add_used(entry_mem(key.len(), h.memory_usage()))
+        self.sync_hash_expiring(key, h)
+        return (true, aof_ts)
+
+    # Retrieve hash fields and optionally update or clear their expirations (`HGETEX`, Redis 8.0).
+    # Returns `(values, changed_fields, aof_action)` where `aof_action` is `0` (none),
+    # `-1` (PERSIST), `-2` (deleted due to past expiry), or positive Unix ms timestamp.
+    pub fn hgetex(
+        key: Bytes,
+        fields: List[Bytes],
+        exp: SetExpire,
+        clear_ttl: Bool
+    ) -> (List[Bytes?], List[Bytes], Int)!:
+        mut out: List[Bytes?] := []
+        mut changed: List[Bytes] := []
+        if let v = self.live_inline(key):
+            if v.kind != ValueKind.CompactHash and v.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if exp == SetExpire.None and not clear_ttl:
+                return (self.hmget(key, fields)!, changed, 0)
+            if clear_ttl:
+                if v.kind == ValueKind.CompactHash:
+                    return (self.hmget(key, fields)!, changed, 0)
+                if let entry = v.entry:
+                    if self.track_lru:
+                        entry.last_access_sec = self.lru_now()
+                    if let col = entry.collection:
+                        match col:
+                            Collection.Hash(h) =>
+                                now := now_ms()
+                                old_mem := h.memory_usage()
+                                for f in fields:
+                                    out.push(h.get(f))
+                                for f, i in fields:
+                                    if out[i] != none and h.persist_field(f, now) == 1:
+                                        changed.push(f)
+                                self.adjust_used(old_mem, h.memory_usage())
+                                self.sync_hash_expiring(key, h)
+                                return (out, changed, -1)
+                            _ => fail WRONGTYPE_ERR
+            (dl, delete_now, aof_ts) := self.resolve_field_expire(exp)
+            if v.kind == ValueKind.CompactHash:
+                mut any_hit := false
+                for f in fields:
+                    (vs, ve) := hv.packed_find_val_in(v.buf, v.start, v.end, f, 0, f.len())
+                    if vs >= 0:
+                        out.push(v.buf.slice(vs, ve))
+                        any_hit = true
+                    else:
+                        out.push(none)
+                if not any_hit:
+                    return (out, changed, 0)
+                if delete_now:
+                    mut cur := view_bytes(v)
+                    for f, i in fields:
+                        if out[i] != none:
+                            (nxt, did) := hv.packed_del(cur, f)
+                            if did:
+                                cur = nxt
+                                changed.push(f)
+                    if cur.is_empty():
+                        if v.in_slab:
+                            self.remove_slab_key(key, false)
+                        elif let entry = v.entry:
+                            self.remove_entry(key, entry, v.end - v.start, entry.expires_at_ms != NO_EXPIRY)
+                    elif not changed.is_empty():
+                        self.store_inline(key, ValueKind.CompactHash, cur, v.deadline_ms)
+                    return (out, changed, -2)
+                (entry, h) := self.promote_compact_hash(key, v)
+                old_mem := h.memory_usage()
+                now := now_ms()
+                for f, i in fields:
+                    if out[i] != none and h.set_field_expiry(f, dl, false, 0, now) == 1:
+                        changed.push(f)
+                self.adjust_used(old_mem, h.memory_usage())
+                self.sync_hash_expiring(key, h)
+                if self.track_lru:
+                    entry.last_access_sec = self.lru_now()
+                return (out, changed, aof_ts)
+            if let entry = v.entry:
+                if self.track_lru:
+                    entry.last_access_sec = self.lru_now()
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            now := now_ms()
+                            old_mem := h.memory_usage()
+                            for f in fields:
+                                out.push(h.get(f))
+                            for f, i in fields:
+                                if out[i] != none:
+                                    rc := h.set_field_expiry(f, dl, delete_now, 0, now)
+                                    if rc == 1 or rc == 2:
+                                        changed.push(f)
+                            if h.is_empty():
+                                self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                            else:
+                                self.adjust_used(old_mem, h.memory_usage())
+                                self.sync_hash_expiring(key, h)
+                            return (out, changed, if delete_now: -2 else: aof_ts)
+                        _ => fail WRONGTYPE_ERR
+        for _ in fields:
+            out.push(none)
+        return (out, changed, 0)
+
+    # Atomically fetch and delete hash fields (`HGETDEL`, Redis 8.0), deleting key if empty.
+    # Returns `(values, deleted_fields)`.
+    pub fn hgetdel(key: Bytes, fields: List[Bytes]) -> (List[Bytes?], List[Bytes])!:
+        mut out: List[Bytes?] := []
+        mut deleted: List[Bytes] := []
+        if let v = self.live_inline(key):
+            if v.kind == ValueKind.CompactHash:
+                mut cur := view_bytes(v)
+                for f in fields:
+                    (vs, ve) := hv.packed_find_val_in(cur, 0, cur.len(), f, 0, f.len())
+                    if vs >= 0:
+                        out.push(cur.slice(vs, ve))
+                        (nxt, did) := hv.packed_del(cur, f)
+                        if did:
+                            cur = nxt
+                            deleted.push(f)
+                    else:
+                        out.push(none)
+                if cur.is_empty():
+                    if v.in_slab:
+                        self.remove_slab_key(key, false)
+                    elif let entry = v.entry:
+                        self.remove_entry(key, entry, v.end - v.start, entry.expires_at_ms != NO_EXPIRY)
+                elif not deleted.is_empty():
+                    self.store_inline(key, ValueKind.CompactHash, cur, v.deadline_ms)
+                return (out, deleted)
+            if v.kind != ValueKind.Hash:
+                fail WRONGTYPE_ERR
+            if let entry = v.entry:
+                if let col = entry.collection:
+                    match col:
+                        Collection.Hash(h) =>
+                            old_mem := h.memory_usage()
+                            for f in fields:
+                                val_opt := h.get(f)
+                                out.push(val_opt)
+                                if val_opt != none and h.remove(f):
+                                    deleted.push(f)
+                            if h.is_empty():
+                                self.remove_entry(key, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                            else:
+                                self.adjust_used(old_mem, h.memory_usage())
+                                self.sync_hash_expiring(key, h)
+                            return (out, deleted)
+                        _ => fail WRONGTYPE_ERR
+        for _ in fields:
+            out.push(none)
+        return (out, deleted)
 
     # ===============================================================
     # Sets (CompactSet listpack <= 32 members in slab -> SetValue hashtable)
@@ -3044,6 +3536,7 @@ impl Keyspace:
             if not self.enforce_memory(key, net):
                 fail OOM_ERR
             had_exp := entry.expires_at_ms != NO_EXPIRY
+            self.clear_hash_expiring(key)
             entry.kind = ValueKind.HyperLogLog
             entry.data = bytes.empty()
             entry.collection = Collection.HyperLogLog(owned)
@@ -3336,6 +3829,7 @@ impl Keyspace:
                 if has_exp:
                     self.track_expiring_set(key, deadline)
             elif let e = existing.entry:
+                self.clear_hash_expiring(key)
                 e.kind = ValueKind.Proto
                 e.data = bytes.empty()
                 e.collection = Collection.Proto(type_name, data)
@@ -3457,7 +3951,9 @@ impl Keyspace:
                     return 0
             return 1
         if not self.entries.is_empty():
-            if let entry = self.entries.pop(buf.slice(ks, ke)):
+            ek := buf.slice(ks, ke)
+            if let entry = self.entries.pop(ek):
+                was_hash_exp := not self.hash_expiring.is_empty() and self.hash_expiring.pop(ek) != none
                 payload := entry_payload_bytes(entry)
                 self.sub_used(entry_mem(ke - ks, payload))
                 had_exp := entry.expires_at_ms != NO_EXPIRY
@@ -3466,6 +3962,14 @@ impl Keyspace:
                     if now_ms() >= entry.expires_at_ms:
                         self.expired_total += 1
                         return 0
+                if was_hash_exp and entry.kind == ValueKind.Hash:
+                    if let col = entry.collection:
+                        match col:
+                            Collection.Hash(h) =>
+                                if h.all_fields_expired(now_ms()):
+                                    self.expired_total += 1
+                                    return 0
+                            _ => self.hits = self.hits
                 return 1
         return 0
 
@@ -3603,6 +4107,7 @@ impl Keyspace:
                 existing.last_access_sec = self.lru_now()
             self.adjust_used(entry_mem(key.len(), old_payload), new_entry_size)
             self.sync_expiring(key, had_exp, snap.expires_at_ms)
+            self.sync_hash_expiring_col(key, owned_col)
             return true
         access := if self.track_lru: self.lru_now() else: 0
         self.entries[key] = KvEntry(
@@ -3615,7 +4120,18 @@ impl Keyspace:
         self.add_used(new_entry_size)
         if has_exp:
             self.track_expiring_set(key, snap.expires_at_ms)
+        self.sync_hash_expiring_col(key, owned_col)
         return true
+
+    fn sync_hash_expiring_col(key: Bytes, col: Collection?):
+        if let c = col:
+            match c:
+                Collection.Hash(h) =>
+                    self.sync_hash_expiring(key, h)
+                    return
+                _ => self.clear_hash_expiring(key)
+        else:
+            self.clear_hash_expiring(key)
 
     # Sort elements from a list, set, or sorted set (`SORT`).
     pub fn sort_key(key: Bytes, desc: Bool, alpha: Bool, has_limit: Bool, offset: Int, count: Int) -> List[Bytes]!:
@@ -3697,6 +4213,16 @@ impl Keyspace:
         dl := self.key_deadline(key)
         return dl == NO_EXPIRY or now < dl
 
+    fn is_entry_live(key: Bytes, entry: KvEntry, now: Int) -> Bool:
+        if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
+            return false
+        if entry.kind == ValueKind.Hash and not self.hash_expiring.is_empty() and self.hash_expiring.contains_key(key):
+            if let col = entry.collection:
+                match col:
+                    Collection.Hash(h) => return not h.all_fields_expired(now)
+                    _ => return true
+        return true
+
     # Return all live keys matching glob `pattern` (`KEYS`).
     pub fn keys(pattern: Bytes) -> List[Bytes]:
         now := now_ms()
@@ -3705,7 +4231,7 @@ impl Keyspace:
             if self.is_slab_key_live(k, self.slab.entry_has_expiry(h), now) and glob.glob_match(pattern, k):
                 out.push(k)
         for k, entry in self.entries:
-            if (entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms) and glob.glob_match(pattern, k):
+            if self.is_entry_live(k, entry, now) and glob.glob_match(pattern, k):
                 out.push(k)
         return out
 
@@ -3744,7 +4270,7 @@ impl Keyspace:
                     (next_c, batch) := self.entries.scan(inner, target - out.len())
                     for pair in batch:
                         (k, entry) := pair
-                        if entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms:
+                        if self.is_entry_live(k, entry, now):
                             mut ok := true
                             if let pat = pattern:
                                 ok = glob.glob_match(pat, k)
@@ -3869,7 +4395,7 @@ impl Keyspace:
     pub fn expire_cycle() -> Int:
         now := now_ms()
         self.cached_sec = now / 1000
-        if self.expiring.is_empty():
+        if self.expiring.is_empty() and self.hash_expiring.is_empty():
             return 0
         mut total_removed := 0
         for _ in 0..EXPIRE_MAX_ROUNDS:
@@ -3898,6 +4424,36 @@ impl Keyspace:
             total_removed += removed
             if removed * 4 < EXPIRE_SAMPLE_SIZE:
                 break
+        if not self.hash_expiring.is_empty():
+            h_samples := min(8, self.hash_expiring.len())
+            for _ in 0..h_samples:
+                if self.hash_expiring.is_empty():
+                    break
+                if let hk = self.hash_expiring.random_key():
+                    if let entry = self.entries.get(hk):
+                        if entry.expires_at_ms != NO_EXPIRY and now >= entry.expires_at_ms:
+                            self.remove_expired_entry(hk, entry, entry_payload_bytes(entry), true)
+                            total_removed += 1
+                        elif entry.kind == ValueKind.Hash:
+                            if let col = entry.collection:
+                                match col:
+                                    Collection.Hash(h) =>
+                                        old_mem := h.memory_usage()
+                                        rem_f := h.expire_sample(now, EXPIRE_SAMPLE_SIZE)
+                                        if rem_f > 0:
+                                            if h.all_fields_expired(now):
+                                                self.remove_expired_entry(hk, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                                                total_removed += 1
+                                            else:
+                                                self.adjust_used(old_mem, h.memory_usage())
+                                                self.sync_hash_expiring(hk, h)
+                                        elif not h.has_expiries():
+                                            self.hash_expiring.remove(hk)
+                                    _ => self.hash_expiring.remove(hk)
+                        else:
+                            self.hash_expiring.remove(hk)
+                    else:
+                        self.hash_expiring.remove(hk)
         return total_removed
 
     # Remove all keys and reset memory tracking.
@@ -3907,6 +4463,7 @@ impl Keyspace:
         self.expiring.clear()
         self.expiring_dl.clear()
         self.expiring_pos.clear()
+        self.hash_expiring.clear()
         self.used_bytes = 0
 
     fn inline_to_snap_value(kind: ValueKind, data: Bytes) -> SnapValue?:
@@ -3931,7 +4488,14 @@ impl Keyspace:
                 if let col = entry.collection:
                     match col:
                         Collection.Hash(h) =>
+                            if h.has_expiries():
+                                (fs, vs, exps) := h.export_with_expiries(now_ms(), time.now())
+                                if fs.is_empty():
+                                    return none
+                                return SnapValue.HashExpiry(fs, vs, exps)
                             keys := h.all_keys()
+                            if keys.is_empty():
+                                return none
                             mut vals: List[Bytes] := []
                             for fk in keys:
                                 vals.push(h.get(fk).unwrap_or(bytes.empty()))
@@ -4037,6 +4601,47 @@ impl Keyspace:
             SnapValue.Hash(fields, vals) =>
                 if not fields.is_empty():
                     self.hset(entry.key, fields, vals) catch 0
+            SnapValue.HashExpiry(fields, vals, exp_ms) =>
+                wall := time.now()
+                now := now_ms()
+                mut live_fs: List[Bytes] := []
+                mut live_vs: List[Bytes] := []
+                mut live_dls: List[Int] := []
+                mut any_exp := false
+                for f, i in fields:
+                    ts := exp_ms[i]
+                    if ts > 0:
+                        rem := ts - wall
+                        if rem <= 0:
+                            if not keep_expired:
+                                continue
+                            live_fs.push(f)
+                            live_vs.push(vals[i])
+                            live_dls.push(now)
+                            any_exp = true
+                        else:
+                            live_fs.push(f)
+                            live_vs.push(vals[i])
+                            live_dls.push(deadline_from_rel_ms(rem))
+                            any_exp = true
+                    else:
+                        live_fs.push(f)
+                        live_vs.push(vals[i])
+                        live_dls.push(0)
+                if not live_fs.is_empty():
+                    if any_exp:
+                        h := hv.new_hash()
+                        for f, i in live_fs:
+                            h.set(f, live_vs[i])
+                            if live_dls[i] > 0:
+                                h.set_field_deadline_raw(f, live_dls[i])
+                        old_mem := self.clear_for_promotion(entry.key)
+                        access := if self.track_lru: self.lru_now() else: 0
+                        self.entries[entry.key] = make_col_entry(ValueKind.Hash, Collection.Hash(h), NO_EXPIRY, access)
+                        self.adjust_used(old_mem, entry_mem(entry.key.len(), h.memory_usage()))
+                        self.sync_hash_expiring(entry.key, h)
+                    else:
+                        self.hset(entry.key, live_fs, live_vs) catch 0
             SnapValue.Set(members) =>
                 if not members.is_empty():
                     self.sadd(entry.key, members) catch 0
@@ -4136,6 +4741,10 @@ impl Keyspace:
                 self.hdel(key, fields) catch 0
             AofRecord.HIncrBy(key, field, delta) =>
                 self.hincrby(key, field, delta) catch 0
+            AofRecord.HPexpireAt(key, fields, ts_ms) =>
+                self.hexpire_fields(key, fields, deadline_from_unix_ms(ts_ms), ts_ms <= time.now(), ExpireCondition.Always) catch ([], [], [])
+            AofRecord.HPersist(key, fields) =>
+                self.hpersist_fields(key, fields) catch ([], [])
             AofRecord.SAdd(key, members) =>
                 self.sadd(key, members) catch 0
             AofRecord.SRem(key, members) =>
@@ -4187,7 +4796,7 @@ impl Keyspace:
             if self.is_slab_key_live(k, self.slab.entry_has_expiry(h), now) and slots.key_slot(k) == slot:
                 count += 1
         for k, entry in self.entries:
-            if (entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms) and slots.key_slot(k) == slot:
+            if self.is_entry_live(k, entry, now) and slots.key_slot(k) == slot:
                 count += 1
         return count
 
@@ -4203,7 +4812,7 @@ impl Keyspace:
                 if out.len() >= limit:
                     return out
         for k, entry in self.entries:
-            if (entry.expires_at_ms == NO_EXPIRY or now < entry.expires_at_ms) and slots.key_slot(k) == slot:
+            if self.is_entry_live(k, entry, now) and slots.key_slot(k) == slot:
                 out.push(k)
                 if out.len() >= limit:
                     return out
@@ -4255,6 +4864,26 @@ impl Keyspace:
                 self.remove_expired_entry(k, entry, entry_payload_bytes(entry), true)
             else:
                 self.track_expiring_remove(k)
+        if not self.hash_expiring.is_empty():
+            hkeys := self.hash_expiring.keys()
+            for hk in hkeys:
+                if let entry = self.entries.get(hk):
+                    if entry.kind == ValueKind.Hash:
+                        if let col = entry.collection:
+                            match col:
+                                Collection.Hash(h) =>
+                                    old_mem := h.memory_usage()
+                                    h.purge_all_expired(now)
+                                    if h.is_empty():
+                                        self.remove_expired_entry(hk, entry, old_mem, entry.expires_at_ms != NO_EXPIRY)
+                                    else:
+                                        self.adjust_used(old_mem, h.memory_usage())
+                                        self.sync_hash_expiring(hk, h)
+                                _ => self.hash_expiring.remove(hk)
+                    else:
+                        self.hash_expiring.remove(hk)
+                else:
+                    self.hash_expiring.remove(hk)
 
 test "keyspace get, set, del, append, incr, incrbyfloat, range, and ttl semantics":
     ks := default_keyspace()
@@ -4377,3 +5006,19 @@ test "keyspace slab promotion preserves TTL and multi-phase SCAN visits all keys
             break
     assert_eq(cur, 0)
     assert_eq(seen.len(), 321)
+
+test "keyspace active per-field hash expiry removes empty hash and zeroes used_bytes":
+    ks := default_keyspace()
+    hk := bytes.from_string_utf8("h:active")
+    f1 := bytes.from_string_utf8("a")
+    f2 := bytes.from_string_utf8("b")
+    ks.hset(hk, [f1, f2], [bytes.from_string_utf8("1"), bytes.from_string_utf8("2")])!
+    (codes, upd, _) := ks.hexpire_fields(hk, [f1, f2], deadline_from_rel_ms(10), false, ExpireCondition.Always)!
+    assert_eq(codes, [1, 1])
+    assert_eq(upd.len(), 2)
+    assert(ks.stats().used_bytes > 0)
+    time.delay(30)
+    assert_eq(ks.expire_cycle(), 1)
+    assert_eq(ks.len(), 0)
+    assert_eq(ks.stats().used_bytes, 0)
+    assert(not ks.exists(hk))
